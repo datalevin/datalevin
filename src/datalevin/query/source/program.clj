@@ -1722,9 +1722,12 @@
         width    (count all-vars)
         ;; Projection, set indexes, group keys/lists, return maps and window
         ;; vectors are all sized before invoking their shared constructors.
+        ;; Measured over 590k rows, their peak, garbage included, stays under
+        ;; this per row for every shape but one group per row; values are
+        ;; charged as rows are owned.
         token    (reserve! runtime n
                    (value/add-charge (+ 8192 (* 512 width))
-                     (value/multiply-charge n (+ 4096 (* 128 width)))))
+                     (value/multiply-charge n (+ 512 (* 64 width)))))
         _        (retain! runtime token)
         collected
         (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE
@@ -1859,6 +1862,10 @@
                   #(planning/capture! runtime (:entries input) % []
                                       (:bindings input) input-vars nil))
                 (fragment/try-anti!
+                  runtime compilation input execute? compile-prefix
+                  #(planning/capture! runtime (:entries input) % []
+                                      (:bindings input) input-vars nil))
+                (fragment/try-local-functions!
                   runtime compilation input execute? compile-prefix
                   #(planning/capture! runtime (:entries input) % []
                                       (:bindings input) input-vars nil))

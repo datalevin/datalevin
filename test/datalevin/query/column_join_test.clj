@@ -92,14 +92,29 @@
         (doseq [form [ranked grouped weighted total]]
           (is (not= :column-join (access (d/explain {} form db)))))
         (testing "correct order and projection across block boundaries"
-          (is (= 41 (get-in (verify db ranked) [:column-top-k :decoded])))
+          (let [plan (:column-top-k (verify db ranked))
+                ir   (:physical-ir plan)]
+            (is (= 41 (:decoded plan)))
+            (is (= [:select :hash-probe] (mapv :op (:operators ir))))
+            (is (= {:op :top-k :order [[1 :desc] [3 :asc]]
+                    :outputs [4 3 1 2] :offset 8 :limit 41}
+                   (:sink ir))))
+          (testing "payload follows all physical fields on a wider lease"
+            (verify db (-> ranked
+                           (assoc :find '[?k ?id ?s])
+                           (update :where #(mapv % [0 1 2 3 5])))))
           (verify db (assoc ranked :order-by [[2 :asc 1 :desc]]))
           (verify db (-> ranked
                          (assoc :find '[?id ?k ?s] :offset 6000)
                          (update :where #(vec (reverse %))))))
         (testing "counts preserve fact identity including repeated groups"
-          (is (= 4 (get-in (verify db grouped)
-                           [:fused-aggregation :group-count])))
+          (let [plan (:fused-aggregation (verify db grouped))
+                ir   (get-in plan [:columnar :physical-ir])]
+            (is (= 4 (:group-count plan)))
+            (is (= [:select :hash-probe] (mapv :op (:operators ir))))
+            (is (= [[:key 2] [:count]] (get-in ir [:sink :outputs])))
+            (is (= ir (get-in (d/explain {} grouped db)
+                              [:fused-aggregation :columnar :physical-ir]))))
           (verify db '{:find [?r (count ?f)]
                        :where [[?o :region ?r] [?f :owner ?o]]})
           (binding [counts/*max-entries* 2]

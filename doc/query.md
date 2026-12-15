@@ -482,9 +482,30 @@ filtering in `:total` and the charge against the budget in `:bytes`.
 For scalar or grouped aggregates, `:pipeline :jvm` in the columnar report
 means a generated loop reads matching column positions directly. The
 `:filters` field counts the comparisons applied to each block.
-With `:run? true`, inspect `[:fused-aggregation :columnar :physical-ir]`
-for the [typed pipeline](query-optimization.md#physical-pipeline-ir)
-that ran. This diagnostic format is internal and may change.
+
+Use `d/explain` to inspect the [typed physical pipeline][pipeline-ir].
+The location depends on what the query returns.
+
+| Result | Path in the execution report |
+|---|---|
+| Entity IDs or tuples | `[:column-scan :physical-ir]` |
+| Ordered page | `[:column-top-k :physical-ir]` |
+| Aggregates and counts | `[:fused-aggregation :columnar :physical-ir]` |
+
+With `:run? true`, the report describes the pipeline that ran. Planning
+alone can also show projections, top-k and specialized column counts.
+Generated aggregate loops bind at execution time. Direct AVE counts
+and ordinary row plans have no column pipeline. The diagnostic format
+is internal and may change.
+
+For intermediate joins, inspect `:column-pipelines` with `:run? true`.
+Each entry describes a completed column operation. A `:hash-join` sink
+appends matching fields to input tuples. A `:collect-keys` sink supplies
+membership keys to a semijoin. Follow `[:input :source]` on a
+`:batch-input` to see the scan and its filters. The `:sip` domain
+names a set of keys supplied at execution time.
+
+[pipeline-ir]: query-optimization.md#physical-pipeline-ir
 
 For a top-k query using existing projections, look for `:column-top-k`
 in the execution report. With `:run? true`, `:matched` counts rows passing

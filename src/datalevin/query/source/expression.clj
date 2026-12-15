@@ -24,7 +24,7 @@
 (def scalar-functions
   (into arithmetic-functions
         '#{identity ground = not= < <= > >= nil? some? zero? pos? neg? even?
-           odd? like not-like in not-in}))
+           odd? like not-like in not-in tuple}))
 
 (defn flat-scalar?
   "Whether a parsed call uses the bounded scalar subset without nested calls."

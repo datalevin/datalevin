@@ -16,6 +16,8 @@
    [datalevin.cpp ColumnInput]
    [datalevin.utl GroupedAggregate]))
 
+(def max-window 65536)
+
 (def ^:private primitive #{:long :double})
 (def ^:private arithmetic '#{+ - *})
 (def ^:private comparisons '#{< <= > >=})
@@ -129,6 +131,16 @@
    GroupedAggregate/AVG :avg
    GroupedAggregate/COUNT :count})
 
+(defn- column-type [schema attr]
+  (if attr
+    (case (:db/valueType (get schema attr))
+      (:db.type/long :db.type/ref) :long
+      :db.type/double :double
+      :db.type/string :string
+      :db.type/instant :instant
+      nil)
+    :long))
+
 (defn- scan-input
   [{:keys [env]} {:keys [summary scan-columns entity-value? schema join]}]
   (let [attrs (:attributes summary)
@@ -139,11 +151,7 @@
      :columns
      (mapv (fn [slot attr]
              {:slot slot :attribute attr
-              :type (or (types slot)
-                        (case (:db/valueType (get schema attr))
-                          :db.type/instant :instant
-                          :db.type/ref :long
-                          nil))})
+              :type (or (types slot) (column-type schema attr))})
            (if ids? (cons 0 slots) slots)
            (if ids? (cons nil attrs) attrs))}))
 
@@ -157,6 +165,46 @@
     {:op :select :slot slot :comparison op
      :bound (if (= kind :double) (double value) value)}))
 
+(defn- unique-probe [key slot build]
+  {:op :hash-probe :key key :slot slot :type :long
+   :build (assoc (select-keys build [:path :limit]) :op :unique-hash-build)})
+
+(defn terminal-plan
+  "Number scan slots in requested order. A unique probe appends one
+  logical payload slot, independent of the borrowed block's width."
+  [schema attrs entity? tests join sink]
+  (let [fields  (if entity? (cons nil attrs) attrs)
+        columns (mapv (fn [slot attr]
+                        {:slot slot :attribute attr
+                         :type (column-type schema attr)})
+                      (range) fields)]
+    (when (every? :type columns)
+      {:input {:op :column-scan :columns columns}
+       :operators (cond-> tests
+                    join (conj (unique-probe (:slot join) (count columns)
+                                             join)))
+       :sink sink})))
+
+(defn connect
+  "Connect a selected scan to one synchronous consumer. Slots keep their
+  identity across the edge. The batch borrows the scan's offset vector."
+  [scan sink]
+  {:input {:op :batch-input
+           :source (assoc scan :sink {:op :emit-batch :layout :selection})}
+   :operators [] :sink sink})
+
+(defn hash-plan
+  "Append the right payload to each left tuple. The unfiltered join can
+  choose its build from input sizes without producing selection batches."
+  [scan {:keys [width left-key right-key]}]
+  (let [slots (map :slot (get-in scan [:input :columns]))
+        sink  {:op :hash-join :key right-key :build :smaller
+               :left {:op :tuple-input :width width :key left-key :type :long}
+               :outputs (filterv #(not= right-key %) slots)}]
+    (if (seq (:operators scan))
+      (connect scan sink)
+      (assoc scan :sink sink))))
+
 (defn- probe-op [{:keys [join program-columns]}]
   (when join
     (let [build (select-keys join [:path :limit])
@@ -167,9 +215,7 @@
                        :columns (mapv (fn [[v type]]
                                         {:slot (program-columns v) :type type})
                                       (:outputs join)))}
-        {:op :hash-probe :key key
-         :build (assoc build :op :unique-hash-build)
-         :slot (program-columns (:payload join)) :type :long}))))
+        (unique-probe key (program-columns (:payload join)) build)))))
 
 (defn- instruction [[action target a b]]
   (if (= action :store)
@@ -298,21 +344,67 @@
          (pos-int? (:capacity batch))
          (<= (:capacity batch) ColumnInput/ROWS))))
 
-(defn analyze
-  "Check slot definitions and uses across selection, join and reduction.
-  Derive live inputs independently for each side of a paired batch."
-  [{:keys [input operators sink]}]
-  (let [columns (:columns input)
-        types   (into {} (map (juxt :slot :type)) columns)
-        [tests tail] (split-with #(= :select (:op %)) operators)
-        head    (first tail)
-        probe   (when (= :hash-probe (:op head)) head)
-        expand  (when (= :hash-expand (:op head)) head)
-        batch   (when expand (second tail))
-        build   (get-in expand [:build :columns])
-        body    (drop (cond expand 2 probe 1 :else 0) tail)
-        weight  (:weight sink)
-        outputs (:outputs sink)
+(defn- counts
+  "The primitive count kernels consume one aggregate after zero to two
+  keys. A joined count groups by the unique probe's payload."
+  [types probe outputs]
+  (let [keys     (butlast outputs)
+        groups   (mapv second keys)
+        last-op  (last outputs)
+        distinct (when (= :count-distinct (first last-op)) (second last-op))]
+    (when (and (<= (count groups) 2)
+               (every? #(and (= :key (first %))
+                             (= 2 (count %))) keys)
+               (apply distinct? (conj groups distinct))
+               (or (= [:count] last-op)
+                   (and (= [:count-distinct distinct] last-op)
+                        (#{:string :long} (types distinct))))
+               (or (seq groups) distinct)
+               (if probe
+                 (and (nil? distinct)
+                      (= [(:slot probe)] groups))
+                 (or (every? #(= :string (types %)) groups)
+                     (and (nil? distinct)
+                          (= 1 (count groups))
+                          (= :long (types (first groups)))))))
+      {:kernel (if probe :joined-counts :counts)
+       :groups groups :distinct distinct})))
+
+(defn- rank
+  "Rank only scan fields. A projected unique tie key proves total order
+  in the optimizer. The probe payload may be decoded on the final page."
+  [types probe {:keys [order outputs offset limit]}]
+  (let [[primary dir] (first order)
+        [tie reverse] (last order)]
+    (when (and (<= 1 (count order) 2)
+               (every? #(and (= 2 (count %))
+                             (#{:asc :desc} (second %))) order)
+               (primitive (types primary))
+               (= :long (types tie))
+               (nat-int? offset)
+               (pos-int? limit)
+               (<= (+ offset limit) max-window)
+               (every? (set outputs) [primary tie])
+               (or (nil? probe) (some #{(:slot probe)} outputs))
+               (every? #(or (types %) (and probe (= % (:slot probe)))) outputs))
+      {:kernel :top-k :primary primary :tie tie
+       :desc (= :desc dir) :reverse (= :desc reverse)
+       :offset offset :window (+ offset limit)})))
+
+(defn- project [columns types {:keys [format outputs]}]
+  (let [{:keys [slot attribute type]} (first columns)]
+    (when (and (nil? attribute)
+               (= :long type)
+               (case format
+                 :entities (= outputs [slot])
+                 :tuples (and (some #{slot} outputs)
+                              (every? types outputs))
+                 false))
+      {:kernel :project})))
+
+(defn- aggregate
+  [types columns {:keys [probe expand weight]} body outputs]
+  (let [build   (get-in expand [:build :columns])
         groups  (mapv second (filter #(= :key (first %)) outputs))
         initial (if probe
                   (assoc types (:slot probe) :long)
@@ -322,18 +414,7 @@
                    (= :long (initial (first groups))))
           (first groups))
         [final live] (reduce check-step [initial #{}] body)]
-    (when (and (= :column-scan (:op input))
-               (= :group-aggregate (:op sink))
-               (seq columns)
-               (= (count types) (count columns))
-               (every? nat-int? (keys types))
-               (every? #{:string :long :double :instant} (vals types))
-               final
-               (every? (fn [{:keys [slot comparison bound]}]
-                         (and (comparisons comparison)
-                              (literal? (types slot) bound))) tests)
-               (or (nil? expand) (valid-expansion? types expand batch))
-               (or (nil? probe) (valid-probe? types probe weight))
+    (when (and final
                (or (nil? weight)
                    (and probe
                         (nat-int? weight)
@@ -356,9 +437,95 @@
                    (every? #(primitive (last %)) adds)
                    (or (not (or probe expand))
                        (every? #(= :double (last %)) adds)))
-          {:tests (vec tests) :probe probe :steps (vec body)
-           :expand expand :batch batch :weight weight
+          {:kernel :aggregate :steps (vec body)
            :groups groups :long-key long-key :adds (vec adds)
            :loads (filterv #(need (:slot %)) (concat columns build))
            :build-slots (zipmap (map :slot build) (range))
            :use-payload? (and probe (contains? live (:slot probe)))})))))
+
+(defn- hash-sink
+  [columns types {:keys [key left build outputs]}]
+  (when (and (= :tuple-input (:op left))
+             (pos-int? (:width left))
+             (nat-int? (:key left))
+             (< (:key left) (:width left))
+             (= :long (:type left) (types key))
+             (= :smaller build)
+             (= outputs (into [] (comp (map :slot) (remove #{key})) columns)))
+    {:kernel :hash-join :left-key (:key left)
+     :width (:width left) :right-key key}))
+
+(defn- valid-test?
+  [types {:keys [op slot comparison bound domain]}]
+  (let [kind (types slot)]
+    (case op
+      :membership (and (= :long kind)
+                       (= :sip domain))
+      :select (and (or (comparisons comparison)
+                       (and (= :long kind)
+                            (= '= comparison)))
+                   (literal? kind bound))
+      false)))
+
+(defn- analyze-scan
+  [{:keys [input operators sink]} connected?]
+  (let [columns (:columns input)
+        types   (into {} (map (juxt :slot :type)) columns)
+        [tests tail] (split-with #(#{:select :membership} (:op %)) operators)
+        head    (first tail)
+        probe   (when (= :hash-probe (:op head)) head)
+        expand  (when (= :hash-expand (:op head)) head)
+        batch   (when expand (second tail))
+        body    (drop (cond expand 2 probe 1 :else 0) tail)
+        weight  (:weight sink)
+        outputs (:outputs sink)
+        simple? (and (nil? expand)
+                     (nil? weight)
+                     (empty? body))]
+    (when (and (= :column-scan (:op input))
+               (seq columns)
+               (seq outputs)
+               (= (count types) (count columns))
+               (every? nat-int? (keys types))
+               (every? #{:string :long :double :instant} (vals types))
+               (every? #(valid-test? types %) tests)
+               (or (nil? expand) (valid-expansion? types expand batch))
+               (or (nil? probe) (valid-probe? types probe weight)))
+      (let [base {:columns columns :tests (vec tests) :probe probe
+                  :expand expand :batch batch :weight weight}
+            scan? (and simple?
+                       (nil? probe))]
+        (when-let [kernel
+                   (case (:op sink)
+                     :hash-join
+                     (when (and scan?
+                                (= connected? (boolean (seq tests))))
+                       (hash-sink columns types sink))
+                     :collect-keys
+                     (when (and scan?
+                                connected?
+                                (= 1 (count outputs))
+                                (= :long (types (first outputs))))
+                       {:kernel :collect-keys :key (first outputs)})
+                     :project
+                     (when scan? (project columns types sink))
+                     :top-k
+                     (when simple? (rank types probe sink))
+                     :group-aggregate
+                     (when (every? vector? outputs)
+                       (or (when simple? (counts types probe outputs))
+                           (aggregate types columns base body outputs)))
+                     nil)]
+          (merge base kernel))))))
+
+(defn analyze
+  "Validate the input and sink together. A batch edge carries the scan
+  slots unchanged and supports only synchronous selection consumers."
+  [{:keys [input operators sink] :as plan}]
+  (if (= :batch-input (:op input))
+    (let [source (:source input)]
+      (when (and (= {:op :emit-batch :layout :selection} (:sink source))
+                 (empty? operators)
+                 (#{:hash-join :collect-keys} (:op sink)))
+        (analyze-scan (assoc source :sink sink) true)))
+    (analyze-scan plan false)))

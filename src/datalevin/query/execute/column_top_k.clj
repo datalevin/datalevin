@@ -14,12 +14,14 @@
    [datalevin.interface :as i]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.execute.result :as result]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.storage.columns :as columns])
   (:import
-   [datalevin.cpp ColumnFilter ColumnInput ColumnInput$Batch
+   [datalevin.cpp ColumnInput ColumnInput$Batch
     ColumnLookupJoin ColumnTopKHeap]
    [datalevin.db DB]
    [datalevin.parser BindScalar SrcVar]
@@ -31,9 +33,8 @@
 ;; At most 8 MiB of heap entries (two longs, a reference and an int),
 ;; including all worker heaps and the merge.
 (def ^:private max-entries 262144)
-(def ^:private max-window 65536)
 
-(defn- shape [{:keys [qorder] :as parsed} schema]
+(defn- shape [{:keys [qorder qoffset qlimit] :as parsed} schema]
   (when-let [{:keys [attrs entity vars types output clauses join]}
              (or (scan/scalar-input parsed schema)
                  (join/input parsed schema))]
@@ -57,11 +58,12 @@
                      (:db/unique (schema (by-var tie)))))
         (let [tests (mapv #(scan/comparison slots types %) clauses)]
           (when (every? some? tests)
-            {:attrs attrs :entity? entity? :output (mapv slots output)
+            {:attrs attrs :entity? entity? :filters tests
              :join (when join (assoc join :slot (slots (:key join))))
-             :primary (slots primary) :tie (slots tie)
-             :desc (= :desc dir) :reverse (= :desc (or dir2 dir))
-             :filters (into-array ColumnFilter tests)}))))))
+             :sink {:op :top-k :outputs (mapv slots output)
+                    :order (cond-> [[(slots primary) (or dir :asc)]]
+                             b (conj [(slots tie) (or dir2 dir :asc)]))
+                    :limit qlimit :offset (or qoffset 0)}}))))))
 
 (defn- block-ranges
   "Divide the concatenated blocks evenly, including skewed partitions.
@@ -81,60 +83,58 @@
                 [part lo hi])))
           (range workers))))
 
+(defn- finish
+  [summary heaps {:keys [output offset]}]
+  (let [page (ColumnTopKHeap/finish heaps output offset parallel/check!)]
+    (assoc summary
+           :matched (reduce + (map #(.matches ^ColumnTopKHeap %) heaps))
+           :decoded (alength page)
+           :result (mapv result/tuple->persistent-vector page))))
+
 (defn- execute
-  [lmdb version parts ^ints slots
-   {:keys [primary tie desc reverse filters output]} summary offset]
-  (let [physical #(aget slots (int %))
-        key-slot (physical primary)
-        tie-slot (physical tie)
-        read!    (fn [slices]
-                   (let [heap (ColumnTopKHeap. (:window summary))]
-                     (when (every? (fn [[part lo hi]]
-                                     (.scan heap part lo hi slots key-slot
-                                            tie-slot desc reverse filters
-                                            parallel/check!))
-                                   slices)
-                       heap)))
-        tasks    (block-ranges parts (:workers summary))
-        heaps    (parallel/map-read lmdb version read! tasks)]
+  [lmdb version parts
+   {:keys [primary tie desc reverse filters sources window] :as kernel}
+   summary]
+  (let [read! (fn [slices]
+                (let [heap (ColumnTopKHeap. window)]
+                  (when (every? (fn [[part lo hi]]
+                                  (.scan heap part lo hi sources primary tie
+                                         desc reverse filters parallel/check!))
+                                slices)
+                    heap)))
+        tasks (block-ranges parts (:workers summary))
+        heaps (parallel/map-read lmdb version read! tasks)]
     (when (every? some? heaps)
-      (let [dest (int-array (map physical output))
-            page (ColumnTopKHeap/finish heaps dest offset parallel/check!)]
-        (assoc summary
-               :matched (reduce + (map #(.matches ^ColumnTopKHeap %) heaps))
-               :decoded (alength page)
-               :result (mapv result/tuple->persistent-vector page))))))
+      (finish summary heaps kernel))))
 
 (defn- execute-join
-  [database version schema parts ^ints slots
-   {:keys [join primary tie desc reverse output filters]} summary offset]
+  [database version schema parts
+   {:keys [join primary tie desc reverse filters key-slot sources window]
+    :as kernel}
+   summary]
   (join/with-hash database version schema join
     (fn [^ColumnLookupJoin lookup mode]
-      (let [heap     (ColumnTopKHeap. (:window summary))
-            physical #(aget slots (int %))
-            key-slot (physical primary)
-            tie-slot (physical tie)
-            double?  (= ColumnInput/DOUBLE
-                        (.kind ^ColumnInput (first parts) key-slot))
-            width    (some (fn [^ColumnInput part]
-                             (when (pos? (.blockCount part))
-                               (.width (.block part 0))))
-                           parts)
-            sink     (reify Predicate
-                       (test [_ batch]
-                         (.scan heap ^ColumnInput$Batch batch key-slot tie-slot
-                                double? desc reverse)))]
-        (when (.batches lookup parts slots (physical (:slot join)) filters
+      (let [heap    (ColumnTopKHeap. window)
+            double? (= ColumnInput/DOUBLE
+                       (.kind ^ColumnInput (first parts) primary))
+            sink    (reify Predicate
+                      (test [_ batch]
+                        (.scan heap ^ColumnInput$Batch batch primary tie
+                               double? desc reverse)))]
+        (when (.batches lookup parts sources key-slot filters
                         sink parallel/check!)
-          (let [slot #(if (= % (alength slots)) width (physical %))
-                dest (int-array (map slot output))
-                page (ColumnTopKHeap/finish [heap] dest offset parallel/check!)]
-            (assoc summary :matched (.matches lookup) :decoded (alength page)
-                   :build-source mode
-                   :result (mapv result/tuple->persistent-vector page))))))))
+          (finish (assoc summary :build-source mode) [heap] kernel))))))
+
+(defn- page-summary
+  [attrs rows {:keys [join window report]}]
+  (let [n   (workers/participants rows workers/*scan-rows-per-worker*)
+        cap (dec (quot max-entries window))]
+    (cond-> (assoc report :attributes attrs :rows rows :window window
+                   :workers (if join 1 (min n cap)))
+      join (assoc :access :column-join :build-path (:path join)))))
 
 (defn- attempt-local
-  [database parsed window offset run? planned!]
+  [database parsed window run? planned!]
   (let [store  ^Store (:store database)
         pool   (.-column-pool store)
         lmdb   (.-lmdb store)
@@ -150,20 +150,18 @@
                        (or (nil? join) (join/worthwhile? database join rows))
                        (scan/broad? database plan rows)
                        (= schema (:schema (i/schema-snapshot store))))
-              (let [n       (workers/participants
-                              rows workers/*scan-rows-per-worker*)
-                    workers (if join 1 (min n (dec (quot max-entries window))))
-                    summary (cond-> {:attributes attrs :rows rows
-                                     :window window :workers workers}
-                              join (assoc :access :column-join
-                                          :build-path (:path join)))]
-                (when planned! (planned!))
-                (cond
-                  (not run?) summary
-                  join (execute-join database version schema parts slots
-                                     plan summary offset)
-                  :else (execute lmdb version parts slots plan
-                                 summary offset))))))))))
+              (when-let [physical (ir/terminal-plan schema attrs entity?
+                                                    (:filters plan) join
+                                                    (:sink plan))]
+                (when-let [kernel (pipeline/prepare physical slots parts)]
+                  (let [summary (page-summary attrs rows kernel)]
+                    (when planned! (planned!))
+                    (cond
+                      (not run?) summary
+                      join (execute-join database version schema parts
+                                         kernel summary)
+                      :else
+                      (execute lmdb version parts kernel summary))))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."
@@ -178,9 +176,9 @@
                (= '$ (:symbol (:variable source)))
                (instance? DB database)
                (#{2 4} (count qorder))
-               (<= 1 qlimit max-window)
-               (<= 0 offset (- max-window qlimit))
+               (<= 1 qlimit ir/max-window)
+               (<= 0 offset (- ir/max-window qlimit))
                (result/adaptive-limit-query? parsed)
                (db/standalone-local-kv database)
                (not (db/pending-tx-cache? database)))
-      (attempt-local database parsed (+ offset qlimit) offset run? planned!))))
+      (attempt-local database parsed (+ offset qlimit) run? planned!))))

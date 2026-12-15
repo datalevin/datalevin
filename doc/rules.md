@@ -154,6 +154,21 @@ of LMDB snapshot sends the stage back to ordinary fact resolution. The
 [projection budget](query.md#columnar-projections-for-repeated-scans)
 covers the retained rows and arrays until the invocation finishes.
 
+Two aggregate rules in the same invocation can share those rows and
+primitive arrays. For example, separate slope and intercept gradients
+can read the same training samples under different variable names. The
+stages must read the same attributes in the same planned order from the
+same snapshot. The samples count against the budget once.
+
+The JVM can also run two adjacent rules in one pass when each computes
+a `sum` or `avg` by round, keeps the sample ID in `:with` and reads the
+same single model row. For slope and intercept, that means computing the
+prediction and error once per sample, then updating both averages. Each
+rule still returns its own result. The evaluator uses separate reductions
+when the model has multiple rows or a filter can remove contributions
+from just one rule. The final round computes only the requested results
+and their dependencies.
+
 These loops can also compare two numbers with `<`, `<=`, `>` or `>=` and
 select a value from a literal Boolean map. For example, K-means uses
 `[(< ?right ?left) ?second]` followed by

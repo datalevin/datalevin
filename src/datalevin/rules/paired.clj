@@ -1,5 +1,5 @@
 (ns ^:no-doc datalevin.rules.paired
-  "Inline two keyed reads of a scalar rule into its only aggregate consumer."
+  "Combine compatible stages in a bounded recursive component."
   (:require
    [clojure.walk :as walk]
    [datalevin.db :as db]
@@ -93,6 +93,83 @@
   (and (= 1 (count initial))
        (= initial later)
        (zero? (clause/required-count initial))))
+
+(defn- reduction-input
+  "Require a unique entity witness and arithmetic bindings without
+  filters. A failed predicate in either rule could drop the other result."
+  [{:keys [initial paired] :as stage}]
+  (when (and (not paired)
+             (stable? stage))
+    (let [{:keys [ops inputs]} (clause/aggregate-plan initial)
+          [t value id :as projection] (first inputs)
+          [facts calls forms] (parts (rest (first initial)))
+          [source round & args :as call] (first calls)
+          vars (into (into [id] (map last) facts) (rest call))
+          used (set (rest (ffirst forms)))]
+      (when (and (= 2 (count ops))
+                 (nil? (first ops))
+                 (#{'avg 'sum} (second ops))
+                 (= 3 (count projection))
+                 (= 1 (count calls))
+                 (= t round)
+                 (seq args)
+                 (seq facts)
+                 (every? #(= id (first %)) facts)
+                 (<= 3 (count forms) 16)
+                 ;; Resolve the same star and model before arithmetic.
+                 (some used (rest call))
+                 (some used (cons id (map last facts)))
+                 (= value (second (peek forms)))
+                 (every? #(#{'+ '- '*} (ffirst %)) forms)
+                 (assignments? vars forms))
+        {:source source :vars vars :facts facts :forms forms
+         :op (second ops) :projection projection :arity (count call)}))))
+
+(defn- append-bindings
+  "Reuse a common arithmetic prefix. Compare literals with Java equality
+  to distinguish numeric types and the two signs of zero. Keep separate
+  final bindings so both aggregates have distinct input positions."
+  [left right]
+  (loop [names (zipmap (:vars right) (:vars left))
+         lhs   (:forms left)
+         rhs   (:forms right)
+         out   []]
+    (if-let [[expr v] (first rhs)]
+      (let [args (mapv #(get names % %) expr)
+            [other result] (first lhs)]
+        (if (and (next rhs)
+                 (= (count args) (count other))
+                 (every? true? (map #(.equals ^Object %1 %2) args other)))
+          (recur (assoc names v result) (next lhs) (next rhs) out)
+          (let [fresh (gensym "?term")]
+            (recur (assoc names v fresh) nil (next rhs)
+                   (conj out [(apply list args) fresh])))))
+      out)))
+
+(defn combine-reductions
+  "Combine adjacent reductions into an ordinary two-aggregate rule head.
+  The caller checks the model cardinality in each round."
+  [rules same left right]
+  (when-let [a (reduction-input left)]
+    (when-let [b (reduction-input right)]
+      (let [source (:source a)
+            facts  (:facts a)
+            [t value id] (:projection a)]
+        (when (and (= source (:source b))
+                   (= #{source} (same (:name left)) (same (:name right)))
+                   (= (:arity a) (:arity b) (count (ffirst (rules source))))
+                   (= (map second facts) (map second (:facts b)))
+                   (shared-facts? facts id))
+          (let [tail   (append-bindings a b)
+                branch (first (:initial left))
+                head   (concat (first branch) [(gensym "?result")])
+                body   (into (assoc branch 0 head) tail)
+                ops    [nil (:op a) (:op b)]
+                inputs [t value (second (peek tail)) id]]
+            {:source source
+             :ops    ops
+             :forms  (with-meta [body]
+                       {::clause/aggregate {:ops ops :inputs [inputs]}})}))))))
 
 (defn plan
   "Only eliminate an unobserved same-round producer. Keep its original

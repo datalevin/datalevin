@@ -192,7 +192,8 @@
                        :outputs  outputs
                        :run      (@compiler attrs forms outputs
                                             (first (:tuples rel))
-                                            ops captures (:tuples input))}))]
+                                            ops captures (:tuples input)
+                                            (when input (:arrays @facts)))}))]
             (when (and (identical? input (:input plan))
                        (every? attrs (:inputs plan))
                        (= (:captures plan) names)

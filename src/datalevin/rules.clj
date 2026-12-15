@@ -1654,16 +1654,49 @@
              (or (not (sequential? (first c)))
                  (nil? (next c)))))))
 
+(defn- function-clause?
+  "A call binding one scalar variable."
+  [clause]
+  (and (vector? clause)
+       (= 2 (count clause))
+       (seq? (first clause))
+       (shape/free-var? (second clause))))
+
 (defn- inlinable-clause?
-  "A positive clause, or a negation of positive clauses. A negation binds
-  nothing, so it filters the same rows inside or outside a rule boundary."
+  "A positive clause, a negation of positive clauses, or a function binding
+  one variable. A negation binds nothing, so it filters the same rows inside
+  or outside a rule boundary; see fresh-outputs? for functions."
   [context clause]
   (let [head (shape/clause-head clause)
         args (shape/clause-args clause)]
     (case head
       not      (every? #(positive-clause? context %) args)
       not-join (every? #(positive-clause? context %) (rest args))
-      (positive-clause? context clause))))
+      (or (positive-clause? context clause)
+          (function-clause? clause)))))
+
+(defn- fresh-outputs?
+  "Whether each function a rule body brings into the expanded `where` binds
+  a variable nothing else binds: no other function and no other vector,
+  such as a pattern or a join variable list. Its value then reaches the
+  rest only as an argument, as through a rule boundary, which never meets
+  a bound output. The query's own functions stay as written."
+  [where out]
+  (let [clauses   #(filter vector? (tree-seq sequential? seq %))
+        own       (frequencies (filter function-clause? (clauses where)))
+        all       (clauses out)
+        ;; Those in out beyond the query's own count came from bodies.
+        outputs   (mapcat (fn [[clause n]]
+                            (repeat (- (long n) (long (own clause 0)))
+                                    (second clause)))
+                          (frequencies (filter function-clause? all)))
+        bound     (set outputs)]
+    (and (= (count outputs) (count bound))
+         (not-any? (fn [clause]
+                     (and (not (and (function-clause? clause)
+                                    (bound (second clause))))
+                          (some bound clause)))
+                   all))))
 
 (defn- plain-lists
   "Expansion builds seqs with cons; query values must be lists."
@@ -1734,7 +1767,8 @@
                                 where false)]
         ;; A rule with several bodies inlines only when its union distributes:
         ;; an or-join left among other clauses can plan worse than the call.
-        (when (empty? (calls out))
+        (when (and (empty? (calls out))
+                   (fresh-outputs? where out))
           (some-> (if (some #(next (parsed %)) heads)
                     (distribute-union context out)
                     out)

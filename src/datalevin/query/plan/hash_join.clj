@@ -19,9 +19,10 @@
    [datalevin.interface :as i]
    [datalevin.join :as j]
    [datalevin.pipe :as p]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.range :as qor]
-   [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.predicate :as qpred]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
@@ -29,7 +30,6 @@
    [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
-   [datalevin.cpp ColumnFilter ColumnHashJoin ColumnInput]
    [datalevin.storage Store]
    [java.util Collection List]
    [java.util.concurrent CompletableFuture ConcurrentHashMap]
@@ -71,9 +71,17 @@
 
 (defrecord HashJoinCountSink [total])
 
+(defn- join-scan
+  [target scan parts slots domains input sink]
+  (let [plan (ir/hash-plan scan target)]
+    (when-let [kernel (pipeline/prepare plan slots parts domains)]
+      (when (pipeline/hash-join kernel parts input sink)
+        (pipeline/report! (:explain target) plan)
+        true))))
+
 (defn column-join-into
   "Return true only after a complete join. Never retry after a sink error."
-  [{:keys [^Store store attrs width left-key right-key]} ^List tuples sink]
+  [{:keys [^Store store attrs] :as target} ^List tuples sink]
   (when (and store
              (instance? Collection sink))
     (columns/with-input
@@ -81,8 +89,8 @@
       (fn [parts slots rows]
         (when (or (< 1 (count attrs))
                   (<= rows (.size tuples)))
-          (ColumnHashJoin/join tuples width left-key parts slots right-key
-                               sink parallel/check!))))))
+          (let [scan (pipeline/leased-scan (cons nil attrs) slots parts [])]
+            (join-scan target scan parts slots nil tuples sink)))))))
 
 (defn hash-join-execute-into
   ([db in-cols tgt-steps tuples sink execute-steps target]
@@ -424,38 +432,40 @@
                  (< (- high low) (min Integer/MAX_VALUE (* 64 cardinality))))
         (columns/with-input
           (.-column-pool store) store lmdb attrs true
-          (fn [parts ^ints slots rows snapshot]
-            (let [key (aget slots (int right-key))
-                  ^ColumnInput part (first parts)]
-              (when (and (= ColumnInput/LONG (.kind part key))
-                         (< (- high low) rows)
-                         (or (not= attr (first attrs))
-                             (cols/broad-scan?
-                               rows (i/av-range-size store attr low high))))
-                (let [test (ColumnFilter/member right-key bitmap
-                                                parallel/check!)]
-                  (consume lmdb snapshot parts slots
-                           (into-array ColumnFilter [test])))))))))))
+          (fn [parts slots rows snapshot]
+            (when (and (< (- high low) rows)
+                       (or (not= attr (first attrs))
+                           (cols/broad-scan?
+                             rows (i/av-range-size store attr low high))))
+              (let [test {:op :membership :slot right-key :domain :sip}
+                    scan (pipeline/leased-scan (cons nil attrs)
+                                               slots parts [test])]
+                (consume lmdb snapshot parts slots scan)))))))))
 
 (defn column-sip-relation
   "Return the filtered target, or ::joined after streaming to a supplied
   sink. A rejected input has emitted nothing and can use ordinary tuples."
   ([target steps attr bitmap cardinality]
    (column-sip-relation target steps attr bitmap cardinality nil nil))
-  ([{:keys [width left-key right-key] :as target} steps attr bitmap
-    cardinality input sink]
+  ([target steps attr bitmap cardinality input sink]
    (with-column-sip
      target attr bitmap cardinality
-     (fn [lmdb snapshot parts slots tests]
-       (if (and *stream-sip?*
-                (instance? Collection sink)
-                (ColumnHashJoin/join input width left-key parts slots right-key
-                                     tests sink parallel/check!))
-         ::joined
-         (let [cols (cols/cols->attrs (:cols (peek steps)))
-               out  (int-array (range (count cols)))]
-           (when-let [ts (columns/project lmdb snapshot parts slots tests out)]
-             (r/relation! cols ts))))))))
+     (fn [lmdb snapshot parts slots scan]
+       (let [domains {:sip bitmap}]
+         (if (and *stream-sip?*
+                  (instance? Collection sink)
+                  (join-scan target scan parts slots domains input sink))
+           ::joined
+           (let [cols (cols/cols->attrs (:cols (peek steps)))
+                 sink {:op :project :format :tuples
+                       :outputs (vec (range (count cols)))}
+                 plan (assoc scan :sink sink)]
+             (when-let [{:keys [filters projection]}
+                        (pipeline/prepare plan slots parts domains)]
+               (when-let [ts (columns/project lmdb snapshot parts slots
+                                              filters projection)]
+                 (pipeline/report! (:explain target) plan)
+                 (r/relation! cols ts))))))))))
 
 (defn- indexed-sip
   [database steps attr bitmap cardinality]

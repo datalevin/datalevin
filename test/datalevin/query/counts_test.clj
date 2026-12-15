@@ -98,10 +98,18 @@
                       '[:find (count-distinct ?r) . :where [?e :ref ?r]]
                       '[:find (count-distinct ?n) :where [?e :n ?n]]
                       '[:find (count-distinct ?f) . :where [?e :flag ?f]]]]
-          (is (= :ave (:access (run form)))))
+          (let [plan (run form)]
+            (is (= :ave (:access plan)))
+            (is (nil? (get-in plan [:columnar :physical-ir])))))
         (is (empty? (:entries @pool)))
         (is (not= :columns (:access (run refs))))
         (dotimes [_ 2] (d/q build db))
+        (let [path [:fused-aggregation :columnar :physical-ir]
+              ir   (get-in (d/explain {} refs db) path)]
+          (is (= {:op :group-aggregate
+                  :outputs [[:key 0] [:count-distinct 1]]}
+                 (:sink ir)))
+          (is (= ir (get-in (run refs) [:columnar :physical-ir]))))
         (doseq [form [refs
                       '[:find ?n (count ?e) :where [?e :n ?n]]
                       '[:find ?f (count-distinct ?d)
@@ -112,7 +120,10 @@
                         [?e :n ?n] [(>= ?n 0)]]
                       '[:find (count-distinct ?r) .
                         :where [?e :ref ?r] [?e :day ?d] [(< ?d "3")]]]]
-          (is (= :columns (:access (run form))) (str form))
+          (let [plan (run form)]
+            (is (= :columns (:access plan)) (str form))
+            (is (= :group-aggregate
+                   (get-in plan [:columnar :physical-ir :sink :op]))))
           (is (zero? (:users @pool))))
         (testing "abandoning the reduction discards all worker state"
           (binding [counts/*max-entries* 24]

@@ -566,13 +566,14 @@
                    :run? true)))))
 
     (::column-scan/plan context)
-    (let [{:keys [projection symbols] :as plan} (::column-scan/plan context)]
+    (let [{:keys [physical-ir symbols] :as plan} (::column-scan/plan context)
+          tuples? (= :tuples (get-in physical-ir [:sink :format]))]
       (if-let [rows (column-scan/execute plan)]
         (assoc context :rels [] :late-clauses []
                :terminal-collected-symbols symbols
-               :column-values? (nil? projection)
+               :column-values? (not tuples?)
                :result-set
-               (if projection (indexed-unique-result-set rows) rows))
+               (if tuples? (indexed-unique-result-set rows) rows))
         (-> context
             (dissoc ::column-scan/plan :column-scan-plan)
             live-projection/plan

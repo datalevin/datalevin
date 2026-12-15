@@ -824,18 +824,12 @@
           (finally (i/return-rtx lmdb rtx))))
       :else [[(reduce-range plan nil)]])))
 
-(defn- join-ranges
-  [{:keys [physical-ir] :as plan}]
-  (let [attrs (mapv :attribute (get-in physical-ir [:input :columns]))
-        probe (some #(when (#{:hash-probe :hash-expand} (:op %)) %)
-                    (:operators physical-ir))
-        build (assoc (:build probe) :entity? (:build-entity? plan))]
-    (join/with-build (assoc plan :attrs attrs :join build)
-      (fn [lookup parts slots rows mode]
-        (when-let [kernel (pipeline/prepare physical-ir slots parts)]
-          (let [out (pipeline/join kernel parts lookup parallel/check!)]
-            [[out] (assoc (:report kernel) :mode :reuse :rows rows
-                        :build-source mode)]))))))
+(defn- join-ranges [plan]
+  (join/with-build plan
+    (fn [kernel lookup parts rows mode]
+      (let [out (pipeline/join kernel parts lookup parallel/check!)]
+        [[out] (assoc (:report kernel) :mode :reuse :rows rows
+                      :build-source mode)]))))
 
 (defn execute
   "Consume borrowed rows into private aggregate states, then combine them.

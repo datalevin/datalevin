@@ -13,8 +13,9 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.pipe :as p]
-   [datalevin.query.parallel :as parallel]
+   [datalevin.query.execute.pipeline :as kernel]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
@@ -22,7 +23,6 @@
    [datalevin.storage.columns :as columns]
    [datalevin.util :refer [raise]])
   (:import
-   [datalevin.cpp ColumnFilter ColumnInput ColumnScan]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.utl QueryKey$KeyAccumulator]
@@ -128,46 +128,45 @@
     (FastList. (int (if tuples (.size ^List tuples) 0)))
     step-type step-execute step-execute-pipe))
 
-(defn- matching-keys [parts ^ints slots owner]
-  (let [keys  (QueryKey$KeyAccumulator.)
-        test  (ColumnFilter. 0 "=" (long owner))
-        tests (into-array ColumnFilter [test])]
-    (doseq [part parts]
-      (ColumnScan/addKeys part slots tests 1 keys parallel/check!))
-    keys))
+(defn- matching-keys [parts slots refs owner explain]
+  (let [test {:op :select :slot 0 :comparison '= :bound (long owner)}
+        scan (kernel/leased-scan refs slots parts [test])
+        plan (ir/connect scan {:op :collect-keys :outputs [1]})]
+    (when-let [bound (kernel/prepare plan slots parts)]
+      (let [keys (kernel/collect-keys bound parts)]
+        (kernel/report! explain plan)
+        keys))))
 
 (defn column-keys
   "Resolve the constant again on the leased snapshot. For a broad reverse
   posting, filter owner references and collect only the matching keys."
-  [database {:keys [attr val]} refs]
-  (when (and refs
-             (instance? DB database)
-             (instance? Store (:store database))
-             (not (db/pending-tx-cache? database))
-             (not (pipeline/writing? database)))
-    (let [^Store store (:store database)
-          pool         (.-column-pool store)]
-      (when (seq (:entries @pool))
-        (columns/with-input
-          pool store (.-lmdb store) refs false
-          (fn [parts ^ints slots rows _]
-            (let [^ColumnInput part (first parts)]
-              (when (and (= ColumnInput/LONG (.kind part (aget slots 0))
-                            (.kind part (aget slots 1)))
-                         (= 1 (i/av-size store attr val)))
-                (when-let [owner (i/av-first-e store attr val)]
-                  (let [visits (i/av-size store (first refs) owner)]
-                    (when (cols/broad-scan? rows visits)
-                      (matching-keys parts slots owner))))))))))))
+  ([database init refs] (column-keys database init refs nil))
+  ([database {:keys [attr val]} refs explain]
+   (when (and refs
+              (instance? DB database)
+              (instance? Store (:store database))
+              (not (db/pending-tx-cache? database))
+              (not (pipeline/writing? database)))
+     (let [^Store store (:store database)
+           pool         (.-column-pool store)]
+       (when (seq (:entries @pool))
+         (columns/with-input
+           pool store (.-lmdb store) refs false
+           (fn [parts slots rows _]
+             (when (= 1 (i/av-size store attr val))
+               (when-let [owner (i/av-first-e store attr val)]
+                 (let [visits (i/av-size store (first refs) owner)]
+                   (when (cols/broad-scan? rows visits)
+                     (matching-keys parts slots refs owner explain))))))))))))
 
 (defn scan-semi-join-execute-into
   [db steps input-index target-index src ^Collection sink step-execute-pipe
-   & [refs]]
+   & [refs explain]]
   (when-let [first-tuple (when src (p/produce src))]
     (let [input-index  (int input-index)
           target-index (int target-index)
           ^QueryKey$KeyAccumulator keys
-          (or (column-keys db (first steps) refs)
+          (or (column-keys db (first steps) refs explain)
               (let [keys (QueryKey$KeyAccumulator.)
                     add! #(.add keys (aget ^objects % target-index))
                     sink (key-sink keys add!)]

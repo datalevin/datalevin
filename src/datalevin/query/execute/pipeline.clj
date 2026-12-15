@@ -10,12 +10,14 @@
 (ns ^:no-doc datalevin.query.execute.pipeline
   "Bind a physical pipeline to a borrowed layout once per execution."
   (:require
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir])
   (:import
    [clojure.lang Util]
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnExpansion
-    ColumnFilter ColumnInput]
-   [datalevin.utl GroupedAggregate]))
+    ColumnFilter ColumnHashJoin ColumnInput ColumnScan]
+   [datalevin.utl GroupedAggregate QueryKey$KeyAccumulator]
+   [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:dynamic *backend*
   "Use :interpreter for differential checks against generated loops."
@@ -95,49 +97,140 @@
   {:key GroupedAggregate/KEY :count GroupedAggregate/COUNT
    :sum GroupedAggregate/SUM :avg GroupedAggregate/AVG})
 
-(defn- compatible? [^ColumnInput part physical {:keys [slot type]}]
-  (let [kind (.kind part (physical slot))]
-    (case type
-      :long    (= kind ColumnInput/LONG)
-      :double  (= kind ColumnInput/DOUBLE)
-      :instant (= kind ColumnInput/INSTANT)
-      :string  (pos? kind)
-      false)))
+(defn- slot-type [^ColumnInput part slot]
+  (let [kind (.kind part (int slot))]
+    (cond
+      (= ColumnInput/LONG kind) :long
+      (= ColumnInput/DOUBLE kind) :double
+      (= ColumnInput/INSTANT kind) :instant
+      (pos? kind) :string)))
+
+(defn- compatible? [part physical {:keys [slot type]}]
+  (= type (slot-type part (physical slot))))
+
+(defn leased-scan
+  "Describe the logical fields of a general join target after admission.
+  The first partition supplies types. Preparation checks all partitions."
+  [attrs ^ints sources parts tests]
+  (let [part    (first parts)
+        columns (mapv (fn [slot attr]
+                        {:slot slot :attribute attr
+                         :type (slot-type part (aget sources (int slot)))})
+                      (range) attrs)]
+    {:input {:op :column-scan :columns columns} :operators tests}))
+
+(defn block-filters
+  "Bind selection slots and any query-local membership domain."
+  ([logical tests] (block-filters logical tests nil))
+  ([logical tests domains]
+   (let [bind (fn [{:keys [slot comparison bound domain op]}]
+                (if (= op :membership)
+                  (ColumnFilter/member (logical slot) (get domains domain)
+                                       parallel/check!)
+                  (ColumnFilter. (logical slot) (name comparison) bound)))]
+     (into-array ColumnFilter (map bind tests)))))
+
+(defn- reduction
+  [{:keys [long-key groups expand batch] :as analysis} physical parts outputs]
+  (let [keys (when-not long-key (int-array (map physical groups)))]
+    (when (or long-key (every? #(ColumnAggregate/supported % keys) parts))
+      (let [bound (assoc analysis :physical physical)]
+        {:program (case *backend*
+                    :jvm (@compiler bound)
+                    :interpreter (interpret bound))
+         :expand-key (when expand (physical (:key expand)))
+         :capacity (:capacity batch)
+         :keys (int-array groups) :key-slots keys
+         :columns (int-array (map #(or (second %) 0) outputs))
+         :operations (int-array (map (comp operations first) outputs))}))))
+
+(defn- ranking
+  "A joined block appends its payload after all physical fields, even
+  when the plan borrows only a subset of the retained projection."
+  [{:keys [primary tie probe] :as analysis} physical parts outputs]
+  (let [width (when probe
+                (some (fn [^ColumnInput part]
+                        (when (pos? (.blockCount part))
+                          (.width (.block part 0))))
+                      parts))
+        slots (if probe (assoc physical (:slot probe) width) physical)]
+    (when (or (nil? probe) width)
+      (assoc (select-keys analysis [:desc :reverse :window :offset])
+             :primary (physical primary) :tie (physical tie)
+             :output (int-array (map slots outputs))))))
+
+(defn- bind-sink
+  [{:keys [kernel distinct groups] :as analysis} physical logical parts
+   {:keys [format outputs]}]
+  (case kernel
+    :hash-join
+    {:width (:width analysis) :left-key (:left-key analysis)
+     :right-key (logical (:right-key analysis))}
+    :collect-keys {:key (logical (:key analysis))}
+    :project
+    {:projection (when (= :tuples format)
+                   (int-array (map logical outputs)))}
+    :top-k (ranking analysis physical parts outputs)
+    :counts
+    {:first-key (physical (first groups) -1)
+     :second-key (physical (second groups) -1)
+     :distinct (physical distinct -1)}
+    :joined-counts {}
+    :aggregate (reduction analysis physical parts outputs)))
+
+(defn- bound-test? [domains {:keys [op domain]}]
+  (or (not= op :membership)
+      (let [bitmap (get domains domain)]
+        (and (instance? Roaring64Bitmap bitmap)
+             (pos? (.getLongCardinality ^Roaring64Bitmap bitmap))))))
 
 (defn prepare
-  "A lease can cover the requested attributes in any physical order.
-  Check every partition before compiling or touching aggregate state."
-  [{:keys [input sink] :as plan} sources parts]
-  (when-let [{:keys [long-key groups tests expand batch] :as analysis}
-             (ir/analyze plan)]
-    (let [columns  (:columns input)
-          slots    (mapv :slot columns)
-          physical (zipmap slots sources)
-          logical  (zipmap slots (range))
-          outputs  (:outputs sink)]
-      (when (= (count columns) (count sources))
-        (let [keys (when-not long-key (int-array (map physical groups)))
-              fits (fn [part]
-                     (and (every? #(compatible? part physical %) columns)
-                          (or long-key
-                              (ColumnAggregate/supported part keys))))]
-          (when (every? fits parts)
-            (let [bound  (assoc analysis :physical physical)
-                  filter (fn [{:keys [slot comparison bound]}]
-                           (ColumnFilter. (logical slot) (name comparison)
-                                          bound))]
-              {:program (case *backend*
-                          :jvm (@compiler bound)
-                          :interpreter (interpret bound))
-               :filters (into-array ColumnFilter (map filter tests))
-               :sources sources
-               :expand-key (when expand (physical (:key expand)))
-               :capacity (:capacity batch)
-               :keys (int-array groups) :key-slots keys
-               :columns (int-array (map #(or (second %) 0) outputs))
-               :operations (int-array (map (comp operations first) outputs))
-               :report {:pipeline *backend* :filters (count tests)
-                        :physical-ir plan}})))))))
+  "Bind all slots once per lease. Validate every partition before
+  compiling a loop or starting a specialized terminal kernel."
+  ([plan sources parts] (prepare plan sources parts nil))
+  ([{:keys [sink] :as plan} sources parts domains]
+   (when-let [{:keys [kernel tests probe columns] :as analysis}
+              (ir/analyze plan)]
+     (let [slots    (mapv :slot columns)
+           physical (zipmap slots sources)
+           logical  (zipmap slots (range))]
+       (when (and (= (count columns) (count sources))
+                  (every? (fn [part]
+                            (every? #(compatible? part physical %) columns))
+                          parts)
+                  (every? #(bound-test? domains %) tests))
+         (when-let [bound (bind-sink analysis physical logical parts sink)]
+           (assoc bound
+                  :kernel kernel
+                  :filters (block-filters logical tests domains)
+                  :sources sources
+                  :join (:build probe)
+                  :key-slot (when probe (physical (:key probe)))
+                  :report (cond-> {:physical-ir plan}
+                            (= :aggregate kernel)
+                            (assoc :pipeline *backend*
+                                   :filters (count tests))))))))))
+
+(defn report!
+  "Record only completed operators, without their borrowed inputs."
+  [explain physical]
+  (when explain
+    (locking explain
+      (vswap! explain update :column-pipelines (fnil conj []) physical))))
+
+(defn hash-join
+  "The join may decline a heterogeneous tuple input before emitting rows."
+  [{:keys [width left-key sources right-key filters]} parts input sink]
+  (ColumnHashJoin/join input width left-key parts sources right-key
+                       filters sink parallel/check!))
+
+(defn collect-keys
+  "Consume matching offsets into one set across all partitions."
+  [{:keys [sources filters key]} parts]
+  (let [keys (QueryKey$KeyAccumulator.)]
+    (doseq [part parts]
+      (ColumnScan/addKeys part sources filters key keys parallel/check!))
+    keys))
 
 (defn scan
   "Consume one partition, keeping its dictionary codes private."

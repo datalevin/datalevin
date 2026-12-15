@@ -10,7 +10,9 @@
 package datalevin.cpp;
 
 import clojure.lang.IFn;
+import datalevin.cpp.ColumnInput.Batch;
 import datalevin.utl.QueryKey.KeyAccumulator;
+import java.util.function.Consumer;
 import org.eclipse.collections.impl.list.mutable.FastList;
 
 /** Terminal consumers of block-local, ordered selections. */
@@ -52,19 +54,26 @@ public final class ColumnScan {
         return out;
     }
 
+    /** The consumer borrows the offsets until it returns. */
+    public static void batches(ColumnInput part, int[] sources,
+            ColumnFilter[] filters, Consumer<Batch> sink, IFn check) {
+        var selection = new ColumnFilter.Selection(part, sources, filters);
+        for (int b = 0; b < part.blockCount(); b++) {
+            check.invoke();
+            Batch batch = selection.batch(part.block(b));
+            if (batch != null) sink.accept(batch);
+        }
+        check.invoke();
+    }
+
     /** Project one reference directly into a semijoin's membership set. */
     public static void addKeys(ColumnInput part, int[] sources,
             ColumnFilter[] filters, int key, KeyAccumulator keys, IFn check) {
-        ColumnFilter.Selection selection =
-            new ColumnFilter.Selection(part, sources, filters);
         int slot = sources[key];
-        for (int b = 0; b < part.blockCount(); b++) {
-            check.invoke();
-            ColumnInput.Block block = part.block(b);
-            int n = selection.select(block);
-            for (int i = 0; i < n; i++)
-                keys.addLong(block.longValue(slot, selection.rows[i]));
-        }
-        check.invoke();
+        batches(part, sources, filters, batch -> {
+            var block = batch.block();
+            for (int i = 0; i < batch.size(); i++)
+                keys.addLong(block.longValue(slot, batch.rows()[i]));
+        }, check);
     }
 }

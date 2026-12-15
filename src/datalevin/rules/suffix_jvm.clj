@@ -104,25 +104,29 @@
                (aset a# i# (~coerce v#))
                (recur (inc i#)))))))))
 
+(defn- primitive-column
+  [^List rows ^long i]
+  (let [v (aget ^objects (.get rows 0) i)]
+    (cond
+      (instance? Long v)    (pack-column rows i Long long-array long)
+      (instance? Integer v) (pack-column rows i Integer int-array int)
+      (instance? Double v)  (pack-column rows i Double double-array double))))
+
 (defn- pack
   "Transpose only live inputs. An unused uniqueness witness stays in
-  the original rows, which are also available for singleton guard misses."
-  [^List rows columns forms outputs ops]
+  the original rows. Stages run serially and share arrays by physical
+  position, even when their variables and live columns differ."
+  [^List rows columns forms outputs ops ^objects arrays]
   (let [visible (if ops (take (count ops) outputs) outputs)
-        live    (into (set visible) (mapcat (comp rest first)) forms)
-        sample  (first rows)]
+        live    (into (set visible) (mapcat (comp rest first)) forms)]
     (loop [vars   (seq (filter live (keys columns)))
            packed []]
       (if-let [x (first vars)]
         (let [i (int (columns x))
-              v (aget ^objects sample i)
-              a (cond
-                  (instance? Long v)
-                  (pack-column rows i Long long-array long)
-                  (instance? Integer v)
-                  (pack-column rows i Integer int-array int)
-                  (instance? Double v)
-                  (pack-column rows i Double double-array double))]
+              a (if arrays
+                  (or (aget arrays i)
+                      (aset arrays i (primitive-column rows i)))
+                  (primitive-column rows i))]
           (when a
             (recur (next vars) (conj packed [x a]))))
         (when (seq packed) packed)))))
@@ -425,9 +429,9 @@
 (defn compile-loop
   "Compile a validated suffix. Constants live in the invocation, outside
   the generated class. Only fixed engine methods are emitted."
-  [columns forms outputs sample & [ops captures rows]]
+  [columns forms outputs sample & [ops captures rows shared]]
   (when-let [[guards branches] (numeric-plan columns sample captures forms)]
-    (let [packed (when rows (pack rows columns forms outputs ops))
+    (let [packed (when rows (pack rows columns forms outputs ops shared))
           arrays (when packed (object-array (map second packed)))
           guards (reduce dissoc guards (map first packed))
           inputs {:columns  (vec (keys columns))

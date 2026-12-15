@@ -18,14 +18,16 @@
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
    [datalevin.storage.metadata :as metadata])
   (:import
    [datalevin.bits Retrieved]
-   [datalevin.cpp ColumnCounts ColumnFilter]
+   [datalevin.cpp ColumnCounts]
    [datalevin.db DB]
    [datalevin.parser Aggregate BindScalar FindRel FindScalar Pattern
     PlainSymbol SrcVar Variable]
@@ -81,7 +83,7 @@
       (let [tests (mapv #(scan/comparison slots types %) clauses)]
         (when (every? some? tests)
           {:attrs attrs :groups (mapv slots groups) :distinct distinct
-           :tests (into-array ColumnFilter tests)})))))
+           :tests tests})))))
 
 (defn- access
   "For few groups, seek once per AVE key. A wide domain can cost more
@@ -92,7 +94,7 @@
         pool (.-column-pool store)]
     (cond
       (and (= 1 (count attrs))
-           (zero? (alength ^objects tests))
+           (empty? tests)
            (or (and (empty? groups)
                     (not= :db.type/string (:db/valueType (schema attr))))
                (<= (i/cardinality store attr)
@@ -104,6 +106,31 @@
                        (cols/broad-scan? (:rows %) estimate))
                  (:entries @pool)))
       :columns)))
+
+(defn- column-plan
+  [schema {:keys [attrs groups distinct tests]}]
+  (let [keys    (mapv #(vector :key %) groups)
+        agg     (if distinct [:count-distinct distinct] [:count])
+        sink    {:op :group-aggregate :outputs (conj keys agg)}]
+    (ir/terminal-plan schema attrs false tests nil sink)))
+
+(defn- scalar-plan [database schema parsed elements estimate]
+  (let [store ^Store (:store database)]
+    (when-let [p (shape parsed (vec elements) schema)]
+      (when-let [path (access store schema p estimate)]
+        (let [snapshot (i/schema-snapshot store)
+              base     {:database database :schema schema
+                        :revision (:revision snapshot) :attrs (:attrs p)
+                        :summary {:operator :counts :access path
+                                  :attributes (:attrs p)
+                                  :estimated-input estimate}}]
+          (when (= schema (:schema snapshot))
+            (if (= path :ave)
+              (assoc base :distinct (:distinct p))
+              (when-let [physical (column-plan schema p)]
+                (assoc base :physical-ir physical
+                       :summary (assoc (:summary base) :columnar
+                                       {:physical-ir physical}))))))))))
 
 (defn plan
   [{:keys [sources parsed-q rules rels access-plans plan prepare-call]}]
@@ -131,44 +158,34 @@
       (when (db/standalone-local-kv database)
         (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
               estimate (:mcount anchor)
-              store    ^Store (:store database)
               schema   (db/-schema database)]
           (or (when (instance? FindRel qfind)
                 (join/count-plan database schema parsed-q elements
                                  *max-entries*))
               (when (and (number? estimate)
                          (<= 4096 estimate))
-                (when-let [p (shape parsed-q (vec elements) schema)]
-                  (when-let [path (access store schema p estimate)]
-                    (let [snapshot (i/schema-snapshot store)]
-                      (when (= schema (:schema snapshot))
-                        (assoc p :database database :schema schema
-                               :revision (:revision snapshot)
-                               :summary {:operator :counts :access path
-                                         :attributes (:attrs p)
-                                         :estimated-input estimate}))))))))))))
+                (scalar-plan database schema parsed-q elements estimate))))))))
 
 (defn- projected
-  [^Store store lmdb {:keys [attrs groups distinct tests revision summary]}]
+  [^Store store lmdb {:keys [attrs revision summary physical-ir]}]
   (columns/with-input
     (.-column-pool store) store lmdb attrs false
-    (fn [parts ^ints slots n snapshot]
+    (fn [parts slots n snapshot]
       (when (and (= revision (metadata/schema-revision lmdb))
                  (cols/broad-scan? n (:estimated-input summary)))
-        (let [slot  #(if % (aget slots (int %)) -1)
-              a     (slot (first groups))
-              b     (slot (second groups))
-              v     (slot distinct)
-              limit (quot *max-entries* (count parts))
-              read! #(ColumnCounts/scan % slots a b v limit tests
-                                        parallel/check!)
-              local (parallel/map-read lmdb snapshot read! parts)]
-          (when (every? some? local)
-            (let [rows (ColumnCounts/finish local parallel/check!)]
-              {:rows (mapv vec rows) :group-count (count rows)
-               :input-tuples (reduce + (map #(.matched ^ColumnCounts %) local))
-               :partitions (count local)
-               :columnar {:mode :reuse :rows n}})))))))
+        (when-let [{:keys [first-key second-key distinct filters report]}
+                   (pipeline/prepare physical-ir slots parts)]
+          (let [limit (quot *max-entries* (count parts))
+                read! #(ColumnCounts/scan
+                         % slots first-key second-key distinct limit filters
+                         parallel/check!)
+                local (parallel/map-read lmdb snapshot read! parts)]
+            (when (every? some? local)
+              (let [rows (ColumnCounts/finish local parallel/check!)
+                    hits (map #(.matched ^ColumnCounts %) local)]
+                {:rows (mapv vec rows) :group-count (count rows)
+                 :input-tuples (reduce + hits) :partitions (count local)
+                 :columnar (assoc report :mode :reuse :rows n)}))))))))
 
 (defn- small-keys
   "A giant AVE key contains a datom ID. Two keys can denote the same

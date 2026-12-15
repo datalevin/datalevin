@@ -14,14 +14,15 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
    [datalevin.storage.metadata :as metadata])
   (:import
-   [datalevin.cpp ColumnFilter]
    [datalevin.db DB]
    [datalevin.parser BindScalar Constant DefaultSrc FindColl FindRel
     Pattern PlainSymbol Predicate SrcVar Variable]
@@ -73,15 +74,14 @@
                                 (double literal))
                       :string (when (string? literal) literal)
                       nil)]
-          (ColumnFilter. index (name op) bound))))))
+          {:op :select :slot index :comparison op :bound bound})))))
 
 (defn- range-size
   "Combine both ends before pricing an indexed range. The counted AVE
   range includes its endpoints, so subtract any excluded values."
   [database attr tests]
   (let [interval #(ranges/constant-predicate-ranges
-                    (symbol (.op ^ColumnFilter %)) '?v
-                    (.bound ^ColumnFilter %) true)
+                    (:comparison %) '?v (:bound %) true)
         bounds   (apply ranges/intersect-ranges (map interval tests))]
     (if bounds
       (let [total (cost/fast-clause-count database nil
@@ -99,7 +99,7 @@
     (every? (fn [[pos tests]]
               (let [visits (range-size database (nth fields pos) tests)]
                 (cols/broad-scan? rows visits)))
-            (group-by #(.position ^ColumnFilter %) filters))))
+            (group-by :slot filters))))
 
 (defn filters
   "A terminal scan must prove every predicate. A compiled row program
@@ -111,10 +111,9 @@
                    (take-while some?)
                    vec)]
     (when (and (or (not terminal?) (= (count clauses) (count tests)))
-               (< 1 (count (set (map #(.position ^ColumnFilter %) tests)))))
-      (into-array ColumnFilter
-                  (sort-by #(if (string? (.bound ^ColumnFilter %)) 0 1)
-                           tests)))))
+               (< 1 (count (set (map :slot tests)))))
+      (let [ordered (vec (sort-by #(if (string? (:bound %)) 0 1) tests))]
+        (if terminal? ordered (pipeline/block-filters identity ordered))))))
 
 (defn scalar-input
   "Recognize one row per entity with distinct scalar fields. Consumers
@@ -149,9 +148,10 @@
     (when (some #{entity} output)
       (let [positions (zipmap vars (range))]
         (when-let [tests (filters positions types clauses true)]
-          {:attrs attrs :filters tests :symbols output
-           :projection (when (instance? FindRel qfind)
-                         (int-array (map positions output)))})))))
+          (let [sink {:op :project :outputs (mapv positions output)
+                      :format (if (instance? FindRel qfind) :tuples :entities)}]
+            (when-let [ir (ir/terminal-plan schema attrs true tests nil sink)]
+              {:attrs attrs :physical-ir ir :symbols output})))))))
 
 (defn plan
   "Use the conventional anchor estimate to keep selective index plans.
@@ -190,21 +190,24 @@
                          (:entries @pool))
                    (not (lmdb/writing? lmdb)))
           (let [{:keys [schema revision]} (i/schema-snapshot store)]
-            (when-let [{:keys [attrs filters] :as choice}
+            (when-let [{:keys [attrs physical-ir] :as choice}
                        (projection parsed-q schema)]
               (when (and (some #{(:attr anchor)} attrs)
                          (columns/available? pool lmdb attrs 1.0))
                 (assoc choice :store store :revision revision
                        :summary {:operator :column-scan :attributes attrs
-                                 :filters (alength ^objects filters)
+                                 :physical-ir physical-ir
+                                 :filters (count (:operators physical-ir))
                                  :estimated-input estimate})))))))))
 
 (defn execute
-  [{:keys [^Store store attrs revision filters projection summary]}]
+  [{:keys [^Store store attrs revision physical-ir summary]}]
   (let [lmdb (.-lmdb store)]
     (columns/with-input
       (.-column-pool store) store lmdb attrs true
       (fn [parts slots rows snapshot]
         (when (and (cols/broad-scan? rows (:estimated-input summary))
                    (= revision (metadata/schema-revision lmdb)))
-          (columns/project lmdb snapshot parts slots filters projection))))))
+          (when-let [{:keys [filters projection]}
+                     (pipeline/prepare physical-ir slots parts)]
+            (columns/project lmdb snapshot parts slots filters projection)))))))

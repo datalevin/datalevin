@@ -37,6 +37,10 @@
       (is (= :column-top-k
              (get-in (d/explain {} query db)
                      [:selected-plan-alternative :kind])))
+      (is (= {:op :top-k :order [[3 :desc] [0 :asc]]
+              :outputs [0 3 1 2] :offset 4 :limit 7}
+             (get-in (d/explain {} query db)
+                     [:column-top-k :physical-ir :sink])))
       (binding [parallel/*scan-rows-per-worker* 1000]
         (doseq [form [query
                       (assoc query :order-by [[1 :asc 0 :desc]])
@@ -52,6 +56,9 @@
                 rows (reference db form)]
             (is (= :column-top-k
                    (get-in plan [:executed-plan-alternative :kind])))
+            (is (= (get-in plan [:column-top-k :physical-ir])
+                   (get-in (d/explain {} form db)
+                           [:column-top-k :physical-ir])))
             (is (= rows (:result plan) (d/q form db)))
             (is (= (count rows) (get-in plan [:column-top-k :decoded])))
             (is (= (parallel/participants 9000 1000)

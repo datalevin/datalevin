@@ -15,13 +15,15 @@
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-scan :as scan]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
    [datalevin.storage.scan :as storage])
   (:import
-   [datalevin.cpp ColumnBuild ColumnExpansion ColumnFilter ColumnInput
+   [datalevin.cpp ColumnBuild ColumnExpansion ColumnInput
     ColumnLookupJoin]
    [datalevin.parser Pattern Variable]
    [datalevin.storage Store]
@@ -283,39 +285,47 @@
           (when (and (= entity target)
                      (= (:payload join) (:symbol group))
                      (every? some? tests))
-            (let [join   (update join :limit min limit)
-                  choice (assoc plan :database database :schema schema
-                                :join join
-                                :key (slots (:key join))
-                                :filters (into-array ColumnFilter tests))]
+            (let [build (assoc join :slot (slots (:key join))
+                               :limit (min (:limit join) limit))
+                  sink  {:op :group-aggregate
+                         :outputs [[:key (slots (:payload join))] [:count]]}]
               (columns/with-input
                 pool store (.-lmdb store) attrs false
                 (fn [_ _ rows _]
-                  (when (and (worthwhile? database join rows)
-                             (scan/broad? database choice rows))
-                    (assoc choice :summary
-                           {:operator :counts :access :column-join
-                            :attributes attrs :build-path (:path join)
-                            :estimated-input rows})))))))))))
+                  (when (and (worthwhile? database build rows)
+                             (scan/broad? database (assoc plan :filters tests)
+                                          rows))
+                    (when-let [physical (ir/terminal-plan schema attrs false
+                                                          tests build sink)]
+                      {:database database :schema schema :physical-ir physical
+                       :summary {:operator :counts :access :column-join
+                                 :attributes attrs :build-path (:path join)
+                                 :columnar {:physical-ir physical}
+                                 :estimated-input rows}})))))))))))
 
 (defn with-build
-  "Borrow complete fact columns and a hash build from the same snapshot."
-  [{:keys [database attrs schema join]} consume]
-  (let [store ^Store (:store database)]
+  "Bind the probe and the hash build on a single leased snapshot."
+  [{:keys [database schema physical-ir build-entity?]} consume]
+  (let [store ^Store (:store database)
+        attrs (mapv :attribute (get-in physical-ir [:input :columns]))
+        probe (some :build (:operators physical-ir))
+        join  (assoc probe :entity? build-entity?)]
     (columns/with-input
       (.-column-pool store) store (.-lmdb store) attrs false
-      (fn [parts ^ints slots rows version]
+      (fn [parts slots rows version]
         (when (and (worthwhile? database join rows)
                    (= schema (:schema (i/schema-snapshot store))))
-          (with-hash database version schema join
-            (fn [lookup mode] (consume lookup parts slots rows mode))))))))
+          (when-let [kernel (pipeline/prepare physical-ir slots parts)]
+            (with-hash database version schema join
+              (fn [lookup mode] (consume kernel lookup parts rows mode)))))))))
 
-(defn count-rows
-  [{:keys [filters key] :as plan}]
+(defn count-rows [plan]
   (with-build plan
-    (fn [^ColumnLookupJoin lookup parts ^ints slots rows mode]
-      (let [result (.count lookup parts slots (aget slots (int key))
+    (fn [{:keys [filters key-slot sources report]}
+         ^ColumnLookupJoin lookup parts rows mode]
+      (let [result (.count lookup parts sources key-slot
                            filters parallel/check!)]
         {:rows (mapv vec result) :group-count (count result)
          :input-tuples (.matches lookup)
-         :columnar {:mode :reuse :rows rows :build-source mode}}))))
+         :columnar (assoc report :mode :reuse :rows rows
+                          :build-source mode)}))))

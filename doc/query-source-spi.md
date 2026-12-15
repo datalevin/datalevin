@@ -1813,6 +1813,18 @@ not return its shared values. Each query runs as a fragment or as one whole
 relational query, else the query keeps the core path, where a negative body
 is tested against each distinct value of its shared variables.
 
+A relation whose `where` binds values with scalar functions, such as a key
+built with `quot`, `-` and `tuple`, runs its other clauses as one query on
+the session: a fragment or one whole relational query, returning the
+variables the functions, the find and `:with` need, with the entity of each
+pattern so that its rows need not be made distinct. Core then evaluates the
+functions and the predicates over their outputs on those rows, with the
+native resolver, as it would after fact access: arithmetic keeps native
+semantics, and no provider is asked to reproduce it. Each function output
+must be bound by that function alone. A rule whose bodies hold such
+functions inlines when each output a body brings stays fresh in the
+expanded `where`.
+
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they
 still undergo normal external acquisition/definition checks. Plan-only explain

@@ -147,6 +147,133 @@
                 (is (= fresh (binding [round/*compile-suffixes?* false]
                                (run))))))))))))
 
+(def ^:private gradients
+  '[[(model ?t ?p ?b)
+     [(ground 0) ?t] [(ground 0.01) ?p] [(ground 0.0) ?b]]
+    [(slope ?t (avg ?g) :with ?id)
+     (model ?t ?p ?b)
+     [?id :time ?x] [?id :mass ?y]
+     [(* ?x ?p) ?v] [(+ ?v ?b) ?pred] [(- ?pred ?y) ?err]
+     [(* 2.0 ?err ?x) ?g]]
+    [(bias ?t (avg ?g) :with ?row)
+     (model ?t ?p ?b)
+     [?row :time ?a] [?row :mass ?m]
+     [(* ?a ?p) ?v] [(+ ?v ?b) ?pred] [(- ?pred ?m) ?err]
+     [(* 2.0 ?err) ?g]]
+    [(model ?next ?p1 ?b1)
+     (model ?t ?p ?b) (slope ?t ?dp) (bias ?t ?db)
+     [(< ?t 10)] [(inc ?t) ?next]
+     [(* 0.001 ?dp) ?sp] [(- ?p ?sp) ?p1]
+     [(* 0.001 ?db) ?sb] [(- ?b ?sb) ?b1]]])
+
+(deftest shared-gradient-input
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn
+                 (mapv (fn [i [x y]]
+                         {:db/id (inc i) :time x :mass y :other (inc y)})
+                       (range 1000) (cycle samples)))
+    (let [pool   (.-column-pool ^Store (:store @conn))
+          runs   (volatile! [])
+          q      '[:find ?t ?p ?b :in $ % :where (model ?t ?p ?b)]
+          run    #(d/q q @conn %)
+          oracle #(binding [round/*compile-suffixes?* false] (run %))
+          record (fn [_ rel]
+                   (vswap! runs conj [(:tuples rel) (:reserved @pool)]))]
+      (binding [query/*cache?* false
+                fusion/*observe-loop* record]
+        (testing "both consumers share one reservation despite local names"
+          (binding [round/*fuse-reductions?* false]
+            (is (= (oracle gradients) (run gradients))))
+          (is (= 20 (count @runs)))
+          (let [[rows bytes] (first @runs)]
+            (is (pos? bytes))
+            (is (every? #(identical? rows (first %)) @runs))
+            (is (every? #(= bytes (second %)) @runs)))
+          (is (zero? (:reserved @pool))))
+        (testing "both gradients run in one traversal per update"
+          (vreset! runs [])
+          (is (= (oracle gradients) (run gradients)))
+          (is (= 10 (count @runs)))
+          (is (every? #(identical? (ffirst @runs) (first %)) @runs))
+          (is (zero? (:reserved @pool))))
+        (testing "the last round may need just one of the two rules"
+          (doseq [query ['[:find ?t ?v :in $ % :where (bias ?t ?v)]
+                         '[:find ?t ?v :in $ % :where (slope ?t ?v)]]]
+            (vreset! runs [])
+            (let [result (d/q query @conn gradients)]
+              (is (= 11 (count result)))
+              (is (= result (binding [round/*compile-suffixes?* false]
+                              (d/q query @conn gradients))))
+              (is (= 11 (count @runs))))))
+        (testing "the arithmetic can diverge and the reducers can differ"
+          (vreset! runs [])
+          (let [rules (-> gradients
+                          (assoc-in [2 0] '(bias ?t (sum ?g) :with ?row))
+                          (assoc-in [2 5] '[(+ ?v 0.5) ?pred])
+                          (assoc-in [3 8] '[(* 0.000001 ?db) ?sb]))]
+            (is (= (oracle rules) (run rules)))
+            (is (= 10 (count @runs)))))
+        (testing "different facts or a different scan order stay separate"
+          (doseq [rules [(assoc-in gradients [2 3 1] :other)
+                         (assoc gradients 2
+                                (assoc (gradients 2)
+                                       2 (get-in gradients [2 3])
+                                       3 (get-in gradients [2 2])))]]
+            (vreset! runs [])
+            (is (= (oracle rules) (run rules)))
+            (is (= 20 (count @runs)))
+            (is (not (identical? (ffirst @runs) (first (second @runs)))))
+            (is (zero? (:reserved @pool)))))
+        (testing "an exception in the second consumer releases the owner"
+          (vreset! runs [])
+          (binding [round/*fuse-reductions?* false
+                    fusion/*observe-loop*
+                    (fn [code rel]
+                      (record code rel)
+                      (when (= 2 (count @runs))
+                        (throw (InterruptedException.))))]
+            (is (thrown? InterruptedException (run gradients))))
+          (is (zero? (:reserved @pool))))
+        (testing "a new snapshot invalidates both reads"
+          (vreset! runs [])
+          (binding [round/*observe-round*
+                    (fn [t _ _]
+                      (when (zero? t)
+                        (d/transact! conn [{:db/id 1 :mass 1000}])))]
+            (run gradients))
+          (is (= 1 (count @runs)))
+          (is (zero? (:reserved @pool)))
+          (is (= (oracle gradients) (run gradients))))))))
+
+(deftest independent-gradient-contributions
+  ;; The bias ignores the model intercept and the measured mass. Its sum
+  ;; would double if either produced two rows in a joint contribution.
+  (let [base (-> gradients
+                 (assoc-in [2 0] '(bias ?t (sum ?g) :with ?row))
+                 (assoc-in [2 5] '[(+ ?v 1.0) ?pred])
+                 (assoc-in [2 6] '[(- ?pred 40.0) ?err])
+                 (assoc-in [3 4] '[(< ?t 2)]))
+        many {:mass {:db/cardinality :db.cardinality/many
+                     :db/valueType   :db.type/long}}
+        fork (-> base
+                 (assoc-in [3 0] '(model ?next ?p1 ?adjusted))
+                 (update 3 into '[[(ground [0.0 1.0]) [?delta ...]]
+                                  [(+ ?b1 ?delta) ?adjusted]]))
+        q    '[:find ?t ?v :in $ % :where (bias ?t ?v)]]
+    (binding [query/*cache?* false]
+      (doseq [[rules schema mass]
+              [[fork {} 40]
+               [base many [40 41]]
+               [(assoc-in base [2 0] '(bias ?t (sum ?g))) {} 40]]]
+        (with-open [conn (d/create-conn nil schema
+                                       {:background-sampling? false})]
+          (d/transact! conn [{:db/id 1 :time 5 :mass mass}
+                             {:db/id 2 :time 5 :mass mass}])
+          (let [expected (binding [round/*compile-suffixes?* false]
+                           (d/q q @conn rules))]
+            (is (= 3 (count expected)))
+            (is (= expected (d/q q @conn rules)))))))))
+
 (deftest multiple-samples-per-entity
   (let [q       '[:find ?t ?p :in $ % :where (model ?t ?p)]
         program (assoc-in regression [2 3] '[(< ?t 12)])

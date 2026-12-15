@@ -25,6 +25,10 @@
   "Emit group updates inside compiled rule loops."
   true)
 
+(def ^:dynamic *fuse-reductions?*
+  "Run compatible adjacent aggregate stages in one loop."
+  true)
+
 (def ^:dynamic *observe-round*
   "Optional diagnostic receiving the round, output list and relations
   retained for the next update. The output list is mutable."
@@ -252,16 +256,80 @@
         rels invariants)
       rels)))
 
-(defn- plan-stage [rules limit stage]
-  (if-let [plan (clause/aggregate-plan (rules (:name stage)))]
-    (let [ops   (when *compile-updates?* (:ops plan))
-          facts (volatile! nil)]
-      (assoc stage :rule-loop {:suffix (fusion/loop-planner limit ops facts)
-                               :facts  facts
-                               :join   (volatile! nil)
-                               :ops    ops
-                               :limit  limit}))
-    stage))
+(defn- stage-loop
+  [limit prior facts ops]
+  (let [ops (when *compile-updates?* ops)]
+    {:suffix (fusion/loop-planner limit ops facts)
+     :facts  facts
+     :prior  prior
+     :join   (volatile! nil)
+     :ops    ops
+     :limit  limit}))
+
+(defn- plan-stages
+  "Earlier aggregate stages can supply invariant inputs to later ones.
+  A combined loop and its ordinary fallback share the same fact slot."
+  [rules limit stages same]
+  (loop [todo  stages
+         prior []
+         out   []]
+    (if-let [stage (first todo)]
+      (if-let [plan (clause/aggregate-plan (rules (:name stage)))]
+        (let [facts (volatile! nil)
+              right (second todo)
+              joint (when (and *fuse-reductions?*
+                               (clause/aggregate-plan (:initial right)))
+                      (paired/combine-reductions rules same stage right))
+              code  #(stage-loop limit prior facts (:ops %))
+              stage (cond-> (assoc stage :rule-loop (code plan))
+                      joint (assoc :joint (assoc joint :next (:name right)
+                                                 :loop (code joint))))]
+          (recur (next todo) (conj prior facts) (conj out stage)))
+        (recur (next todo) prior (conj out stage)))
+      out)))
+
+(defn- publish-reductions
+  "Restore the two public rule layouts, including empty groups."
+  [rels left right result forms]
+  (let [[_ t a b] (ffirst forms)
+        project   (fn [stage v]
+                    (let [cols (rest (ffirst (:initial stage)))]
+                      (-> (rel/project-rule-result result [t v])
+                          (rel/rename-rel-attrs cols)
+                          (r/with-unique-key cols))))]
+    (assoc rels (:name left) (project left a)
+                (:name right) (project right b))))
+
+(defn- run-stages
+  "Check adjacency again after pruning the final round. A second model
+  row can change each head's distinct contributions independently."
+  [stages phase start evaluate!]
+  (loop [rels start
+         todo (seq stages)]
+    (if-let [{:keys [name skip-pair paired joint rule-loop]} (first todo)]
+      (cond
+        (and joint
+             (= (:next joint) (:name (second todo)))
+             (= 1 (count (:tuples (get rels (:source joint))))))
+        (let [forms  (:forms joint)
+              result (evaluate! rels name forms (:loop joint))]
+          (recur (publish-reductions rels (first todo) (second todo)
+                                     result forms)
+                 (nnext todo)))
+
+        (and skip-pair
+             (paired/available? rels skip-pair))
+        (recur (dissoc rels name) (next todo))
+
+        :else
+        (let [[producer combined] paired
+              forms (if (and paired
+                             (not (contains? rels producer)))
+                      combined
+                      (phase (first todo)))]
+          (recur (assoc rels name (evaluate! rels name forms rule-loop))
+                 (next todo))))
+      rels)))
 
 (defn evaluate
   "Only advancing calls read across a round boundary. Keep those inputs
@@ -301,34 +369,22 @@
                           *compile-suffixes?*
                           (> limit 1)
                           (not (u/graal?)))
-                   (mapv #(plan-stage rules limit %) stages)
+                   (plan-stages rules limit stages same)
                    stages)
           live   (keys aliases)
-          final  (final-stages stages same name)]
+          final  (final-stages stages same name)
+          run!   (fn [rels id forms code]
+                   (let [ctx (assoc local :rule-rels rels :rule-loop code)]
+                     (run-stage ctx id forms inputs eval-body eval-branch
+                                resolve-fn)))]
       (try
         (loop [t        0
                previous {}]
           (timeout/assert-time-left)
           (let [start (reduce-kv #(assoc %1 %3 (previous %2)) base aliases)
                 phase (if (zero? t) :initial :later)
-                current
-                (reduce
-                  (fn [rels {:keys [skip-pair paired] :as stage}]
-                    (let [id (:name stage)]
-                      (if (and skip-pair
-                               (paired/available? rels skip-pair))
-                        (dissoc rels id)
-                        (let [[producer combined] paired
-                              forms (if (and paired
-                                             (not (contains? rels producer)))
-                                      combined
-                                      (phase stage))
-                              ctx   (assoc local :rule-rels rels
-                                           :rule-loop (:rule-loop stage))]
-                          (assoc rels id
-                                 (run-stage ctx id forms inputs eval-body
-                                            eval-branch resolve-fn))))))
-                  start (if (= t limit) final stages))
+                current (run-stages (if (= t limit) final stages)
+                                    phase start run!)
                 done? (or (= t limit)
                           (not-any? #(r/rel-not-empty (current (:name %)))
                                     stages))

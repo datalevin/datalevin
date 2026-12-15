@@ -18,7 +18,9 @@
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
+   [datalevin.query.resolve :as resolve]
    [datalevin.query.source.diagnostics :as diagnostics]
+   [datalevin.query.source.expression :as expression]
    [datalevin.query.source.native-plan :as native-plan]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.region :as region]
@@ -27,12 +29,14 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.relation :as relation]
    [datalevin.spill :as spill])
   (:import
    [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
     Predicate Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
-   [java.io Closeable]))
+   [java.io Closeable]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
@@ -1379,3 +1383,174 @@
                     (vreset! primary e))))
               (when-let [e @primary]
                 (throw e)))))))))
+
+(defn- local-shape
+  "For a relation whose `where` binds values with scalar functions, the rest
+  as one query of the variables the functions, the find and `:with` need,
+  and the function clauses, with the predicates over their outputs, to
+  evaluate in order on its rows. Else nil."
+  [compilation input]
+  (let [parsed    (get-in compilation [:compiled :parsed])
+        where     (:qorig-where parsed)
+        call?     #(and (vector? %) (seq? (first %)))
+        used      #(into #{} (filter query-var?) (flatten (seq %)))
+        functions (filterv #(and (call? %) (= 2 (count %))) where)
+        outputs   (into #{} (map second) functions)
+        local?    #(and (call? %)
+                        (or (= 2 (count %))
+                            (seq (set/intersection outputs (used %)))))
+        locals    (filterv local? where)
+        others    (vec (remove local? where))
+        bound     (into #{} (comp (remove call?) (mapcat used)) others)
+        needed    (into (set (parser/find-vars (:qfind parsed)))
+                        (map :symbol) (:qwith parsed))
+        needed    (into needed (comp (mapcat used) (remove outputs)) locals)
+        ;; Entities key the fetched rows, so the source need not make them
+        ;; distinct; the result is projected and made distinct here anyway.
+        needed    (into needed
+                        (keep #(let [[x y] %]
+                                 (if (and (symbol? x)
+                                          (str/starts-with? (name x) "$"))
+                                   (when (query-var? y) y)
+                                   (when (query-var? x) x))))
+                        (remove call? others))
+        wanted    (vec (sort needed))]
+    (when (and (seq functions)
+               (every? #(or (vector? %) (call? %)) where)
+               (every? #(and (query-var? (second %))
+                             (expression/scalar-functions (ffirst %))
+                             (every? (fn [arg] (or (query-var? arg)
+                                                   (not (seq? arg))))
+                                     (rest (first %))))
+                       functions)
+               ;; Each output is new, bound once, and read only locally.
+               (= (count functions) (count outputs))
+               (empty? (set/intersection outputs (used others)))
+               (empty? (set/intersection outputs (set (keys
+                                                         (:bindings input)))))
+               (set/subset? (set (remove outputs wanted)) bound)
+               (seq others)
+               (every? #(or (:native %)
+                            (inl/implements-protocol?
+                              source/IRelationalQuerySource (:source %)))
+                       (:entries compilation))
+               (nil? *math-context*)
+               (empty? (get-in compilation [:compiled :rules]))
+               (= 1 (count (get-in compilation [:prepared :groups]))))
+      (let [fetched (vec (remove outputs wanted))]
+        {:fetched fetched
+         :locals  locals
+         :vars    (into (vec (parser/find-vars (:qfind parsed)))
+                        (map :symbol) (:qwith parsed))
+         :query   (assoc parsed
+                         :qfind (parser/->FindRel
+                                  (mapv parser/->Variable fetched))
+                         :qwith nil :qhaving nil :qorder nil :qlimit nil
+                         :qoffset nil :qreturn-map nil
+                         :qorig-where others
+                         :qwhere (parser/parse-where others))}))))
+
+(defn- evaluate-locals!
+  "Evaluate the local clauses on rows of the fetched variables with the
+  native resolver and project the variables of the result."
+  [runtime fetched locals vars rows]
+  (let [ctl     (:control runtime)
+        check!  #(control/check-active! ctl)
+        tuples  (FastList.)
+        _       (doseq [row rows]
+                  (check!)
+                  (.add tuples (object-array row)))
+        n       (.size tuples)
+        width   (+ (count fetched) (count locals))
+        token   (control/reserve!
+                  ctl {:retained-bytes
+                       (value/add-charge
+                         (+ 2048 (* 128 width))
+                         (value/multiply-charge n (+ 192 (* 32 width))))})]
+    (try
+      (let [context  {:rels [(relation/relation!
+                               (zipmap fetched (range)) tuples)]
+                      :sources {} :rules {}
+                      :prepare-call (partial expression/prepare-call runtime)}
+            resolved (reduce resolve/resolve-clause context locals)
+            _        (ensure! (= 1 (count (:rels resolved))))
+            {:keys [attrs] :as rel} (first (:rels resolved))
+            _        (ensure! (every? #(contains? attrs %) vars))
+            out      (spill/new-spillable-set
+                       nil {:spill-threshold Long/MAX_VALUE})]
+        (doseq [^objects tuple (:tuples rel)]
+          (check!)
+          (.cons ^clojure.lang.IPersistentCollection out
+                 (mapv #(aget tuple (int (attrs %))) vars)))
+        [token out])
+      (catch Throwable e
+        (control/release! token)
+        (throw e)))))
+
+(defn try-local-functions!
+  "Run a relation whose `where` binds values with scalar functions as one
+  query of the rest, as a fragment or one whole relational query, then
+  evaluate the functions and the predicates over their outputs on its rows,
+  with native semantics. Return nil before acquisition otherwise."
+  [runtime compilation input execute? compile-prefix compile-branch]
+  (when-let [{:keys [fetched locals vars query]}
+             (local-shape compilation input)]
+    (let [branch (assoc compilation :compiled
+                        (:compiled (compile-branch query)))
+          shape  (plan! runtime branch input)
+          plan   (when (nil? shape)
+                   (relational/branch-plan! runtime branch input))]
+      (when (or shape plan)
+        (let [primary (volatile! nil)
+              ready   (when shape
+                        (prepare-run! runtime shape input execute?
+                                      compile-prefix))]
+          (when (or plan ready)
+            (try
+              (let [groups   (session/acquire! runtime
+                                               (:prepared compilation))
+                    parsed   (get-in compilation [:compiled :parsed])
+                    branches (volatile! [])
+                    releases (volatile! [])
+                    release! (fn []
+                               (release-stage! branches)
+                               (run! #(%) @releases)
+                               (vreset! releases []))]
+                (try
+                  (let [rows (if ready
+                               (:result (run-prepared!
+                                          runtime branch ready groups
+                                          execute? nil true
+                                          #(vswap! branches conj %)))
+                               (do (describe! runtime branch plan groups
+                                              :relational-v1 :relational)
+                                   (when execute?
+                                     (relational/rows!
+                                       runtime
+                                       (assoc plan
+                                              :group (first groups)
+                                              :row-releases releases)))))]
+                    (if-not execute?
+                      {:result nil :fragment? true}
+                      (let [[token collected]
+                            (evaluate-locals! runtime fetched locals vars
+                                              rows)]
+                        (try
+                          ;; The result charges its rows next.
+                          (release!)
+                          {:fragment? true
+                           :result    (relational/finish!
+                                        runtime parsed nil collected false)}
+                          (finally (control/release! token))))))
+                  (finally (release!))))
+              (catch Throwable e
+                (vreset! primary e)
+                (throw e))
+              (finally
+                (when ready
+                  (try
+                    (close-after! @primary (:close ready))
+                    (catch Throwable e
+                      (vreset! primary e))))
+                (when-let [e @primary]
+                  (throw e))))))))))

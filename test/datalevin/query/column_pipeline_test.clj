@@ -101,6 +101,36 @@
                (assoc-in selected [:sink :outputs 0] [:key 2])]]
     (is (nil? (ir/analyze bad)))))
 
+(deftest terminal-slots
+  (let [schema {:id {:db/valueType :db.type/long}
+                :name {:db/valueType :db.type/string}
+                :v {:db/valueType :db.type/double}}
+        attrs  [:name :v :id]
+        make   #(ir/terminal-plan schema attrs true [] nil %)
+        page   (make {:op :top-k :order [[2 :desc] [0 :asc]]
+                      :offset 3 :limit 10 :outputs [1 0 2]})
+        rows   (make {:op :project :format :tuples :outputs [1 0 2]})
+        counts (ir/terminal-plan
+                 schema attrs false [] nil
+                 {:op :group-aggregate
+                  :outputs [[:key 0] [:count-distinct 2]]})]
+    (is (= [:top-k :project :counts]
+           (mapv (comp :kernel ir/analyze) [page rows counts])))
+    (doseq [plan [page rows counts]]
+      (is (= plan (edn/read-string (pr-str plan))))
+      (is (nil? (ir/analyze
+                  (update plan :operators conj
+                          {:op :compute :slot 5 :expr [:long :literal 1]})))))
+    (doseq [bad [(assoc-in rows [:sink :outputs] [1 2])
+                 (assoc-in rows [:sink :format] :entities)
+                 (assoc-in page [:sink :outputs] [0 2 9])
+                 (assoc-in page [:sink :order 1] [2 :asc])
+                 (assoc-in page [:sink :limit] 65536)
+                 (assoc-in page [:sink :offset] -1)
+                 (assoc-in counts [:sink :outputs 1] [:count-distinct 1])
+                 (assoc-in counts [:sink :outputs 0] [:key 2])]]
+      (is (nil? (ir/analyze bad))))))
+
 (defn- scan-plan! [plan rows]
   (let [part (EavColumns. (int-array [ColumnInput/LONG ColumnInput/DOUBLE 16])
                           (AtomicLong. 1048576))

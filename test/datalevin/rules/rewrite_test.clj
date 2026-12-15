@@ -131,6 +131,23 @@
                 [(place ?t ?p) [?t :town ?p]]]
               '[(place ?t "x")]))))
 
+(deftest rule-bodies-with-functions-inline-when-outputs-are-fresh
+  (let [program '[[(customer-key ?t ?k) [$s ?t :card ?c] [$s ?t :dt ?dt]
+                   [(quot ?dt 86400) ?day] [(tuple ?c ?day) ?k]]]
+        out     (rules/inline-calls program '[(customer-key ?t ?k)])]
+    ;; Each output is bound by its function alone, as through the call.
+    (is (= 4 (count out)))
+    (is (= ['tuple '?k]
+           (let [[call output] (last (filter #(seq? (first %)) out))]
+             [(first call) output])))
+    ;; A pattern also binding an output would meet it bound.
+    (is (nil? (rules/inline-calls program
+                                  '[(customer-key ?t ?k) [$m ?x :key ?k]])))
+    ;; So would two calls joined on their output.
+    (is (nil? (rules/inline-calls program
+                                  '[(customer-key ?t ?k)
+                                    (customer-key ?t2 ?k)])))))
+
 (deftest multi-body-rules-inline-only-as-a-capture-free-whole-union
   (let [program '[[(named ?e ?v) [?e :value ?v]]
                   [(named ?e ?v) [?e :label ?v]]]]

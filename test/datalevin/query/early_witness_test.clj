@@ -144,7 +144,14 @@
         (is (some? keys))
         (is (= 1 (.size keys)))
         (is (.contains keys 1)))
-      (is (= expect (mapv vec (p/step-execute semi db input))))
+      (binding [p/*explain* (volatile! {})]
+        (is (= expect (mapv vec (p/step-execute semi db input))))
+        (let [[ir] (:column-pipelines @p/*explain*)
+              scan (get-in ir [:input :source])]
+          (is (= :batch-input (get-in ir [:input :op])))
+          (is (= :emit-batch (get-in scan [:sink :op])))
+          (is (= '= (get-in scan [:operators 0 :comparison])))
+          (is (= {:op :collect-keys :outputs [1]} (:sink ir)))))
       (is (= expect (mapv vec (p/step-execute
                                 (dissoc semi :column-refs) db input))))
       (let [out (FastList.)]

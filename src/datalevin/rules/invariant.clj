@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.rules.invariant
-  "Reuse a resolved fact prefix within one bounded aggregate stage."
+  "Reuse a resolved fact prefix across stages of one bounded invocation."
   (:require
    [datalevin.db :as db]
    [datalevin.interface :as i]
@@ -98,15 +98,49 @@
                (= version (snapshot source)))
       (let [input (r/with-unique-key rel [entity])
             lease {:source source :version version :rel input
+                   :arrays (object-array width)
                    :prefix prefix :n-facts n-facts :pool pool :bytes bytes}]
         (when (columns/reserve! pool bytes)
           (vreset! slot lease)
           input)))))
 
 (defn release! [slot]
-  (when-let [pool (and slot (:pool @slot))]
-    (columns/unreserve! pool (:bytes @slot))
+  (when slot
+    (when-let [pool (:pool @slot)]
+      (columns/unreserve! pool (:bytes @slot)))
     (vreset! slot nil)))
+
+(defn- fact-vars [facts]
+  (into [(ffirst facts)] (map last) facts))
+
+(defn- same-facts?
+  "Eligible prefixes have distinct variables on one entity. Match the
+  ordered attributes to preserve the resolver's encounter order."
+  [saved source version facts]
+  (and (:pool saved)
+       (identical? source (:source saved))
+       (= version (:version saved))
+       (= (count facts) (:n-facts saved))
+       (= (map second facts)
+          (map second (subvec (:prefix saved) 0 (count facts))))))
+
+(defn- borrow!
+  "Rename a prior input and its key. Only its owner releases the budget."
+  [slot prior source version facts prefix]
+  (when-let [saved (some #(when (same-facts? @% source version facts) @%)
+                         prior)]
+    (let [rel   (:rel saved)
+          attrs (:attrs rel)
+          vars  (fact-vars (subvec (:prefix saved) 0 (count facts)))]
+      (when (and (= (count attrs) (count vars))
+                 (every? attrs vars))
+        (let [layout (zipmap (fact-vars facts) (map attrs vars))
+              input  (r/with-unique-key (r/relation! layout (:tuples rel))
+                                        [(ffirst facts)])]
+          (vreset! slot (-> saved
+                            (dissoc :pool :bytes)
+                            (assoc :prefix prefix :rel input)))
+          input)))))
 
 (defn- resolve-first
   [slot ctx prefix outputs resolve-fn]
@@ -116,14 +150,18 @@
         calls  (subvec prefix n)]
     (vreset! slot :skip)
     (if (eligible? ctx source facts calls outputs)
-      (let [version  (snapshot source)
-            resolved (reduce resolve-fn ctx facts)
-            [rel & more] (:rels resolved)
-            input    (when (and rel
-                                (nil? more))
-                       (retain! slot source version prefix n rel))]
-        (reduce resolve-fn (if input (assoc resolved :rels [input]) resolved)
-                calls))
+      (let [version (snapshot source)
+            prior   (:prior (:rule-loop ctx))]
+        (if-let [input (borrow! slot prior source version facts prefix)]
+          (reduce resolve-fn (assoc ctx :rels [input]) calls)
+          (let [resolved (reduce resolve-fn ctx facts)
+                [rel & more] (:rels resolved)
+                input    (when (and rel
+                                    (nil? more))
+                           (retain! slot source version prefix n rel))]
+            (reduce resolve-fn
+                    (if input (assoc resolved :rels [input]) resolved)
+                    calls))))
       (reduce resolve-fn ctx prefix))))
 
 (defn resolve-prefix

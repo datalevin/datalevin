@@ -449,7 +449,8 @@
                      (every? keyword? attrs)
                      (apply distinct? attrs))
             {:store store :attrs attrs :width (count left)
-             :left-key (left key) :right-key (right key)}))))))
+             :left-key (left key) :right-key (right key)
+             :explain *explain*}))))))
 
 (defn hash-join-execute
   [db in-cols tgt-steps ^List tuples]
@@ -621,7 +622,7 @@
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
         (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe
-        (:column-refs this))
+        (:column-refs this) *explain*)
       (index-semi-join-execute db (or (:key-indices this)
                                       (range (count in-cols)))
                               join-steps src)))
@@ -630,7 +631,7 @@
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
-        src sink step-execute-pipe (:column-refs this))
+        src sink step-execute-pipe (:column-refs this) *explain*)
       (let [input (FastList.)]
         (when src (p/drain-to src input))
         (index-semi-join-execute-into

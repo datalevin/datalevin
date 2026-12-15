@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Consumer;
 import org.eclipse.collections.impl.map.mutable.primitive.LongIntHashMap;
 
 /** Single-long-key join with a borrowed columnar right input. */
@@ -70,7 +71,10 @@ public final class ColumnHashJoin {
         var join = new ColumnHashJoin(left, leftKey, slots, rightKey,
                                       sink, check);
         if (tests != null && tests.length != 0) {
-            join.selected(right, tests);
+            var input = join.new Selected();
+            for (ColumnInput part : right)
+                ColumnScan.batches(part, slots, tests, input, check);
+            input.finish();
         } else if (left.size() < rows) {
             join.buildLeft();
             for (ColumnInput part : right) {
@@ -93,46 +97,44 @@ public final class ColumnHashJoin {
     }
 
     /** Preserve build choice, including right-side ties, without a rescan. */
-    private void selected(ColumnInput[] parts, ColumnFilter[] tests) {
-        var pending = new ArrayList<Batch>();
-        int hits = 0;
-        for (ColumnInput part : parts) {
-            var filter = new ColumnFilter.Selection(part, slots, tests);
-            for (int b = 0; b < part.blockCount(); b++) {
-                check.invoke();
-                Batch batch = filter.batch(part.block(b));
-                if (batch == null) continue;
-                if (next == null) {
-                    hits += batch.size();
-                    if (hits <= left.size()) {
-                        pending.add(batch.retain());
-                        continue;
-                    }
-                    // No later match can change the build side now.
-                    buildLeft();
-                    for (Batch saved : pending) {
-                        check.invoke();
-                        probe(saved.block(), saved.rows(), saved.size());
-                    }
-                    pending.clear();
-                }
-                probe(batch.block(), batch.rows(), batch.size());
-            }
-        }
-        if (next != null || hits == 0) return;
+    private final class Selected implements Consumer<Batch> {
+        private final ArrayList<Batch> pending = new ArrayList<>();
+        private int hits;
 
-        // Pack only selected positions, in order, for the smaller build.
-        Block[] blocks = new Block[pending.size()];
-        int[] positions = new int[hits];
-        int n = 0;
-        for (int b = 0; b < blocks.length; b++) {
-            check.invoke();
-            Batch batch = pending.get(b);
-            blocks[b] = batch.block();
-            for (int j = 0; j < batch.size(); j++)
-                positions[n++] = b * ROWS + batch.rows()[j];
+        @Override
+        public void accept(Batch batch) {
+            if (next == null) {
+                hits += batch.size();
+                if (hits <= left.size()) {
+                    pending.add(batch.retain());
+                    return;
+                }
+                // No later match can change the build side now.
+                buildLeft();
+                for (Batch saved : pending) {
+                    check.invoke();
+                    probe(saved.block(), saved.rows(), saved.size());
+                }
+                pending.clear();
+            }
+            probe(batch.block(), batch.rows(), batch.size());
         }
-        buildRight(blocks, positions);
+
+        void finish() {
+            if (next != null || hits == 0) return;
+            // Pack selected positions in order for the smaller build.
+            Block[] blocks = new Block[pending.size()];
+            int[] positions = new int[hits];
+            int n = 0;
+            for (int b = 0; b < blocks.length; b++) {
+                check.invoke();
+                Batch batch = pending.get(b);
+                blocks[b] = batch.block();
+                for (int j = 0; j < batch.size(); j++)
+                    positions[n++] = b * ROWS + batch.rows()[j];
+            }
+            buildRight(blocks, positions);
+        }
     }
 
     // One-based links with zero for a miss. Prepend in reverse input order.

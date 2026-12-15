@@ -431,6 +431,15 @@
           target #(plan/column-hash-target db cols %)]
       (is (nil? (target target-steps)))
       (dotimes [_ 2] (run db wide))
+      (binding [plan/*explain* (volatile! {})]
+        (let [input [(object-array [:x 3])]
+              rows  (plan/hash-join-execute db cols target-steps input)
+              ir    (first (:column-pipelines @plan/*explain*))]
+          (is (= 2 (count rows)))
+          (is (= :column-scan (get-in ir [:input :op])))
+          (is (= {:op :hash-join :key 1 :build :smaller :outputs [0 2]
+                  :left {:op :tuple-input :width 2 :key 1 :type :long}}
+                 (:sink ir)))))
       (doseq [input [[[:x 3] [:y 3]]
                      [[:x 3] [:y 3] [:z 2]]
                      [[:z 2] [:a 0] [:x 3] [:y 3]]]]
@@ -519,6 +528,13 @@
       (is (not= :column-scan (selected id-query)))
       (dotimes [_ 2] (run db wide))
       (is (= :column-scan (selected id-query) (selected rows)))
+      (doseq [[form format outputs] [[id-query :entities [0]]
+                                     [rows :tuples [2 0 1 3]]]]
+        (let [path [:column-scan :physical-ir]
+              ir   (get-in (d/explain {} form db) path)]
+          (is (= ir (get-in (d/explain {:run? true} form db) path)))
+          (is (= [:select :select :select] (mapv :op (:operators ir))))
+          (is (= {:op :project :format format :outputs outputs} (:sink ir)))))
       (is (= [1 3] (sort (d/q id-query db))
              (sort (d/execute-prepared prep []))))
       (is (= #{["b" 1 2.0 2] ["b" 3 2.0 2]} (set (d/q rows db))))
@@ -564,6 +580,15 @@
             (is (nil? (hash-join/column-sip-relation
                         target target-steps :v (b/bitmap64 keys) 2))))
           (is (= expected (mapv vec (join))))
+          (binding [plan/*explain* (volatile! {})]
+            (is (= expected (mapv vec (join))))
+            (let [[ir] (:column-pipelines @plan/*explain*)
+                  scan (get-in ir [:input :source])]
+              (is (= :batch-input (get-in ir [:input :op])))
+              (is (= [{:op :membership :slot 1 :domain :sip}]
+                     (:operators scan)))
+              (is (= {:op :emit-batch :layout :selection} (:sink scan)))
+              (is (= :hash-join (get-in ir [:sink :op])))))
           (let [stream #(hash-join/column-sip-relation
                           target target-steps :v domain 2 %1 %2)
                 out    (ArrayList.)
@@ -575,8 +600,14 @@
             (is (= expected (mapv vec out)))
             (testing "a mixed key input preserves the tuple fallback"
               (.clear out)
-              (let [mixed (conj input (object-array [:z 1.5]))]
-                (is (= 2 (count (:tuples (stream mixed out))))))
+              (let [mixed  (conj input (object-array [:z 1.5]))
+                    report (volatile! {})
+                    result (hash-join/column-sip-relation
+                             (assoc target :explain report) target-steps
+                             :v domain 2 mixed out)]
+                (is (= 2 (count (:tuples result))))
+                (is (= [:project] (mapv #(get-in % [:sink :op])
+                                         (:column-pipelines @report)))))
               (is (.isEmpty out)))
             (testing "the count sink retains its cardinality-only path"
               (let [total (volatile! 0)]

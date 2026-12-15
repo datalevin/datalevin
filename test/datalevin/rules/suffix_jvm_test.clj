@@ -267,13 +267,25 @@
         batch  (proxy [java.util.AbstractList] []
                  (size [] (count rows))
                  (get [i] (vswap! reads conj i) (rows i)))
+        arrays (object-array (count attrs))
         run    (jvm/compile-loop attrs forms '[?k ?v ?id] (first rows)
-                                 '[nil sum] values batch)
+                                 '[nil sum] values batch arrays)
         sink   (sum-by-key)
         misses (volatile! [])
         slow   #(vswap! misses conj (vec %))
         check  (constantly nil)]
     (vreset! reads [])
+    (testing "a second loop can bind packed columns under new names"
+      (let [layout '{?row 0 ?a 1 ?b 2 ?key 3}
+            forms  '[[(* ?b ?c) ?v]]
+            target (sum-by-key)
+            other  (jvm/compile-loop layout forms '[?key ?v ?row]
+                                     (first rows) '[nil sum] values
+                                     batch arrays)]
+        (other batch layout check target slow values)
+        (is (= [[7 8.0]] (mapv vec (.results target))))
+        (is (empty? @reads))
+        (is (nil? (aget arrays 0)))))
     (run batch attrs check sink slow values)
     (run batch attrs check sink slow '{?c 1.0})
     (is (empty? @reads))
