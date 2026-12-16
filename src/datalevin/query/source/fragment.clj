@@ -28,6 +28,7 @@
    [datalevin.query.source.result-window :as window]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
+   [datalevin.query.source.site-join :as site-join]
    [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.spill :as spill])
   (:import
@@ -1469,6 +1470,9 @@
               (when-let [e @primary]
                 (throw e)))))))))
 
+(defn- projection [variables]
+  (parser/->FindRel (mapv parser/->Variable variables)))
+
 (defn- local-shape
   "For a relation whose `where` binds values with scalar functions, the rest
   as one query of the variables the functions, the find and `:with` need,
@@ -1489,17 +1493,18 @@
         bound     (into #{} (comp (remove call?) (mapcat used)) others)
         needed    (into (set (parser/find-vars (:qfind parsed)))
                         (map :symbol) (:qwith parsed))
-        needed    (into needed (comp (mapcat used) (remove outputs)) locals)
-        ;; Entities key the fetched rows, so the source need not make them
-        ;; distinct; the result is projected and made distinct here anyway.
-        needed    (into needed
+        needed    (into needed (mapcat used) locals)
+        ;; Keep every observable witness, including :with and local inputs.
+        ;; Extra entity keys only let a provider avoid a DISTINCT.
+        inputs    (set/difference needed outputs)
+        keyed     (into inputs
                         (keep #(let [[x y] %]
                                  (if (and (symbol? x)
                                           (str/starts-with? (name x) "$"))
                                    (when (query-var? y) y)
                                    (when (query-var? x) x))))
                         (remove call? others))
-        wanted    (vec (sort needed))]
+        fetched   (vec (sort keyed))]
     (when (and (seq functions)
                (every? #(or (vector? %) (call? %)) where)
                (every? #(and (query-var? (second %))
@@ -1512,7 +1517,7 @@
                (= (count functions) (count outputs))
                (empty? (set/intersection outputs (used others)))
                (not-any? outputs (input-vars input))
-               (set/subset? (set (remove outputs wanted)) bound)
+               (every? bound fetched)
                (seq others)
                (every? #(or (:native %)
                             (inl/implements-protocol?
@@ -1521,17 +1526,64 @@
                (nil? *math-context*)
                (empty? (get-in compilation [:compiled :rules]))
                (= 1 (count (get-in compilation [:prepared :groups]))))
-      (let [fetched (vec (remove outputs wanted))]
-        {:fetched fetched
-         :locals  (assoc parsed :qin [] :qorig-where locals
-                         :qwhere (parser/parse-where locals))
-         :query   (assoc parsed
-                         :qfind (parser/->FindRel
-                                  (mapv parser/->Variable fetched))
-                         :qwith nil :qhaving nil :qorder nil :qlimit nil
-                         :qoffset nil :qreturn-map nil
-                         :qorig-where others
-                         :qwhere (parser/parse-where others))}))))
+      {:fetched fetched
+       :inputs  (when (and (seq inputs)
+                           (not= inputs keyed))
+                  (vec (sort inputs)))
+       :locals  (assoc parsed :qin [] :qorig-where locals
+                       :qwhere (parser/parse-where locals))
+       :query   (assoc parsed
+                       :qfind (projection fetched)
+                       :qwith nil :qhaving nil :qorder nil :qlimit nil
+                       :qoffset nil :qreturn-map nil
+                       :qorig-where others
+                       :qwhere (parser/parse-where others))})))
+
+(defn- prefer-distinct?
+  "Only pay for source deduplication when it should save rows and cost."
+  [planning projected keyed]
+  (let [scale (when (and (= :elapsed (:cost-model planning))
+                         (:source-cost projected)
+                         (:source-cost keyed))
+                (:source-ns-per-cost-unit planning))
+        cost  (fn [hint]
+                (let [link (site-join/transfer-cost
+                             hint (:rows hint) 1 0 planning)]
+                  (if scale
+                    (+ link (* (double scale) (double (:source-cost hint))))
+                    link)))]
+    (and keyed
+         (< (:rows projected) (:rows keyed))
+         (< (cost projected) (cost keyed)))))
+
+(defn- local-projection!
+  "Negotiate the same branch with and without optional entity keys. Only
+  competing plans need the session before the local program is compiled."
+  [runtime {:keys [prepared] :as branch} input fetched inputs]
+  (let [planning  (:planning prepared)
+        keyed     (relational/branch-plan! runtime branch input)
+        price?    (and (> (:max-alternatives planning) 1)
+                       (>= (:estimate-max-requests planning) 2)
+                       (pos? (:estimate-budget-ms planning)))
+        projected (when (and inputs
+                             (or (nil? keyed) price?))
+                    (relational/branch-plan!
+                      runtime
+                      (assoc-in branch [:compiled :parsed :qfind]
+                                (projection inputs))
+                      input))]
+    (cond
+      (nil? projected) [keyed fetched]
+      (nil? keyed)     [projected inputs]
+      :else
+      (let [groups   (session/acquire! runtime prepared)
+            group    (first groups)
+            estimate (relational/estimator runtime planning)
+            narrow   (estimate group projected)]
+        (if (and narrow
+                 (prefer-distinct? planning narrow (estimate group keyed)))
+          [projected inputs groups]
+          [keyed fetched groups])))))
 
 (defn try-local-functions!
   "Run a relation whose `where` binds values with scalar functions as one
@@ -1540,13 +1592,14 @@
   with native semantics. Return nil before acquisition otherwise."
   [runtime compilation input execute? compile-prefix compile-branch
    compile-locals]
-  (when-let [{:keys [fetched locals query]}
+  (when-let [{:keys [fetched inputs locals query]}
              (local-shape compilation input)]
     (let [branch (assoc compilation :compiled
                         (:compiled (compile-branch query input)))
           shape  (plan! runtime branch input)
-          plan   (when (nil? shape)
-                   (relational/branch-plan! runtime branch input))]
+          [plan columns acquired]
+          (when-not shape
+            (local-projection! runtime branch input fetched inputs))]
       (when (or shape plan)
         (let [primary (volatile! nil)
               ready   (when shape
@@ -1554,9 +1607,11 @@
                                       compile-prefix))]
           (when (or plan ready)
             (try
-              (let [compute! (compile-locals runtime locals fetched)
-                    groups   (session/acquire! runtime
-                                               (:prepared compilation))
+              (let [compute! (compile-locals runtime locals
+                                             (or columns fetched))
+                    groups   (or acquired
+                                 (session/acquire! runtime
+                                                   (:prepared compilation)))
                     branches (volatile! [])
                     releases (volatile! [])]
                 (try

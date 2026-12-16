@@ -1737,13 +1737,18 @@ retained result.
 
 ## Bounded relational results
 
-Finite relational and fragment results now use a budgeted distinct top-k
-collector. It retains at most `offset + limit` find tuples and releases replaced
-rows immediately; it does not retain a callback or dedup key for every consumed
-row. Native-only `:with` witnesses are not final-result distinctness keys after
-aggregation. Unordered windows keep a bounded distinct prefix. All batches are
+Finite relational and fragment results use a budgeted distinct top-k collector.
+It retains at most `offset + limit` distinct tuples and releases replaced rows
+immediately. Unordered windows keep a bounded distinct prefix. All batches are
 still consumed and validated, so a small result window cannot mask a later
 provider error. Unlimited results retain the existing full-collection policy.
+
+For nonaggregate relations with `:with`, core appends the witness variables to
+the provider's `:find` and sends an empty `:with`. Distinctness and windowing
+use the full tuple. Ordering still refers to the original visible columns.
+Core removes the witnesses when shaping the result, so two entities with the
+same projected value can occupy two places in the window. Aggregate requests
+keep their `:with` variables for grouping input and window the final groups.
 
 ## Optional exact whole-query result windows
 

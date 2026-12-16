@@ -2,14 +2,16 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
-   [datalevin.test.core :refer [db-fixture]]))
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
 
 (deftest schema-rename-during-query
-  (with-open [conn (d/create-conn nil
-                    {:balance {:db/valueType :db.type/long}}
-                    {:wal? false :cache-limit 0})]
+  (with-open [^Closeable conn
+              (d/create-conn nil {:balance {:db/valueType :db.type/long}}
+                             {:wal? false :cache-limit 0})]
     (d/transact! conn [{:db/id 1 :balance 70} {:db/id 2 :balance 30}])
     (let [query   '[:find ?left ?right :in $ ?checkpoint
                     :where [1 :balance ?left]
@@ -35,10 +37,11 @@
         (is (= #{[70 30]} (deref in-flight 10000 ::timeout)))))))
 
 (deftest inherited-reader-keeps-attribute-names-and-lookup-refs
-  (with-open [conn (d/create-conn nil
-                    {:account {:db/unique :db.unique/identity}
-                     :balance {:db/valueType :db.type/long}}
-                    {:wal? false})]
+  (with-open [^Closeable conn
+              (d/create-conn nil
+                             {:account {:db/unique :db.unique/identity}
+                              :balance {:db/valueType :db.type/long}}
+                             {:wal? false})]
     (d/transact! conn [{:db/id 2 :account "right" :balance 30}])
     (let [kv       (d/datalog-kv conn)
           db       (d/db conn)

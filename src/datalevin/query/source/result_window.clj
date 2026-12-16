@@ -35,7 +35,8 @@
   Aggregation has already consumed its witnesses before windowing."
   [parsed]
   (when (and (seq (:qwith parsed))
-             (not-any? parser/aggregate? (parser/find-elements (:qfind parsed))))
+             (not-any? parser/aggregate?
+                       (parser/find-elements (:qfind parsed))))
     (:qwith parsed)))
 
 (defn collector!

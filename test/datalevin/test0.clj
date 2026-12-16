@@ -22,8 +22,11 @@
    datalevin.cache-invalidation-test
    datalevin.interpret-quotation-test
    datalevin.leftist-heap-test
+   datalevin.native-runtime-test
    datalevin.native-value-test
+   datalevin.query.schema-snapshot-test
    datalevin.serialization-context-test
+   datalevin.server.open-dbi-test
    datalevin.storage-buffer-test
    datalevin.util-test
    datalevin.wire-buffer-test)
@@ -50,8 +53,11 @@
           'datalevin.cache-invalidation-test
           'datalevin.interpret-quotation-test
           'datalevin.leftist-heap-test
+          'datalevin.native-runtime-test
           'datalevin.native-value-test
+          'datalevin.query.schema-snapshot-test
           'datalevin.serialization-context-test
+          'datalevin.server.open-dbi-test
           'datalevin.storage-buffer-test
           'datalevin.util-test
           'datalevin.wire-buffer-test)]

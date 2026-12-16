@@ -539,7 +539,9 @@
           (relational-request entries compiled prepared
                               (cond-> parsed witnesses (assoc :qwith nil))
                               root input
-                              (into elements (map projection) witnesses)))))))
+                              (cond-> elements
+                                witnesses
+                                (into (map projection) witnesses))))))))
 
 (defn- named-entries
   "Drop native entries the query never names, such as a database passed in

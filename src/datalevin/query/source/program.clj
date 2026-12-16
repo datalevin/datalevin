@@ -1832,7 +1832,7 @@
     (catch Throwable e (fail-program! (:runtime compilation) compilation e))))
 
 (defn- compile-locals!
-  "Plan extracted scalar clauses before opening the provider. The fetched
+  "Plan extracted scalar clauses before opening a cursor. The fetched
   relation supplies the actual input rows when the program runs."
   [runtime parsed fetched]
   (let [columns (mapv #(column % :data true) fetched)

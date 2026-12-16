@@ -10,8 +10,8 @@
   '[:find ?key (count ?id) :in $rows $keys
     :where [$rows ?id :row/value ?key] [$keys ?k :key/value ?key]])
 
-(defn- priced-source [facts estimate!]
-  ;; Offer an aggregate plan for pricing and ordinary fact access if declined.
+(defn- priced-source [facts estimate! & [open!]]
+  ;; Offer a relational plan and ordinary fact access if declined.
   (reify
     source/IQuerySource
     (-source-info [_] (source/-source-info facts))
@@ -28,13 +28,81 @@
           (-cancel-session! [_ reason] (source/-cancel-session! session reason))
           (-close-session! [_] (source/-close-session! session))
           source/IRelationalQuerySession
-          (-open-relational-cursor [_ _]
-            (throw (AssertionError. "Unexpected aggregate execution")))
+          (-open-relational-cursor [_ open]
+            (if open! (open! open)
+                (throw (AssertionError. "Unexpected aggregate execution"))))
           source/IRelationalEstimateSession
-          (-estimate-relational [_ open] (estimate! (:control open))))))
+          (-estimate-relational [_ open] (estimate! open)))))
     source/IRelationalQuerySource
     (-plan-relational [_ request]
-      {:plan {} :columns (:columns request)})))
+      {:plan {:projection (mapv :variable (:find request))}
+       :columns (:columns request)})))
+
+(defn- projected-cursor [{:keys [columns control plan]}]
+  (let [rows (case (:projection plan)
+               [?v]    [[7] [8]]
+               [?e ?v] [[1 7] [2 7] [3 8]])
+        n    (count rows)]
+    (reify source/IQuerySourceCursor
+      (-next-batch! [_ _]
+        (let [size (source/batch-charge-bytes columns rows)]
+          {:columns columns :rows rows :row-count n :byte-count size
+           :exhausted? true
+           :reservation (source/reserve! control {:retained-bytes size
+                                                  :in-flight-batches 1})}))
+      (-cursor-metrics [_]
+        {:rows n :read-rows n :batches 1 :read-bytes nil :charged-bytes 0
+         :external-requests 0 :elapsed-ns 0})
+      (-close-cursor! [_]))))
+
+(deftest local-scalar-projection-pricing
+  (let [facts (fake/source (fake/row-info :long)
+                           (fake/row-facts [[1 7] [2 7] [3 8]]))
+        q     '{:find [?x] :in [$s]
+                :where [[$s ?e :row/value ?v] [(inc ?v) ?x]]}
+        run   (fn [query distinct-rows expected projection probes]
+                (let [estimates (atom [])
+                      opens     (atom [])
+                      provider
+                      (priced-source
+                        facts
+                        (fn [open]
+                          (let [cols (get-in open [:plan :projection])]
+                            (swap! estimates conj cols)
+                            (when distinct-rows
+                              {:rows (if (= '[?v] cols) distinct-rows 10000)
+                               :row-bytes 32 :request-ns 1 :fetch-rows 128
+                               :source-cost (if (= '[?v] cols) 500 100)
+                               :join-rows 10000})))
+                        (fn [open]
+                          (swap! opens conj (get-in open [:plan :projection]))
+                          (projected-cursor open)))]
+                  (is (= expected (set (d/q query provider))))
+                  (is (= [projection] @opens))
+                  (is (= probes (count @estimates)))))]
+    (testing "only fewer distinct inputs justify source deduplication"
+      (run q 2 #{[8] [9]} '[?v] 2)
+      (run q 10000 #{[8] [9]} '[?e ?v] 2)
+      (run q nil #{[8] [9]} '[?e ?v] 1)
+      (doseq [planning [{:estimate-max-requests 1} {:estimate-budget-ms 0}
+                        {:max-alternatives 1}]]
+        (run (assoc q :query-source {:planning planning})
+             2 #{[8] [9]} '[?e ?v] 0)))
+    (testing "a calibrated source cost can outweigh the transfer savings"
+      (let [opts {:source-ns-per-cost-unit 100000}]
+        (run (assoc q :query-source {:planning opts})
+             2 #{[8] [9]} '[?e ?v] 2)
+        (run (assoc q :query-source
+                    {:planning (assoc opts :cost-model :cardinality)})
+             2 #{[8] [9]} '[?v] 2)))
+    (testing "observable entities never compete with a narrower projection"
+      (run (assoc q :find '[(count ?x)] :with '[?e]) 2 #{[3]} '[?e ?v] 0)
+      (run (assoc q :find '[?e ?x]) 2 #{[1 8] [2 8] [3 9]} '[?e ?v] 0)
+      (run (update q :where conj '[(> ?x ?e)]) 2 #{[8] [9]} '[?e ?v] 0)
+      (run (assoc-in q [:where 1 0] '(+ ?v ?e))
+           2 #{[8] [9] [11]} '[?e ?v] 0))
+    (testing "a wildcard already exposes only the inputs"
+      (run (assoc-in q [:where 0 1] '_) 2 #{[8] [9]} '[?v] 0))))
 
 (defn- run-priced [estimate! & [hooks]]
   (let [info    (assoc-in (fake/row-info)
@@ -48,9 +116,9 @@
                   [[2 :key/value "a"]])
         calls   (atom [])
         rows    (priced-source facts
-                               (fn [ctl]
-                                 (swap! calls conj ctl)
-                                 (estimate! ctl)))
+                               (fn [{:keys [control]}]
+                                 (swap! calls conj control)
+                                 (estimate! control)))
         result  (try (d/q query rows lookup)
                      (catch clojure.lang.ExceptionInfo e (ex-data e)))
         events  (frequencies (map first @(:events facts)))]
