@@ -176,7 +176,7 @@
   stage available when a selector is missing or an extra row appears."
   [stages requested same aliases]
   (reduce-kv
-    (fn [out i {consumer :name branches :initial :as stage}]
+    (fn [out ^long i {consumer :name branches :initial :as stage}]
       (if (and (clause/aggregate-plan branches)
                (stable? stage)
                (pos? i))

@@ -34,7 +34,8 @@
         remaining-work  (when (pos? sample-rows)
                           (* (double remaining-rows)
                              (/ (double sample-work) sample-rows)))
-        estimate        (when remaining-work (+ (double work) remaining-work))]
+        estimate        (when remaining-work
+                          (+ (double work) (double remaining-work)))]
     (merge
       {:work work :distinct distinct :estimated-work estimate}
       (cond

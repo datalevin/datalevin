@@ -1242,7 +1242,17 @@
                    (set (second clause))
                    (set/intersection (used body)
                                      (into inputs (used others))))
-        keys     (vec (sort (set/difference shared scalars)))]
+        keys     (vec (sort (set/difference shared scalars)))
+        native   (into #{} (comp (filter :native) (map :symbol))
+                       (:entries compilation))
+        source?  #(and (symbol? %) (str/starts-with? (name %) "$"))
+        ;; Patterns without a source read the default one.
+        reads    (into (into #{} (filter source?) (flatten (seq body)))
+                       (keep #(when (and (vector? %)
+                                         (not (seq? (first %)))
+                                         (not (source? (first %))))
+                                '$))
+                       (tree-seq sequential? seq body))]
     (when (and clause
                (= 1 (count (filter negated? where)))
                ;; Each part runs as a fragment or a relational query; other
@@ -1273,6 +1283,8 @@
             query  (assoc parsed :qwith nil :qlimit nil :qoffset nil
                           :qreturn-map nil)]
         {:keys  keys
+         ;; A body over native data alone runs as a native query.
+         :native-body? (boolean (and (seq native) (every? native reads)))
          :width (count result)
          :key-positions
          (mapv #(.indexOf ^java.util.List (into result extra) %) keys)
@@ -1286,6 +1298,35 @@
                        :qorig-where others
                        :qwhere (parser/parse-where others))}))))
 
+(def ^:private max-anti-values
+  "Body rows sent to a provider to exclude; more are filtered in core."
+  65536)
+
+(defn- native-rows!
+  "Run an anti-join's body over native data alone, once, and return its
+  rows of the shared variables. Its scope closes with the releases, or
+  with the runtime."
+  [runtime compilation {:keys [keys body]} compile-prefix releases]
+  (let [scope (assoc runtime :cleanup (atom []))
+        close (rt/own! runtime #(close-scope! scope))]
+    (try
+      (let [relation (compile-prefix
+                       scope
+                       {:native-entries (filterv :native
+                                                 (:entries compilation))
+                        :prefix-query   (parser/map->Query
+                                          {:qfind  (:qfind body)
+                                           :qin    []
+                                           :qwhere (:qwhere body)})}
+                       true)
+            indices  (mapv (:attrs relation) keys)]
+        (vswap! releases conj close)
+        (map (fn [^objects tuple] (mapv #(aget tuple (long %)) indices))
+             (:tuples relation)))
+      (catch Throwable e
+        (close-after! e close)
+        (throw e)))))
+
 (defn try-anti!
   "Run a relation with one top-level `not` as two queries on sessions
   acquired once: the negated body alone, once, and the rest of the query
@@ -1293,16 +1334,33 @@
   shared values the body did not return. Each runs as a fragment or as one
   whole relational query. Return nil before acquisition otherwise."
   [runtime compilation input execute? compile-prefix compile-branch]
-  (when-let [{:keys [width key-positions body rest]}
+  (when-let [{:keys [keys width key-positions body rest native-body?]
+              :as   anti}
              (anti-shape compilation input)]
-    (let [compilations (mapv #(assoc compilation :compiled
-                                     (:compiled (compile-branch %)))
+    (let [;; A native body needs no session: run it first, and let the
+          ;; provider exclude its values, else core filters the rows.
+          body-rows    (when (and native-body? execute?)
+                         (vec (native-rows! runtime compilation anti
+                                            compile-prefix (volatile! []))))
+          rest-input   (cond-> input
+                         (and body-rows
+                              (<= (count body-rows) max-anti-values))
+                         (assoc :datalevin.query.source/anti-values
+                                {:variables keys :tuples body-rows}))
+          compilations (mapv #(when-not (and native-body? (identical? % body))
+                                (assoc compilation :compiled
+                                       (:compiled (compile-branch %))))
                              [body rest])
-          shapes       (mapv #(plan! runtime % input) compilations)
+          shapes       (mapv #(when % (plan! runtime % input)) compilations)
           plans        (mapv (fn [shape branch]
-                               (when (nil? shape)
-                                 (relational/branch-plan! runtime branch
-                                                          input)))
+                               (cond
+                                 (nil? branch) ::native
+                                 (nil? shape)
+                                 (relational/branch-plan!
+                                   runtime branch
+                                   (if (identical? branch (peek compilations))
+                                     rest-input
+                                     input))))
                              shapes compilations)]
       (when (every? some? (map #(or %1 %2) shapes plans))
         (let [readies (volatile! [])
@@ -1333,31 +1391,53 @@
                                (vreset! releases []))]
                 (try
                   (let [hold!   #(vswap! branches conj %)
-                        [absent rows]
-                        (mapv (fn [branch ready plan]
-                                (if ready
-                                  (:result (run-prepared!
-                                             runtime branch ready groups
-                                             execute? nil true hold!))
-                                  (do (describe! runtime branch plan groups
-                                                 :relational-v1 :relational)
-                                      (when execute?
-                                        (relational/rows!
-                                          runtime
-                                          (assoc plan
-                                                 :group (first groups)
-                                                 :row-releases releases))))))
-                              compilations prepared plans)]
+                        ctl     (:control runtime)
+                        ;; The body runs first; its shared values then
+                        ;; filter the rest's rows as they arrive.
+                        seen    (QueryKey$KeySet.)
+                        absent? (fn [row]
+                                  (.contains seen
+                                             (mapv #(nth row %)
+                                                   key-positions)))
+                        ;; The body's rows only fill seen.
+                        [_ rows]
+                        (mapv
+                          (fn [branch ready plan]
+                            (let [rest?  (identical? branch
+                                                     (peek compilations))
+                                  result
+                                  (cond
+                                    ready
+                                    (:result (run-prepared!
+                                               runtime branch ready groups
+                                               execute? nil true hold!))
+                                    (= ::native plan)
+                                    body-rows
+                                    :else
+                                    (do (describe! runtime branch plan groups
+                                                   :relational-v1 :relational)
+                                        (when execute?
+                                          (relational/rows!
+                                            runtime
+                                            (cond-> (assoc plan
+                                                           :group
+                                                           (first groups)
+                                                           :row-releases
+                                                           releases)
+                                              rest? (assoc :retain-row?
+                                                           (complement
+                                                             absent?)))))))]
+                              (when-not rest?
+                                (doseq [row result]
+                                  (control/check-active! ctl)
+                                  (.add seen (vec row))))
+                              result))
+                          compilations prepared plans)]
                     (if-not execute?
                       {:result nil :fragment? true}
-                      (let [seen      (QueryKey$KeySet.)
-                            ctl       (:control runtime)
-                            collected (spill/new-spillable-set
+                      (let [collected (spill/new-spillable-set
                                         nil {:spill-threshold
                                              Long/MAX_VALUE})]
-                        (doseq [row absent]
-                          (control/check-active! ctl)
-                          (.add seen (vec row)))
                         (doseq [row rows]
                           (control/check-active! ctl)
                           (let [row (vec row)]

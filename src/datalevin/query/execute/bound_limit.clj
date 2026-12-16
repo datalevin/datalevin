@@ -88,7 +88,7 @@
                       more (next steps)]
                   (loop [after nil]
                     (timeout/assert-time-left)
-                    (let [size (admit-page (if check? 1 page-size))]
+                    (let [size (long (admit-page (if check? 1 page-size)))]
                       (if (pos? size)
                         (let [^List ids (page dbis rtx index aid e v after
                                               check? size)

@@ -100,7 +100,8 @@
              :ref-attr (:attr link) :reference ref
              :owner-attr (:attr field)}))))))
 
-(defn- parallel-cost [work ^long workers serial-fraction]
+(defn- parallel-cost
+  ^double [^double work ^long workers ^double serial-fraction]
   (if (= workers 1)
     work
     ;; Cursor setup and merging remain serial. Charge the extra readers
@@ -111,8 +112,9 @@
 
 (defn access-costs
   "Price the two ways to feed the same per-reference reducer."
-  [{:keys [root-keys]} n live-keys live-postings]
-  (let [cell         (double c/magic-cost-hash-join-output-cell)
+  [{:keys [root-keys]} ^long n ^double live-keys ^double live-postings]
+  (let [root-keys    (long root-keys)
+        cell         (double c/magic-cost-hash-join-output-cell)
         merge-read   (double c/magic-cost-merge-scan-v)
         lookup-reads (parallel/participants n
                                             parallel/*witness-keys-per-worker*)
@@ -140,7 +142,8 @@
   (let [original (access-costs full n live-keys live-postings)
         pruned   (when bounded
                    (access-costs bounded n live-keys live-postings))]
-    (if (and pruned (< (:scan pruned) (:scan original)))
+    (if (and pruned
+             (< (double (:scan pruned)) (double (:scan original))))
       (assoc pruned :scan-range bounded)
       (assoc original :scan-range full))))
 
@@ -148,7 +151,7 @@
   "Estimate the busiest round-robin reader's share of qualifying roots.
   Samples are in posting order. Repeated observations of a root each
   contribute the reciprocal of its list length."
-  [workers ranges {:keys [roots sizes]}]
+  [^long workers ranges {:keys [roots sizes]}]
   (boolean
     (when (and (< 1 workers (count ranges))
                (seq roots))
@@ -168,22 +171,24 @@
                 (recur i (next ks))))))
         ;; With 128 samples, even balanced BI9 scans estimated up to 1.43
         ;; times the mean. Leave room for sampling noise.
-        (> (* workers (reduce max loads)) (* 1.6 (reduce + loads)))))))
+        (> (* workers (double (reduce max loads)))
+           (* 1.6 (double (reduce + loads))))))))
 
 (defn- build-plan
   "Building requires a separate EAV scan. At SF1 it cost roughly as
   much as the savings on two populations of qualifying rows. Require
   that much prior work on this snapshot before paying for the scan."
   [^Store store attrs schema population fraction]
-  (let [fields  (vec (sort-by #(:db/aid (schema %)) attrs))
-        layout  (columns/layout schema fields nil true)
-        workers (parallel/participants
-                  population parallel/*scan-rows-per-worker*)
-        limit   (get @(.-column-pool store) :limit 0)]
+  (let [population (long population)
+        fields     (vec (sort-by #(:db/aid (schema %)) attrs))
+        layout     (columns/layout schema fields nil true)
+        workers    (parallel/participants
+                     population parallel/*scan-rows-per-worker*)
+        limit      (long (get @(.-column-pool store) :limit 0))]
     (when (and (<= (columns/full-bytes layout population workers) limit)
-               (>= (i/a-size store (last attrs)) population))
+               (>= (long (i/a-size store (last attrs))) population))
       {:attrs attrs :workers workers :column-layout layout
-       :observation-weight (* 0.5 fraction)
+       :observation-weight (* 0.5 (double fraction))
        :summary {:attributes fields} :entity-value? true
        :aids (int-array (map #(:db/aid (schema %)) fields))
        :scan-columns (int-array [1 2 3])})))
@@ -205,8 +210,10 @@
   building for broad scans already priced for grouped execution."
   [^DB database {:keys [date-attr ref-attr owner-attr window]} schema
    population fraction refs grouped?]
-  (let [store (.-store database)
-        attrs [date-attr ref-attr owner-attr]]
+  (let [store      (.-store database)
+        attrs      [date-attr ref-attr owner-attr]
+        population (long population)
+        fraction   (double fraction)]
     (when (and *columnar?*
                (instance? Store store)
                (>= population 65536)
@@ -219,8 +226,8 @@
               (columns/available? pool lmdb attrs 1.0) {:attrs attrs}
               (and grouped?
                    (>= fraction 0.2)
-                   (>= refs population)
-                   (pos? (get @pool :limit 0))
+                   (>= (long refs) population)
+                   (pos? (long (get @pool :limit 0)))
                    (EavProjection/selectiveAvailable))
               (build-plan store attrs schema population fraction))]
         (when plan
@@ -238,7 +245,9 @@
         live-keys (* root-keys fraction)
         live-postings (* refs fraction)
         estimates (assoc shape :root-keys root-keys :reference-rows refs)
-        {:keys [lookup scan]} (access-costs estimates n live-keys live-postings)
+        costs   (access-costs estimates n live-keys live-postings)
+        lookup  (double (:lookup costs))
+        scan    (double (:scan costs))
         workers (parallel/participants n parallel/*scan-rows-per-worker*)
         k       (min (double n) live-keys)
         cell    (double c/magic-cost-hash-join-output-cell)

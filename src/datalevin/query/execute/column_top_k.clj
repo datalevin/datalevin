@@ -32,7 +32,7 @@
 
 ;; At most 8 MiB of heap entries (two longs, a reference and an int),
 ;; including all worker heaps and the merge.
-(def ^:private max-entries 262144)
+(def ^:private ^:const max-entries 262144)
 
 (defn- shape [{:keys [qorder qoffset qlimit] :as parsed} schema]
   (when-let [{:keys [attrs entity vars types output clauses join]}
@@ -68,15 +68,14 @@
 (defn- block-ranges
   "Divide the concatenated blocks evenly, including skewed partitions.
   Keep each slice within its own partition's dictionaries."
-  [parts workers]
+  [parts ^long workers]
   (let [ends   (reductions + 0 (map #(.blockCount ^ColumnInput %) parts))
-        blocks (last ends)
-        spans  (mapv vector parts ends (rest ends))
-        cut    #(quot (* blocks %) workers)]
-    (mapv (fn [n]
-            (let [start (cut n)
-                  stop  (cut (inc n))]
-              (for [[part base end] spans
+        blocks (long (last ends))
+        spans  (mapv vector parts ends (rest ends))]
+    (mapv (fn [^long n]
+            (let [start (quot (* blocks n) workers)
+                  stop  (quot (* blocks (inc n)) workers)]
+              (for [[part ^long base ^long end] spans
                     :let [lo (- (max base start) base)
                           hi (- (min end stop) base)]
                     :when (< lo hi)]
@@ -128,7 +127,7 @@
 (defn- page-summary
   [attrs rows {:keys [join window report]}]
   (let [n   (workers/participants rows workers/*scan-rows-per-worker*)
-        cap (dec (quot max-entries window))]
+        cap (dec (quot max-entries (long window)))]
     (cond-> (assoc report :attributes attrs :rows rows :window window
                    :workers (if join 1 (min n cap)))
       join (assoc :access :column-join :build-path (:path join)))))
@@ -146,7 +145,7 @@
           (fn [parts slots rows version]
             ;; Avoid decoding the full schema on a miss or selective range.
             ;; Confirm the shape before any worker reads the projection.
-            (when (and (< window rows)
+            (when (and (< (long window) (long rows))
                        (or (nil? join) (join/worthwhile? database join rows))
                        (scan/broad? database plan rows)
                        (= schema (:schema (i/schema-snapshot store))))
@@ -168,7 +167,9 @@
   [{:keys [qin qorder qlimit qoffset] :as parsed} inputs run? planned!]
   (let [database (first inputs)
         source   (first qin)
-        offset   (or qoffset 0)]
+        limit    (long (or qlimit -1))
+        offset   (long (or qoffset 0))
+        maximum  (long ir/max-window)]
     (when (and *enabled?*
                (= 1 (count inputs) (count qin))
                (instance? BindScalar source)
@@ -176,9 +177,9 @@
                (= '$ (:symbol (:variable source)))
                (instance? DB database)
                (#{2 4} (count qorder))
-               (<= 1 qlimit ir/max-window)
-               (<= 0 offset (- ir/max-window qlimit))
+               (<= 1 limit maximum)
+               (<= 0 offset (- maximum limit))
                (result/adaptive-limit-query? parsed)
                (db/standalone-local-kv database)
                (not (db/pending-tx-cache? database)))
-      (attempt-local database parsed (+ offset qlimit) run? planned!))))
+      (attempt-local database parsed (+ offset limit) run? planned!))))

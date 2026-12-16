@@ -57,7 +57,7 @@
   (and (vector? bounds)
        (= 2 (count bounds))
        (every? int? bounds)
-       (<= (first bounds) (second bounds))))
+       (<= (long (first bounds)) (long (second bounds)))))
 
 (defn- analyze-ave
   [{:keys [input operators sink]}]
@@ -198,9 +198,9 @@
   {:input {:op :ave-scan :attribute attr :direction direction :bounds :seek}
    :operators [] :sink {:op :cursor}})
 
-(defn- slot? [width slot]
+(defn- slot? [^long width slot]
   (and (nat-int? slot)
-       (< slot width)))
+       (< (long slot) width)))
 
 (defn- projection? [width slots]
   (and (vector? slots)
@@ -209,8 +209,8 @@
 
 (defn- next-width
   "Lookups preserve the input prefix. An existence test appends nothing."
-  [width {:keys [op entity fields attribute value guard comparison
-                 args outputs]}]
+  [^long width {:keys [op entity fields attribute value guard comparison
+                       args outputs]}]
   (or
     (case op
       :tuple-filter

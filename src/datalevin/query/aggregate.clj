@@ -652,6 +652,14 @@
       #(nth % idx)
       (constantly nil))
 
+    (instance? Variable arg)
+    (if-some [idx (u/index-of #(and (instance? Variable %)
+                                   (= (:symbol %) (:symbol arg)))
+                             find-elements)]
+      #(nth % idx)
+      (u/raise "Having variable " (:symbol arg) " is not a :find variable"
+               {:error :query/having :variable (:symbol arg)}))
+
     (instance? Constant arg)
     (constantly (:value arg))
 

@@ -887,6 +887,8 @@ with connect(
 ## Notes
 
 - Datalevin values come back as ordinary Python values where possible.
+- The native backend returns exact ratios as `fractions.Fraction`. The JVM
+  backend exposes `clojure.lang.Ratio` through JPype.
 - Remote client options such as `:ha-write-retry-timeout-ms` and
   `:ha-write-retry-delay-ms` can be passed to `new_client()`.
 - `interop()` is available for advanced raw-handle access when you need it.

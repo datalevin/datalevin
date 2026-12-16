@@ -42,7 +42,7 @@
          (contains? rules head))))
 
 (defn- bound-rule-arg-count
-  [bound clause]
+  ^long [bound clause]
   (count
     (filter
       (fn [arg]
@@ -89,7 +89,7 @@
                     (not-any? bound provides)
                     (some probes provides))        4
                :else                               2)
-             (if rule? (- (long (bound-rule-arg-count bound clause))) 0)]))
+             (if rule? (- (bound-rule-arg-count bound clause)) 0)]))
         ready))))
 
 (defn- bound-field-deps

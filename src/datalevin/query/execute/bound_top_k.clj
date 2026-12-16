@@ -79,7 +79,7 @@
         ordering    (estimates/materialized-output-cost n 1)
         conventional (* (double n) lookup-row)
         budget       (long (/ (- conventional ordering) lookup-row))]
-    (when (<= required budget)
+    (when (<= (long required) budget)
       (assoc shape :budget budget :candidates n :ordering-cost ordering
              :conventional-cost conventional))))
 
@@ -112,14 +112,14 @@
                                                column))))
                      (recur j)
                      i)))]
-    (if descending? [edge size] [0 (inc edge)])))
+    (if descending? [edge size] [0 (inc (long edge))])))
 
 (defn- enrichment-reader [db schema attrs shape]
   (let [fields  (sort-by #(get-in schema [(first %) :db/aid])
                          (map vector (:attrs shape) (:outputs shape)))
         columns (into attrs
                       (map-indexed
-                        (fn [i [_ output]] [output (+ (count attrs) i)]))
+                        (fn [^long i [_ output]] [output (+ (count attrs) i)]))
                       fields)
         owner   (long (attrs (:entity shape)))
         attrs-v (mapv (fn [[a]] [a {:skip? false}]) fields)
@@ -130,7 +130,9 @@
 
 (defn- execute-prefixes
   [parsed db schema relation shape finish!]
-  (let [{:keys [entity leading direction offset limit required budget]} shape
+  (let [{:keys [entity leading direction offset limit]} shape
+        required    (long (:required shape))
+        budget      (long (:budget shape))
         attrs       (:attrs relation)
         column      (long (attrs leading))
         ^List input (:tuples relation)
@@ -146,7 +148,7 @@
         (timeout/assert-time-left)
         (loop [n required spent 0 batches 0]
           (let [[lo hi] (prefix-span ordered column (= :desc direction) n)
-                size    (- hi lo)
+                size    (- (long hi) (long lo))
                 total   (+ spent size)]
             (if (<= total budget)
               (let [prefix (enrich (.subList ordered (int lo) (int hi)))

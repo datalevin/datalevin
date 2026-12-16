@@ -442,7 +442,7 @@
               [key & others] (filter left (keys right))]
           (when (and key
                      (empty? others)
-                     (or step (zero? (right key)))
+                     (or step (zero? (long (right key))))
                      (= (count left) (count in-cols))
                      (= (count right) (inc (count attrs)))
                      (every? symbol? (keys right))
@@ -961,15 +961,16 @@
            (let [raw   steps
                  steps (prepare-pipeline db raw sink-ir sink nil)
                  n     (count steps)]
-             ;; Keep streaming when fusion leaves two scheduled producers.
-             (case (if (and (= 2 n) (< n (count raw))) :stream n)
-               1
+             (cond
+               (= 1 n)
                (do
                  (step-execute-pipe (first steps) db nil sink)
                  (save-intermediates context steps (object-array 0) sink)
                  {:operator :pipeline})
 
-               2
+               ;; Keep streaming when fusion leaves two scheduled producers.
+               (and (= 2 n)
+                    (<= (count raw) n))
                (let [src (or (step-execute (first steps) db nil) (FastList.))]
                  (if-some [{:keys [relation] :as composition}
                            (when (and terminal-symbols
@@ -990,6 +991,7 @@
                        context steps (object-array [src]) sink)
                      {:operator :pipeline})))
 
+               :else
                (let [pipes (run-pipeline-into db steps n sink)]
                  (save-intermediates context steps pipes sink)
                  {:operator :pipeline})))))))))

@@ -87,9 +87,9 @@
       (let [total (cost/fast-clause-count database nil
                                           {:attr attr :range bounds}
                                           Long/MAX_VALUE)]
-        (reduce (fn [n [edge v]]
+        (reduce (fn [^long n [edge v]]
                   (if (= :open edge)
-                    (- n (i/av-size (:store database) attr v))
+                    (- n (long (i/av-size (:store database) attr v)))
                     n))
                 total (first bounds)))
       0)))
@@ -182,7 +182,7 @@
             estimate     (:mcount anchor)
             pool         (.-column-pool store)]
         (when (and (number? estimate)
-                   (pos? estimate)
+                   (pos? (double estimate))
                    (some #(and (not (:lookup? %))
                                (= (:rows %) (:total %))
                                (contains? (:slots %) (:attr anchor))

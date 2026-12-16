@@ -220,7 +220,7 @@
   (let [slot (fn [v]
                (when-let [index (program-columns v)]
                  (when (<= 1 index (alength ^ints scan-columns))
-                   (if entity-value? index (dec index)))))]
+                   (if entity-value? index (dec (long index))))))]
     (column-scan/filters slot program-types program-clauses false)))
 
 (defn- aggregate-plan
@@ -286,7 +286,7 @@
                        (if (choices v) 2 0))]
           (when (and (pos? n)
                      (<= n budget))
-            (recur (next groups) (* product (long n)))))
+            (recur (next groups) (* product n))))
         true))))
 
 (defn- numeric-type
@@ -337,7 +337,7 @@
   "Minimum retained fraction for a compiled scalar scan. Indexed plans can
   use dense lookups too. SF1 range trials favored the index below 15%,
   and up to 20% when a scan also needs an EAV suffix."
-  [^Store store fields population estimate]
+  [^Store store fields ^long population ^double estimate]
   (when (and *compile-rows?*
              *direct-updates?*
              (not (u/graal?))
@@ -391,7 +391,7 @@
                      (and min-coverage
                           (nil? (:prepare-call context))
                           (some #(instance? Function %) clauses))
-                     (and (pos? total)
+                     (and (pos? (long total))
                           (<= (double *min-scan-fraction*)
                               (/ (double size) (double total)))))
                    (< (long (peek aids)) Integer/MAX_VALUE)
@@ -521,7 +521,7 @@
                        [[payload (peek path)]]))]
     (and (<= (count groups) 2)
          (loop [[group & more] groups
-                budget         *max-groups*]
+                budget         (long *max-groups*)]
            (if group
              (when-let [attr (fields group)]
                (let [n (scan/bounded-attribute-cardinality
@@ -554,9 +554,9 @@
         (fn [{:keys [attrs join] :as input}]
           (columns/with-input
             (.-column-pool store) store lmdb attrs false
-            (fn [_ _ rows _]
-              (when (and (<= *min-input* rows)
-                         (<= *compile-min-input* rows)
+            (fn [_ _ ^long rows _]
+              (when (and (<= (long *min-input*) rows)
+                         (<= (long *compile-min-input*) rows)
                          (join/worthwhile? database join rows)
                          (join-groups? lmdb schema groups input))
                 (join-program context database schema input rows)))))
@@ -645,7 +645,8 @@
                 (let [cell (aget row (int col))]
                   (when (instance? EavProjection$DoubleCell cell)
                     (aset row (int col)
-                          (.-value ^EavProjection$DoubleCell cell)))))
+                          (Double/valueOf
+                            (.-value ^EavProjection$DoubleCell cell))))))
               (fallback row)))
           projector
           (fn [^objects row]

@@ -294,6 +294,9 @@
         (into [] (keep #(optional-projection regions by-parent sources root-vars
                                              root-entity? %)) candidates)))))
 
+(def ^:private anti-values-flag
+  :datalevin.query.source/anti-values-relational?)
+
 (defn- relational-request [entries compiled prepared parsed root input elements]
   (let [sources   (into {} (map (juxt :symbol :descriptor)) entries)
         native-extrema
@@ -332,6 +335,14 @@
         absences  (mapv #(or (absence-clause compiled sources root-entity? %)
                              (anti-clause compiled sources root-vars %))
                         negatives)
+        ;; Shared values a negated body returned, which no row may match.
+        anti-values
+        (when-let [{:keys [variables tuples]}
+                   (:datalevin.query.source/anti-values input)]
+          (when (and (set/subset? (set variables) root-vars)
+                     (every? #(true? (get (:descriptor %) anti-values-flag))
+                             entries))
+            [{:kind :anti-values :variables variables :tuples tuples}]))
         pure-unions?
         (and (seq unions)
              (every? #(= 1 (count (:exports %))) unions)
@@ -429,7 +440,9 @@
                                   (inc
                                     (long (reduce max -1 (map :id patterns))))
                                   Long/MAX_VALUE)
-                                (into (into (into (into predicates absences)
+                                (into (into (into (into (into predicates
+                                                              absences)
+                                                        anti-values)
                                                   optionals)
                                             (:clauses booleans))
                                       (when pure-unions?

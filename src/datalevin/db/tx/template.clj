@@ -996,10 +996,13 @@
                                   #(nth % 3)
                                   (nth (first (:fields operation)) 2)]])]))
             template (prepare-template ctx operations {:batch? true})]
+        ;; The flat binder needs a direct layout. Vector, IDOC and custom
+        ;; fields can pass the scalar check without providing one.
         (when (and (= kind (:strategy template))
-                   (every?
-                     #(compile/canonical-binding-fields? (:fields %))
-                     (:operations template)))
+                   (if (= :blind kind)
+                     (::direct-blind-layout template)
+                     (compile/canonical-binding-fields?
+                       (:fields (first (:operations template))))))
           (assoc template ::row-matches? (automatic-row-matcher key)))))))
 
 (defn- scalar-map-read-ids

@@ -26,24 +26,24 @@
    [java.util List]
    [java.util.concurrent ForkJoinWorkerThread]))
 
-(def ^:private history-size 32)
-(def ^:private min-lookups 65536)
+(def ^:private ^:const history-size 32)
+(def ^:private ^:const min-lookups 65536)
 
 (defn- combine
   "Add observed work, taking the union of the requested ID intervals."
   [a b]
   (if a
-    {:lo    (min (:lo a) (:lo b))
-     :hi    (max (:hi a) (:hi b))
-     :rows  (+ (:rows a) (:rows b))
-     :nanos (+ (:nanos a) (:nanos b))}
+    {:lo    (min (long (:lo a)) (long (:lo b)))
+     :hi    (max (long (:hi a)) (long (:hi b)))
+     :rows  (+ (long (:rows a)) (long (:rows b)))
+     :nanos (+ (long (:nanos a)) (long (:nanos b)))}
     b))
 
 (defn- observe! [stats attrs ^List chunk key elapsed]
   (let [n   (.size chunk)
-        id  #(long (aget ^objects (.get chunk (int %)) (int key)))
-        low (id 0)
-        hi  (id (dec n))]
+        id  #(aget ^objects (.get chunk (int %)) (int key))
+        low (long (id 0))
+        hi  (long (id (dec n)))]
     (when (and (<= 0 low hi)
                (< hi Long/MAX_VALUE)
                (<= (count attrs) 32))
@@ -59,47 +59,50 @@
   ;; Count at most one visit per group per query. Expire both cold and
   ;; rejected groups so changing parameter distributions can qualify again.
   (let [recent (into {} (for [[k v] previous
-                              :when (< (:age v) history-size)]
-                          [k (update v :age inc)]))
+                              :let [age (long (:age v))]
+                              :when (< age history-size)]
+                          [k (assoc v :age (inc age))]))
         seen   (reduce-kv
                  (fn [m k v]
                    (let [{:keys [visits tried?] :as old} (m k)]
                      (if tried?
                        m
                        (assoc m k (assoc (combine old v)
-                                         :visits (inc (or visits 0))
+                                         :visits (inc (long (or visits 0)))
                                          :age 0)))))
                  recent stats)]
     (if (> (count seen) history-size)
       (into {} (take history-size (sort-by (comp :age val) seen)))
       seen)))
 
-(defn- span [{:keys [lo hi]}] (inc (- hi lo)))
+(defn- span ^long [{:keys [lo hi]}]
+  (inc (- (long hi) (long lo))))
 
 (defn- savings
   "Forecast eight revisits. Credit at most half the measured chunk time,
   capped at 200 ns per lookup to discount concurrent work and stalls."
-  [{:keys [rows nanos visits]}]
-  (/ (* 8.0 (min (* 0.5 nanos) (* 200.0 rows))) visits))
+  ^double [{:keys [rows nanos visits]}]
+  (/ (* 8.0 (min (* 0.5 (long nanos)) (* 200.0 (long rows))))
+     (long visits)))
 
 (defn- cost
   "Estimated dense scan and packing time in ns, calibrated on SF1 with
   four workers. A wider group pays for each additional decoded value."
-  [attrs interval]
+  ^double [attrs interval]
   (let [n (span interval)
         p (workers/participants n workers/*scan-rows-per-worker*)]
     (* n (+ 40.0 (* 12.0 (count attrs))) (/ 4.0 p))))
 
 (defn- repeated? [{:keys [rows visits tried?]}]
   (and (not tried?)
-       (>= visits 2)
-       (>= rows min-lookups)))
+       (>= (long visits) 2)
+       (>= (long rows) min-lookups)))
 
 (defn- candidate [[attrs sample]]
-  (when (and (zero? (:age sample))
+  (when (and (zero? (long (:age sample)))
              (repeated? sample)
              ;; Leave another observation for overlapping large joins.
-             (or (>= (:visits sample) 3)
+             (or (>= (long (:visits sample)) 3)
                  (< (span sample) 1048576)))
     (let [gain (- (savings sample) (cost attrs sample))]
       (when (pos? gain)
@@ -112,7 +115,7 @@
   (reduce-kv
     (fn [best fields sample]
       (if (and (not= attrs fields)
-               (<= (:age sample) 1)
+               (<= (long (:age sample)) 1)
                (repeated? sample)
                (some (set attrs) fields))
         (let [both (combine bounds sample)
@@ -120,22 +123,26 @@
               net  (- (+ (savings bounds) (savings sample)) (cost cols both))]
           (if (and (<= (span both)
                        (* 1.01 (min (span bounds) (span sample))))
-                   (> net (:gain best)))
+                   (> net (double (:gain best))))
             {:attrs cols :bounds both :gain net :groups [attrs fields]}
             best))
         best))
     plan demand))
 
-(defn- ranges [lo hi]
-  (let [n (inc (- hi lo))
-        p (workers/participants n workers/*scan-rows-per-worker*)
-        w (inc (quot (dec n) p))]
-    (mapv #(vector % (min (inc hi) (+' % w))) (range lo (inc hi) w))))
+(defn- ranges [^long lo ^long hi]
+  (let [end (inc hi)
+        n   (- end lo)
+        p   (workers/participants n workers/*scan-rows-per-worker*)
+        w   (inc (quot (dec n) p))]
+    ;; Bound the last step before adding it to an ID near Long/MAX_VALUE.
+    (mapv (fn [^long start]
+            [start (+ start (min w (- end start)))])
+          (range lo end w))))
 
 (defn- dense-sample?
   "Reject obvious gaps cheaply. Only the finished columns prove coverage."
-  [store attrs lo hi]
-  (every? (fn [j]
+  [store attrs ^long lo ^long hi]
+  (every? (fn [^long j]
             (let [id (+ lo (quot (* j (- hi lo)) 8))]
               (every? #(some? (i/ea-first-v store id %)) attrs)))
           (range 9)))
@@ -143,7 +150,7 @@
 (defn- over-budget?
   "Allow 50 ms of startup jitter, then require the observed rate to
   recover the build within the forecast savings."
-  [elapsed budget rows total]
+  [^double elapsed ^double budget ^long rows ^long total]
   (> elapsed (+ 5e7 (* budget (/ (double rows) total)))))
 
 (defn- project!
@@ -154,7 +161,7 @@
         start  (System/nanoTime)
         stop   (ex-info "Join projection exceeded its budget" {})
         scan!
-        (fn [projection [a b :as bounds]]
+        (fn [projection [^long a ^long b :as bounds]]
           (let [row              (object-array (inc (count attrs)))
                 ^EavColumns part (get (:parts projection) bounds)
                 check!
@@ -164,7 +171,7 @@
                         ms (timeout/time-left)]
                     (when (or (< n (.count part))
                               (and ms
-                                   (< ms 50))
+                                   (< (long ms) 50))
                               (and (pos? n)
                                    (not= (.lastId part) (dec (+ a n))))
                               (over-budget? (- (System/nanoTime) start)
@@ -177,7 +184,7 @@
                     revision ids? caps interval))]
             (doseq [[j kind] (map-indexed vector layout)
                     :when (= kind EavColumns/DOUBLE)]
-              (aset row (inc j) (EavProjection$DoubleCell.)))
+              (aset row (inc (long j)) (EavProjection$DoubleCell.)))
             (columns/fold projection bounds row (constantly nil)
                           check! false read!)))
         parts (ranges lo hi)]
@@ -196,7 +203,7 @@
   "Keep a margin for cold pages. Workers also check the actual deadline."
   [{:keys [attrs bounds]}]
   (if-some [ms (timeout/time-left)]
-    (> ms (+ 100.0 (/ (* 4.0 (cost attrs bounds)) 1e6)))
+    (> (long ms) (+ 100.0 (/ (* 4.0 (cost attrs bounds)) 1e6)))
     true))
 
 (defn- attempt!
@@ -204,7 +211,7 @@
    {:keys [attrs bounds gain]}]
   (let [{:keys [lo hi]} bounds
         attrs  (vec (sort-by #(:db/aid (schema %)) attrs))]
-    (when (and (<= (span bounds) (get @pool :limit 0))
+    (when (and (<= (span bounds) (long (get @pool :limit 0)))
                (= schema (i/schema store))
                (every? (fn [attr]
                          (let [spec (schema attr)]
@@ -224,12 +231,12 @@
                       schema attrs (constantly limit)))]
         (when-let [layout (columns/layout schema attrs caps false)]
           (project! pool store version schema revision attrs layout caps
-                    lo hi (+ gain (cost attrs bounds))))))))
+                    lo hi (+ (double gain) (cost attrs bounds))))))))
 
 (defn- requests! [pool version stats]
   (locking pool
     (when-let [state (columns/for-snapshot @pool version)]
-      (when (pos? (:limit state))
+      (when (pos? (long (:limit state)))
         (let [demand (history (:demand state) stats)]
           (reset! pool (assoc state :demand demand))
           demand)))))
@@ -298,7 +305,7 @@
              (some local-store inputs))]
     (let [pool (.-column-pool store)
           lmdb (.-lmdb store)]
-      (if (and (pos? (get @pool :limit 0))
+      (if (and (pos? (long (get @pool :limit 0)))
                (not (lmdb/writing? lmdb)))
         (let [stats   (atom {})
               version (delay (snapshot lmdb))

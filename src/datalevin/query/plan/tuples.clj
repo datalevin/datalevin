@@ -91,7 +91,8 @@
 
 (defn- bind-region
   [schedule steps start end ops sink {:keys [bind trace fuse?] :as options}]
-  (let [width  (when (pos? start) (count (:cols (steps (dec start)))))
+  (let [start  (long start)
+        width  (when (pos? start) (count (:cols (steps (dec start)))))
         sink   (if (= end (count steps)) sink {:op :tuples})
         params (subvec steps start end)]
     (if-let [original (program ops width sink)]
@@ -104,7 +105,7 @@
                fused  []
                pushed []]
           (if (< i (count ops))
-            (let [j     (if fuse? (opt/fusion-end ops i) (inc i))
+            (let [j     (long (if fuse? (opt/fusion-end ops i) (inc i)))
                   tail  (when (< (inc i) j)
                           (mapv vector (subvec ops (inc i) j)
                                 (subvec params (inc i) j)))

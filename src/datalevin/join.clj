@@ -713,7 +713,8 @@
   (and *projection-compile-threshold*
        (>= (.size rows) (long *projection-compile-threshold*))
        (<= 1 (count plan) 32)
-       (or (not many?) (<= build-count (* 2 key-count)))
+       (or (not many?)
+           (<= (long build-count) (* 2 (long key-count))))
        (not (u/graal?))))
 
 (defn hash-join-project-distinct

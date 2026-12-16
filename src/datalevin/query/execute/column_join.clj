@@ -34,7 +34,7 @@
 (def ^:dynamic *build-sources*
   "Restrict direct inputs for differential tests. Tuples remain available."
   #{:columns :ave})
-(def ^:private max-build 1048576)
+(def ^:private ^:const max-build 1048576)
 
 (defn- path
   "Exactly one reference leaves the fact. Each owner supplies a single
@@ -149,10 +149,10 @@
 
 (defn worthwhile?
   "Keep small or selective scans and large build relations on index plans."
-  [database {:keys [path limit]} rows]
-  (and (<= *min-rows* rows)
-       (<= 1 (i/a-size (:store database) (first path))
-           (min limit (quot rows (max 2 (count path)))))))
+  [database {:keys [path limit]} ^long rows]
+  (and (<= (long *min-rows*) rows)
+       (<= 1 (long (i/a-size (:store database) (first path)))
+           (min (long limit) (quot rows (max 2 (count path)))))))
 
 (defn- build-rows [database path rows many?]
   (cond
@@ -175,7 +175,7 @@
         lmdb  (.-lmdb store)
         full  [[[:closed c/v0] [:closed c/vmax]]]
         out   ^List (i/ave-tuples-list store (first path) full nil true)]
-    (when (<= (.size out) limit)
+    (when (<= (.size out) (long limit))
       (let [many? (#{:multi-hash-build :frequency-hash-build} op)
             rows  (build-rows database path out many?)
             rtx   (i/get-rtx lmdb)]
@@ -199,9 +199,9 @@
   (let [lmdb   (.-lmdb store)
         pool   (.-column-pool store)
         types  (columns/layout schema attrs nil true)
-        n      (i/a-size store (first attrs))]
+        n      (long (i/a-size store (first attrs)))]
     (when (and types
-               (<= n limit))
+               (<= n (long limit)))
       (or
         (when (*build-sources* :columns)
           (columns/with-input
@@ -218,7 +218,7 @@
         (when (*build-sources* :ave)
           (let [sizes (into [n] (map #(i/a-size store %)) (rest attrs))
                 jobs  (workers/participants n workers/*scan-rows-per-worker*)]
-            (when (every? #(<= % (* 2 n)) (rest sizes))
+            (when (every? #(<= (long %) (* 2 n)) (rest sizes))
               (when-let [input (storage/numeric-build
                                  lmdb version (mapv schema attrs)
                                  types sizes jobs)]
@@ -240,8 +240,9 @@
                      (.lookup input nil true parallel/check!))
                    mode))))
     ;; Only invert a reference chain if its suffix is also a small build.
-    (let [n (i/a-size store (first path))]
-      (when (<= (reduce + 0 (map #(i/a-size store %) (rest path))) n)
+    (let [n           (long (i/a-size store (first path)))
+          suffix-size (reduce + 0 (map #(i/a-size store %) (rest path)))]
+      (when (<= (long suffix-size) n)
         (loop [attrs  (rseq path)
                suffix nil
                source nil]
@@ -286,7 +287,7 @@
                      (= (:payload join) (:symbol group))
                      (every? some? tests))
             (let [build (assoc join :slot (slots (:key join))
-                               :limit (min (:limit join) limit))
+                               :limit (min (long (:limit join)) (long limit)))
                   sink  {:op :group-aggregate
                          :outputs [[:key (slots (:payload join))] [:count]]}]
               (columns/with-input

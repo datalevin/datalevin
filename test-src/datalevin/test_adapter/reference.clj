@@ -256,6 +256,8 @@
       :client/db (first arguments)
       :client/transact
       (d/transact! (conn-by-handle (first arguments)) (second arguments))
+      :client/simulated-report
+      (client-read d/tx-data->simulated-report arguments)
       :client/q (apply client-q arguments)
       :client/pull (apply client-pull arguments)
       :client/prepare-q

@@ -552,7 +552,7 @@
         lmdb c/ave
         (long-array (map #(quot (* total (long %)) chunks) (range 1 chunks)))
         (fn [kv]
-          (let [k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
+          (let [^bytes k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
             (when-not (and (pos? (.size splits))
                            (Arrays/equals ^bytes (.getLast splits) k))
               (.add splits k))))
@@ -606,7 +606,7 @@
             (== i stop)))))
     (throw e)))
 
-(defn- build-ranges [lmdb spec n workers]
+(defn- build-ranges [lmdb spec ^long n ^long workers]
   (let [bounds (ave-key-range (:db/aid spec) (:db/valueType spec)
                               [[:closed c/v0] [:closed c/vmax]])
         ranges (ave-range-chunks lmdb bounds n (min n workers))
@@ -623,7 +623,7 @@
   Finish all workers for one attribute before reading the next."
   [lmdb snapshot specs types sizes workers]
   (let [writer (ColumnBuild$Writer. types (first sizes))
-        read!  (fn [i]
+        read!  (fn [^long i]
                  (let [spec    (specs i)
                        double? (= :db.type/double (:db/valueType spec))
                        scan!   #(read-build-range
@@ -716,7 +716,7 @@
 (defn bounded-attribute-cardinality
   "Count an attribute's distinct AVE keys, stopping at limit + 1. This bounds
   the cost of rejecting a high-cardinality grouping during physical planning."
-  [lmdb schema attr limit]
+  ^long [lmdb schema attr limit]
   (let [seen  (long-array 1)
         limit (long limit)]
     (i/visit-key-range
@@ -945,7 +945,8 @@
         (let [cell     (aget row (aget columns i))
               capacity (if (and *cache-string-values?*
                                 string-cache-capacities)
-                         (aget string-cache-capacities i) 0)
+                         (aget string-cache-capacities i)
+                         (int 0))
               decoder
               (cond
                 (instance? EavProjection$DoubleCell cell) cell

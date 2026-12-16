@@ -304,12 +304,18 @@ impl Router {
         Ok(kept)
     }
 
-    /// Drop the pool of an endpoint that failed, so the next use
-    /// connects again.
-    fn evict(&self, endpoint: &str) {
-        let pool = self.lock().pools.remove(endpoint);
-        if let Some(pool) = pool {
-            pool.close();
+    /// A late failure must not evict a replacement at the same address.
+    fn evict(&self, failed: &Arc<Pool>) {
+        let mut state = self.lock();
+        let endpoint = failed.addr();
+        if state
+            .pools
+            .get(endpoint)
+            .is_some_and(|pool| Arc::ptr_eq(pool, failed))
+        {
+            state.pools.remove(endpoint);
+            drop(state);
+            failed.close();
         }
     }
 
@@ -320,18 +326,17 @@ impl Router {
         req: &Request,
         deadline: Instant,
     ) -> Result<Attempt> {
-        let other;
-        let pool = if endpoint == self.home {
-            home
+        let other = if endpoint == self.home {
+            None
         } else {
-            other = match self.pool(home, endpoint, deadline) {
-                Ok(pool) => pool,
+            match self.pool(home, endpoint, deadline) {
+                Ok(pool) => Some(pool),
                 Err(error) if self.lock().closed => return Err(error),
                 // Nothing was sent.
                 Err(error) => return Ok(Attempt::Failed(error)),
-            };
-            &*other
+            }
         };
+        let pool = other.as_deref().unwrap_or(home);
         let replay_safe = req.transport_replay_safe();
         let retry_transport = self.retry_timeout.is_zero() || !replay_safe;
         match pool.request_with_replay(req, deadline, retry_transport) {
@@ -340,17 +345,13 @@ impl Router {
                 self.after_success(endpoint, req, &response);
                 Ok(Attempt::Done(response))
             }
-            Err(error) if is_transport_failure(&error) => {
-                if endpoint != self.home {
-                    self.evict(endpoint);
-                }
-                Ok(Attempt::Failed(error))
-            }
-            // Lost in transport, but the server deduplicates it by its
-            // client operation id, so sending it elsewhere is safe.
-            Err(error) if lost_in_transport(&error) && resendable_write(req) => {
-                if endpoint != self.home {
-                    self.evict(endpoint);
+            // A lost write can be retried when the server deduplicates it.
+            Err(error)
+                if is_transport_failure(&error)
+                    || (lost_in_transport(&error) && resendable_write(req)) =>
+            {
+                if let Some(failed) = &other {
+                    self.evict(failed);
                 }
                 Ok(Attempt::Failed(error))
             }
@@ -878,9 +879,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn each_database_keeps_its_own_preferred_endpoints() {
-        let router = Router::new(
+    fn router() -> Router {
+        Router::new(
             "home:8898".into(),
             None,
             None,
@@ -888,7 +888,42 @@ mod tests {
             1,
             Duration::from_secs(1),
             DEFAULT_RETRY_DELAY,
-        );
+        )
+    }
+
+    #[test]
+    fn late_failure_keeps_the_replacement_pool() {
+        let router = router();
+        let endpoint = "alternate";
+        let install = || {
+            let pool = Pool::new(endpoint, None, None, None, router.wire, 1);
+            let pool = Arc::new(pool);
+            router.lock().pools.insert(endpoint.into(), pool.clone());
+            pool
+        };
+        // An expired checkout tests for closure without opening a socket.
+        let closed = |pool: &Pool| {
+            let result = pool.checkout(Instant::now());
+            matches!(result, Err(e) if e.kind == ErrorKind::Closed)
+        };
+
+        // Two requests used the same pool. The first fails and a new
+        // request installs a replacement before the second failure.
+        let first = install();
+        let second = first.clone();
+        router.evict(&first);
+        assert!(closed(&first));
+        assert!(!router.lock().pools.contains_key(endpoint));
+
+        let replacement = install();
+        router.evict(&second);
+        assert!(Arc::ptr_eq(&router.lock().pools[endpoint], &replacement));
+        assert!(!closed(&replacement));
+    }
+
+    #[test]
+    fn each_database_keeps_its_own_preferred_endpoints() {
+        let router = router();
         // A write to "a" was redirected to a's leader.
         router.prefer(Route::Write, Some("a"), "leader-a:8898");
         let preferred = |route, db| router.preferred_endpoint(route, Some(db));

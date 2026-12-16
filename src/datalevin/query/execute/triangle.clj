@@ -94,10 +94,13 @@
                   rows)
       (zipmap labels (map count rows)))))
 
+(defn- large-inputs? [sizes]
+  (<= index/min-driver-rows (long (apply min (vals sizes)))))
+
 (defn- relation-plan
   [sources relations cycle? columns]
   (when-let [sizes (relation-sizes sources relations)]
-    (when (and (<= index/min-driver-rows (apply min (vals sizes)))
+    (when (and (large-inputs? sizes)
                (index/hash-fits? sizes relations cycle?))
       {:relations relations
        :columns   columns
@@ -143,7 +146,7 @@
                              (let [vars (shape/collect-vars edge)]
                                (when (and (= 2 (count vars))
                                           (some #(= 1 (degree %)) vars)
-                                          (some #(< 1 (degree %)) vars))
+                                          (some #(< 1 (long (degree %))) vars))
                                  edge)))
                            edges)]
           (when leaf
@@ -216,26 +219,26 @@
         ;; Skip even the schema reads if the smallest admissible driver
         ;; would exceed eight times the estimated first binary stage.
         (when-let [size (get-in plan ['$ 0 0 :size])]
-          (let [budget (* 8 size)]
+          (let [budget (* 8 (long size))]
             (when (<= index/min-driver-rows budget)
               (when-let [choice (fragment context true where)]
-                (when (<= (first (:input-rows (:summary choice))) budget)
+                (when (<= (long (first (:input-rows (:summary choice))))
+                          budget)
                   choice)))))
         (fragment context false where)))))
 
 (defn- generic-inputs
   [{:keys [sources]} db? labels pattern]
-  (let [large? #(<= index/min-driver-rows (apply min (vals %)))]
-    (if db?
-      (when (not= :postings index/*access*)
-        (index/reference-plan
-          (sources '$) labels
-          (fn [props sizes]
-            (when (large? sizes)
-              (generic/indexed-choice pattern props sizes)))))
-      (when-let [sizes (relation-sizes sources labels)]
-        (when (large? sizes)
-          (generic/choice pattern sizes))))))
+  (if db?
+    (when (not= :postings index/*access*)
+      (index/reference-plan
+        (sources '$) labels
+        (fn [props sizes]
+          (when (large-inputs? sizes)
+            (generic/indexed-choice pattern props sizes)))))
+    (when-let [sizes (relation-sizes sources labels)]
+      (when (large-inputs? sizes)
+        (generic/choice pattern sizes)))))
 
 (defn- constrained-plan
   [context db? {:keys [symbols incidence sizes pair? checks] :as choice}]
@@ -272,8 +275,8 @@
             core?  (fn [[a b]]
                      (and (shape/binding-var? a)
                           (shape/binding-var? b)
-                          (< 1 (degree a))
-                          (< 1 (degree b))))
+                          (< 1 (long (degree a)))
+                          (< 1 (long (degree b)))))
             edges  (filterv core? links)
             kind   (if (= :triangle-join operator)
                      :generic-join :generic-count)]
@@ -380,7 +383,7 @@
   [context {:keys [lmdb aids sizes]} steps]
   ;; Limit initial allocation when many edges may share one key.
   (let [graphs (into {} (for [[label :as step] (distinct steps)
-                              :let [n (min 16384 (get sizes label 0))]]
+                              :let [n (min 16384 (long (get sizes label 0)))]]
                           [step (LongObjectHashMap. (int n))]))]
     (loop [remaining (distinct (map first steps))
            edges     0]
@@ -429,7 +432,7 @@
              :triangle-join-plan report)
       (assoc done :fused-aggregation-plan report
              :fused-aggregation
-             {:input-tuples n :rows (if (pos? n) [[n]] [])}))))
+             {:input-tuples n :rows (if (pos? (long n)) [[n]] [])}))))
 
 (defn- comparisons [context rel checks]
   (let [compile-pred (fn [[[f & args]]]
@@ -445,7 +448,7 @@
   (when (seq checks)
     (let [cols  (zipmap order (range))
           vars  (shape/collect-vars checks)
-          depth (apply max (map cols vars))
+          depth (long (apply max (map cols vars)))
           pred  (when (and *compile-paths?*
                            (not (u/graal?))
                            (nil? (:prepare-call context))

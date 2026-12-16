@@ -2,7 +2,36 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
-   [datalevin.query :as q]))
+   [datalevin.query :as q]
+   [datalevin.rules :as rules]))
+
+(deftest transitive-lookup-ref-with-bound-endpoints
+  (let [schema {:name   {:db/valueType :db.type/string
+                         :db/unique    :db.unique/identity}
+                :friend {:db/valueType   :db.type/ref
+                         :db/cardinality :db.cardinality/many}}
+        linked '[[(linked ?x ?y) [?x :friend ?y]]
+                 [(linked ?x ?y) [?x :friend ?z] (linked ?z ?y)]]]
+    (with-open [conn (d/create-conn nil schema {:kv-opts {:inmemory? true}})]
+      (d/transact! conn [{:db/id 1 :name "Alice"}
+                         {:db/id 2 :name "Bob" :friend 1}
+                         {:db/id 3 :name "Charlie" :friend 2}])
+      (doseq [magic? [true false]]
+        (binding [q/*cache?* false
+                  rules/*magic-rewrite?* magic?]
+          (is (= #{"Alice" "Bob"}
+                 (set (d/q '[:find [?name ...] :in $ %
+                             :where (linked [:name "Charlie"] ?e)
+                                    [?e :name ?name]]
+                           @conn linked))))
+          (is (= #{[[:name "Charlie"] "Alice"] [[:name "Charlie"] "Bob"]}
+                 (d/q '[:find ?from ?name :in $ % ?from
+                        :where (linked ?from ?e) [?e :name ?name]]
+                      @conn linked [:name "Charlie"])))
+          (is (= #{[2] [3]}
+                 (d/q '[:find ?from :in $ % [?from ...]
+                        :where (linked ?from [:name "Alice"])]
+                      @conn linked [1 2 3]))))))))
 
 (def ^:private sg-rules
   '[[(sg ?x ?y) [?x :sib ?y]]

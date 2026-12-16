@@ -141,6 +141,17 @@
                 (is (= expected (set (:rows grouped)))))))
           (finally (i/return-rtx lmdb rtx)))))))
 
+(deftest exact-range-cuts
+  (testing "the full signed date span has a midpoint just below zero"
+    (let [start (Date. Long/MIN_VALUE)
+          end   (Date. Long/MAX_VALUE)
+          mid   (Date. -1)]
+      (is (= [[[:closed start] [:open mid]]
+              [[:closed mid] [:closed end]]]
+             (#'plan/date-ranges [[:closed start] [:closed end]] 2)))))
+  (testing "the rank fits even when the intermediate product overflows"
+    (is (= 6148914691236517204 (#'plan/range-cut 0 Long/MAX_VALUE 2 3)))))
+
 (deftest grouped-reference-scheduling-threshold
   (let [ranges (#'plan/half-open-ranges [[:closed 1] [:closed 5]] [2 2 3 4])
         choose (fn [size]

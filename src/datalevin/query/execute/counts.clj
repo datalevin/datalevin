@@ -98,8 +98,8 @@
            (empty? tests)
            (or (and (empty? groups)
                     (not= :db.type/string (:db/valueType (schema attr))))
-               (<= (i/cardinality store attr)
-                   (min 4096 (quot estimate 256)))))
+               (<= (long (i/cardinality store attr))
+                   (min 4096 (quot (long estimate) 256)))))
       :ave
 
       (and (columns/available? pool (.-lmdb store) attrs 1.0)
@@ -166,7 +166,7 @@
                 (join/count-plan database schema parsed-q elements
                                  *max-entries*))
               (when (and (number? estimate)
-                         (<= 4096 estimate))
+                         (<= 4096 (double estimate)))
                 (scalar-plan database schema parsed-q elements estimate))))))))
 
 (defn- projected
@@ -178,7 +178,7 @@
                  (cols/broad-scan? n (:estimated-input summary)))
         (when-let [{:keys [first-key second-key distinct filters report]}
                    (pipeline/prepare physical-ir slots parts)]
-          (let [limit (quot *max-entries* (count parts))
+          (let [limit (quot (long *max-entries*) (count parts))
                 read! #(ColumnCounts/scan
                          % slots first-key second-key distinct limit filters
                          parallel/check!)
@@ -220,7 +220,7 @@
                               (not= :string type))
                 keys     (when-not fixed? (small-keys lmdb schema attribute))]
             (when (or fixed? keys)
-              (let [n    (i/a-size store attribute)
+              (let [n    (long (i/a-size store attribute))
                     rows (cond
                            (zero? n) []
                            fixed? [[(i/cardinality store attribute)]]

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from importlib.util import find_spec
 import math
 import time
@@ -32,6 +34,53 @@ SCHEMA = {
 
 def _matches_permission(permission: dict, act: str, obj: str) -> bool:
     return permission.get(":permission/act") == act and permission.get(":permission/obj") == obj
+
+
+def test_remote_datetime_millisecond_precision(live_server) -> None:
+    uri = live_server.database_uri(f"py-instants-{uuid.uuid4().hex}")
+    utc = timezone.utc
+    offset = timezone(timedelta(hours=5, minutes=30))
+    exact = datetime(1970, 1, 1, 0, 0, 1, 1000, utc)
+    values = [
+        datetime(1970, 1, 1, 5, 29, 59, 999700, offset),
+        exact,
+        datetime(2025, 1, 1, 0, 0, 0, 999700),
+    ]
+    schema = {":when": {":db/valueType": ":db.type/instant"}}
+    with connect(uri, schema=schema) as conn:
+        conn.transact([
+            {":db/id": -i, ":when": value}
+            for i, value in enumerate(values, 1)
+        ])
+        stored = conn.query("[:find [?v ...] :where [_ :when ?v]]")
+        assert sorted(stored) == [
+            datetime(1969, 12, 31, 23, 59, 59, 999000, utc),
+            exact,
+            datetime(2025, 1, 1, 0, 0, 0, 999000, utc),
+        ]
+
+
+def test_remote_query_ratios(live_server) -> None:
+    uri = live_server.database_uri(f"py-ratios-{uuid.uuid4().hex}")
+    with connect(uri) as conn:
+        third = conn.query("[:find ?x . :in $ :where [(/ 1 3) ?x]]")
+        query = conn.prepare_query(
+            "[:find ?x ?y :in $ :where [(/ -10 6) ?x] "
+            "[(/ -18446744073709551617 18446744073709551619) ?y]]"
+        )
+        [(negative, wide)] = query([])
+        whole = conn.query("[:find ?x . :in $ :where [(/ 6 3) ?x]]")
+        assert whole == 2
+        for result, expected in [
+            (third, Fraction(1, 3)),
+            (negative, Fraction(-5, 3)),
+            (wide, Fraction(-(2**64 + 1), 2**64 + 3)),
+        ]:
+            # The JVM exposes clojure.lang.Ratio through JPype.
+            assert str(result) == str(expected)
+            if selected():
+                assert isinstance(result, Fraction)
+                assert result == expected
 
 
 def test_remote_bulk_load(live_server) -> None:

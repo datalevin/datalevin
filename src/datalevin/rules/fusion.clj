@@ -97,7 +97,7 @@
 (defn disjoint?
   [branches inputs witnesses]
   (when (= 2 (count branches))
-    (some (fn [i]
+    (some (fn [^long i]
             (when-let [k (get witnesses i)]
               (let [j (- 1 i)]
                 (keyword-witness? (rest (branches j)) (get (inputs j) k)))))
@@ -135,17 +135,17 @@
   "Pass singleton inputs to grouped scalar loops as batch arguments."
   true)
 
-(def ^:private min-loop-bindings 1048576)
+(def ^:private ^:const min-loop-bindings 1048576)
 
 ;; A retained relation amortizes validation and avoids a per-round product.
-(def ^:private min-invariant-bindings 32768)
+(def ^:private ^:const min-invariant-bindings 32768)
 
 (defn- large-loop? [limit forms rel facts]
   (and (<= 3 (count forms) 32)
        (let [minimum (if (invariant/retained? facts rel)
                        min-invariant-bindings
                        min-loop-bindings)]
-         (<= (inc (quot (dec minimum) limit))
+         (<= (inc (quot (dec minimum) (long limit)))
              (* (min 8 (count forms)) (.size ^List (:tuples rel)))))))
 
 (defn- singleton-inputs
@@ -273,13 +273,13 @@
   Resume the ordinary evaluator at the suffix if the layout is unsuitable.
   A nil result means the reducer has already consumed every contribution."
   [ctx forms outputs resolve-fn eval-branch [sink edge-key]]
-  (let [n (when (and (:rule-call-fn ctx)
-                     (empty? (:rels ctx))
-                     (seq outputs)
-                     (apply distinct? outputs))
-            (count (take-while scalar? (rseq forms))))]
-    (if (and n
-             (<= (if sink 1 2) n)
+  (let [n (if (and (:rule-call-fn ctx)
+                   (empty? (:rels ctx))
+                   (seq outputs)
+                   (apply distinct? outputs))
+            (count (take-while scalar? (rseq forms)))
+            (int 0))]
+    (if (and (<= (if sink 1 2) n)
              (< n (count forms)))
       (let [split  (- (count forms) n)
             prefix (subvec forms 0 split)

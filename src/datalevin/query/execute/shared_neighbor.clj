@@ -206,12 +206,12 @@
           (not (.contains direct key)) (conj [idb ida n]))))
     (.keyValuesView counts)))
 
-(defn- memory-fit? [entries]
+(defn- memory-fit? [^long entries]
   ;; Limit the primitive maps to a fraction of the heap. The conventional
   ;; path remains available for relations that need spillable collections.
   (<= (* 48.0 entries) (/ (.maxMemory (Runtime/getRuntime)) 8.0)))
 
-(defn- profitable? [edges wedges]
+(defn- profitable? [^long edges ^long wedges]
   ;; One counter update per unordered witness replaces two materialized
   ;; join tuples and their projected cells. Index construction is linear.
   (let [cell       (double c/magic-cost-hash-join-output-cell)
@@ -226,11 +226,12 @@
       (when-let [{:keys [positions ^LongArrayList ids]} (candidates choice)]
         (let [{:keys [^LongObjectHashMap by-neighbor direct]}
               (adjacency choice positions)
-              wedges    (reduce (fn [total ^IntHashSet group]
-                                  (parallel/check!)
-                                  (+ total (pairs (.size group))))
-                                0 (.values by-neighbor))
-              pair-cap  (min wedges (pairs (.size ids)))]
+              wedges
+              (long (reduce (fn [^long total ^IntHashSet group]
+                              (parallel/check!)
+                              (+ total (pairs (.size group))))
+                            0 (.values by-neighbor)))
+              pair-cap (min wedges (pairs (.size ids)))]
           (when (and (profitable? edge-count wedges)
                      (memory-fit? (+ edge-count pair-cap)))
             (let [counts (pair-counts by-neighbor)]

@@ -123,7 +123,7 @@
                         (#{'< '>=} cmp)
                         (= arg i)
                         (instance? Long cut)
-                        (pos? cut))))
+                        (pos? (long cut)))))
       (let [forms (remove #(or (shape/list-clause? %)
                                (shape/predicate-clause? %)) body)
             ops   (mapv instruction forms)

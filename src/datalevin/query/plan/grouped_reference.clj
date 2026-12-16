@@ -28,6 +28,7 @@
    [datalevin.db DB]
    [datalevin.storage Store]
    [java.lang AutoCloseable]
+   [java.math BigInteger]
    [java.nio ByteBuffer]
    [java.util Date Iterator List]
    [java.util.concurrent.atomic AtomicInteger]
@@ -37,9 +38,9 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
-(def ^:private batch-size 16384)
-(def ^:private ranges-per-reader 16)
-(def ^:private sample-size 128)
+(def ^:private ^:const batch-size 16384)
+(def ^:private ^:const ranges-per-reader 16)
+(def ^:private ^:const sample-size 128)
 (def ^:private all-values [[:closed c/v0] [:closed c/vmax]])
 
 (defn- date-ids ^Roaring64Bitmap [lmdb {:keys [db/aid db/valueType]} window]
@@ -60,14 +61,27 @@
           (cons start cuts)
           (concat (map #(vector :open %) cuts) [(peek window)]))))
 
+(defn- range-cut
+  "Interpolate a date or rank exactly. The span or its scaled numerator
+   can exceed a long even though the cut lies between the endpoints."
+  ^long [^long lo ^long hi ^long part ^long parts]
+  (try
+    (+ lo (quot (Math/multiplyExact part (Math/subtractExact hi lo)) parts))
+    (catch ArithmeticException _
+      (let [base (BigInteger/valueOf lo)
+            span (.subtract (BigInteger/valueOf hi) base)
+            step (.divide (.multiply span (BigInteger/valueOf part))
+                          (BigInteger/valueOf parts))]
+        (.longValueExact (.add base step))))))
+
 (defn- date-ranges [window ^long workers]
   (let [[[_ start] [_ end]] window
         instant? (instance? Date start)
         lo       (if instant? (.getTime ^Date start) (long start))
         hi       (if instant? (.getTime ^Date end) (long end))
         cuts     (into []
-                       (comp (map #(+' lo (quot (*' % (-' hi lo)) workers)))
-                             (filter #(< lo % hi))
+                       (comp (map #(range-cut lo hi (long %) workers))
+                             (filter #(< lo (long %) hi))
                              (map #(if instant? (Date. (long %)) (long %))))
                        (range 1 workers))]
     (half-open-ranges window cuts)))
@@ -102,8 +116,8 @@
     (let [window [[:closed (.first ids)] [:closed (.last ids)]]
           bounds (index-scan/ave-key-range (:db/aid reference)
                                            :db.type/ref window)
-          keys   (i/key-range-count lmdb c/ave bounds :avg)]
-      (when (< keys root-keys)
+          keys   (long (i/key-range-count lmdb c/ave bounds :avg))]
+      (when (< keys (long root-keys))
         {:window window :root-keys keys
          :reference-rows (i/key-range-list-count lmdb c/ave bounds :avg)}))))
 
@@ -111,12 +125,16 @@
   [{:keys [database lmdb reference ref-attr]} ^Roaring64Bitmap ids
    {:keys [window root-keys reference-rows]}]
   (let [rows  (long reference-rows)
-        n     (min rows (long sample-size))
-        ranks (long-array (map #(quot (*' (inc (* 2 %)) rows) (* 2 n))
-                               (range n)))
+        n     (min rows sample-size)
+        ranks (long-array
+                (map #(range-cut 0 rows (inc (* 2 (long %))) (* 2 n))
+                     (range n)))
         keys  (sample-refs lmdb reference window ranks)
         store (.-store ^DB database)
-        sizes (into {} (map #(vector % (max 1 (i/av-size store ref-attr %))))
+        sizes (into {}
+                    (map (fn [root]
+                           (let [size (long (i/av-size store ref-attr root))]
+                             [root (max 1 size)])))
                     (distinct keys))
         hits  (FastList.)
         [total-weight live-weight]
@@ -130,7 +148,7 @@
     ;; Ranks sample postings. Inverse list length weights each observation
     ;; for the distinct-key estimate. Use plain weights for posting work.
     (if (pos? (count keys))
-      [(* root-keys (/ (double live-weight) (double total-weight)))
+      [(* (long root-keys) (/ (double live-weight) (double total-weight)))
        (* rows (/ (double (.size hits)) (count keys)))
        {:roots hits :sizes sizes}]
       [0.0 0.0])))
@@ -141,15 +159,18 @@
                      :reference-rows (:reference-rows plan)}
         bounded     (bounded-scan-range plan ids)
         optimistic  (optimizer/scan-costs full bounded n 0.0 0.0)]
-    (if (or (zero? n) (zero? (:reference-rows plan))
-            (<= (:lookup-upper-bound optimistic) (:scan optimistic)))
+    (if (or (zero? n)
+            (zero? (long (:reference-rows plan)))
+            (<= (double (:lookup-upper-bound optimistic))
+                (double (:scan optimistic))))
       [(assoc optimistic :access :lookup :scan-lower-bound? true)]
       (let [sampled (or bounded full)
             [keys postings samples]
             (posting-work plan ids sampled)
             costs   (optimizer/scan-costs full bounded n keys postings)]
         [(assoc costs :estimated-live-keys keys :estimated-postings postings
-                :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))
+                :access (if (< (double (:scan costs)) (double (:lookup costs)))
+                          :scan :lookup))
          (when (= sampled (:scan-range costs)) samples)]))))
 
 (defn- read-batches [database schema attr more? next-row consume!]
@@ -194,10 +215,10 @@
               (aset-long seen 0 (inc pos))))))))
   counts)
 
-(defn- lookup-counts [plan snapshot ^Roaring64Bitmap ids workers]
+(defn- lookup-counts [plan snapshot ^Roaring64Bitmap ids ^long workers]
   (let [n    (.getLongCardinality ids)
         cuts (into [nil]
-                   (map #(.select ids (long (quot (*' % n) workers))))
+                   (map #(.select ids (range-cut 0 n (long %) workers)))
                    (range 1 workers))
         parts
         (scan-parts (:lmdb plan) snapshot #(lookup-part plan ids %)
@@ -298,7 +319,7 @@
     (when (more?) (flush!))
     counts))
 
-(defn- reader-ranges [workers ranges dynamic?]
+(defn- reader-ranges [^long workers ranges dynamic?]
   (let [n (min workers (count ranges))]
     (if dynamic?
       ;; Each lazy sequence claims one whole range at a time. A snapshot
@@ -311,14 +332,14 @@
 (defn- scan-owners
   [{:keys [lmdb reference ordered?] window :scan-window :as plan}
    snapshot ids choice samples]
-  (let [rows    (get-in choice [:scan-range :reference-rows])
+  (let [rows    (long (get-in choice [:scan-range :reference-rows]))
         workers (long (:scan-workers choice))
         split?  (and ordered?
                      (< 1 workers))
         n       (if split?
                   (min rows (* workers ranges-per-reader))
                   workers)
-        ranks   (long-array (map #(quot (*' % rows) n) (range 1 n)))
+        ranks   (long-array (map #(range-cut 0 rows (long %) n) (range 1 n)))
         cuts    (sample-refs lmdb reference window ranks)
         ranges  (half-open-ranges window cuts)]
     (if ordered?
@@ -364,7 +385,7 @@
                      {:physical-ir physical-ir
                       :window-size (.getLongCardinality ids)
                       :ordered-owner-lookup? ordered?
-                      :dynamic-ranges? (and dynamic? (< 1 readers))
+                      :dynamic-ranges? (and dynamic? (< 1 (long readers)))
                       :readers readers})}))
 
 (defn- execute-grouping
@@ -405,8 +426,9 @@
 (defn- reduce-columns
   [{:keys [columns estimated-window root-keys summary]} parts slots rows report]
   (when-let [kernel (pipeline/prepare (:physical-ir columns) slots parts)]
-    (let [estimate (* root-keys (/ (double estimated-window) rows))
-          capacity (max 16 (min 1048576 estimate))
+    (let [estimate (* (long root-keys)
+                      (/ (double estimated-window) (long rows)))
+          capacity (max 16.0 (min 1048576.0 estimate))
           counts   (owner-counts)
           matched  (pipeline/reference-counts kernel parts capacity counts)
           grouped  (owner-result [counts])]
@@ -431,7 +453,7 @@
       (or
         (columns/with-input
           pool store lmdb attrs true
-          (fn [parts slots rows version]
+          (fn [parts slots ^long rows version]
             ;; A conjunction can omit dated entities without a reference
             ;; or owner. Such entities may still participate on one side.
             (when (and (= version snapshot)

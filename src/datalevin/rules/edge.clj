@@ -16,7 +16,7 @@
   "Optional diagnostic receiving the compiled loop and input size."
   nil)
 
-(def ^:private min-probes 65536)
+(def ^:private ^:const min-probes 65536)
 
 (def ^:private compiler
   (delay (requiring-resolve 'datalevin.rules.suffix-jvm/compile-join)))
@@ -59,7 +59,8 @@
   build. Stop once we have enough witnesses, before updating any groups."
   [^List rows column tables deadline]
   (let [n      (dec (count tables))
-        target (reduce max 0 (map #(.size ^LongObjectHashMap %) (rest tables)))]
+        sizes  (map #(.size ^LongObjectHashMap %) (rest tables))
+        target (long (reduce max 0 sizes))]
     (loop [i    0
            hits 0]
       (cond
@@ -96,7 +97,8 @@
         entity               (ffirst prefix)
         calls                (subvec prefix 1)]
     (when (and (>= size 4096)
-               (>= (* size (count calls)) (inc (quot (dec min-probes) limit))))
+               (>= (* size (count calls))
+                   (inc (quot (dec min-probes) (long limit)))))
       (let [builds (mapv #(first (:rels (resolve-fn ctx %))) calls)
             layout {:entity entity
                     :ops (:ops (:rule-loop ctx))

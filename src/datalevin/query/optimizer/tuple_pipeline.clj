@@ -32,7 +32,8 @@
          (or (= 1 (count fields))
              (apply < (map :db/aid props))))))
 
-(defn- advance [at {:keys [op fields entity value? mode outputs]}]
+(defn- advance
+  ^long [^long at {:keys [op fields entity value? mode outputs]}]
   (case op
     :ave-scan (if value? 2 1)
     :project-distinct (count outputs)
@@ -43,7 +44,7 @@
 
 (defn- unused
   "Within a projection boundary, slots are appended and never reassigned."
-  [schema ops width]
+  [schema ops ^long width]
   (let [live (into #{} (mapcat reads) ops)]
     (loop [at      width
            pending (seq ops)
@@ -66,7 +67,7 @@
                    dead)))
         dead))))
 
-(defn- rewrite-fields [fields at dead slot]
+(defn- rewrite-fields [fields ^long at dead slot]
   (loop [i     at
          todo  (seq fields)
          out   []]
@@ -78,8 +79,12 @@
         (recur (if skip? i (inc i)) (next todo) (conj out [attr opts])))
       out)))
 
-(defn- compact [ops width dead]
-  (let [slot (fn [i] (if (int? i) (- i (count (filter #(< % i) dead))) i))]
+(defn- compact [ops ^long width dead]
+  (let [slot (fn [i]
+               (if (int? i)
+                 (let [i (long i)]
+                   (- i (count (filter #(< (long %) i) dead))))
+                 i))]
     (loop [at      width
            pending (seq ops)
            out     []]
@@ -118,7 +123,7 @@
                          (unused schema span width))]
               (recur (inc i) (inc i) (count (:outputs inst))
                      (if (seq dead)
-                       (reduce-kv #(assoc %1 (+ start %2) %3)
+                       (reduce-kv #(assoc %1 (+ start (long %2)) %3)
                                   out (compact span width dead))
                        out)))
             (recur start (inc i) width out)))
@@ -128,7 +133,7 @@
 (defn push-filter?
   "Only the value of a lone, unrestricted field is visible to its
   storage predicate. Cached rows bypass the reader entirely."
-  [ops width i params]
+  [ops width ^long i params]
   (let [{:keys [op fields]} (ops i)
         opts                (second (first fields))
         test                (get ops (inc i))]
@@ -146,7 +151,7 @@
 (defn fusion-end
   "Run adjacent pure filters and at most one global projection in the
   producer. Stop at the next access, layout change or opaque operation."
-  [ops start]
+  ^long [ops ^long start]
   (let [end (inc start)]
     (if (#{:ave-scan :eav-point :eav-lookup :ave-lookup}
           (:op (ops start)))

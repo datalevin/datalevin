@@ -88,7 +88,7 @@
       (.-column-pool store) store (.-lmdb store) attrs
       (fn [parts slots rows]
         (when (or (< 1 (count attrs))
-                  (<= rows (.size tuples)))
+                  (<= (long rows) (.size tuples)))
           (let [scan (pipeline/leased-scan (cons nil attrs) slots parts [])]
             (join-scan target scan parts slots nil tuples sink)))))))
 
@@ -419,8 +419,8 @@
   [{:keys [^Store store attrs right-key]} attr bitmap cardinality consume]
   (when (and store
              (< 1 (count attrs))
-             (pos? right-key)
-             (= attr (nth attrs (dec right-key)))
+             (pos? (long right-key))
+             (= attr (nth attrs (dec (long right-key))))
              (< (long c/sip-range-threshold) (long cardinality)))
     (let [lmdb (.-lmdb store)
           low  (b/bitmap64-min bitmap)
@@ -429,11 +429,12 @@
       ;; domains on the existing path. Spend at most one word per key
       ;; and one bit per target row on the temporary membership bitmap.
       (when (and (<= 0 low high)
-                 (< (- high low) (min Integer/MAX_VALUE (* 64 cardinality))))
+                 (< (- high low)
+                    (min Integer/MAX_VALUE (* 64 (long cardinality)))))
         (columns/with-input
           (.-column-pool store) store lmdb attrs true
           (fn [parts slots rows snapshot]
-            (when (and (< (- high low) rows)
+            (when (and (< (- high low) (long rows))
                        (or (not= attr (first attrs))
                            (cols/broad-scan?
                              rows (i/av-range-size store attr low high))))

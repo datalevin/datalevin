@@ -301,7 +301,7 @@
 (defn- delay-expansion
   "Split a later independent reverse join into an early existence probe
   and its original expansion. Only cross pure, scalar target checks."
-  [db schema trace index]
+  [db schema trace ^long index]
   (let [previous        (nth trace (dec index))
         stage           (nth trace index)
         [link & checks] (:steps stage)

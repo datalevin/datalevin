@@ -90,7 +90,7 @@
         ;; values and up to eight additional bytes per transposed value.
         bytes  (+ 4096 (* n (+ 48 (* 40 width))))]
     (when (and (> n 1)
-               (<= bytes (get @pool :limit 0))
+               (<= bytes (long (get @pool :limit 0)))
                (contains? attrs entity)
                (numeric-rows? rows width)
                (group/distinct-witness? rows (long (attrs entity))

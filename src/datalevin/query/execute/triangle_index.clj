@@ -49,8 +49,8 @@
   (let [extra (if (and cycle?
                        (or (= ac ab)
                            (= ac bc)))
-                (sizes ac) 0)]
-    (<= (* 192 (+ (reduce + (vals sizes)) extra))
+                (long (sizes ac)) 0)]
+    (<= (* 192 (+ (long (reduce + (vals sizes))) extra))
         (quot (.maxMemory (Runtime/getRuntime)) 8))))
 
 (defn- choose-access
@@ -75,7 +75,7 @@
 
         ;; Two reusable primitive lists, bounded by the posting populations.
         (and (not= *access* :hash)
-             (<= (* 16 (+ (sizes bc) (sizes ac)))
+             (<= (* 16 (+ (long (sizes bc)) (long (sizes ac))))
                  (quot (.maxMemory (Runtime/getRuntime)) 8)))
         :postings))))
 
@@ -116,11 +116,11 @@
                        [(sizes attr)
                         (= :db.cardinality/many (:db/cardinality (props attr)))
                         attr]))
-            offset (if cycle? (first (sort-by rank (range 3))) 0)
-            attrs  (mapv #(attrs (mod (+ % offset) 3)) (range 3))]
+            offset (if cycle? (long (first (sort-by rank (range 3)))) 0)
+            attrs  (mapv #(attrs (mod (+ (long %) offset) 3)) (range 3))]
         (when-let [access (choose-access props sizes attrs cycle?)]
           {:attrs   attrs
-           :columns (mapv #(mod (- % offset) 3) columns)
+           :columns (mapv #(mod (- (long %) offset) 3) columns)
            :access  access
            :summary {:attributes attrs :access access
                      :input-rows (mapv sizes attrs)}})))))
@@ -161,11 +161,12 @@
          n     0]
     (when more?
       (let [^ByteBuffer row (l/next-val iter)
-            attr            (if reverse? (long aid) (.getInt row 0))]
+            aid             (long aid)
+            attr            (if reverse? aid (long (.getInt row 0)))]
         (when (== 4095 (bit-and n 4095)) (parallel/check!))
-        (when (== attr (long aid))
+        (when (== attr aid)
           (.add ids (.getLong row (if reverse? 0 5))))
-        (when (<= attr (long aid))
+        (when (<= attr aid)
           (recur (l/has-next-val iter) (inc n)))))))
 
 (defn- intersect

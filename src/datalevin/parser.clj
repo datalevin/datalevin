@@ -496,17 +496,18 @@
     (raise "Cannot parse :with clause, expected [ variable+ ]"
            {:error :parser/with, :form form})))
 
-;; having = [ [(pred-fn aggregate-or-find-expr+)]+ ]
-;; Predicates over aggregates, evaluated after grouping
+;; having = [ [(pred-fn aggregate-or-find-expr-or-variable+)]+ ]
+;; Predicates over aggregates and :find variables, evaluated after grouping
 
 (deftrecord HavingPred [fn args])
 
 (defn- parse-having-arg
-  "Parse an argument in a having predicate - can be aggregate, find-expr, or
-  constant."
+  "Parse an argument in a having predicate - can be aggregate, find-expr,
+  variable, or constant."
   [form]
   (or (parse-find-expr form)
       (parse-aggregate form)
+      (parse-variable form)
       (parse-constant form)))
 
 (defn- parse-having-pred
@@ -526,7 +527,10 @@
   "Parse the :having clause containing predicates over aggregates."
   [form]
   (when form
-    (parse-seq parse-having-pred form)))
+    (or (parse-seq parse-having-pred form)
+        (raise "Cannot parse :having clause, expected "
+               "[ [(pred-fn aggregate-or-find-expr-or-variable+)]+ ]"
+               {:error :parser/having, :form form}))))
 
 ;; in = [ (src-var | rules-var | plain-symbol | binding)+ ]
 

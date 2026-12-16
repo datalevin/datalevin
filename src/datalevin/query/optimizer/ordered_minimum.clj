@@ -94,7 +94,7 @@
 (def ^:private ^:const unknown-selectivity 0.5)
 
 (defn- pattern-selectivity
-  [selectivity {:keys [v] :as pattern}]
+  ^double [selectivity {:keys [v] :as pattern}]
   (if (symbol? v)
     unknown-selectivity
     (double (or (selectivity pattern) 1.0))))
@@ -113,7 +113,7 @@
               (fn [[best next] {:keys [e v] :as p}]
                 (cond
                   (and (= e x) (not (symbol? v)))
-                  [(min best (pattern-selectivity selectivity p)) next]
+                  [(min (double best) (pattern-selectivity selectivity p)) next]
 
                   (and (= e x) (symbol? v) (not (seen v)))
                   [best (conj next v)]
@@ -125,7 +125,7 @@
               [best []] remaining)]
         (recur (into (vec (rest frontier)) next)
                (into seen next)
-               best))
+               (double best)))
       best)))
 
 (defn- next-pattern

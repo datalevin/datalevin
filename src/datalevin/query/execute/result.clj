@@ -438,7 +438,7 @@
   ;; Small heaps usually do just one comparison per incoming tuple.
   (and *compile-order-min*
        (or (not (finite-limit? limit))
-           (>= (+' limit (or offset 0)) 8192))
+           (>= (long limit) (- 8192 (long (or offset 0)))))
        (or (counted? result)
            (instance? UniqueVectorSet result))
        (>= (count result) (long *compile-order-min*))

@@ -170,6 +170,7 @@
                  (assoc-in page [:sink :outputs] [0 2 9])
                  (assoc-in page [:sink :order 1] [2 :asc])
                  (assoc-in page [:sink :limit] 65536)
+                 (assoc-in page [:sink :offset] Long/MAX_VALUE)
                  (assoc-in page [:sink :offset] -1)
                  (assoc-in counts [:sink :outputs 1] [:count-distinct 1])
                  (assoc-in counts [:sink :outputs 0] [:key 2])]]
@@ -192,6 +193,18 @@
 
 (defn- scan! [rows]
   (scan-plan! selected rows))
+
+(deftest checked-long-expressions
+  (doseq [backend [:jvm :interpreter]
+          [op x y] [['+ Long/MAX_VALUE 1]
+                    ['- Long/MIN_VALUE 1]
+                    ['* Long/MIN_VALUE -1]]]
+    (testing (str backend " " op)
+      (binding [pipeline/*backend* backend]
+        (let [expr [:long op [:long :slot 1] [:long :literal y]]
+              plan (assoc-in selected [:operators 1 :expr] expr)]
+          (is (thrown? ArithmeticException
+                       (scan-plan! plan [["a" x 1.0]]))))))))
 
 (deftest conditional-contributions
   (let [expr '[:double :choice [<= [:double :slot 2] [:long :slot 3]]

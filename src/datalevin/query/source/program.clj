@@ -1015,7 +1015,15 @@
       (doseq [predicate (:qhaving parsed)]
         (when-not
           (and (expression/scalar-functions (get-in predicate [:fn :symbol]))
-               (every? #(or (instance? Constant %) (aggregate? %))
+               (every? #(or (instance? Constant %) (aggregate? %)
+                            ;; A grouping value, read from its find column.
+                            (and (instance? Variable %)
+                                 (some (fn [element]
+                                         (and (instance? Variable element)
+                                              (= (:symbol element)
+                                                 (:symbol %))))
+                                       (parser/find-elements
+                                         (:qfind parsed)))))
                        (:args predicate)))
           (unsupported!))))
     (when (and (not (or (instance? FindRel (:qfind parsed))

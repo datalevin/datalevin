@@ -41,16 +41,20 @@
 (defn close! [pool]
   (locking pool (reset! pool nil)))
 
+(defn- entry-bytes ^long [entries]
+  (reduce (fn [^long total entry] (+ total (long (:bytes entry))))
+          0 entries))
+
 (defn reserve!
   "Charge invocation-local inputs against unused capacity. A builder may
   already own all free space while its partitions are still being filled."
-  [pool bytes]
+  [pool ^long bytes]
   (locking pool
-    (let [{:keys [limit users entries reserved] :as state} @pool
-          total (+ (or reserved 0) bytes)]
+    (let [{:keys [^long limit ^long users entries reserved] :as state} @pool
+          total (+ (long (or reserved 0)) bytes)]
       (when (and state
                  (zero? users)
-                 (<= (+ total (reduce + 0 (map :bytes entries))) limit))
+                 (<= (+ total (entry-bytes entries)) limit))
         (reset! pool (assoc state :reserved total))
         true))))
 
@@ -90,7 +94,7 @@
           (let [n (i/a-size store (first attrs))]
             (some #(when (= n (:total %)) %) candidates))))))
 
-(defn- enough? [{:keys [rows total]} minimum]
+(defn- enough? [{:keys [^long rows ^long total]} ^double minimum]
   (<= (* minimum total) rows))
 
 (defn available?
@@ -114,7 +118,7 @@
 (defn for-snapshot
   "Discard observations and entries together. A pinned old reader cannot
   displace a later generation or claim its free space."
-  [{:keys [version limit users reserved] :as current} snapshot]
+  [{:keys [version limit ^long users reserved] :as current} snapshot]
   (if (= snapshot version)
     current
     (when (and limit
@@ -123,13 +127,17 @@
                    (< (long version) (long snapshot))))
       {:limit limit :users 0 :version snapshot :reserved reserved})))
 
+(defn- observed-weight ^double [seen shape]
+  (reduce (fn [^double total [k ^double weight]]
+            (if (= k shape) (+ total weight) total))
+          0.0 seen))
+
 (defn- acquire!
-  [pool snapshot shape hit {:keys [minimum weight]}]
+  [pool snapshot shape hit {:keys [^long minimum weight]}]
   (locking pool
-    (let [{:keys [limit users reserved] :as state}
+    (let [{:keys [^long limit ^long users reserved entries seen] :as state}
           (for-snapshot @pool snapshot)
-          space (when limit (- limit (or reserved 0)))
-          {:keys [entries seen]} state]
+          space (if limit (- limit (long (or reserved 0))) 0)]
       (when (and state
                  (pos? limit))
         (cond
@@ -146,8 +154,7 @@
 
           ;; A scan that already reads these columns contributes a full
           ;; observation. Dedicated builds can require more prior work.
-          (< (reduce + 0.0 (keep (fn [[k w]] (when (= k shape) w)) seen))
-             1.0)
+          (< (observed-weight seen shape) 1.0)
           (let [recent (take 32 (cons [shape weight] seen))]
             (reset! pool (assoc state :seen (vec recent)))
             {:mode :observe})
@@ -157,13 +164,13 @@
                (not-any? #(= shape (:shape %)) entries))
           ;; One builder shares the remaining budget across all workers.
           ;; Reclaim cold groups only while no reader can still hold them.
-          (let [free (- space (reduce + 0 (map :bytes entries)))
+          (let [free (- space (entry-bytes entries))
                 [kept available]
                 (loop [kept (vec entries)
                        left free]
                   (if (and (seq kept)
                            (< left minimum))
-                    (recur (pop kept) (+ left (:bytes (peek kept))))
+                    (recur (pop kept) (+ left (long (:bytes (peek kept)))))
                     [kept left]))]
             (reset! pool (assoc state :users 1 :entries kept))
             {:mode :build :available available}))))))
@@ -179,14 +186,14 @@
 
 (defn- completed
   [parts shape attrs fields ranges available ^AtomicLong remaining]
-  (let [rows (reduce + (map #(.size ^EavColumns %) parts))]
+  (let [rows (long (reduce + (map #(.size ^EavColumns %) parts)))]
     (when (and (pos? rows)
                (every? #(.seal ^EavColumns %) parts))
       {:shape shape :attrs attrs :slots (zipmap fields (range))
        :ranges ranges :parts (zipmap ranges parts)
        :ordered-parts (into-array EavColumns parts)
        :rows rows :total (reduce + (map #(.count ^EavColumns %) parts))
-       :bytes (- available (.get remaining))})))
+       :bytes (- (long available) (.get remaining))})))
 
 (defn- report [mode entry]
   (if entry
@@ -291,17 +298,19 @@
   The lease covers every worker, but no monitor is held during the scan."
   [pool snapshot attrs ranges layout columns execute]
   (let [low    (ffirst ranges)
-        high   (dec (second (peek ranges)))
-        bytes  (reduce + (map (fn [[a b]]
-                                (EavColumns/denseBytes layout (- b a)))
-                              ranges))
+        high   (dec (long (second (peek ranges))))
+        bytes
+        (long (reduce (fn [^long total [^long a ^long b]]
+                        (+ total (EavColumns/denseBytes layout (- b a))))
+                      0 ranges))
         claim?
         (locking pool
-          (let [{:keys [limit users reserved entries version] :as state} @pool]
+          (let [{:keys [^long limit ^long users reserved entries version]
+                 :as   state} @pool]
             (when (and (= snapshot version)
                        (zero? users)
-                       (<= (+ bytes (or reserved 0)
-                              (reduce + 0 (map :bytes entries))) limit)
+                       (<= (+ bytes (long (or reserved 0))
+                              (entry-bytes entries)) limit)
                        (not-any? #(and (every? (:slots %) attrs)
                                        (EavColumns/covers
                                          (:ordered-parts %) low high))
@@ -316,7 +325,7 @@
 (defn full-bytes
   "Bound the cost of a complete input, including a partial last block
   for every additional partition."
-  [layout rows partitions]
+  ^long [layout ^long rows ^long partitions]
   (+ (EavColumns/denseBytes layout rows)
      (* (dec partitions) (EavColumns/minimumBytes layout))))
 

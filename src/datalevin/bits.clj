@@ -1384,11 +1384,11 @@
   [^ByteBuffer bf]
   (and (== 15 (.limit bf))
        (let [tag (.get bf 4)]
-         (or (== tag c/type-ref)
-             (== tag c/type-long-neg)
-             (== tag c/type-long-pos)))
-       (== c/separator (.get bf 13))
-       (== c/false-value (.get bf 14))))
+         (or (== tag (long c/type-ref))
+             (== tag (long c/type-long-neg))
+             (== tag (long c/type-long-pos))))
+       (== (long c/separator) (.get bf 13))
+       (== (long c/false-value) (.get bf 14))))
 
 (defn inline-double?
   "Recognize an AVG with four aid bytes, a tag, a double and a trailer."

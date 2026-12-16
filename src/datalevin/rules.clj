@@ -451,6 +451,18 @@
                       :pending-tx? (db/pending-tx-cache? database)
                       :traversal-value traversal-value)))))))))))
 
+(defn- transitive-ref-plan
+  [context rule-name]
+  (when-let [{:keys [attr] :as plan}
+             (transitive-eav-rule-plan context rule-name)]
+    (let [database (get-in context [:sources '$])]
+      (when (and database
+                 (db/-searchable? database)
+                 (identical? :db.type/ref
+                             (get-in (db/-schema database)
+                                     [attr :db/valueType])))
+        (assoc plan :db database)))))
+
 (defn- bound-transitive-eav-plan
   [context rule-name args]
   (when (and *bound-transitive-eav?*
@@ -460,24 +472,16 @@
           bound-idxs (vec (bound-indices pattern))]
       (when (= 1 (count bound-idxs))
         (let [bound-idx (long (first bound-idxs))]
-          (when-let [{:keys [attr] :as plan}
-                     (transitive-eav-rule-plan context rule-name)]
-            (let [database (get-in context [:sources '$])]
-              (when (and database
-                         (db/-searchable? database)
-                         (identical? :db.type/ref
-                                     (get-in (db/-schema database)
-                                             [attr :db/valueType])))
-                (when-let [bound (singleton-bound-argument
-                                   context (nth args bound-idx))]
-                  (when-let [traversal-value
-                             (db/entid database (:value bound))]
-                    (assoc plan
-                           :db database
-                           :bound-idx bound-idx
-                           :bound-value (:value bound)
-                           :pending-tx? (db/pending-tx-cache? database)
-                           :traversal-value traversal-value)))))))))))
+          (when-let [{database :db :as plan}
+                     (transitive-ref-plan context rule-name)]
+            (when-let [bound (singleton-bound-argument
+                               context (nth args bound-idx))]
+              (when-let [traversal-value (db/entid database (:value bound))]
+                (assoc plan
+                       :bound-idx bound-idx
+                       :bound-value (:value bound)
+                       :pending-tx? (db/pending-tx-cache? database)
+                       :traversal-value traversal-value)))))))))
 
 (defn- dense-transitive-frontier?
   [^long pending ^long observations ^long observed-edges ^long scan-count]
@@ -646,15 +650,7 @@
              (nil? (get-in context [:rule-rels rule-name]))
              (every? #{:f}
                      (binding-pattern args (context-bound-vars context))))
-    (when-let [{:keys [attr] :as plan}
-               (transitive-eav-rule-plan context rule-name)]
-      (let [database (get-in context [:sources '$])]
-        (when (and database
-                   (db/-searchable? database)
-                   (identical? :db.type/ref
-                               (get-in (db/-schema database)
-                                       [attr :db/valueType])))
-          (assoc plan :db database))))))
+    (transitive-ref-plan context rule-name)))
 
 (defn- full-linear-eav-plan
   [context rule-name args]
@@ -1310,6 +1306,30 @@
                   no-specialized-rule-result)
               no-specialized-rule-result)))))))
 
+(defn- lookup-argument
+  "Inspect literals and single-row bindings without scanning a domain."
+  [context arg]
+  (let [value (if (shape/free-var? arg)
+                (some (fn [{:keys [attrs tuples]}]
+                        (when-some [idx (get attrs arg)]
+                          (when (= 1 (count tuples))
+                            (aget ^objects (first tuples) (int idx)))))
+                      (:rels context))
+                arg)]
+    (when (or (shape/lookup-ref? value) (keyword? value))
+      value)))
+
+(defn- resolve-transitive-args
+  "Use the same entity IDs for recursive seeds and final result filtering
+   as for edges read from the index. Other rules can carry literal vectors."
+  [context rule-name args]
+  (let [refs (mapv #(lookup-argument context %) args)]
+    (if-let [{database :db} (when (some some? refs)
+                              (transitive-ref-plan context rule-name))]
+      (mapv (fn [arg ref] (or (when ref (db/entid database ref)) arg))
+            args refs)
+      args)))
+
 (defn solve-stratified
   [context rule-name args resolve-clause-fn]
   (when (::clause/required-heads? (meta (:rules context)))
@@ -1356,6 +1376,10 @@
       specialized
         (let [{:keys [rules stratum recursive?]}
               (context-stratum context rule-name)
+              args          (if (and recursive?
+                                     (= 2 (count args)))
+                              (resolve-transitive-args context rule-name args)
+                              args)
               bound-vars    (context-bound-vars context)
               base-pattern  (binding-pattern args bound-vars)
               base-bound?   (some #{:b} base-pattern)

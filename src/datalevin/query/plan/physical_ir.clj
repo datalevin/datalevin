@@ -306,7 +306,7 @@
   "Expand a variadic double operation into a left fold. Each intermediate
   gets its own slot. In particular, a later double cannot authorize
   rounding an initial integer operation."
-  [env slot [[op & args] out]]
+  [env ^long slot [[op & args] out]]
   (let [operand (fn [x]
                   (cond
                     (symbol? x) (env x)
@@ -446,7 +446,7 @@
          (= :batch (:op batch))
          (= :index-pairs (:layout batch))
          (pos-int? (:capacity batch))
-         (<= (:capacity batch) ColumnInput/ROWS))))
+         (<= (long (:capacity batch)) ColumnInput/ROWS))))
 
 (defn- counts
   "The primitive count kernels consume one aggregate after zero to two
@@ -490,7 +490,7 @@
                (#{:instant :long} (types date))
                (int? lower)
                (int? upper)
-               (<= lower upper)
+               (<= (long lower) (long upper))
                (nat-int? slot)
                (not (contains? types slot))
                (= [[:key owner] [:count] [:sum slot]] outputs))
@@ -510,13 +510,13 @@
                (= :long (types tie))
                (nat-int? offset)
                (pos-int? limit)
-               (<= (+ offset limit) max-window)
+               (<= (long offset) (- (long max-window) (long limit)))
                (every? (set outputs) [primary tie])
                (or (nil? probe) (some #{(:slot probe)} outputs))
                (every? #(or (types %) (and probe (= % (:slot probe)))) outputs))
       {:kernel :top-k :primary primary :tie tie
        :desc (= :desc dir) :reverse (= :desc reverse)
-       :offset offset :window (+ offset limit)})))
+       :offset offset :window (+ (long offset) (long limit))})))
 
 (defn- project [columns types {:keys [format outputs]}]
   (let [{:keys [slot attribute type]} (first columns)]
@@ -575,7 +575,7 @@
   (when (and (= :tuple-input (:op left))
              (pos-int? (:width left))
              (nat-int? (:key left))
-             (< (:key left) (:width left))
+             (< (long (:key left)) (long (:width left)))
              (= :long (:type left) (types key))
              (= :smaller build)
              (= outputs (into [] (comp (map :slot) (remove #{key})) columns)))

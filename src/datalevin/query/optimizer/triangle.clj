@@ -39,7 +39,7 @@
                           (not= :db.type/ref (:db/valueType props)))))
           [e attr])))))
 
-(defn domain-fits? [database attr rows]
+(defn domain-fits? [database attr ^long rows]
   (let [size (long (db/-count database [nil attr nil]))]
     (and (<= size rows)
          (<= (* 128 size) (quot (.maxMemory (Runtime/getRuntime)) 8)))))
@@ -64,11 +64,12 @@
                          (and (= :postings access)
                               (= 1 pos)))
                      (domain-fits? database attr (first (:input-rows summary))))
-            (let [order (:symbols output)]
+            (let [order  (:symbols output)
+                  offset (if rotate? (long pos) 0)]
               (-> choice
                   (dissoc :residual)
                   (assoc :selector residual :symbols order
-                         :columns (mapv #(mod (- (cols %) (if rotate? pos 0)) 3)
+                         :columns (mapv #(mod (- (long (cols %)) offset) 3)
                                         order))
                   (update :summary dissoc :residual-clauses)
                   (update :summary assoc :domain-variable vertex
@@ -78,5 +79,5 @@
 (defn fits?
   "Check the combined heap budget for distinct adjacency indexes."
   [sizes paths]
-  (let [cost (reduce + (map (comp sizes first) (distinct paths)))]
+  (let [cost (long (reduce + (map (comp sizes first) (distinct paths))))]
     (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8))))

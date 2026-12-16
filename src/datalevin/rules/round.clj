@@ -361,7 +361,8 @@
     (when-not (nat-int? limit)
       (raise "Expected a nonnegative integer round bound: " limit
              {:error :query/where :bound limit}))
-    (let [wanted (when optimize?
+    (let [limit  (long limit)
+          wanted (when optimize?
                    (requested-rounds context (nth args (positions name))))
           base   (if (and optimize?
                           (> limit 1))

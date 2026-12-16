@@ -1810,7 +1810,16 @@ as a window's bounds, are the same in both; every other shared variable must
 be bound by a fact of the body. A row of the rest survives when the body did
 not return its shared values. Each query runs as a fragment or as one whole
 relational query, else the query keeps the core path, where a negative body
-is tested against each distinct value of its shared variables.
+is tested against each distinct value of its shared variables. A body over
+native data alone runs first, as a native query, before the rest is
+planned. Up to 65,536 of its rows then go into the rest's whole relational
+request, when its sources set
+`:datalevin.query.source/anti-values-relational?`, as
+`{:kind :anti-values :variables [...] :tuples [...]}`: the provider may
+drop a row whose values equal a tuple's, as Datalevin's equality would, and
+must never drop another. Core still drops every returned row that matches,
+so a provider may also keep rows it cannot compare exactly. The rest's rows
+are filtered as they arrive, so only the survivors are retained.
 
 Before that, a whole relational request can carry the negation itself. When
 a `not` body holds facts alone, on sources whose descriptors set

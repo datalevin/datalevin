@@ -1617,7 +1617,7 @@
                (not (lmdb/writing? raw))
                (nil? (i/key-compressor raw))
                (not (custom-kv/custom-dbi? raw dbi-name)))
-      (let [buf (bf/allocate-buffer (* n width))]
+      (let [buf (bf/allocate-buffer (* (long n) (long width)))]
         (try
           (when (fill! buf)
             #_{:clj-kondo/ignore [:unused-binding]} ; scan manages dbi and rtx

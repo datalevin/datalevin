@@ -14,7 +14,7 @@
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.physical-ir :as ir])
   (:import
-   [clojure.lang Util]
+   [clojure.lang Numbers Util]
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnExpansion
     ColumnFilter ColumnHashJoin ColumnInput ColumnScan ReferenceCounts]
    [datalevin.utl GroupedAggregate QueryKey$KeyAccumulator]
@@ -38,7 +38,7 @@
 
 (defn- evaluate
   "Reference evaluation of the same typed arithmetic as the JVM backend."
-  [^objects values [_ op x y]]
+  [^objects values [kind op x y]]
   (case op
     :slot    (aget values (int x))
     :literal x
@@ -47,9 +47,21 @@
     :choice
     (let [[cmp a b] x]
       (get y (accepts? cmp (evaluate values a) (evaluate values b))))
-    + (+ (evaluate values x) (evaluate values y))
-    - (- (evaluate values x) (evaluate values y))
-    * (* (evaluate values x) (evaluate values y))))
+    (+ - *)
+    (if (= kind :long)
+      ;; Match row-jvm even when the compiler enables unchecked math.
+      (let [a (long (evaluate values x))
+            b (long (evaluate values y))]
+        (case op
+          + (Numbers/add a b)
+          - (Numbers/minus a b)
+          * (Numbers/multiply a b)))
+      (let [a (double (evaluate values x))
+            b (double (evaluate values y))]
+        (case op
+          + (+ a b)
+          - (- a b)
+          * (* a b))))))
 
 (defn- run-steps [^objects values steps]
   (loop [steps (seq steps)]
@@ -93,10 +105,9 @@
 (defn- interpret
   [{:keys [physical probe build-slots steps loads adds long-key weight]}]
   (let [key   (when probe (physical (:key probe)))
-        width (inc (reduce max (concat (keys physical)
-                                       (keys build-slots)
-                                       (keep :slot steps)
-                                       (when probe [(:slot probe)]))))]
+        slots (concat (keys physical) (keys build-slots) (keep :slot steps)
+                      (when probe [(:slot probe)]))
+        width (inc (long (reduce max slots)))]
     (reify ColumnAggregate$Loop
       (reduce [_ batch output]
         (let [block  (.block batch)

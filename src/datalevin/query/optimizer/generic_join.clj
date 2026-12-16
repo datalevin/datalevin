@@ -125,7 +125,7 @@
     (let [pos   (zipmap order (range))
           steps (for [[v links] incidence
                       [u step] links
-                      :when (< (pos u) (pos v))]
+                      :when (< (long (pos u)) (long (pos v)))]
                   step)]
       (assoc pattern :fixed-order order :directions (vec (distinct steps))))
     (assoc pattern :seed (first order))))
@@ -136,7 +136,7 @@
   (let [many? #(= :db.cardinality/many (:db/cardinality (props %)))
         rows  (vals sizes)]
     (when (or (= :force *strategy*)
-              (and (<= (apply max rows) (* 8 (apply min rows)))
+              (and (<= (long (apply max rows)) (* 8 (long (apply min rows))))
                    (some many? (keys sizes))))
       (when-let [selected (choice pattern sizes)]
         (-> selected
@@ -236,11 +236,12 @@
         [order steps] (walk incidence start)
         n     (count steps)
         split (if pair?
-                (.indexOf ^java.util.List order (second symbols))
+                (long (.indexOf ^java.util.List order (second symbols)))
                 (quot n 2))
         flip? (and (not pair?)
                    (odd? n)
-                   (< (cost (order split)) (cost (order (inc split)))))
+                   (< (long (cost (order split)))
+                      (long (cost (order (inc split))))))
         steps (if flip? (map reverse-step (rseq steps)) steps)
         [a b] (split-at split steps)]
     {:order (if flip? (into [start] (reverse (next order))) order)
@@ -253,7 +254,8 @@
   [{:keys [symbols incidence sizes seed fixed-order]} indexes]
   (let [domains (update-vals indexes #(.size ^LongObjectHashMap %))
         degrees (into {} (for [[step n] domains]
-                           [step (/ (double (sizes (first step))) (max 1 n))]))
+                           [step (/ (double (sizes (first step)))
+                                    (max 1 (long n)))]))
         hidden  (filterv (complement (set symbols)) (keys incidence))]
     (loop [pending   symbols
            order     []
@@ -287,7 +289,7 @@
                      (= (count symbols) (count incidence))
                      (some (fn [[[label _] graph]]
                              (< (.size ^LongObjectHashMap graph)
-                                (sizes label)))
+                                (long (sizes label))))
                            indexes))
         cost    (when branch?
                   (update-vals incidence #(path-work indexes %)))]

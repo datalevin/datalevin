@@ -11,8 +11,8 @@
 //! Every call that talks to the server releases the GIL.
 
 use datalevin::{
-    ClientConfig, Connection, Database, DbEvent, Error, ErrorKind, KvDatabase,
-    KvTransaction, KvTransactionView, PreparedGetValue, PreparedPull,
+    BigInt, ClientConfig, Connection, Database, DbEvent, Error, ErrorKind,
+    KvDatabase, KvTransaction, KvTransactionView, PreparedGetValue, PreparedPull,
     PreparedQuery, Result, Subscription, Transaction, Value,
 };
 use datalevin_bindings as forms;
@@ -34,7 +34,9 @@ struct HostClasses {
     uuid: Py<PyAny>,
     datetime: Py<PyAny>,
     timezone_utc: Py<PyAny>,
+    epoch: Py<PyAny>,
     decimal: Py<PyAny>,
+    fraction: Py<PyAny>,
 }
 
 static HOST: PyOnceLock<HostClasses> = PyOnceLock::new();
@@ -42,16 +44,21 @@ static HOST: PyOnceLock<HostClasses> = PyOnceLock::new();
 fn host(py: Python<'_>) -> PyResult<&HostClasses> {
     HOST.get_or_try_init(py, || {
         let forms = py.import("datalevin._forms")?;
-        let datetime = py.import("datetime")?;
+        let module = py.import("datetime")?;
+        let datetime = module.getattr("datetime")?;
+        let utc = module.getattr("timezone")?.getattr("utc")?;
+        let epoch = datetime.call_method1("fromtimestamp", (0, &utc))?;
         Ok(HostClasses {
             keyword: forms.getattr("Keyword")?.unbind(),
             symbol: forms.getattr("Symbol")?.unbind(),
             edn_list: forms.getattr("EdnList")?.unbind(),
             form: forms.getattr("Form")?.unbind(),
             uuid: py.import("uuid")?.getattr("UUID")?.unbind(),
-            datetime: datetime.getattr("datetime")?.unbind(),
-            timezone_utc: datetime.getattr("timezone")?.getattr("utc")?.unbind(),
+            datetime: datetime.unbind(),
+            timezone_utc: utc.unbind(),
+            epoch: epoch.unbind(),
             decimal: py.import("decimal")?.getattr("Decimal")?.unbind(),
+            fraction: py.import("fractions")?.getattr("Fraction")?.unbind(),
         })
     })
 }
@@ -115,8 +122,14 @@ fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         } else {
             obj.clone()
         };
-        let seconds: f64 = aware.call_method0("timestamp")?.extract()?;
-        return Ok(Value::Instant((seconds * 1000.0).round() as i64));
+        // timedelta keeps microseconds nonnegative even before the epoch.
+        // Drop sub-milliseconds exactly as Java Instant.toEpochMilli does.
+        let delta = aware.sub(classes.epoch.bind(py))?;
+        let days: i64 = delta.getattr("days")?.extract()?;
+        let seconds: i64 = delta.getattr("seconds")?.extract()?;
+        let micros: i64 = delta.getattr("microseconds")?.extract()?;
+        let millis = (days * 86_400 + seconds) * 1000 + micros / 1000;
+        return Ok(Value::Instant(millis));
     }
     if obj.is_instance(classes.decimal.bind(py))? {
         let text = obj.str()?.to_string();
@@ -164,6 +177,20 @@ fn query_inputs(obj: &Bound<'_, PyAny>, typed: bool) -> PyResult<Vec<Value>> {
     }
 }
 
+/// Use the signed bytes directly, avoiding Python's decimal digit limit.
+fn python_int<'py>(py: Python<'py>, n: &BigInt) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(small) = n.to_i64() {
+        return Ok(PyInt::new(py, small).into_any());
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("signed", true)?;
+    py.get_type::<PyInt>().call_method(
+        "from_bytes",
+        (PyBytes::new(py, n.as_be_bytes()), "big"),
+        Some(&kwargs),
+    )
+}
+
 /// A Datalevin value as a Python value, as the JVM backend returns it.
 fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     let classes = host(py)?;
@@ -191,14 +218,12 @@ fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
             )?
             .unbind(),
         Value::Bytes(b) => PyBytes::new(py, b).into_any().unbind(),
-        Value::BigInt(_) | Value::Ratio(..) => {
-            let text = datalevin_bindings::write_edn(value);
-            let digits = text.trim_end_matches('N');
-            py.import("builtins")?
-                .getattr("int")?
-                .call1((digits,))?
-                .unbind()
-        }
+        Value::BigInt(n) => python_int(py, n)?.unbind(),
+        Value::Ratio(n, d) => classes
+            .fraction
+            .bind(py)
+            .call1((python_int(py, n)?, python_int(py, d)?))?
+            .unbind(),
         Value::BigDec(_) => {
             let text = datalevin_bindings::write_edn(value);
             classes

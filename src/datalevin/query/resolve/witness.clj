@@ -359,7 +359,7 @@
                              (+ (double total)
                                 (double (i/av-size store attr key))))
                            0.0 sample)]
-        (* (count keys) (+ 1.0 (/ fanout (count sample))))))))
+        (* (count keys) (+ 1.0 (/ (double fanout) (count sample))))))))
 
 (defn- choose-pair-anchor
   [database outer-keys vars {:keys [anchor patterns predicates schema] :as shape}]
