@@ -12,12 +12,13 @@
   (:require
    [clojure.set :as set]
    [clojure.string :as str]
+   [datalevin.join :as j]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
     :as clause
-    :refer [clause-free-vars rule-call? stable-head-idxs
-            values-for-var]]
+    :refer [clause-free-vars rule-call? stable-head-idxs]]
+   [datalevin.rules.relation :as rel]
    [datalevin.util :refer [concatv]])
   (:import
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -63,6 +64,31 @@
   [pattern]
   (keep-indexed (fn [idx p] (when (= p :b) idx)) pattern))
 
+(defn seed-pattern
+  "Drive magic propagation from one multi-row input. The caller joins
+  the rule result back to all outer relations, so other optional domains
+  need not multiply the seed. Keep constants and singleton inputs. If
+  several independent inputs are required, use the ordinary evaluator."
+  [context args pattern required]
+  (let [bound (bound-indices pattern)]
+    (if-not (next bound)
+      pattern
+      (let [vars   (into #{} (map #(nth args %)) bound)
+            inputs (filter #(and (< 1 (count (:tuples %)))
+                                 (some vars (keys (:attrs %))))
+                           (:rels context))]
+        (if-not (next inputs)
+          pattern
+          (let [required-vars (into #{} (map #(nth args %)) required)
+                required-rels (filter #(some required-vars (keys (:attrs %)))
+                                      inputs)
+                driver        (or (first required-rels)
+                                  (apply min-key #(count (:tuples %)) inputs))
+                deferred      (into #{} (mapcat #(keys (:attrs %)))
+                                    (remove #(identical? driver %) inputs))]
+            (when-not (next required-rels)
+              (mapv #(if (deferred %1) :f %2) args pattern))))))))
+
 (defn- pattern-suffix
   [pattern]
   (apply str (mapv #(if (= % :b) "b" "f") pattern)))
@@ -104,16 +130,18 @@
     :else #{}))
 
 (defn magic-seed-rel
+  "Project columns from the same outer input together. Restore head order
+  after combining the driving input with constants and scalar bindings."
   [context head-vars bound-args]
-  (let [values (mapv (fn [arg]
-                       (if (shape/free-var? arg)
-                         (values-for-var context arg)
-                         [arg]))
-                     bound-args)
-        attrs  (zipmap head-vars (range))]
-    (if (or (empty? head-vars) (some empty? values))
-      (r/relation! attrs (FastList.))
-      (r/relation! attrs (r/many-tuples values)))))
+  (let [inputs (rel/binding-relations context bound-args head-vars)
+        attrs  (zipmap head-vars (range))
+        seed   (when (seq inputs) (reduce j/hash-join inputs))]
+    (cond
+      (= attrs (:attrs seed)) seed
+      (and seed
+           (every? (:attrs seed) head-vars))
+      (rel/project-rule-result seed head-vars)
+      :else (r/relation! attrs (FastList.)))))
 
 (defn- magic-bind-clauses
   [head-vars bound-args]

@@ -2,7 +2,6 @@
   "Normalize and reduce completed groups in batch queries and rule rounds."
   (:require
    [datalevin.parser :as dp]
-   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause :as clause]
    [datalevin.rules.fusion :as fusion]
@@ -32,30 +31,6 @@
         plan     {:ops ops :inputs (mapv inputs parsed)}]
     (with-meta (mapv #(into [head] (rest %)) branches)
       {::clause/aggregate plan})))
-
-(defn- required-seeds
-  "Project only required inputs. Preserve correlations within an outer row,
-  including repeated arguments. The remaining caller bindings apply later."
-  [context args vars]
-  (let [pairs     (mapv vector vars args)
-        constants (remove #(shape/free-var? (second %)) pairs)]
-    (into
-      (if (seq constants)
-        [(r/relation! (zipmap (map first constants) (range))
-                      (doto (FastList.)
-                        (.add (object-array (map second constants)))))]
-        [])
-      (keep
-        (fn [outer]
-          (let [bound (filterv #(and (shape/free-var? (second %))
-                                     (contains? (:attrs outer) (second %)))
-                               pairs)]
-            (when (seq bound)
-              (let [projection
-                    (rel/project-rule-result outer (map second bound))]
-                (r/dedupe-rel
-                  (rel/rename-rel-attrs projection (map first bound))))))))
-      (:rels context))))
 
 (def ^:private operations
   {nil GroupedAggregate/KEY
@@ -92,7 +67,8 @@
       (let [body       (rest (branches i))
             projection (inputs i)
             seeds      (if (pos? n)
-                         (required-seeds context args (take n projection))
+                         (rel/binding-relations context args
+                                                (take n projection))
                          [])
             ctx        (assoc local :rels seeds)
             vars       (vec (distinct projection))

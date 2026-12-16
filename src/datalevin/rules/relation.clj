@@ -350,3 +350,27 @@
 (defn rename-rel-attrs
   [rel head-vars]
   (assoc rel :attrs (zipmap head-vars (range))))
+
+(defn binding-relations
+  "Project bound arguments onto head variables, preserving correlations
+  within each outer row and repeated arguments."
+  [context args vars]
+  (let [pairs     (mapv vector vars args)
+        constants (remove #(shape/free-var? (second %)) pairs)]
+    (into
+      (if (seq constants)
+        [(r/relation! (zipmap (map first constants) (range))
+                      (doto (FastList.)
+                        (.add (object-array (map second constants)))))]
+        [])
+      (keep
+        (fn [outer]
+          (let [bound (filterv #(and (shape/free-var? (second %))
+                                     (contains? (:attrs outer) (second %)))
+                               pairs)]
+            (when (seq bound)
+              (let [projection
+                    (project-rule-result outer (map second bound))]
+                (r/dedupe-rel
+                  (rename-rel-attrs projection (map first bound))))))))
+      (:rels context))))

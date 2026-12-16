@@ -46,7 +46,7 @@
             dense-synchronized-domain?]]
    [datalevin.rules.magic
     :refer [binding-pattern bound-indices magic-name magic-rules-size
-            magic-seed-rel plan-magic-rewrite]]
+            magic-seed-rel plan-magic-rewrite seed-pattern]]
    [datalevin.rules.order
     :refer [plan-recursive-body reorder-clauses
             ;; Resolved here by tests in the sibling test project.
@@ -1386,10 +1386,12 @@
               stratum-set   (when stratum (set stratum))
               branches      (when stratum (rules rule-name))
               head-vars     (when branches (rest (ffirst branches)))
-              required-idxs (if (and recursive?
-                                     branches)
-                              (required-seeds branches head-vars context)
-                              #{})
+              required-idxs
+              (if (and recursive?
+                       branches)
+                (into (required-seeds branches head-vars context)
+                      (range (clause/required-count branches)))
+                #{})
               stable-idxs   (if (and recursive?
                                      branches)
                               (stable-head-idxs branches stratum-set)
@@ -1399,7 +1401,7 @@
               seedable-idxs (set/union required-idxs magic-idxs)
             ;; Avoid over-adornment for recursive rules when extra bound args
             ;; would explode magic seeds; only keep seedable bound indices.
-              magic-pattern (if (and recursive?
+              candidate     (if (and recursive?
                                      base-bound?
                                      (seq stable-idxs))
                               (mapv (fn [idx p]
@@ -1410,10 +1412,13 @@
                                     (range (count base-pattern))
                                     base-pattern)
                               base-pattern)
-              rewrite
+              magic-pattern
               (when (and *magic-rewrite?*
                          recursive?
-                         (some #{:b} magic-pattern))
+                         (some #{:b} candidate))
+                (seed-pattern context args candidate required-idxs))
+              rewrite
+              (when magic-pattern
                 (plan-magic-rewrite rules rule-name magic-pattern
                                     stratum-set required-idxs))]
         (if rewrite
