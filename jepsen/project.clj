@@ -13,7 +13,7 @@
                   :exclusions [org.rocksdb/rocksdbjni]]
                  [com.cognitect/transit-clj "1.2.372"]
                  [com.github.clj-easy/graal-build-time "1.0.6"]
-                 [com.github.luben/zstd-jni "1.6.0-2"]
+                 [com.github.luben/zstd-jni "1.6.0-1"]
                  [com.taoensso/nippy "3.10.1"]
                  [com.taoensso/timbre "6.8.0"]
                  [io.github.nextjournal/markdown "0.7.232"]

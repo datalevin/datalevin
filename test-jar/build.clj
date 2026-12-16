@@ -1,5 +1,6 @@
 (ns build
   (:require
+   [clojure.string :as str]
    [clojure.tools.build.api :as b]))
 
 (def version (format "1.2.%s" (b/git-count-revs nil)))
@@ -27,6 +28,10 @@
 (defn clean [_]
   (b/delete {:path "target"}))
 
+(defn- native-test-excludes [os]
+  ;; This smoke test builds a native image for the host only.
+  (if (str/starts-with? os "Windows") [] [".*\\.dll"]))
+
 (defn uber [_]
   (clean nil)
   (b/copy-dir {:src-dirs   ["src" "resources"]
@@ -37,4 +42,5 @@
   (b/uber {:class-dir class-dir
            :uber-file uber-file
            :basis     @basis
+           :exclude   (native-test-excludes (System/getProperty "os.name"))
            :main      'test-jar.core}))
