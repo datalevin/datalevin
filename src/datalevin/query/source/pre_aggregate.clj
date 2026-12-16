@@ -24,7 +24,8 @@
    [clojure.set :as set]
    [clojure.walk :as walk]
    [datalevin.parser :as parser]
-   [datalevin.query.shape :as shape]))
+   [datalevin.query.shape :as shape]
+   [datalevin.rules.clause :as rule]))
 
 (defn- lvar? [x] (and (symbol? x) (.startsWith (name x) "?")))
 (defn- src? [x] (and (symbol? x) (.startsWith (name x) "$")))
@@ -180,23 +181,20 @@
           (group-by ffirst rules))))
 
 (defn- body-expander
-  "Give each expansion its own private variables. A wildcard leaves its
-  parameter private, so all uses of that parameter still join on one value."
+  "Give each expansion its own private variables."
   [taken prefix]
   (let [n (volatile! 0)]
     (fn [clause {:keys [params body]}]
-      (let [i       (vreset! n (inc (long @n)))
-            bound   (into {} (remove #(= '_ (val %)))
-                          (zipmap params (rest clause)))
-            private (remove #(contains? bound %) (vars body))
-            rename  (fn [v]
-                      (let [suffix (subs (name v) 1)]
-                        (first
-                          (remove taken
-                                  (map #(symbol (str prefix i "_" % "_" suffix))
-                                       (range))))))
-            subst   (into bound (map (juxt identity rename)) private)]
-        (walk/postwalk-replace subst body)))))
+      (let [i      (vreset! n (inc (long @n)))
+            bound  (zipmap params (rest clause))
+            fresh  (fn [v]
+                     (let [suffix (subs (name v) 1)]
+                       (first
+                         (remove taken
+                                 (map #(symbol (str prefix i "_" % "_" suffix))
+                                      (range))))))
+            rename (rule/renamer bound fresh)]
+        (mapv (partial rule/substitute-vars rename) body)))))
 
 (defn- inline
   "Replace calls to single-body rules with their renamed bodies."
@@ -530,12 +528,11 @@
   the partial rows, on the grouping keys its data patterns bind:
   {:query q :variables keys}, arguments the part's :outer-args. Every
   partial row the rest joins has its keys among the result, so a source may
-  return only those groups. Nil when the rest mentions a partial aggregate
-  or binds none of the keys."
+  return only those groups. Decline if the remaining clauses still need
+  a column supplied only by the partial rows."
   [{:keys [inner outer]}]
   (let [grouping  (filterv lvar? (:find inner))
         [joined]  (peek (:in outer))
-        partials  (set (remove (set grouping) joined))
         where     (:where outer)
         bound     (into #{}
                         (comp (filter #(and (vector? %)
@@ -543,10 +540,13 @@
                               (mapcat identity)
                               (filter lvar?))
                         where)
-        keys      (filterv bound grouping)]
+        keys      (filterv bound grouping)
+        ;; Split excludes grouping keys bound by other inputs. Only keys
+        ;; bound by a remaining positive pattern are safe to use here.
+        removed   (set (remove (set keys) joined))]
     (when (and (vector? where)
                (seq keys)
-               (not-any? partials (vars where)))
+               (not-any? removed (vars where)))
       {:variables keys
        :query     (cond-> {:find  keys
                            :in    (pop (:in outer))

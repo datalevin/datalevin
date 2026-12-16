@@ -10,11 +10,11 @@
 (ns ^:no-doc datalevin.rules.clause
   "Rule heads, source propagation, variable analysis, and renaming."
   (:require
-   [clojure.walk :as walk]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu])
   (:import
+   [datalevin.parser And Function Not Or Predicate]
    [java.util List HashSet]))
 
 (defn ensure-src
@@ -40,21 +40,64 @@
     (ensure-src src clause)
     clause))
 
+(defn renamer
+  "Keep caller bindings. Give each local or wildcard parameter one private
+  name so all uses of that variable still join within the branch."
+  [bindings fresh]
+  (let [names (volatile! (into {} (remove #(= '_ (val %))) bindings))]
+    (fn [v]
+      (if-let [entry (find @names v)]
+        (val entry)
+        (let [name (fresh v)]
+          (vswap! names assoc v name)
+          name)))))
+
+(defn- rebuild
+  [form items]
+  (with-meta (if (vector? form) (vec items) (apply list items)) (meta form)))
+
+(defn substitute-vars
+  "Apply f to variable positions in a raw clause. Descend into logical
+  bodies, bindings and nested calls. Treat literal arguments and pattern
+  constants as opaque, even when they contain variable-shaped symbols."
+  [f clause]
+  (letfn [(term [x] (if (shape/free-var? x) (f x) x))
+          (binding-form [x]
+            (if (sequential? x) (rebuild x (map binding-form x)) (term x)))
+          (call [expr]
+            (rebuild expr
+                     (map #(if (and (list? %)
+                                    (not (shape/quoted-form? %)))
+                             (call %)
+                             (term %))
+                          expr)))
+          (rewrite [form node]
+            (cond
+              (or (instance? Not node)
+                  (instance? Or node)
+                  (instance? And node))
+              (let [body           (:clauses node)
+                    [header forms] (split-at (- (count form) (count body))
+                                             form)]
+                (rebuild form (concat (map binding-form header)
+                                      (map rewrite forms body))))
+
+              (or (instance? Predicate node) (instance? Function node))
+              (rebuild form (cons (call (first form))
+                                  (map binding-form (rest form))))
+
+              ;; Patterns and rule calls bind only top-level terms.
+              :else (rebuild form (map term form))))]
+    (rewrite clause (dp/parse-clause clause))))
+
 ;; stratification
 
 (defn rename-rule
   [branches]
-  (let [mapping (volatile! {})]
-    (walk/postwalk
-      (fn [x]
-        (if (shape/free-var? x)
-          (if-let [n (@mapping x)]
-            n
-            (let [n (gensym (name x))]
-              (vswap! mapping assoc x n)
-              n))
-          x))
-      branches)))
+  (let [rename (renamer {} #(gensym (name %)))
+        subst  (partial substitute-vars rename)]
+    (with-meta (mapv #(mapv subst %) branches)
+      (meta branches))))
 
 (defn rule-call?
   [context clause]

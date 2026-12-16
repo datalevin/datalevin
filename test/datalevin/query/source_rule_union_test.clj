@@ -6,7 +6,8 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.fake :as fake]
    [datalevin.query.source.pre-aggregate :as pre]
-   [datalevin.query.source.value :as value]))
+   [datalevin.query.source.value :as value]
+   [datalevin.rules :as rules]))
 
 (def ^:private query
   '{:find [?id] :in [$s %] :where [(match ?id)]})
@@ -59,6 +60,56 @@
       (let [eligible (assoc-in q [:where 0] call)]
         (is (some? (pre/split sources eligible single)))
         (is (= 2 (count (:variants (pre/variants sources eligible multi)))))))))
+
+(deftest rule-expansion-preserves-literal-collections
+  (let [facts '[[1 :row/value ?v] [2 :row/value ?other]]
+        info  (fake/row-info :symbol)]
+    (doseq [[program expected]
+            [['[[(match ?v) [$s 1 :row/value ?x] [(ground [?x]) ?v]]
+                [(match ?v) [$s 2 :row/value ?x] [(ground [?x]) ?v]]]
+              '#{[[?x]]}]
+             ['[[(match ?v) [$s 1 :row/value ?v] [(in ?v #{?v})]]
+                [(match ?v) [$s 2 :row/value ?v] [(in ?v #{?v})]]]
+              '#{[?v]}]]
+            caller '[?v ?result]]
+      (let [q        {:find [caller] :in '[$s %] :where [(list 'match caller)]}
+            attempts (atom 0)
+            acquire! (fn [{:keys [control]}]
+                       (when (= 1 (swap! attempts inc))
+                         (source/reserve! control
+                                          {:retained-bytes Long/MAX_VALUE})))
+            limited  (fake/source info facts {:hooks {:acquire acquire!}})]
+        (is (= expected (set (d/q q (fake/source info facts) program))))
+        (is (= expected (set (d/q q limited program))))
+        (is (= 2 @attempts))))))
+
+(deftest rule-expansion-substitutes-only-variable-positions
+  (let [program '[[(match ?head)
+                   [$s ?head :row/value [:key ?head]]
+                   (not-join [?head] [$s ?head :row/value #{?head}])
+                   [(ground [{?head [?head]}]) [?local]]
+                   [(= (identity ?local) ?head)]]]
+        ctx     {:rules (rules/parse-rules program)}
+        body    (rules/expand-nonrecursive-rule-call-for-planning
+                  ctx '(match ?caller))
+        local   (get-in body [2 1 0])]
+    (is (not= '?local local))
+    (is (= '[$s ?caller :row/value [:key ?head]] (first body)))
+    (is (= '(not-join [?caller] [$s ?caller :row/value #{?head}])
+           (second body)))
+    (is (= '(ground [{?head [?head]}]) (get-in body [2 0])))
+    (is (= [(list '= (list 'identity local) '?caller)] (last body))))
+  (testing "aligning branch heads preserves rule arguments and join literals"
+    (let [program '[[(p ?a ?b) [?a :attr ?b]]
+                    [(p ?x ?y)
+                     (or-join [[?x] ?y]
+                       (and [?x :attr ?y] [(in ?y #{?y})])
+                       (q ?x ?y [?x ?y]))]]
+          clauses (get (rules/parse-rules program) 'p)]
+      (is (= '(or-join [[?a] ?b]
+                (and [?a :attr ?b] [(in ?b #{?y})])
+                (q ?a ?b [?x ?y]))
+             (get-in clauses [1 1]))))))
 
 (defn- run-union [rows limits explain-options & clauses]
   (let [first?   (atom true)

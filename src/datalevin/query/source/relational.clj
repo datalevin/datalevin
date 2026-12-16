@@ -297,8 +297,8 @@
 (def ^:private anti-values-flag
   :datalevin.query.source/anti-values-relational?)
 
-(def ^:private values-flag
-  :datalevin.query.source/values-relational?)
+(defn supports-values? [entry]
+  (true? (:datalevin.query.source/values-relational? (:descriptor entry))))
 
 (defn- relational-request [entries compiled prepared parsed root input elements]
   (let [sources   (into {} (map (juxt :symbol :descriptor)) entries)
@@ -351,8 +351,7 @@
         (when-let [{:keys [variables tuples]}
                    (:datalevin.query.source/semijoin-values input)]
           (when (and (set/subset? (set variables) root-vars)
-                     (every? #(true? (get (:descriptor %) values-flag))
-                             entries))
+                     (every? supports-values? entries))
             [{:kind :values :variables variables :tuples tuples}]))
         pure-unions?
         (and (seq unions)

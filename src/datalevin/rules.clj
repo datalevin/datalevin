@@ -96,7 +96,7 @@
             rename (into (zipmap args columns)
                          (map (fn [v] [v (gensym (name v))]))
                          locals)]
-        (walk/postwalk-replace rename branch)))))
+        (mapv (partial clause/substitute-vars #(get rename % %)) branch)))))
 
 (defn- normalize-rule
   [rules parsed-rule]
@@ -1513,29 +1513,12 @@
   (let [branches (rules head)
         expanded
         (mapv
-          (fn [branch]
-            (let [[head-clause & body-clauses]
-                  branch
-
-                  head-vars    (rest head-clause)
-                  mapping      (zipmap head-vars args)
-                  body-vars    (into
-                                 #{}
-                                 (mapcat #(u/walk-collect % shape/free-var?))
-                                 body-clauses)
-                  head-var-set (set head-vars)
-                  ;; Each `_` argument gets one fresh variable per branch
-                  ;; so all uses of its head variable still join.
-                  full-map     (reduce
-                                 (fn [mapping v]
-                                   (if (or (= '_ (get mapping v))
-                                           (not (contains? head-var-set v)))
-                                     (assoc mapping v (gensym (name v)))
-                                     mapping))
-                                 mapping body-vars)
-                  new-body     (mapv #(ensure-src-where src %)
-                                     (walk/postwalk-replace
-                                       full-map body-clauses))]
+          (fn [[head-clause & body-clauses]]
+            (let [bound    (zipmap (rest head-clause) args)
+                  rename   (clause/renamer bound #(gensym (name %)))
+                  new-body (mapv #(ensure-src-where
+                                    src (clause/substitute-vars rename %))
+                                 body-clauses)]
               (expand-clauses context rules deps new-body true)))
           branches)]
     (if (= 1 (count expanded))

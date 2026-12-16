@@ -1079,22 +1079,26 @@ only when a source offers a priced plan for the entire fused part.
 Otherwise each variant reads its source alone. An explanation lists the
 fused pairs under `[:pre-aggregate :fused]`.
 
-When the whole query runs out of memory and a split reruns it, the rest of
-the query first learns which keys it can join. Without the partial rows,
-it projects the grouping keys its own data patterns bind. This stage shares
-the retry's sessions and skips sources that cannot be read repeatedly.
-It uses a 256 MiB retained memory cap and `:prefer-joins?` (see the planning
-options). With at most 65,536 rows, and
-when the source estimates eight times more groups than there are rows, the
-part's whole relational request carries them as
-`{:kind :values :variables [...] :tuples [...]}`, if its sources set
-`:datalevin.query.source/values-relational?`. The provider must keep every
-row whose values equal a tuple's, as Datalevin's equality would; it may
-keep others, which the rest of the query drops, and declines the request
-when it cannot tell. A fused pair narrows by both variants' keys on the
-variables they share, without the fused attribute's. A key pass that runs
-out of a limit or cannot be planned only declines; a plan-only explanation
-runs none. An explanation reports the number of key values sent as
+When a split retries a query after a memory limit, the planner checks
+whether the rest of the query can run without the partial rows. Before
+acquiring sessions, it skips the key pass if any remaining clause uses a
+partial-row column that no remaining data pattern binds. Datalevin reads
+keys only if the aggregate source supports relational requests, sets
+`:datalevin.query.source/values-relational?` and returns a positive group
+estimate within the available planning budget. The key pass projects the
+grouping keys bound by the remaining data patterns. It shares the retry's
+sessions and requires repeatable reads. It uses a 256 MiB retained memory
+cap and `:prefer-joins?` (see the planning options).
+
+If there are at most 65,536 key rows and the estimated group count exceeds
+eight times the key row count, the relational request includes
+`{:kind :values :variables [...] :tuples [...]}`. The provider must keep
+every row that matches a tuple under Datalevin's equality rules. It may
+keep extra rows, which the rest of the query drops, and must decline the
+request if it cannot guarantee this. A fused pair uses both variants' keys
+on their shared variables, excluding the fused attribute. If the key pass
+hits a limit or cannot be planned, the split retries without it. A plan-only
+explanation skips the pass. An explanation reports the key count as
 `:key-values`, for a split under `:pre-aggregate` and for each fused pair.
 
 A relation of variables, without aggregates, `:with` or a result window,

@@ -35,13 +35,16 @@
           (-estimate-relational [_ open] (estimate! open)))))
     source/IRelationalQuerySource
     (-plan-relational [_ request]
-      {:plan {:projection (mapv :variable (:find request))}
+      {:plan {:projection (mapv :variable (:find request))
+              :values (some #(when (= :values (:kind %)) (:tuples %))
+                            (:clauses request))}
        :columns (:columns request)})))
 
 (defn- projected-cursor [{:keys [columns control plan]}]
   (let [rows (case (:projection plan)
-               [?v]    [[7] [8]]
-               [?e ?v] [[1 7] [2 7] [3 8]])
+               [?key ?id] [["a" 1]]
+               [?v]       [[7] [8]]
+               [?e ?v]    [[1 7] [2 7] [3 8]])
         n    (count rows)]
     (reify source/IQuerySourceCursor
       (-next-batch! [_ _]
@@ -104,10 +107,71 @@
     (testing "a wildcard already exposes only the inputs"
       (run (assoc-in q [:where 0 1] '_) 2 #{[8] [9]} '[?v] 0))))
 
+(defn- row-descriptor [values?]
+  (-> (fake/row-info)
+      (assoc-in [:logical-schema :attributes :row/value :cardinality] :one)
+      (cond-> values? (assoc ::source/values-relational? true))))
+
+(defn- fail-first-acquisition [attempts]
+  (fn [{:keys [control]}]
+    (when (= 1 (swap! attempts inc))
+      (source/reserve! control {:retained-bytes Long/MAX_VALUE}))))
+
+(deftest fallback-reads-only-usable-keys
+  (doseq [[kind planning estimates requests]
+          [[:ordinary {} 0 1]
+           [:scan {} 0 1]
+           [:scan-with-flag {} 0 1]
+           [:no-values {} 0 1]
+           [:one-shot {} 0 1]
+           [:priced {:estimate-budget-ms 0} 0 1]
+           [:priced {:estimate-max-requests 0} 0 1]
+           [:declined {} 1 1]
+           [:zero {} 1 1]
+           [:priced {} 1 2]]]
+    (testing (str kind " " planning)
+      (let [attempts (atom 0)
+            calls    (atom 0)
+            values   (atom nil)
+            info     (row-descriptor (not (#{:ordinary :scan :no-values} kind)))
+            facts    (fake/source
+                       info [[1 :row/value "a"]]
+                       {:mode :scan
+                        :hooks (when-not (= kind :ordinary)
+                                 {:acquire (fail-first-acquisition attempts)})})
+            rows     (if (#{:ordinary :scan :scan-with-flag} kind)
+                       facts
+                       (priced-source
+                         facts
+                         (fn [_]
+                           (swap! calls inc)
+                           (when-not (= kind :declined)
+                             {:rows (if (= kind :zero) 0 100)
+                              :row-bytes 32 :request-ns 1
+                              :fetch-rows 128}))
+                         (fn [open]
+                           (reset! values (get-in open [:plan :values]))
+                           (projected-cursor open))))
+            lookup   (fake/source
+                       (fake/info {:key/value {:entity-type :long
+                                               :value-type :string}}
+                                  {:compute-context-id :lookup})
+                       [[2 :key/value "a"]]
+                       (cond-> {:mode :scan :page-requests? true}
+                         (= kind :one-shot)
+                         (assoc :consumption {:opens :once
+                                              :max-open-cursors 1})))
+            q        (conj query :query-source
+                           {:planning planning
+                            :limits {:external-requests requests}})]
+        (is (= #{["a" 1]} (set (d/q q rows lookup))))
+        (is (= (if (= kind :ordinary) 0 2) @attempts))
+        (is (= estimates @calls))
+        (is (= requests (count (filter #{[:request :page]} @(:events lookup)))))
+        (is (= (when (= 2 requests) [["a"]]) @values))))))
+
 (defn- run-priced [estimate! & [hooks]]
-  (let [info    (assoc-in (fake/row-info)
-                          [:logical-schema :attributes :row/value :cardinality]
-                          :one)
+  (let [info    (row-descriptor true)
         facts   (fake/source info [[1 :row/value "a"]] {:hooks hooks})
         lookup  (fake/source
                   (fake/info {:key/value {:entity-type :long
@@ -183,10 +247,7 @@
 
 (deftest snapshot-loss-during-pricing-after-a-memory-retry
   (let [attempts (atom 0)
-        acquire! (fn [{:keys [control]}]
-                   (when (= 1 (swap! attempts inc))
-                     (source/reserve! control
-                                      {:retained-bytes Long/MAX_VALUE})))
+        acquire! (fail-first-acquisition attempts)
         [result opens]
         (run-priced (fn [_]
                       (throw (ex-info "Snapshot lost"

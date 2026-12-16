@@ -17,6 +17,7 @@
    [datalevin.query.source.input-program :as input-program]
    [datalevin.query.source.pre-aggregate :as pre-aggregate]
    [datalevin.query.source.program :as program]
+   [datalevin.query.source.relational :as relational]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
    [datalevin.spill :as spill])
@@ -102,53 +103,77 @@
 (defn- key-rows
   "Read narrowing keys on the same sessions as the query they restrict.
   Hold back excess workspace during this pass to enforce its smaller cap."
-  [runtime {:keys [outer] :as part}]
-  (when-let [{:keys [query variables]}
-             (when (session/repeatable-inputs? runtime (:in outer))
-               (pre-aggregate/rest-keys part))]
-    (let [ctl    (:control runtime)
-          limit  (long (:retained-bytes (control/limits ctl)))
-          excess (max 0 (- limit (long key-retained-bytes)))
-          token  (control/reserve! ctl {:retained-bytes excess})]
-      (try
-        (let [rows (program/stage!
-                     (assoc runtime :intermediate? true)
-                     (-> query
-                         (assoc :limit (inc (long max-key-values)))
-                         (assoc-in [:query-source :planning :prefer-joins?]
-                                   true))
-                     (:outer-args part))]
-          (when (<= (count rows) (long max-key-values))
-            {:variables variables :tuples (mapv vec rows)}))
-        (finally (control/release! token))))))
+  [runtime query outer-args]
+  (let [ctl    (:control runtime)
+        limit  (long (:retained-bytes (control/limits ctl)))
+        excess (max 0 (- limit (long key-retained-bytes)))
+        token  (control/reserve! ctl {:retained-bytes excess})]
+    (try
+      (let [rows (program/stage!
+                   (assoc runtime :intermediate? true)
+                   (-> query
+                       (assoc :limit (inc (long max-key-values)))
+                       (assoc-in [:query-source :planning :prefer-joins?] true))
+                   outer-args)]
+        (when (<= (count rows) (long max-key-values))
+          (mapv vec rows)))
+      (finally (control/release! token)))))
+
+(defn- key-query
+  [entries {:keys [source] :as part}]
+  (let [entry (some #(when (= source (:symbol %)) %) entries)]
+    (when (and (relational/supports-values? entry)
+               (inl/implements-protocol? source/IRelationalQuerySource
+                                         (:source entry)))
+      (pre-aggregate/rest-keys part))))
+
+(defn- key-pass
+  "Defer the read until the selected aggregate has a usable estimate.
+  Only failures during the optional read allow a retry without keys."
+  [runtime plan retry {:keys [source outer-args]} {:keys [query variables]}]
+  (when (and query
+             (inl/implements-protocol?
+               source/IRelationalEstimateSession
+               (get-in runtime [::session/groups source :session]))
+             (session/repeatable-inputs? runtime (:in query)))
+    {:variables variables
+     :read! (fn []
+              (vreset! retry [:keys plan])
+              (let [rows (key-rows runtime query outer-args)]
+                (vreset! retry nil)
+                rows))}))
 
 (defn- source-part
   "Use the priced plan unless semijoin keys change the source request."
-  [runtime {:keys [inner inner-args priced]} values explain-options]
+  [runtime {:keys [inner inner-args priced]} pass explain-options]
   (let [price  (or priced
-                   (when values
+                   (when pass
                      (program/price-stage! runtime inner inner-args
                                            explain-options)))
         groups (get-in price [:estimate :rows])
-        narrow (and values
-                    groups
-                    (< (* (long key-ratio) (count (:tuples values)))
-                       (double groups)))]
+        tuples (when (and pass
+                          groups
+                          (pos? (double groups)))
+                 ((:read! pass)))
+        values (when (and tuples
+                          (< (* (long key-ratio) (count tuples))
+                             (double groups)))
+                 {:variables (:variables pass) :tuples tuples})]
     {:execute (if (and price
-                       (not narrow))
+                       (not values))
                 (:execute price)
                 #(program/stage! (cond-> runtime
-                                   narrow (assoc semijoin-key values))
+                                   values (assoc semijoin-key values))
                                  inner inner-args
                                  {:explain-options explain-options
                                   :with-result? true}))
-     :key-values (when narrow (count (:tuples values)))}))
+     :key-values (when values (count tuples))}))
 
 (defn- pre-aggregated
-  [runtime {:keys [inner outer outer-args] :as part} mode values]
+  [runtime {:keys [inner outer outer-args] :as part} mode pass]
   (let [explain (:explain-options mode)
         stage   (source-part (assoc runtime :intermediate? true)
-                             part values explain)
+                             part pass explain)
         result  ((:execute stage))
         rows    (if explain (or (second result) []) result)
         final   (program/stage! runtime outer (conj outer-args rows) mode)]
@@ -159,15 +184,16 @@
                              :outer-query (structure outer)
                              :key-values  (:key-values stage)}))))
 
-(defn- fused-values
-  "Key values for a fused pair's source part: both variants' keys on the
+(defn- fused-key-pass
+  "Read keys for a fused pair only if it can use both variants' keys on the
   key variables they share, under the present variant's names. The fused
   attribute's own variable cannot narrow it, since the absent variant's
   rows have it nil. Nil without both variants' keys or a shared one."
-  [variants {:keys [present absent inner at]} values]
-  (let [p (get values present)
-        a (get values absent)]
-    (when (and p a)
+  [variants {:keys [present absent inner at]} passes]
+  (let [p (get passes present)
+        a (get passes absent)]
+    (when (and p
+               a)
       (let [at      (long at)
             found   (:find inner)
             v       (nth found at)
@@ -186,12 +212,16 @@
                         (map (fn [t] (mapv #(nth t %) idx)) tuples)))]
         (when (seq shared)
           {:variables shared
-           :tuples    (into [] (distinct)
-                            (concat (project (:variables p) (:tuples p))
-                                    (project a-vars (:tuples a))))})))))
+           :read!
+           (fn []
+             (when-let [ps ((:read! p))]
+               (when-let [as ((:read! a))]
+                 (into [] (distinct)
+                       (concat (project (:variables p) ps)
+                               (project a-vars as))))))})))))
 
 (defn- fused-plans
-  [runtime variants pairs values]
+  [runtime variants pairs passes]
   (into []
         (keep
           (fn [{:keys [present inner] :as pair}]
@@ -201,7 +231,7 @@
                        (source-part runtime
                                     {:inner inner :inner-args args
                                      :priced price}
-                                    (fused-values variants pair values)
+                                    (fused-key-pass variants pair passes)
                                     nil))))))
         pairs))
 
@@ -221,7 +251,7 @@
      absent  (outer (variants absent) absent-rows)}))
 
 (defn- variant-rows
-  [runtime variants fused values]
+  [runtime variants fused passes]
   (let [done (into {} (map #(fused-rows runtime variants %)) fused)]
     (into []
           (mapcat
@@ -229,18 +259,18 @@
               (let [rows (if (contains? done i)
                            (done i)
                            (pre-aggregated runtime (variants i) nil
-                                           (get values i)))]
+                                           (get passes i)))]
                 (map #(conj (vec %) i) rows))))
           (range (count variants)))))
 
 (defn- combined
   "Combine disjoint partial aggregates, keeping each variant's witness."
-  [runtime {:keys [variants combine fused]} mode values]
+  [runtime {:keys [variants combine fused]} mode passes]
   (let [staged  (assoc runtime :intermediate? true)
-        plans   (fused-plans staged variants fused values)
+        plans   (fused-plans staged variants fused passes)
         explain (:explain-options mode)
         rows    (if (or (nil? explain) (:run? explain))
-                  (variant-rows staged variants plans values)
+                  (variant-rows staged variants plans passes)
                   [])
         result  (program/stage! runtime combine [rows] mode)]
     (cond-> result
@@ -350,11 +380,11 @@
           (assoc plan :query query :arguments args))))))
 
 (defn- execute-plan!
-  [runtime {:keys [split varied unions]} mode values]
+  [runtime {:keys [split varied unions]} mode passes]
   (cond
     unions (unioned runtime unions (:explain-options mode))
-    split  (pre-aggregated runtime split mode (first values))
-    :else  (combined runtime varied mode values)))
+    split  (pre-aggregated runtime split mode (first passes))
+    :else  (combined runtime varied mode passes)))
 
 (defn- placed!
   [runtime captured mode plan retry]
@@ -386,23 +416,26 @@
           [(execute-plan! workspace priced mode nil)])))))
 
 (defn- fallback!
-  [runtime plan mode reason retry]
+  [runtime captured plan mode reason retry]
   (let [explain (:explain-options mode)
-        values  (when (and (= reason :placed)
-                           (seq (:parts plan))
+        parts   (:parts plan)
+        entries (get-in captured [:compilation :entries])
+        queries (when (and (= reason :placed)
+                           (seq parts)
                            (or (nil? explain) (:run? explain)))
-                  (vreset! retry [:keys plan])
-                  (mapv #(key-rows runtime %) (:parts plan)))]
-    (vreset! retry nil)
-    (execute-plan! runtime plan mode values)))
+                  (mapv #(key-query entries %) parts))]
+    (program/with-shared-sources! runtime captured
+      (fn [owner _]
+        (let [passes (when (some some? queries)
+                       (mapv #(key-pass owner plan retry %1 %2) parts queries))]
+          (execute-plan! owner plan mode passes))))))
 
 (defn execute!
   "Choose after capture. Only the logical alternative and admitted inputs
   may cross an attempt boundary. Physical plans belong to their sessions."
   [runtime captured mode retry previous]
   (if-let [[reason saved] previous]
-    (program/with-shared-sources! runtime captured
-      (fn [owner _] (fallback! owner saved mode reason retry)))
+    (fallback! runtime captured saved mode reason retry)
     (if-let [plan (when (:pre-aggregate? mode)
                     (alternative captured (:reduction mode)))]
       (if (and (seq (:parts plan))
