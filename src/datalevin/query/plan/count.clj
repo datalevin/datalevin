@@ -16,6 +16,7 @@
    [datalevin.query.optimizer.count :as optimizer]
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.plan.terminal :as terminal]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
@@ -264,12 +265,15 @@
 
 (defn- run-builds
   [jobs]
-  (let [bindings (get-thread-bindings)
+  (let [active   (snapshot/current)
+        bindings (get-thread-bindings)
+        tasks    (mapv (fn [job]
+                         ^Callable
+                         #(with-bindings bindings (snapshot/task active job)))
+                       jobs)
         results  (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
-                             (mapv (fn [job]
-                                     ^Callable #(with-bindings bindings (job)))
-                                   jobs))]
-    (mapv #(.get ^Future %) results)))
+                             tasks)]
+    (mapv #(snapshot/complete (.get ^Future %)) results)))
 
 (defn- anchored-inputs
   [database {:keys [steps branches]} scan]

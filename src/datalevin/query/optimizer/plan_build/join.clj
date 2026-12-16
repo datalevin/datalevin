@@ -17,6 +17,7 @@
             count-or-join-follows sampled-link-ratio
             estimate-hash-join-cost estimate-link-cost
             estimate-round truncate-estimate]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.scan
     :refer [col-var col-attr merge-cost-layout
             prepared-merge-scan-cost merge-scan-step]]
@@ -562,40 +563,57 @@
           (estimate-round (* (double size) (double frac)))))
       size)))
 
-(defn estimate-join-size
+(defn- primary-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
-   new-base-plan]
+   new-base-plan predicted]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
     (case (:type link)
-      :ref     [nil (if-let [fraction (sampled-singleton-reference
-                                        prev-plan steps index)]
-                      (max 1
-                           (estimate-round (* (double prev-size)
-                                              (double fraction))))
-                      (reference-filter-size
-                        db link-e link ratios build-cache new-base-plan
-                        prev-plan))]
-      :or-join (let [or-size (estimate-or-join-size
-                               db sources rules ratios
-                               build-cache prev-plan link)]
-                 ;; or-join doesn't have new-base-plan steps to merge
-                 [or-size or-size])
-      ;; :_ref and :val-eq
-      (let [e-size      (estimate-link-size
-                          db link-e link ratios build-cache
-                          prev-size prev-plan index)
-            e-size      (if-let [floors (and (= :_ref (:type link))
-                                             (:fanout-count-floors prev-plan))]
-                          (max (long e-size)
-                               (long (get floors (:attr link) 0)))
-                          e-size)
-            result-size (reverse-range-size
-                          db link-e link ratios build-cache prev-plan
-                          index new-base-plan
-                          (estimate-scan-v-size e-size steps))]
-        [e-size (multi-key-result-size
-                  db link-e link prev-plan new-base-plan result-size)]))))
+      :ref
+      (or predicted
+          [nil (if-let [fraction (sampled-singleton-reference
+                                   prev-plan steps index)]
+                 (max 1 (estimate-round (* (double prev-size)
+                                           (double fraction))))
+                 (reference-filter-size
+                   db link-e link ratios build-cache new-base-plan prev-plan))])
+
+      :or-join
+      (let [n (estimate-or-join-size
+                db sources rules ratios build-cache prev-plan link)]
+        [n n])
+
+      ;; Reverse references and value equality pay for all visited entries.
+      (let [visits (or (first predicted)
+                       (estimate-link-size db link-e link ratios build-cache
+                                           prev-size prev-plan index))
+            floors (when (= :_ref (:type link))
+                     (:fanout-count-floors prev-plan))
+            visits (if floors
+                     (max (long visits) (long (get floors (:attr link) 0)))
+                     visits)]
+        [visits (or (second predicted)
+                    (reverse-range-size
+                      db link-e link ratios build-cache prev-plan
+                      index new-base-plan
+                      (estimate-scan-v-size visits steps)))]))))
+
+(defn estimate-join-size
+  [db sources rules link-e link ratios build-cache prev-plan index
+   new-base-plan]
+  (let [predicted (evidence/join-sizes db link-e link (:size prev-plan)
+                                       (:size new-base-plan))
+        [visits rows :as primary]
+        (primary-join-size db sources rules link-e link ratios build-cache
+                           prev-plan index new-base-plan predicted)]
+    (when (and evidence/*trace*
+               (nil? predicted))
+      (evidence/trace-native-join!
+        db link-e link (:size prev-plan) (:size new-base-plan) primary))
+    (case (:type link)
+      (:ref :or-join) primary
+      [visits (multi-key-result-size
+                db link-e link prev-plan new-base-plan rows)])))
 
 (defn- estimate-e-plan-cost
   [prev-size e-size cur-steps]

@@ -175,7 +175,7 @@
                                          estimates)))]
               (when incumbent
                 (let [nodes (scan/update-nodes database nodes)]
-                  (when (every? #(<= 1 (long (:mcount %)) 1000000) (vals nodes))
+                  (when (scan/within-scan-limit? database nodes 1000000)
                     (->> shapes
                          (keep #(price-bridge database schema nodes estimates
                                               %))

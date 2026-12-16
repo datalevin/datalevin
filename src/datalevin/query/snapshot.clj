@@ -31,6 +31,12 @@
   (when-let [^View view (find-view lmdb)]
     (.-schema-view view)))
 
+(defn revision
+  "The pinned reader's transaction ID for this environment, if any."
+  [lmdb]
+  (when-let [^View view (find-view lmdb)]
+    (.-version view)))
+
 (defn- reader-current? [lmdb]
   (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
 

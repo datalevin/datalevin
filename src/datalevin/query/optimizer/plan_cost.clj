@@ -12,87 +12,24 @@
   access sampling budgets."
   (:require
    [datalevin.constants :as c]
-   [datalevin.datom :as dd]
-   [datalevin.db :as db]
-   [datalevin.interface
-    :refer [av-size populated?]]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-link-cost estimate-round
             estimate-row-evaluation-cost n-costly-preds sampled-link-ratio
-            truncate-estimate verified-non-empty-size]]
+            truncate-estimate]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.sampling
     :refer [estimated-late-input-size sampled-access-cardinality]]
    [datalevin.util
     :refer [cond+]])
   (:import
    [java.util List]
-   [datalevin.db DB]
    [datalevin.parser Function Or Pattern Predicate Not RuleExpr]))
 
-(defn- nillify [v] (if (or (identical? v c/v0) (identical? v c/vmax)) nil v))
-
-(defn- range->start-end [[[_ lv] [_ hv]]] [(nillify lv) (nillify hv)])
-
-(defn- range-count
-  [db attr ranges ^long cap]
-  (if (identical? ranges :empty-range)
-    0
-    (unreduced
-      (reduce
-        (fn [^long sum range]
-          (let [s (+ sum (let [[lv hv] (range->start-end range)]
-                           ^long (db/-index-range-size db attr lv hv)))]
-            (if (< s cap) s (reduced cap))))
-        0 ranges))))
-
-(defn zero-count-clause-size
-  "Fast clause counts come from the counted-index metadata, which has been
-  observed to report 0 for an attribute that still holds datoms (issue #371).
-  A zero count is a correctness decision, not an estimate -- it short-circuits
-  the whole query to an empty result -- so it must be confirmed against the
-  actual index before being trusted. Returns 0 only when the clause is truly
-  empty; otherwise returns a conservative non-empty size that keeps planning on
-  the sampled path."
-  ^long [^DB db e {:keys [attr val range]}]
-  (let [store (.-store db)]
-    (if (and (some-> ((db/-schema db) attr) :db/aid)
-             (cond
-               (int? e)
-               (populated? store :eav (dd/datom e attr c/v0)
-                           (dd/datom e attr c/vmax))
-
-               (some? val)
-               (populated? store :ave (dd/datom c/e0 attr val)
-                           (dd/datom c/emax attr val))
-
-               range
-               (when-not (identical? range :empty-range)
-                 (some (fn [r]
-                         (let [[lv hv] (range->start-end r)]
-                           (populated? store :ave
-                                       (dd/datom c/e0 attr lv)
-                                       (dd/datom c/emax attr hv))))
-                       range))
-
-               :else
-               (populated? store :ave (dd/datom c/e0 attr nil)
-                           (dd/datom c/emax attr nil))))
-      verified-non-empty-size
-      0)))
-
-(defn ^:redef fast-clause-count
-  "Fast datom count for a clause, backed by the counted-index metadata.
-  May be inaccurate; a zero result must be verified by
-  `zero-count-clause-size` before it short-circuits planning (issue #371).
-  ^:redef so tests can simulate counted-index metadata drift."
-  ^long [^DB db e {:keys [attr val range]} ^long mcount]
-  (let [store (.-store db)]
-    (cond
-      (int? e)    (db/-count db [e attr nil] mcount)
-      (some? val) (av-size store attr val)
-      range       (range-count db attr range mcount)
-      :else       (db/-count db [nil attr nil] mcount))))
+(defn fast-clause-count
+  "Native index count for physical costing. Never use it to prove absence."
+  ^long [db e clause ^long cap]
+  (evidence/index-count db e clause cap))
 
 (defn point-scan-value
   "Return the single value imposed by an index scan, when known."

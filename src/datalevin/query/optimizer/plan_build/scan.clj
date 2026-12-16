@@ -18,9 +18,10 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-round truncate-estimate]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
-            fast-clause-count point-scan-value zero-count-clause-size]]
+            point-scan-value]]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.sampling :refer [-sample]]
    [datalevin.query.plan :as qplan :refer [find-index]]
@@ -71,54 +72,26 @@
            (filtering-clause? clause)
            (not (filtering-clause? (get-in node (:mpath node)))))))
 
-(defn- count-node-datoms
-  [^DB db {:keys [free bound] :as node}]
-  (reduce
-    (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db nil clause (count-cap (long mcount)))
-            c (if (zero? c) (zero-count-clause-size db nil clause) c)]
-        (cond
-          (zero? c)
-          (reduced (assoc node :mcount 0))
-
-          (better-init? node c mcount clause)
-          (-> node
-              (assoc-in [k i :count] c)
-              (assoc :mcount c :mpath [k i]))
-
-          :else
-          (assoc-in node [k i :count] c))))
-    (assoc node :mcount Long/MAX_VALUE)
-    (let [flat (fn [k m] (map-indexed (fn [i clause] [k i clause]) m))]
-      (concat (flat :bound bound) (flat :free free)))))
-
-(defn- count-known-e-datoms
+(defn- count-datoms
   [db e {:keys [bound free] :as node}]
   (reduce
     (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db e clause (count-cap (long mcount)))
-            c (if (zero? c) (zero-count-clause-size db e clause) c)]
-        (cond
-          (zero? c)
+      (let [cap  (count-cap (long mcount))
+            fact (evidence/scan-evidence db e clause cap)
+            size (evidence/scan-size fact)]
+        (if (evidence/proven-empty? fact)
           (reduced (assoc node :mcount 0))
-
-          (better-init? node c mcount clause)
-          (-> node
-              (assoc-in [k i :count] c)
-              (assoc :mcount c :mpath [k i]))
-
-          :else
-          (assoc-in node [k i :count] c))))
+          ;; Deferring attributes can change the winning clause later.
+          (let [priced (cond-> (assoc clause :count size)
+                         (not= :exact (:kind fact))
+                         (assoc ::count-kind (:kind fact)))]
+            (cond-> (assoc-in node [k i] priced)
+              (better-init? node size mcount clause)
+              (assoc :mcount size :mpath [k i]))))))
     (assoc node :mcount Long/MAX_VALUE)
     (let [flat (fn [k clauses]
                  (map-indexed (fn [i clause] [k i clause]) clauses))]
       (concat (flat :bound bound) (flat :free free)))))
-
-(defn- count-datoms
-  [db e node]
-  (unreduced (if (int? e)
-               (count-known-e-datoms db e node)
-               (count-node-datoms db node))))
 
 (defn- add-back-range
   [v {:keys [pred range]}]
@@ -280,7 +253,7 @@
               (recur j))))))))
 
 (defn- sample-base-steps
-  [[init step :as steps] db {:keys [links mcount]}]
+  [[{:keys [mcount] :as init} step :as steps] db {:keys [links]}]
   (if (<= (long mcount) (long c/init-exec-size-threshold))
     (let [rows (qplan/step-execute init db nil)]
       (cond-> (assoc-in steps [0 :result] rows)
@@ -403,9 +376,12 @@
                         (cond-> pred
                           value-keys (vary-meta assoc ::qpred/value-scan true)))
 
+        population    (if (::count-kind clause)
+                        (evidence/scan-size (evidence/population db e clause))
+                        (:count clause))
         init          (cond-> (qplan/map->InitStep
                                 {:attr attr :vars [e] :out [e]
-                                 :mcount (:count clause)})
+                                 :mcount population})
                         var         (assoc :pred pred
                                            :vars (cond-> [e]
                                                    (not no-var?) (conj var))
@@ -504,12 +480,21 @@
     :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
     [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
-(defn- priced-base [node steps sample?]
-  (qplan/->Plan steps (estimate-base-cost node steps)
-                (if sample?
-                  (estimate-base-size (:mcount node) steps)
-                  (:mcount node))
-                0))
+(defn- priced-base [db e node steps sample?]
+  (let [rows       (:result (peek steps))
+        prediction (when-not rows (evidence/star-size db e node))
+        size       (cond
+                     prediction prediction
+                     (and rows
+                          (= :estimate (::count-kind
+                                         (get-in node (:mpath node)))))
+                     (max 1 (.size ^List rows))
+                     sample? (estimate-base-size (:mcount node) steps)
+                     :else   (:mcount node))]
+    (when (and evidence/*trace*
+               (nil? prediction))
+      (evidence/trace-native-star! db e node steps size))
+    (qplan/->Plan steps (estimate-base-cost node steps) size 0)))
 
 (defn- cheaper-string-scan
   "A range filter can visit more rows than testing another attribute's
@@ -519,7 +504,7 @@
     (fn [best i {:keys [attr] :as clause}]
       (or (when (literal-string-filter? clause)
             (let [n      (db/-count db [nil attr nil])
-                  clause (assoc clause :count n)
+                  clause (-> clause (assoc :count n) (dissoc ::count-kind))
                   keys   (value-scan-keys db clause)]
               (when (and keys
                          (< (long keys) (long (:mcount node))))
@@ -529,7 +514,8 @@
                                          (assoc clause :value-scan-keys keys)))
                       plan
                       (priced-base
-                        alt (init-steps db e alt false true materialized-vars)
+                        db e alt
+                        (init-steps db e alt false true materialized-vars)
                         true)]
                   (when (< (long (:cost plan)) (long (:cost best)))
                     plan)))))
@@ -554,7 +540,7 @@
                       (mapv #(assoc % :deferred-projection? true)))]
          (if single?
            (qplan/->Plan isteps nil nil 0)
-           (let [base (priced-base node isteps sample?)
+           (let [base (priced-base db e node isteps sample?)
                  init (first isteps)]
              (if (and sample?
                       (:range init)
@@ -577,6 +563,20 @@
       (into {} (if (writing? db)
                  (map f (keys nodes))
                  (map+ f (keys nodes)))))))
+
+(defn within-scan-limit?
+  "Check physical scan limits against the chosen index spans. An estimate
+  may win the comparison but cannot certify the size of a materialization."
+  [db nodes ^long limit]
+  (every?
+    (fn [[e {:keys [mpath mcount] :as node}]]
+      (let [clause (get-in node mpath)]
+        (if (::count-kind clause)
+          (let [fact (evidence/population db e clause)]
+            (and (= :exact (:kind fact))
+                 (<= 1 (long (:value fact)) limit)))
+          (<= 1 (long mcount) limit))))
+    nodes))
 
 (defn build-base-plans
   [db nodes component deferred materialized-vars]

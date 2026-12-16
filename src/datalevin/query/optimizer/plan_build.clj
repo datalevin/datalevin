@@ -868,7 +868,7 @@
                 (let [source-state (plan-sources sources)
                       nodes        (scan/update-nodes db nodes)]
                   ;; A zero count has already been verified against the actual
-                  ;; index by zero-count-clause-size. Since every graph node is
+                  ;; index by scan-evidence. Since every graph node is
                   ;; conjunctive, no base sampling or join enumeration can make
                   ;; this source component satisfiable.
                   (if (some #(zero? (long (:mcount %))) (vals nodes))

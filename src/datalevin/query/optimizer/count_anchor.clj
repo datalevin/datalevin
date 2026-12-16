@@ -315,8 +315,7 @@
                 original (original-count database steps estimates)]
             (when (:cost original)
               (let [nodes (scan/update-nodes database nodes)]
-                (when (every? #(<= 1 (long (:mcount %)) scan-row-limit)
-                              (vals nodes))
+                (when (scan/within-scan-limit? database nodes scan-row-limit)
                   (let [required (into #{}
                                        (mapcat
                                          (fn [{:keys [anchor keys]}]

@@ -166,8 +166,7 @@
                     incumbent (or (:cost anchored) (:cost original))]
                 (when incumbent
                   (let [nodes (scan/update-nodes database nodes)]
-                    (when (every? #(<= 1 (long (:mcount %)) max-scan-rows)
-                                  (vals nodes))
+                    (when (scan/within-scan-limit? database nodes max-scan-rows)
                       (->> shapes
                            (keep
                              (fn [[root dimension :as shape]]

@@ -18,6 +18,7 @@
    [datalevin.query.execute :as qexec]
    [datalevin.query.execute.ordered-range :as ordered-range]
    [datalevin.query.execute.point-lookup :as point]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-optimizer :as qo]
@@ -25,7 +26,7 @@
    [datalevin.interface :as i]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [datalevin.utl QuerySourceDispatch]
+   [datalevin.utl LRUCache QuerySourceDispatch]
    [datalevin.db DB]
    [datalevin.parser BindScalar FindColl FindRel SrcVar]))
 
@@ -95,7 +96,7 @@
   (with-query-runtime
     (let [parsed-q (qcache/parsed-q q)]
       (qexec/mark-parsing-finished!)
-      (qexec/plan* parsed-q inputs))))
+      (qcache/run-query parsed-q inputs #(qexec/plan* parsed-q %)))))
 
 (defn count-plan
   "Count tuples produced by an optimizable where-clause plan without retaining
@@ -107,9 +108,9 @@
   (with-query-runtime
     (let [parsed-q (qcache/parsed-q query)]
       (qexec/mark-parsing-finished!)
-      (qexec/count-plan* parsed-q inputs))))
+      (qcache/run-query parsed-q inputs #(qexec/count-plan* parsed-q %)))))
 
-(defn- explain*
+(defn- explain-plan
   [{:keys [run? intermediate-counts?]
     :or   {run? false intermediate-counts? true}} & args]
   (binding [qplan/*explain*              (volatile! {})
@@ -122,6 +123,15 @@
       (do (apply perform args) @qplan/*explain*)
       (do (apply plan-only args)
           (dissoc @qplan/*explain* :actual-result-size :execution-time)))))
+
+(defn- explain*
+  [opts & args]
+  (if (:evidence? opts)
+    ;; Trace fresh observations without evicting a cached application plan.
+    (binding [*plan-cache*     (LRUCache. 16)
+              evidence/*trace* (atom {:observations [] :omitted 0})]
+      (assoc (apply explain-plan opts args) :evidence @evidence/*trace*))
+    (apply explain-plan opts args)))
 
 (defn- only-remote-db
   "Return [remote-db [updated-inputs]] if the inputs contain only one db

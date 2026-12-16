@@ -668,6 +668,9 @@ Only usable for debug output.
       * `:intermediate-counts?` controls collection of intermediate result sizes
         when the query is run. Default is `true`. Set it to `false` when timing
         execution without per-tuple counting overhead.
+      * `:evidence?` replans a native query with a private plan cache and
+        returns up to 256 optimizer observations under `:evidence`, along
+        with the number omitted. Default is `false`.
 
     `query` and `inputs` are the same as that of [[q]]
 
