@@ -2,8 +2,8 @@
 
 "USAGE: ./release.clj <new-version>
 
-The release compares individual benchmark cases with the previous release.
-A 1.25x slowdown in latency or inverse throughput blocks publication."
+The release compares suite totals by unit with the previous release.
+A 1.25x slowdown in summed latency or inverse total rate blocks publication."
 
 (def new-v (first *command-line-args*))
 

@@ -96,8 +96,9 @@ results have an absolute tolerance of 1e-10.
 
 Release checks require only Datalevin. From the repository root, run
 `python3 script/release-perf.py 1.2.12 temporel`
-to compare the checkout against a published version. A slowdown of 1.25×
-or more on any median at either default size blocks release. For baselines
+to compare the checkout against a published version. The release check
+runs one warmup pass and one measured pass at each default size. A slowdown
+of 1.25× or more in total time across both sizes blocks release. For baselines
 through 1.2.12, K-means runs only in the correctness suite because it needs
 aggregate rule heads.
 

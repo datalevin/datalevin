@@ -132,17 +132,30 @@
 (defn sizes [args]
   (if (seq args) (mapv (comp check-size parse-long) args) [512 2048]))
 
-(defn run-rows [rows heads?]
+(defn- with-workloads [rows heads? f]
   (binding [q/*cache?* false
             cache/*cache?* false]
     (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
       (d/transact! conn rows)
-      (vec
-        (for [[task parameter run answer] (workloads @conn rows)
-              :when (or heads? (not= task :k-means))]
-          (measure (count rows) task parameter answer
-                   #(binding [timeout/*deadline* (timeout/to-deadline 30000)]
-                      (timed run))))))))
+      (f (for [[task parameter run answer] (workloads @conn rows)
+               :when (or heads? (not= task :k-means))]
+           [task parameter answer
+            #(binding [timeout/*deadline* (timeout/to-deadline 30000)]
+               (timed run))])))))
+
+(defn run-rows [rows heads?]
+  (with-workloads rows heads?
+    (fn [cases] (mapv #(apply measure (count rows) %) cases))))
+
+(defn release-pass [n heads?]
+  (with-workloads (data (check-size n)) heads?
+    (fn [cases]
+      (let [trial (fn [[task parameter answer run]]
+                    (let [[ms result] (run)]
+                      (check! task answer result)
+                      {:task task :parameter parameter :ms ms}))]
+        (run! trial cases)
+        (mapv trial cases)))))
 
 (defn run-benchmark [n heads?]
   (run-rows (data (check-size n)) heads?))

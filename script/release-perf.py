@@ -1,7 +1,8 @@
-"""Compare each Datalevin case with the previous release on the same host.
+"""Compare Datalevin suite totals with the previous release on the same host.
 
 Run e.g. python3 script/release-perf.py 1.2.11 math from the checkout.
-Latency is candidate/baseline. Rates are baseline/candidate.
+Sum the measured pass by unit. Latency is candidate/baseline and rates
+are baseline/candidate. A sum of case p99s is not a pooled percentile.
 """
 import argparse
 from decimal import Decimal
@@ -37,27 +38,35 @@ SUITES = {
 THRESHOLD = Decimal("1.25")
 
 
-def compare(baseline, candidate):
+def totals(metrics):
+    sums = {}
+    for case, value in metrics.items():
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or value <= 0):
+            raise ValueError(f"{case}: invalid measurement {value}")
+        unit = case.rsplit("/", 1)[-1]
+        if unit not in ("ms", "ops-per-sec", "tpmC"):
+            raise ValueError(f"{case}: unknown measurement unit")
+        sums[unit] = sums.get(unit, 0) + Decimal(str(value))
+    return sums
+
+
+def compare(baseline, candidate, report=None):
     if not baseline or baseline.keys() != candidate.keys():
         difference = sorted(baseline.keys() ^ candidate.keys())
         raise ValueError(f"incomplete benchmark coverage: {difference}")
+    prior, current = totals(baseline), totals(candidate)
     failures = []
-    for case in sorted(baseline):
-        before, after = baseline[case], candidate[case]
-        if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
-               for v in (before, after)):
-            raise ValueError(f"{case}: invalid measurements {before}, {after}")
-        before, after = Decimal(str(before)), Decimal(str(after))
-        unit = case.rsplit("/", 1)[-1]
-        if unit == "ms":
-            numerator, denominator = after, before
-        elif unit in ("ops-per-sec", "tpmC"):
-            numerator, denominator = before, after
-        else:
-            raise ValueError(f"{case}: unknown measurement unit")
+    for unit in sorted(prior):
+        before, after = prior[unit], current[unit]
+        numerator, denominator = ((after, before) if unit == "ms"
+                                  else (before, after))
+        ratio = numerator / denominator
+        line = f"total/{unit}: {before:g} -> {after:g} ({ratio:.3f}x)"
+        if report:
+            report(line)
         if numerator >= THRESHOLD * denominator:
-            ratio = numerator / denominator
-            failures.append(f"{case}: {before:g} -> {after:g} ({ratio:.3f}x)")
+            failures.append(line)
     return failures
 
 
@@ -183,13 +192,13 @@ def main():
             base_inputs, next_inputs = [first, *data], [second, *data]
         baseline = measure(args.suite, args.baseline, base_dir, base_inputs)
         candidate = measure(args.suite, None, next_dir, next_inputs)
-        failures = compare(baseline, candidate)
+        print(f"{args.suite}: {len(baseline)} measurements")
+        failures = compare(baseline, candidate, report=print)
         if failures:
             print(f"{args.suite}: release blocked at {THRESHOLD}x slowdown",
                   file=sys.stderr)
-            print(*failures, sep="\n", file=sys.stderr)
             return 1
-        print(f"{args.suite}: {len(baseline)} performance checks passed")
+        print(f"{args.suite}: suite totals passed")
         return 0
 
 

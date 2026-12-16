@@ -249,6 +249,21 @@
           (truncate-estimate (estimate-scan-v-cost step inputs))))
       (truncate-estimate (estimate-scan-v-cost step inputs)))))
 
+(defn- scan-predicate-count
+  "A range can still require several checks on each scanned value. Price
+  the residual tests before discounting the merge by the observed yield."
+  ^long [{:keys [pred range]}]
+  (let [forms (when range
+                (:datalevin.query.optimizer.range/residuals (meta pred)))]
+    (if (seq forms)
+      (reduce (fn [^long n form]
+                (+ n (if (and (seq? form)
+                              (#{'and 'or} (first form)))
+                       (count (rest form))
+                       1)))
+              0 forms)
+      1)))
+
 (defn estimate-base-cost
   [{:keys [mcount]} steps]
   (let [{:keys [pred value-scan-keys] :as init}
@@ -257,7 +272,8 @@
         work      (cond
                     value-scan-keys (+ matches (* (long value-scan-keys) ^double
                                                   c/magic-cost-pred))
-                    pred            (* (long mcount) ^double c/magic-cost-pred)
+                    pred            (* (long mcount) ^double c/magic-cost-pred
+                                       (scan-predicate-count init))
                     :else           (double mcount))
         init-cost (estimate-round (* ^double c/magic-cost-init-scan-e
                                      (double work)))]

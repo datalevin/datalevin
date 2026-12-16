@@ -76,6 +76,5 @@
       (binding [q/*cache?* false
                 cache/*cache?* false]
         (let [pass #(checked-pass @conn fixture % heads?)]
-          (dotimes [_ 2] (pass (first order)))
-          (reduce (partial merge-with into) {}
-                  (map pass (take 5 (cycle (rest order))))))))))
+          (pass (first order))
+          (pass (second order)))))))

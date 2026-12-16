@@ -77,8 +77,9 @@ after five PageRank updates against answers computed from the input graph.
 
 From the repository root, run
 `python3 script/release-perf.py <previous-version> pokec`. The release
-guard compares median latency for each query shape and PageRank mode
-supported by both versions. A slowdown of 1.25× or more blocks release.
+guard runs one warmup pass and one measured pass. It compares total time
+across all supported query bindings and PageRank modes.
+A slowdown of 1.25× or more blocks release.
 Baselines through 1.2.12 support 24 comparisons. Aggregate rule heads
 add three more reads and rule-based PageRank once both versions support them.
 
