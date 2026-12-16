@@ -36,6 +36,10 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.release_tag == '1.2.13' &&
+      inputs.runner == 'windows-2022'
     # runs-on: ${{ matrix.os }}
     # Runner labels select build machines; release filenames use stable OS names.
     runs-on: ${{ matrix.os == 'macos-14' && (github.event_name == 'release' || inputs.macos_runner == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","datalevin-release"]') || matrix.os }}
@@ -65,7 +69,7 @@ jobs:
       - name: Checkout repository and submodules
         uses: actions/checkout@v3
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
 
@@ -192,4 +196,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "$RELEASE_ASSET" --clobber
+        run: gh release upload "$RELEASE_TAG" "$RELEASE_ASSET"
