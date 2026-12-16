@@ -23,18 +23,36 @@
   (:require
    [clojure.set :as set]
    [clojure.walk :as walk]
-   [datalevin.parser :as parser]))
+   [datalevin.parser :as parser]
+   [datalevin.query.shape :as shape]))
 
 (defn- lvar? [x] (and (symbol? x) (.startsWith (name x) "?")))
 (defn- src? [x] (and (symbol? x) (.startsWith (name x) "$")))
 
 (defn- clause-sources
-  "Collect nested source references. Unqualified clauses may also read $."
-  [clauses]
-  (cond-> (into #{} (filter src?) (tree-seq coll? seq clauses))
-    (some #(not (and (sequential? %)
-                     (src? (first %)))) clauses)
-    (conj '$)))
+  "Collect sources from clauses and all reachable rule bodies. Visit each
+  rule once, including when rules are mutually recursive."
+  [clauses rules]
+  (loop [clauses clauses
+         unseen  (group-by ffirst rules)
+         sources #{}]
+    (let [forms   (tree-seq coll? seq clauses)
+          sources (cond-> (into sources (filter src?) forms)
+                    (some #(not (and (sequential? %)
+                                     (src? (first %)))) clauses)
+                    (conj '$))
+          calls   (when (seq unseen)
+                    (into #{}
+                          (comp (filter sequential?)
+                                (map shape/clause-head)
+                                (filter symbol?)
+                                (filter unseen))
+                          forms))]
+      (if (seq calls)
+        (recur (mapcat rest (mapcat unseen calls))
+               (reduce dissoc unseen calls)
+               sources)
+        sources))))
 
 (defn- vars [form]
   (into #{} (filter lvar?) (tree-seq coll? seq form)))
@@ -192,6 +210,7 @@
               (fn [clause]
                 (let [rule (when (rule-call? clause) (defs (first clause)))]
                   (if (and rule
+                           (shape/inlinable-rule-args? clause)
                            (= (count (:params rule)) (count (rest clause))))
                     (expand clause rule)
                     [clause]))))
@@ -230,14 +249,13 @@
                ;; :having may test only the aggregates that :find returns.
                (every? (set (:find qm)) (having-aggregates (:having qm))))
       (let [in         (or (:in qm) '[$])
-            {:keys [sources scalars]} (inputs in arguments)
+            {:keys [sources scalars rules]} (inputs in arguments)
             elements   (:find qm)
             groups     (filterv lvar? elements)
             aggregates (keep aggregate elements)
             aggregated (set (map second aggregates))
             with       (set (:with qm))
-            where      (inline (:where qm) (:rules (inputs in arguments))
-                               (vars qm))]
+            where      (inline (:where qm) rules (vars qm))]
         (when-let [{:keys [source entity patterns] :as a}
                    (and sources (side where descriptors aggregated))]
           (let [a-clauses  (set (filter #(= source (:source (pattern %)))
@@ -264,7 +282,7 @@
                 inner-where (filterv #(or (a-clauses %) (own %)) where)
                 rest-where  (filterv #(not (or (a-clauses %) (own %))) where)
                 rest-vars   (vars rest-where)
-                outer-refs  (clause-sources rest-where)
+                outer-refs  (clause-sources rest-where rules)
                 reach       (reach outer-refs sources descriptors
                                    (:compute-context-id (:descriptor a)))
                 k           (filterv #(contains? (into rest-vars groups) %)
@@ -409,6 +427,7 @@
   limit, else nil."
   [where defs taken ^long limit]
   (let [calls (filter #(and (rule-call? %)
+                            (shape/inlinable-rule-args? %)
                             (when-let [bodies (defs (first %))]
                               (= (count (:params (first bodies)))
                                  (count (rest %)))))

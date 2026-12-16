@@ -469,7 +469,9 @@
                     :sources (mapv #(select-keys % [:symbol :descriptor])
                                    entries)
                     :clauses (into patterns predicates)
-                    :bindings (:bindings input)
+                    ;; A private anti-join variable may have the name of
+                    ;; an input that no outer fact binds.
+                    :bindings (select-keys (:bindings input) variables)
                     :find elements :with (mapv :symbol (:qwith parsed))
                     :columns (mapv (fn [i {:keys [kind operator variable]}]
                                      {:variable (symbol
@@ -504,12 +506,16 @@
                (= 1 (.size ^List (get-in input [:relation :tuples])))
                (every? #(contains? (:bindings input) (:variable %))
                        (:columns input)))
-      (let [elements (when-not (and (:qreturn-map parsed)
-                                    (seq (:qorder parsed)))
-                       (mapv projection
-                             (parser/find-elements (:qfind parsed))))]
+      (let [witnesses (window/witnesses parsed)
+            elements  (when-not (and (:qreturn-map parsed)
+                                     (seq (:qorder parsed)))
+                        (mapv projection
+                              (parser/find-elements (:qfind parsed))))]
         (when (and elements
                    (every? some? elements)
+                   (or (empty? witnesses)
+                       (and (instance? FindRel (:qfind parsed))
+                            (nil? (:qreturn-map parsed))))
                    (local-having? (:qhaving parsed) elements)
                    (or
                      (empty? (:native-extrema prepared))
@@ -528,8 +534,12 @@
                                           (keep
                                             #(when (#{:min :max} (:operator %))
                                               (:variable %))) elements))))
-          (relational-request entries compiled prepared parsed root input
-                              elements))))))
+          ;; Ask for DISTINCT over the complete tuple, including in exact
+          ;; windows. Visible columns stay first so order positions still fit.
+          (relational-request entries compiled prepared
+                              (cond-> parsed witnesses (assoc :qwith nil))
+                              root input
+                              (into elements (map projection) witnesses)))))))
 
 (defn- named-entries
   "Drop native entries the query never names, such as a database passed in
@@ -755,7 +765,9 @@
   (let [ctl         (:control runtime)
         check!      #(control/check-active! ctl)
         columns     (:columns response)
-        vars        (mapv :variable columns)
+        witnesses   (when-not internal? (window/witnesses parsed))
+        query       (if witnesses parsed (result-query parsed columns))
+        vars        (mapv :variable (if witnesses (:find request) columns))
         keep-group? (when-let [having (seq (:qhaving parsed))]
                       (aggregate/compile-having
                         having (parser/find-elements (:qfind parsed))
@@ -786,8 +798,7 @@
                                               (:session group) open))]
         (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor))
         (vreset! close-cursor (rt/own! runtime #(source/-close-cursor! cursor)))
-        (let [bounded
-              (window/collector! runtime (result-query parsed columns))
+        (let [bounded   (window/collector! runtime query)
               collected (when-not bounded (spill/new-spillable-set
                                             nil
                                             {:spill-threshold Long/MAX_VALUE}))
@@ -862,8 +873,7 @@
             (diagnostics/metrics! runtime trace
                                   (rt/invoke runtime :metrics
                                              #(source/-cursor-metrics cursor))))
-          (let [query     (result-query parsed columns)
-                collected (if bounded ((:rows bounded)) collected)]
+          (let [collected (if bounded ((:rows bounded)) collected)]
             (when (and internal?
                        (= :relational-window (:mode request))
                        (not= @seen (count collected)))

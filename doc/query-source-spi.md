@@ -1052,9 +1052,13 @@ limits, so a source that delegates whole queries computes the groups itself.
 The rest of the query then reads the partial rows as a relation input, with K
 outside the result in `:with`, and adds the partials. Partial rows are
 retained like any intermediate rows but are not results: `:result-rows` and
-`:result-bytes` count only the final rows. Single-body rules are inlined
-first, so their `$S` patterns can join the part. An absence on `?t`, such as
-`(not [$S ?t :a _])`, joins the part as a column test.
+`:result-bytes` count only the final rows.
+
+Rule expansion requires every argument in the call to be a variable or
+`_`. Calls with constants stay intact because substituting a constant into
+a rule body could put it in a function's output binding. Single-body rules
+are inlined first, so their `$S` patterns can join the part. An absence on
+`?t`, such as `(not [$S ?t :a _])`, joins the part as a column test.
 
 A call to a rule with several bodies, none of which calls a rule, expands
 into one query per combination of bodies (at most eight). When each splits,
@@ -1099,6 +1103,9 @@ When the query as placed runs out of memory, it reruns once per variant,
 since a body alone can plan better, for example as one relational query.
 Each variant's output stays charged against the invocation's result limits
 after its cursor closes. A row returned by two variants is charged twice.
+In an executed explanation, top-level `:result-rows` counts distinct rows
+in the union. Each plan under `:rule-variants` reports its own row count
+before the union removes duplicates.
 
 The rewrite applies only when it gives the same answer: `?t` is in `:find`
 or `:with`, the rest of the query does not use `?t` or the aggregated
@@ -1842,17 +1849,22 @@ one whole relational query on the same session instead. If some branch can do
 neither, the whole union keeps the core path.
 
 A relation without aggregates whose `where` holds one top-level `not` or
-`not-join` runs as two queries on the same session: the negated body, once,
-returning the variables it shares with the rest, and the rest of the query,
-returning its result and those variables. Shared single-valued inputs, such
-as a window's bounds, are the same in both; every other shared variable must
-be bound by a fact of the body. A row of the rest survives when the body did
-not return its shared values. Each query runs as a fragment or as one whole
-relational query, else the query keeps the core path, where a negative body
-is tested against each distinct value of its shared variables. A body over
-native data alone runs first, as a native query, before the rest is
-planned. Up to 65,536 of its rows then go into the rest's whole relational
-request, when its sources set
+`not-join` can run as two queries on the same session. The negated body runs
+once and returns the variables it shares with the rest of the query. The
+other query returns its result and those shared variables. A row survives
+when the body did not return its combination of shared values.
+
+A `not-join` body inherits only the inputs listed in its join vector. Other
+variables remain private even when they have the same name as an input.
+For example, a body that uses the outer window bounds `?lo` and `?hi` for
+each `?id` must declare `[?id ?lo ?hi]`. Each shared variable without a
+single input value must be bound by a fact of the body.
+
+Each query runs as a fragment or as one whole relational query. Otherwise
+core tests the negative body against each distinct combination of shared
+values. A body over native data alone runs first, as a native query, before
+the rest is planned. Up to 65,536 of its rows then go into the rest's whole
+relational request, when its sources set
 `:datalevin.query.source/anti-values-relational?`, as
 `{:kind :anti-values :variables [...] :tuples [...]}`: the provider may
 drop a row whose values equal a tuple's, as Datalevin's equality would, and
@@ -1884,13 +1896,13 @@ A relation whose `where` binds values with scalar functions, such as a key
 built with `quot`, `-` and `tuple`, runs its other clauses as one query on
 the session: a fragment or one whole relational query, returning the
 variables the functions, the find and `:with` need, with the entity of each
-pattern so that its rows need not be made distinct. Core then evaluates the
-functions and the predicates over their outputs on those rows, with the
-native resolver, as it would after fact access: arithmetic keeps native
-semantics, and no provider is asked to reproduce it. Each function output
-must be bound by that function alone. A rule whose bodies hold such
-functions inlines when each output a body brings stays fresh in the
-expanded `where`.
+pattern so that its rows need not be made distinct. Core plans the functions
+and predicates in dependency order, just as it does after fact access.
+A function with constant arguments supplies its result to each fetched row.
+Arithmetic keeps native semantics, and no provider is asked to reproduce it.
+Each function output must be bound by that function alone. A rule whose
+bodies hold such functions inlines when each output a body brings stays
+fresh in the expanded `where`.
 
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they

@@ -11,6 +11,7 @@
   "Place and execute aggregate and rule alternatives of a captured query."
   (:require
    [datalevin.inline :as inl]
+   [datalevin.parser :as parser]
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.input-program :as input-program]
@@ -20,42 +21,68 @@
    [datalevin.query.source.session :as session]
    [datalevin.spill :as spill])
   (:import
-   [clojure.lang IPersistentCollection]))
+   [clojure.lang IPersistentCollection]
+   [datalevin.parser Aggregate And FindExpr Function Not Or Pattern Predicate
+    RuleExpr SrcVar Variable]))
 
 (defn- estimate!
   [runtime query arguments]
   (rt/with-workspace runtime
     #(:estimate (program/price-stage! % query arguments nil))))
 
+(defn- call-shape
+  "Show parsed operators and variables. A literal is opaque even when its
+  value looks like query syntax."
+  [node]
+  (letfn [(argument [arg]
+            (cond
+              (or (instance? Variable arg) (instance? SrcVar arg))
+              (:symbol arg)
+              (or (instance? Aggregate arg) (instance? FindExpr arg))
+              (call-shape arg)
+              :else '_))]
+    (apply list (get-in node [:fn :symbol] '_) (map argument (:args node)))))
+
+(defn- clause-shape
+  [form node]
+  (let [src    (get-in node [:source :symbol])
+        prefix (if src [src] [])]
+    (cond
+      (instance? Pattern node)
+      (into prefix
+            (map-indexed
+              (fn [i term]
+                (if (and (= 1 i)
+                         (keyword? (:value term)))
+                  (:value term)
+                  (:symbol term '_))))
+            (:pattern node))
+
+      (instance? RuleExpr node)
+      (apply list (into (conj prefix (get-in node [:name :symbol]))
+                        (map #(:symbol % '_)) (:args node)))
+
+      (instance? Predicate node) [(call-shape node)]
+      (instance? Function node)
+      [(call-shape node) (parser/source (:binding node))]
+
+      (or (instance? Not node) (instance? Or node) (instance? And node))
+      ;; The validated prefix contains only the optional source, logical
+      ;; operator and join variables. Only the body consists of clauses.
+      (let [body           (:clauses node)
+            [header forms] (split-at (- (count form) (count body)) form)]
+        (apply list (concat header (map clause-shape forms body))))
+
+      :else '_)))
+
 (defn- structure
-  "A generated query as explanations may show it: its shape only. Options
-  such as authorization are dropped, and every constant in a clause becomes
-  _, except attributes of patterns."
-  [query]
-  (let [constant? #(not (or (symbol? %) (coll? %)))
-        clause    (fn clause [form]
-                    (cond
-                      (and (vector? form)
-                           (not (coll? (first form))))
-                      ;; A pattern: [src? e a v], with the attribute kept.
-                      (let [at (if (and (symbol? (first form))
-                                        (.startsWith (name (first form)) "$"))
-                                 2
-                                 1)]
-                        (vec (map-indexed
-                               (fn [i x]
-                                 (cond (and (= i at) (keyword? x)) x
-                                       (constant? x)               '_
-                                       :else                       (clause x)))
-                               form)))
-                      (coll? form)
-                      (into (empty form)
-                            (map #(if (constant? %) '_ (clause %)))
-                            (cond-> form (seq? form) reverse))
-                      :else form))]
+  "Show generated query structure without options or literal arguments."
+  [{:keys [where having] :as query}]
+  (let [clauses (when where (input-program/parse! parser/parse-where where))
+        preds   (input-program/parse! parser/parse-having having)]
     (cond-> (select-keys query [:find :with :in])
-      (:where query)  (assoc :where (mapv clause (:where query)))
-      (:having query) (assoc :having (mapv clause (:having query))))))
+      where  (assoc :where (mapv clause-shape where clauses))
+      having (assoc :having (mapv #(vector (call-shape %)) preds)))))
 
 (def ^:private semijoin-key :datalevin.query.source/semijoin-values)
 
@@ -228,29 +255,34 @@
               :combine-query (structure combine)}))))
 
 (defn- unioned
-  "Keep each branch's result charges on the owner, including duplicates."
+  "Charge each branch's output, including duplicates. Count the same
+  distinct rows for an executed explanation as for the query."
   [runtime variants explain-options]
-  (let [ctl (:control runtime)]
+  (let [ctl   (:control runtime)
+        run?  (or (nil? explain-options) (:run? explain-options))
+        rows  (when run?
+                (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE}))
+        add!  (fn [branch]
+                (doseq [row branch]
+                  (control/check-active! ctl)
+                  (.cons ^IPersistentCollection rows row)))]
     (if (nil? explain-options)
-      (let [rows (spill/new-spillable-set
-                   nil {:spill-threshold Long/MAX_VALUE})]
-        (doseq [{:keys [query arguments]} variants
-                row (program/stage! runtime query arguments)]
-          (control/check-active! ctl)
-          (.cons ^IPersistentCollection rows row))
+      (do
+        (doseq [{:keys [query arguments]} variants]
+          (add! (program/stage! runtime query arguments)))
         rows)
-      (let [plans
+      (let [mode {:explain-options explain-options :with-result? true}
+            plans
             (mapv (fn [{:keys [query arguments]}]
-                    (let [before (:result-rows (control/usage ctl))
-                          plan   (program/stage!
-                                   runtime query arguments
-                                   {:explain-options explain-options})]
+                    (let [[plan branch]
+                          (program/stage! runtime query arguments mode)]
+                      (when run? (add! branch))
                       {:query (structure query)
                        :plan  (cond-> plan
-                                (:run? explain-options)
-                                (update :result-rows - before))}))
+                                run? (assoc :result-rows (count branch)))}))
                   variants)]
-        (assoc (:plan (first plans)) :rule-variants plans)))))
+        (cond-> (assoc (:plan (first plans)) :rule-variants plans)
+          run? (assoc :result-rows (count rows)))))))
 
 (def ^:private group-ratio
   "Split first only when the groups are this many times fewer than the rows

@@ -30,15 +30,26 @@
                                             :direction direction})
                     (partition 2 (:qorder parsed)))})))
 
+(defn witnesses
+  "Hidden columns that distinguish result rows until final projection.
+  Aggregation has already consumed its witnesses before windowing."
+  [parsed]
+  (when (and (seq (:qwith parsed))
+             (not-any? parser/aggregate? (parser/find-elements (:qfind parsed))))
+    (:qwith parsed)))
+
 (defn collector!
-  "Return a bounded collector for finite relational results, or nil. Borrowed
-  rows may include :with witnesses; distinctness is on the final find tuple.
+  "Return a bounded collector for finite relational results, or nil.
+  Nonaggregate rows are distinct on the complete find and witness tuple.
   Replaced rows release their charges. A planner that has already validated
   the projection width and window specification can supply them directly.
   :full? reports whether the collector holds limit + offset distinct rows."
   ([runtime parsed]
    (when-let [spec (specification parsed)]
-     (collector! runtime (count (parser/find-elements (:qfind parsed))) spec)))
+     (collector! runtime
+                 (+ (count (parser/find-elements (:qfind parsed)))
+                    (count (witnesses parsed)))
+                 spec)))
   ([runtime width {:keys [limit offset order]}]
     (let [width    (long width)
           ctl      (:control runtime)

@@ -1812,9 +1812,7 @@
                     heads))
         bodies  (mapcat #(map rest (parsed %)) heads)]
     (when (and (every? #(every? (partial inlinable-clause? context) %) bodies)
-               (every? #(every? (fn [arg]
-                                  (or (shape/free-var? arg) (= '_ arg)))
-                                (shape/clause-args %))
+               (every? shape/inlinable-rule-args?
                        (concat (calls where) (mapcat calls bodies))))
       (let [out (distribute-negations
                   (expand-clauses context parsed (dependency-graph parsed)

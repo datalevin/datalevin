@@ -36,7 +36,7 @@
     (-plan-relational [_ request]
       {:plan {} :columns (:columns request)})))
 
-(defn- run-priced [estimate! & [hooks planning expected-calls]]
+(defn- run-priced [estimate! & [hooks]]
   (let [info    (assoc-in (fake/row-info)
                           [:logical-schema :attributes :row/value :cardinality]
                           :one)
@@ -51,35 +51,43 @@
                                (fn [ctl]
                                  (swap! calls conj ctl)
                                  (estimate! ctl)))
-        q       (cond-> query
-                  planning (conj :query-source {:planning planning}))
-        result  (try (d/q q rows lookup)
+        result  (try (d/q query rows lookup)
                      (catch clojure.lang.ExceptionInfo e (ex-data e)))
         events  (frequencies (map first @(:events facts)))]
-    (is (= (or expected-calls 1) (count @calls)))
+    (is (= 1 (count @calls)))
     (is (= 1 (:acquire events) (:close-session events)))
     (doseq [ctl @calls]
       (is (zero? (:retained-bytes (control/usage ctl)))))
     [result (get events :open 0)]))
 
 (deftest grouped-estimate-and-probe-share-a-budget
-  ;; No :join-rows hint. Pricing needs a second estimate to compare the
-  ;; grouped and ungrouped plans. Equal estimates keep ordinary placement.
-  (let [hint {:rows 1 :row-bytes 32 :request-ns 1 :fetch-rows 1}]
-    (doseq [[planning calls] [[{:estimate-max-requests 0} 0]
-                              [{:estimate-max-requests 1} 1]
-                              [{:estimate-max-requests 2
-                                :estimate-budget-ms 10000} 2]
-                              [{:estimate-max-requests 2
-                                :estimate-budget-ms 1} 1]]]
-      (testing (pr-str planning)
-        (let [estimate! (fn [_]
-                          (when (= 1 (:estimate-budget-ms planning))
-                            (Thread/sleep 10))
-                          hint)
-              [result opens] (run-priced estimate! nil planning calls)]
-          (is (= #{["a" 1]} (set result)))
-          (is (= 1 opens)))))))
+  ;; The anti-join allows the ungrouped probe to delegate too. Without
+  ;; :join-rows, pricing needs both estimates to justify a split.
+  (let [info   (-> (fake/row-info)
+                   (assoc :datalevin.query.source/anti-join-relational? true)
+                   (assoc-in [:logical-schema :attributes :row/value
+                              :cardinality] :one))
+        facts  (fake/source info [[1 :row/value "a"]])
+        lookup (fake/source
+                 (fake/info {:key/value {:entity-type :long
+                                         :value-type :string}}
+                            {:compute-context-id :lookup})
+                 [[2 :key/value "a"]])
+        q      (conj query '(not [$rows ?id :row/value "excluded"]))]
+    (doseq [[requests millis expected] [[0 10000 0] [1 10000 1]
+                                        [2 10000 2] [2 0 0] [2 1 1]]]
+      (let [planning {:estimate-max-requests requests
+                      :estimate-budget-ms millis}
+            calls    (atom 0)
+            rows     (priced-source
+                       facts
+                       (fn [_]
+                         (swap! calls inc)
+                         (when (= 1 millis) (Thread/sleep 10))
+                         {:rows 1 :row-bytes 32 :request-ns 1 :fetch-rows 1}))
+            query    (conj q :query-source {:planning planning})]
+        (is (= #{["a" 1]} (set (d/q query rows lookup))))
+        (is (= expected @calls) (pr-str planning))))))
 
 (deftest terminal-pricing-failures-stop-execution
   (doseq [error [:query-source/cancelled :query/timeout

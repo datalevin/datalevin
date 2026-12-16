@@ -315,6 +315,22 @@
              :relation (relation/relation!
                          (zipmap (map :variable columns) (range)) rows)))))
 
+(defn scoped-input!
+  "Keep only the declared inputs of an existential body. Equal projected
+  rows need only one witness, and an empty input must stay empty."
+  [runtime {:keys [columns relation bindings] :as input} shared]
+  (let [kept (filterv #(contains? shared (:variable %)) columns)]
+    (if (= (count kept) (count columns))
+      input
+      (let [rows (count (:tuples relation))]
+        (containers! runtime (if (seq kept) rows (min 1 rows)) (count kept))
+        (assoc input
+               :columns kept
+               :bindings (select-keys bindings shared)
+               :scalars (select-keys (:scalars input) shared)
+               :relation (relation/project-distinct
+                           relation (mapv :variable kept)))))))
+
 (defn replay
   "Rebuild rewrite arguments from admitted inputs. Tuples and collections
   can be one-shot producers, so replay their bound columns as a relation.

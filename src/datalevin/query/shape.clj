@@ -54,6 +54,12 @@
     (nnext clause)
     (rest clause)))
 
+(defn inlinable-rule-args?
+  "A constant could replace a variable in a binding position in the body.
+  Wildcards are safe because each gets a fresh variable during expansion."
+  [clause]
+  (every? #(or (free-var? %) (= '_ %)) (clause-args clause)))
+
 (defn strip-clause-source
   "Remove a source prefix from a sequential form."
   [clause]

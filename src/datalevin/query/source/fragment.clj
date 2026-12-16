@@ -18,9 +18,9 @@
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
-   [datalevin.query.resolve :as resolve]
    [datalevin.query.source.diagnostics :as diagnostics]
    [datalevin.query.source.expression :as expression]
+   [datalevin.query.source.input-program :as input-program]
    [datalevin.query.source.native-plan :as native-plan]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.region :as region]
@@ -29,14 +29,12 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value :refer [fail!]]
-   [datalevin.relation :as relation]
    [datalevin.spill :as spill])
   (:import
    [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
     Predicate Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
-   [java.io Closeable]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [java.io Closeable]))
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
@@ -800,7 +798,7 @@
                 (if (and (empty? (:native-entries shape))
                          (empty? (get-in shape [:prefix-query :qwhere])))
                   (:relation input)
-                  (compile-prefix prefix-runtime shape execute?))
+                  (compile-prefix prefix-runtime shape input execute?))
                 groups  (when execute?
                           (prepare-groups! prefix-runtime shape relation))
                 batches (when execute?
@@ -973,6 +971,11 @@
 
 (defn- query-var? [x] (and (symbol? x) (str/starts-with? (name x) "?")))
 
+(defn- input-vars
+  "Collection and relation columns constrain rows even without a fixed value."
+  [{:keys [bindings columns]}]
+  (into (set (keys bindings)) (map :variable) columns))
+
 (defn- fact-key
   "[source entity attribute] of a data pattern on an entity variable."
   [source clause]
@@ -1038,8 +1041,7 @@
         aggregate? (some #(= :aggregate (:kind %)) elements)
         with       (mapv :symbol (:qwith parsed))
         witnesses  (into (set with) (map :variable) elements)
-        inputs     (into (set (keys (:bindings input)))
-                         (map :variable) (:columns input))
+        inputs     (input-vars input)
         used       #(into #{} (filter query-var?) (flatten (seq %)))]
     (when (and union
                (every? some? elements)
@@ -1090,7 +1092,8 @@
                           (compile-branch
                             (assoc query
                                    :qorig-where %
-                                   :qwhere (parser/parse-where %)))))
+                                   :qwhere (parser/parse-where %))
+                            input)))
                 branches)
           shapes (mapv #(plan! runtime % input) compilations)
           ;; Partial aggregates come from fragments only.
@@ -1235,8 +1238,7 @@
                                            (not (seq? (first %)))))
                              (mapcat used))
                        body)
-        inputs   (into (set (keys (:bindings input)))
-                       (map :variable) (:columns input))
+        inputs   (input-vars input)
         scalars  (set (keys (:bindings input)))
         shared   (if join?
                    (set (second clause))
@@ -1283,6 +1285,8 @@
             query  (assoc parsed :qwith nil :qlimit nil :qoffset nil
                           :qreturn-map nil)]
         {:keys  keys
+         ;; Declared scalar inputs correlate even though they need no key.
+         :join-vars (when join? shared)
          ;; A body over native data alone runs as a native query.
          :native-body? (boolean (and (seq native) (every? native reads)))
          :width (count result)
@@ -1306,7 +1310,7 @@
   "Run an anti-join's body over native data alone, once, and return its
   rows of the shared variables. Its scope closes with the releases, or
   with the runtime."
-  [runtime compilation {:keys [keys body]} compile-prefix releases]
+  [runtime compilation {:keys [keys body]} input compile-prefix releases]
   (let [scope (assoc runtime :cleanup (atom []))
         close (rt/own! runtime #(close-scope! scope))]
     (try
@@ -1318,7 +1322,7 @@
                                           {:qfind  (:qfind body)
                                            :qin    []
                                            :qwhere (:qwhere body)})}
-                       true)
+                       input true)
             indices  (mapv (:attrs relation) keys)]
         (vswap! releases conj close)
         (map (fn [^objects tuple] (mapv #(aget tuple (long %)) indices))
@@ -1334,50 +1338,51 @@
   shared values the body did not return. Each runs as a fragment or as one
   whole relational query. Return nil before acquisition otherwise."
   [runtime compilation input execute? compile-prefix compile-branch]
-  (when-let [{:keys [keys width key-positions body rest native-body?]
+  (when-let [{:keys [keys width key-positions body rest native-body? join-vars]
               :as   anti}
              (anti-shape compilation input)]
-    (let [;; A native body needs no session: run it first, and let the
+    (let [body-input   (if join-vars
+                         (input-program/scoped-input! runtime input join-vars)
+                         input)
+          ;; A native body needs no session: run it first, and let the
           ;; provider exclude its values, else core filters the rows.
           body-rows    (when (and native-body? execute?)
-                         (vec (native-rows! runtime compilation anti
+                         (vec (native-rows! runtime compilation anti body-input
                                             compile-prefix (volatile! []))))
           rest-input   (cond-> input
                          (and body-rows
                               (<= (count body-rows) max-anti-values))
                          (assoc :datalevin.query.source/anti-values
                                 {:variables keys :tuples body-rows}))
-          compilations (mapv #(when-not (and native-body? (identical? % body))
+          inputs       [body-input rest-input]
+          compilations (mapv #(when-not (and native-body? (identical? %1 body))
                                 (assoc compilation :compiled
-                                       (:compiled (compile-branch %))))
-                             [body rest])
-          shapes       (mapv #(when % (plan! runtime % input)) compilations)
-          plans        (mapv (fn [shape branch]
+                                       (:compiled (compile-branch %1 %2))))
+                             [body rest] inputs)
+          shapes       (mapv #(when %1 (plan! runtime %1 %2))
+                             compilations inputs)
+          plans        (mapv (fn [shape branch in]
                                (cond
                                  (nil? branch) ::native
                                  (nil? shape)
-                                 (relational/branch-plan!
-                                   runtime branch
-                                   (if (identical? branch (peek compilations))
-                                     rest-input
-                                     input))))
-                             shapes compilations)]
+                                 (relational/branch-plan! runtime branch in)))
+                             shapes compilations inputs)]
       (when (every? some? (map #(or %1 %2) shapes plans))
         (let [readies (volatile! [])
               primary (volatile! nil)]
           (try
             (when-let [prepared
                        (reduce
-                         (fn [out shape]
+                         (fn [out [shape in]]
                            (if (nil? shape)
                              (conj out nil)
-                             (if-let [ready (prepare-run! runtime shape input
+                             (if-let [ready (prepare-run! runtime shape in
                                                           execute?
                                                           compile-prefix)]
                                (do (vswap! readies conj ready)
                                    (conj out ready))
                                (reduced nil))))
-                         [] shapes)]
+                         [] (map vector shapes inputs))]
               (let [groups   (session/acquire! runtime
                                                (:prepared compilation))
                     parsed   (get-in compilation [:compiled :parsed])
@@ -1468,7 +1473,7 @@
   "For a relation whose `where` binds values with scalar functions, the rest
   as one query of the variables the functions, the find and `:with` need,
   and the function clauses, with the predicates over their outputs, to
-  evaluate in order on its rows. Else nil."
+  compile against the fetched columns. Else nil."
   [compilation input]
   (let [parsed    (get-in compilation [:compiled :parsed])
         where     (:qorig-where parsed)
@@ -1506,8 +1511,7 @@
                ;; Each output is new, bound once, and read only locally.
                (= (count functions) (count outputs))
                (empty? (set/intersection outputs (used others)))
-               (empty? (set/intersection outputs (set (keys
-                                                         (:bindings input)))))
+               (not-any? outputs (input-vars input))
                (set/subset? (set (remove outputs wanted)) bound)
                (seq others)
                (every? #(or (:native %)
@@ -1519,9 +1523,8 @@
                (= 1 (count (get-in compilation [:prepared :groups]))))
       (let [fetched (vec (remove outputs wanted))]
         {:fetched fetched
-         :locals  locals
-         :vars    (into (vec (parser/find-vars (:qfind parsed)))
-                        (map :symbol) (:qwith parsed))
+         :locals  (assoc parsed :qin [] :qorig-where locals
+                         :qwhere (parser/parse-where locals))
          :query   (assoc parsed
                          :qfind (parser/->FindRel
                                   (mapv parser/->Variable fetched))
@@ -1530,53 +1533,17 @@
                          :qorig-where others
                          :qwhere (parser/parse-where others))}))))
 
-(defn- evaluate-locals!
-  "Evaluate the local clauses on rows of the fetched variables with the
-  native resolver and project the variables of the result."
-  [runtime fetched locals vars rows]
-  (let [ctl     (:control runtime)
-        check!  #(control/check-active! ctl)
-        tuples  (FastList.)
-        _       (doseq [row rows]
-                  (check!)
-                  (.add tuples (object-array row)))
-        n       (.size tuples)
-        width   (+ (count fetched) (count locals))
-        token   (control/reserve!
-                  ctl {:retained-bytes
-                       (value/add-charge
-                         (+ 2048 (* 128 width))
-                         (value/multiply-charge n (+ 192 (* 32 width))))})]
-    (try
-      (let [context  {:rels [(relation/relation!
-                               (zipmap fetched (range)) tuples)]
-                      :sources {} :rules {}
-                      :prepare-call (partial expression/prepare-call runtime)}
-            resolved (reduce resolve/resolve-clause context locals)
-            _        (ensure! (= 1 (count (:rels resolved))))
-            {:keys [attrs] :as rel} (first (:rels resolved))
-            _        (ensure! (every? #(contains? attrs %) vars))
-            out      (spill/new-spillable-set
-                       nil {:spill-threshold Long/MAX_VALUE})]
-        (doseq [^objects tuple (:tuples rel)]
-          (check!)
-          (.cons ^clojure.lang.IPersistentCollection out
-                 (mapv #(aget tuple (int (attrs %))) vars)))
-        [token out])
-      (catch Throwable e
-        (control/release! token)
-        (throw e)))))
-
 (defn try-local-functions!
   "Run a relation whose `where` binds values with scalar functions as one
   query of the rest, as a fragment or one whole relational query, then
   evaluate the functions and the predicates over their outputs on its rows,
   with native semantics. Return nil before acquisition otherwise."
-  [runtime compilation input execute? compile-prefix compile-branch]
-  (when-let [{:keys [fetched locals vars query]}
+  [runtime compilation input execute? compile-prefix compile-branch
+   compile-locals]
+  (when-let [{:keys [fetched locals query]}
              (local-shape compilation input)]
     (let [branch (assoc compilation :compiled
-                        (:compiled (compile-branch query)))
+                        (:compiled (compile-branch query input)))
           shape  (plan! runtime branch input)
           plan   (when (nil? shape)
                    (relational/branch-plan! runtime branch input))]
@@ -1587,15 +1554,11 @@
                                       compile-prefix))]
           (when (or plan ready)
             (try
-              (let [groups   (session/acquire! runtime
+              (let [compute! (compile-locals runtime locals fetched)
+                    groups   (session/acquire! runtime
                                                (:prepared compilation))
-                    parsed   (get-in compilation [:compiled :parsed])
                     branches (volatile! [])
-                    releases (volatile! [])
-                    release! (fn []
-                               (release-stage! branches)
-                               (run! #(%) @releases)
-                               (vreset! releases []))]
+                    releases (volatile! [])]
                 (try
                   (let [rows (if ready
                                (:result (run-prepared!
@@ -1610,19 +1573,10 @@
                                        (assoc plan
                                               :group (first groups)
                                               :row-releases releases)))))]
-                    (if-not execute?
-                      {:result nil :fragment? true}
-                      (let [[token collected]
-                            (evaluate-locals! runtime fetched locals vars
-                                              rows)]
-                        (try
-                          ;; The result charges its rows next.
-                          (release!)
-                          {:fragment? true
-                           :result    (relational/finish!
-                                        runtime parsed nil collected false)}
-                          (finally (control/release! token))))))
-                  (finally (release!))))
+                    {:result (when execute? (compute! rows)) :fragment? true})
+                  (finally
+                    (release-stage! branches)
+                    (run! #(%) @releases))))
               (catch Throwable e
                 (vreset! primary e)
                 (throw e))

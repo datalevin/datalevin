@@ -1831,6 +1831,21 @@
                                    input-tuples snapshots))))
     (catch Throwable e (fail-program! (:runtime compilation) compilation e))))
 
+(defn- compile-locals!
+  "Plan extracted scalar clauses before opening the provider. The fetched
+  relation supplies the actual input rows when the program runs."
+  [runtime parsed fetched]
+  (let [columns (mapv #(column % :data true) fetched)
+        body    (planning/capture! runtime [] parsed [] {} (set fetched) nil)
+        program (compile! runtime body columns [])]
+    (fn [rows]
+      (retain! runtime (containers! runtime (count rows) (count fetched)))
+      (let [tuples (FastList. (count rows))]
+        (doseq [row rows]
+          (control/check-active! (:control runtime))
+          (.add tuples (object-array row)))
+        (result! runtime (assoc-in program [:input :tuples] tuples))))))
+
 (defn- placed-relation!
   [runtime compilation input snapshots execute? check! reduction]
   (let [join!   #(joined! runtime check! %1 %2)
@@ -1852,32 +1867,29 @@
           (semijoin/try-plan! runtime compilation input execute? join! finish!)
           (site-join/try-plan! runtime compilation input execute? join! finish!
                                nil)
-          (let [input-vars (set (map :variable (:columns input)))
+          (let [capture
+                (fn [rt entries query in]
+                  (planning/capture! rt entries query [] (:bindings in)
+                                     (set (map :variable (:columns in))) nil))
+                compile-branch
+                (fn [query in] (capture runtime (:entries in) query in))
                 compile-prefix
-                (fn [prefix-runtime shape run?]
-                  (let [prefix  (planning/capture! prefix-runtime
-                                                   (:native-entries shape)
-                                                   (:prefix-query shape) []
-                                                   (:bindings input)
-                                                   input-vars nil)
+                (fn [prefix-runtime shape in run?]
+                  (let [prefix  (capture prefix-runtime (:native-entries shape)
+                                         (:prefix-query shape) in)
                         program (compile-program! prefix-runtime prefix nil nil
                                                   snapshots
                                                   (select-keys
-                                                    input
+                                                    in
                                                     [:columns :relation]))]
                     (when run? (execute! prefix-runtime program))))]
-            (or (fragment/try-union!
-                  runtime compilation input execute? compile-prefix
-                  #(planning/capture! runtime (:entries input) % []
-                                      (:bindings input) input-vars nil))
-                (fragment/try-anti!
-                  runtime compilation input execute? compile-prefix
-                  #(planning/capture! runtime (:entries input) % []
-                                      (:bindings input) input-vars nil))
-                (fragment/try-local-functions!
-                  runtime compilation input execute? compile-prefix
-                  #(planning/capture! runtime (:entries input) % []
-                                      (:bindings input) input-vars nil))
+            (or (fragment/try-union! runtime compilation input execute?
+                                     compile-prefix compile-branch)
+                (fragment/try-anti! runtime compilation input execute?
+                                    compile-prefix compile-branch)
+                (fragment/try-local-functions! runtime compilation input
+                                               execute? compile-prefix
+                                               compile-branch compile-locals!)
                 (fragment/try! runtime compilation input snapshots execute?
                                compile-prefix reduction)))))))
 
@@ -1944,14 +1956,17 @@
 
 (defn with-shared-sources!
   "Acquire the original groups once for pricing and all selected stages.
-  If placement wins, the original compilation borrows those groups too."
+  All parts and probes of the rewrite share one estimation allowance."
   [runtime {:keys [compilation] :as captured} f]
   (with-program-views runtime compilation
     (fn [snapshots]
       (let [[owner borrowed] (session/share! runtime (:prepared compilation))
             sources          (into {} (map (juxt :symbol identity))
                                    (get-in captured [:input :entries]))]
-        (f (assoc owner ::input-program/sources sources ::snapshots snapshots)
+        (f (assoc owner
+                  ::input-program/sources sources
+                  ::snapshots snapshots
+                  ::estimate (relational/estimator owner (:planning borrowed)))
            (assoc-in captured [:compilation :prepared] borrowed))))))
 
 (defn- capture-query!
@@ -1998,6 +2013,11 @@
   [runtime {:keys [compilation input]} mode snapshots execute?]
   (let [check!      #(control/check-active! (:control runtime))
         reduction   (:reduction mode)
+        ;; Ordinary placement can spend only what rewrite pricing left.
+        compilation
+        (if-let [estimate (::estimate runtime)]
+          (update-in compilation [:prepared :planning] merge (estimate))
+          compilation)
         delegated   (placed-relation! runtime compilation input snapshots
                                       execute? check! reduction)
         independent (:independent-driver delegated)]
@@ -2045,21 +2065,23 @@
   The selected stage runs the exact plan in its original workspace."
   [runtime query arguments explain-options]
   (ensure! (::snapshots runtime))
-  (let [{:keys [input compilation diagnostics]}
-        (capture-query! runtime query arguments (get query :query-source {})
-                        explain-options)
-        runtime (assoc runtime :diagnostics diagnostics)]
-    (binding [rt/*runtime* runtime]
-      (when-let [plan (relational/plan! runtime compilation input)]
-        (let [estimate (relational/estimator
-                         runtime (get-in compilation [:prepared :planning]))]
-          (when-let [hint (estimate (:group plan) plan)]
-            {:estimate hint
-             :execute (fn []
-                        (binding [rt/*runtime* runtime]
-                          (run-delegated! runtime plan
-                                          {:explain-options explain-options
-                                           :with-result? true})))}))))))
+  (let [estimate (::estimate runtime)
+        {:keys [estimate-max-requests estimate-budget-ms]} (estimate)]
+    (when (and (pos? (long estimate-max-requests))
+               (pos? (long estimate-budget-ms)))
+      (let [{:keys [input compilation diagnostics]}
+            (capture-query! runtime query arguments (get query :query-source {})
+                            explain-options)
+            runtime (assoc runtime :diagnostics diagnostics)]
+        (binding [rt/*runtime* runtime]
+          (when-let [plan (relational/plan! runtime compilation input)]
+            (when-let [hint (estimate (:group plan) plan)]
+              {:estimate hint
+               :execute (fn []
+                          (binding [rt/*runtime* runtime]
+                            (run-delegated!
+                              runtime plan {:explain-options explain-options
+                                            :with-result? true})))})))))))
 
 (defn run-captured!
   "Place a captured query through the ordinary relational, fragment and
