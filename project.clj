@@ -129,7 +129,9 @@
                    #"datalevin/binding/cpp/IPendingReader\.class$"
                    #"datalevin/tx_group/test_support"
                    #"datalevin/tx_group/batch/(env|private|recovery)([/$_.]|$)"
-                   #"_test" #"\/test\/" #"test\d" #"\/data\.json"
+                   ;; AOT class names put the function after the first $.
+                   ;; Match _test only in the namespace, as in foo_test$bar.
+                   #"^[^$]*_test" #"\/test\/" #"test\d" #"\/data\.json"
                    #"all\.json"
                    #"\.csv" #"\.edn" #"\.java"
                    #"\.md" #"\.txt"
