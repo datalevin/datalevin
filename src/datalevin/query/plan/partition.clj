@@ -16,13 +16,18 @@
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.predicate :as qpred]
    [datalevin.storage :as storage]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
+   [datalevin.utl QueryKey$RowSet]
    [java.util ArrayList Collection List]
    [java.util.concurrent Callable ForkJoinPool ForkJoinTask
     ForkJoinWorkerThread]
    [java.util.concurrent.atomic AtomicInteger]
    [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defn- projects? [step]
+  (= :project-distinct (:op (first (peek (:tail step))))))
 
 (defn- partition-safe-step?
   [step step-type]
@@ -32,7 +37,7 @@
     ;; The planner admits only pure comparisons into TuplePredicateStep.
     :tuple-predicate true
     :semi-join       (every? #(partition-safe-step? % step-type)
-                             (:join-steps step))
+                             (:join-steps (:params step step)))
     :merge
     (and (nil? (:result step))
          (every? (fn [[_ opts]]
@@ -43,9 +48,13 @@
 (defn- partition-step-count
   ^long [steps step-type]
   (reduce (fn [^long n step]
-            (+ n (if (= :semi-join (step-type step))
-                   (partition-step-count (:join-steps step) step-type)
-                   1)))
+            (let [work (if (= :semi-join (step-type step))
+                         (partition-step-count
+                           (:join-steps (:params step step)) step-type)
+                         1)]
+              (+ n work (count (:tail step))
+                 (if (:pushed-filter? step) 1 0)
+                 (if (projects? step) -1 0))))
           0 steps))
 
 (defn- next-partition-segment
@@ -59,6 +68,7 @@
                 (long
                   (loop [end (u/long-inc idx)]
                     (if (and (< end n)
+                             (not (projects? (nth steps (dec end))))
                              (partition-safe-step? (nth steps end) step-type))
                       (recur (u/long-inc end))
                       end)))]
@@ -141,8 +151,18 @@
 
 (def ^:private ^:const ranges-per-participant 16)
 
+(defn- merge-distinct!
+  "Ranges project independently. Keep the first row per key in range
+  order before any later step can observe the merged relation."
+  [^QueryKey$RowSet seen ^Collection out ^List rows]
+  (dotimes [i (.size rows)]
+    (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+    (let [row ^objects (.get rows i)]
+      (when (.add seen row) (.add out row)))))
+
 (defn- execute-partitioned-steps
-  [db steps ^List tuples participants step-execute finish-range]
+  [db steps ^List tuples participants step-execute
+   {:keys [finish-range sink]}]
   (let [participants (long participants)
         n            (.size tuples)
         range-count  (min n (* ranges-per-participant participants))
@@ -181,12 +201,17 @@
       ;; Each range owns a result slot, so completion order cannot reorder
       ;; tuples.
       (let [total-count (reduce + 0 (map #(.size ^List (:tuples %)) results))
-            out         (FastList. (int total-count))
+            seen        (when (projects? (peek steps)) (QueryKey$RowSet. 16))
+            ^Collection out
+            (or sink (if seen (FastList.) (FastList. (int total-count))))
             counts      (long-array (count steps))]
         (doseq [{part-tuples :tuples part-counts :counts} results]
-          (.addAll out ^Collection part-tuples)
+          (if seen
+            (merge-distinct! seen out part-tuples)
+            (.addAll out ^Collection part-tuples))
           (doseq [[idx count] (map-indexed vector part-counts)]
             (aset-long counts idx (+ (aget counts idx) (long count)))))
+        (when seen (aset-long counts (dec (count steps)) (.size out)))
         {:tuples out :counts (vec counts) :range-count range-count})
       (catch Throwable e
         ;; Finish in-flight reads before the caller can release the database.
@@ -196,7 +221,7 @@
 
 (defn- execute-partition-segment
   [db steps segment-start segment-end ^List source step-type step-execute
-   explain finish-range]
+   explain {:keys [finish-range sink] :as output}]
   (let [segment-start (long segment-start)
         segment-end   (long segment-end)]
     (loop [idx    segment-start
@@ -223,7 +248,7 @@
               (let [segment (subvec steps idx segment-end)
                     result
                     (execute-partitioned-steps
-                      db segment tuples participants step-execute finish-range)]
+                      db segment tuples participants step-execute output)]
                 (when explain
                   (vswap! explain update :partitioned-execution (fnil conj [])
                           (cond->
@@ -247,6 +272,9 @@
                                :next-step-type
                                (when (< segment-end (count steps))
                                  (step-type (nth steps segment-end)))}
+                            (projects? (peek segment))
+                            (assoc :global-distinct? true)
+                            sink (assoc :terminal-sink? true)
                             finish-range
                             (assoc :local-minimum
                                    {:input-rows (peek (:counts result))
@@ -268,6 +296,10 @@
      db steps step-type step-execute pipeline-span explain first-segment nil))
   ([db steps step-type step-execute pipeline-span explain first-segment
     finish-range]
+   (execute db steps step-type step-execute pipeline-span explain first-segment
+            finish-range nil))
+  ([db steps step-type step-execute pipeline-span explain first-segment
+    finish-range {:keys [sink finish-span]}]
    (loop [idx     0
           tuples  nil
           counts  []
@@ -278,9 +310,10 @@
              (execute-partition-segment
                db steps start end (:tuples prefix) step-type step-execute
                explain
-               (when (= end (count steps)) finish-range))]
+               (when (= end (count steps))
+                 {:finish-range finish-range :sink sink}))]
          (recur (long end) (:tuples result)
                 (into (into counts (:counts prefix)) (:counts result))
                 (next-partition-segment steps end step-type)))
-       (let [tail (pipeline-span (subvec steps idx) tuples)]
+       (let [tail ((or finish-span pipeline-span) (subvec steps idx) tuples)]
          {:tuples (:tuples tail) :counts (into counts (:counts tail))})))))

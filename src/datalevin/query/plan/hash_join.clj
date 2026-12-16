@@ -114,12 +114,7 @@
   [db in-cols tgt-steps src sink execute-steps target]
   ;; Do not hold a lease while waiting on an upstream producer.
   (let [tgt-rel (when-not target (execute-steps nil db tgt-steps))
-        input   (FastList.)]
-    (when src
-      (loop []
-        (when-let [tuple (p/produce src)]
-          (.add input tuple)
-          (recur))))
+        input   (p/materialize src)]
     (if target
       (hash-join-execute-into db in-cols tgt-steps input sink execute-steps
                               target)

@@ -124,6 +124,19 @@
   [db steps n sink counting? step-execute-pipe]
   (run-pipeline-into db steps n nil sink counting? step-execute-pipe))
 
+(defn finish-span
+  "Stream a suffix after a partition merge. A final parallel segment
+  may already have merged its ranges directly into the collector."
+  [db steps source ^Collection sink step-execute-pipe]
+  (let [n (count steps)]
+    (case n
+      0 (when-not (identical? source sink)
+          (p/add-batch sink source))
+      1 (step-execute-pipe (first steps) db (p/list-tuple-pipe source) sink)
+      (run-pipeline-into db steps n (p/list-tuple-pipe source) sink false
+                         step-execute-pipe)))
+  {:tuples sink})
+
 (defn execute-span
   [db steps ^List source counting? step-execute step-execute-pipe]
   (let [n (long (count steps))]

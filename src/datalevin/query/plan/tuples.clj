@@ -34,11 +34,37 @@
 (defn projection [attrs symbols]
   {:op :project-distinct :outputs (mapv attrs symbols)})
 
+(defn- hash-instruction
+  "Describe the equijoin layout. The bound step owns build execution,
+  including any posting probes or sideways information passing."
+  [{:keys [in-cols cols tgt-steps posting-target sip-domain-id link]}]
+  (let [left   (cols/cols->attrs in-cols)
+        right  (mapv cols/column-var (:cols (peek tgt-steps)))
+        keys   (into [] (keep-indexed (fn [i v]
+                                        (when-some [k (left v)] [k i])))
+                     right)
+        layout (into (mapv cols/column-var in-cols) (remove left) right)]
+    (when (and (seq keys)
+               (= (count left) (count in-cols))
+               (apply distinct? right)
+               (= layout (mapv cols/column-var cols)))
+      (cond-> {:op :hash-join :input-width (count left)
+               :build-width (count right) :keys keys}
+        (or posting-target sip-domain-id (= :_ref (:type link)))
+        (assoc :fixed-input? true)))))
+
 (defn- instruction [step step-type]
   (case (step-type step)
     :init (index/initial step)
     :merge (index/merge-lookup step)
     :link (index/value-lookup step)
+    :hash-join (hash-instruction step)
+    :semi-join
+    (when (= (:in-cols step) (:cols step))
+      (let [n (count (:in-cols step))]
+        {:op :semi-join :input-width n
+         :keys (vec (or (:key-indices step) (range n)))
+         :access (if (:scan-key-index step) :scan :index)}))
     :project-distinct
     (projection (cols/cols->attrs (:in-cols step)) (:variables step))
     :tuple-predicate
@@ -113,7 +139,9 @@
                              (instance? DB (:database options))
                              (opt/push-filter? ops width i (params i)))
                   step  (cond
-                          push? (push-filter bind (ops i) (params i) tail)
+                          push?
+                          (assoc (push-filter bind (ops i) (params i) tail)
+                                 :pushed-filter? true)
                           tail  (bind (ops i) (params i) tail)
                           :else (bind (ops i) (params i)))]
               (recur j (conj out step)
@@ -240,8 +268,9 @@
 
 (defn- execute-one
   "Execute one instruction in the schedule, writing to an optional sink."
-  [inst params db source sink counting?]
+  [inst params db source sink counting? join!]
   (case (:op inst)
+    (:hash-join :semi-join) (join! params db source sink)
     (:ave-scan :eav-point) (scan/init-execute db params sink counting? inst)
     :eav-lookup (scan/merge-execute db source sink params inst)
     :ave-lookup (scan/link-execute db source sink params inst)
@@ -257,14 +286,23 @@
 (defn execute
   "A fused consumer sees either individual rows or whole producer batches.
   Allocate predicate scratch and distinct state per execution."
-  [inst params tail db source sink counting?]
+  [inst params tail db source sink counting? join!]
   (if tail
     (let [target (or sink (FastList.))
           slots  (:outputs (first (peek tail)))
           tests  (if slots (pop tail) tail)
-          src    (if (and source (nil? sink))
-                   (pipe/list-tuple-pipe source)
-                   source)]
-      (execute-one inst params db src (row-sink tests slots target) false)
+          output (row-sink tests slots target)]
+      ;; A partition is already a batch. Keep the native list lookup and
+      ;; apply the fused tail to its result without repacking the input.
+      (if (and source
+               (nil? sink)
+               (#{:eav-lookup :ave-lookup} (:op inst)))
+        (when-let [rows (execute-one inst params db source nil false join!)]
+          (pipe/add-batch output rows))
+        (let [src (if (and source
+                           (nil? sink))
+                    (pipe/list-tuple-pipe source)
+                    source)]
+          (execute-one inst params db src output false join!)))
       target)
-    (execute-one inst params db source sink counting?)))
+    (execute-one inst params db source sink counting? join!)))

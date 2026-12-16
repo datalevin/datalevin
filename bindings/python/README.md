@@ -923,6 +923,27 @@ for manual KV commit and abort. Prepare reads on the transaction handle to
 see staged writes. Open DBIs before starting a transaction. Native transaction
 callbacks currently require `timeout_ms=None`.
 
+Run the shared-server concurrency tests from `bindings/python` with the
+virtual environment active. Each scenario uses a separate database on a
+temporary local server. The default run covers concurrent commits and
+aborts, readers during transfers across two databases, and recovery after
+a client crash, administrator disconnect or TCP interruption. When the
+Rust extension is installed, the JVM run also mixes JVM and native writers
+on the same database.
+
+```bash
+pytest tests/test_remote_concurrency.py
+DATALEVIN_BACKEND=native pytest tests/test_remote_concurrency.py
+DATALEVIN_STRESS=1 pytest tests/test_remote_concurrency.py -k stress
+DATALEVIN_STRESS=burst pytest tests/test_remote_concurrency.py -k burst
+```
+
+The stress cases run 1,000 explicit transactions with ten writers and
+1,000 add/retract transactions with 100 connected writers. The burst case
+opens 100 explicit transactions concurrently for ten rounds. It also
+exercises connection admission because the native backend authenticates
+a dedicated client for each transaction.
+
 The test suite also executes every case selected by the active release in the
 sibling `dtlvtest` golden spec. It discovers `../dtlvtest` automatically; set
 `DTLVTEST_ROOT=/path/to/dtlvtest` for a checkout elsewhere. The conformance

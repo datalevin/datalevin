@@ -85,11 +85,15 @@
     (is (= #{[1 "A" 6]} (d/q query s lines)))
     (let [only-total (into '[:find ?total] (drop-while #(not= :in %) query))]
       (is (= #{[6]} (d/q only-total s lines))))
-    (is (= :query-source/limit
-           (try (d/q (assoc-in query [(dec (count query)) :limits :result-rows]
-                               0) s lines) nil
-                (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
-    (is (= :close-session (last (events s))))
+    (let [before  (count (events s))
+          limited (assoc-in query [(dec (count query)) :limits :result-rows] 0)]
+      (is (= :query-source/limit
+             (try (d/q limited s lines) nil
+                  (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+      ;; An already dispatched cancellation callback can run after close.
+      (let [calls (remove #{:cancel} (drop before (events s)))]
+        (is (= 1 (count (filter #{:close-session} calls))))
+        (is (= :close-session (last calls)))))
     (is (= #{} (d/q query s [])))))
 
 (deftest grouped-query-shares-the-source-session

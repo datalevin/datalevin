@@ -207,12 +207,47 @@
        (seq slots)
        (every? #(slot? width %) slots)))
 
+(defn- probe-layout?
+  "Retained slots select original probe columns in their original order."
+  [width {:keys [input-width retained fixed-input?]}]
+  (if retained
+    (and (not fixed-input?)
+         (pos-int? input-width)
+         (projection? input-width retained)
+         (= width (count retained))
+         (apply < retained))
+    (= width input-width)))
+
+(defn- join-width
+  "A hash join keeps the probe prefix and appends non-key build slots.
+  A semijoin only tests membership and retains the input layout."
+  [width {:keys [op input-width build-width keys access] :as inst}]
+  (when (and (vector? keys)
+             (seq keys))
+    (if (= op :semi-join)
+      (when (and (= width input-width)
+                 (nil? (:retained inst))
+                 (#{:scan :index} access)
+                 (projection? width keys))
+        width)
+      (when (and (probe-layout? width inst)
+                 (pos-int? build-width)
+                 (every? #(and (vector? %)
+                               (= 2 (count %))
+                               (slot? width (first %))
+                               (slot? build-width (second %)))
+                         keys)
+                 (apply distinct? (map first keys))
+                 (apply distinct? (map second keys)))
+        (+ (long width) (- (long build-width) (count keys)))))))
+
 (defn- next-width
   "Lookups preserve the input prefix. An existence test appends nothing."
   [^long width {:keys [op entity fields attribute value guard comparison
-                       args outputs]}]
+                       args outputs] :as inst}]
   (or
     (case op
+      (:hash-join :semi-join) (join-width width inst)
       :tuple-filter
       (when (and (contains? '#{= not= < <= > >=} comparison)
                  (vector? args)

@@ -4,7 +4,7 @@
  '[clojure.walk :as walk]
  '[datalevin.core :as d]
  '[datalevin.query.cache :as cache]
- '[datalevin.rules.round-test :as fixtures]
+ '[datalevin.test.rounds :as fixtures]
  '[pokec-bench.rounds :as rounds])
 
 (def graph
@@ -17,7 +17,7 @@
 
 (def samples
   (vec (mapcat (fn [i [x y]] [[i :time x] [i :mass y]])
-               (range 100) (cycle @#'fixtures/samples))))
+               (range 100) (cycle fixtures/samples))))
 
 (defn client-slope [limit]
   (loop [t 0
@@ -36,7 +36,7 @@
   (if (= :rank task)
     (rounds/rank-cases graph limit)
     (let [program (walk/postwalk-replace {'(< ?t 100) (list '< '?t limit)}
-                                         @#'fixtures/regression)]
+                                         fixtures/regression)]
       (rounds/modes
         (fn []
           (d/q '[:find ?p . :in $ % ?n :where (model ?n ?p)]

@@ -247,8 +247,18 @@
   ([] (counted-tuple-pipe timeout/*deadline*))
   ([deadline] (->CountedTuplePipe (batched-queue deadline) 0)))
 
+(defprotocol IListInput
+  (-take-list! [source]))
+
 (deftype ListTuplePipe [^List tuples
                         ^:unsynchronized-mutable ^long i]
+  IListInput
+  (-take-list! [_]
+    (when (and (zero? i)
+               (instance? FastList tuples))
+      (timeout/assert-time-left)
+      (set! i (long (.size tuples)))
+      tuples))
   ITuplePipe
   (pipe? [_] true)
   (finish [_] nil)
@@ -273,6 +283,15 @@
 (defn list-tuple-pipe
   [tuples]
   (ListTuplePipe. tuples 0))
+
+(defn materialize
+  "Consume the remaining rows for a read-only list consumer. Borrow a
+  complete materialized input, including an ordered partition merge."
+  ^FastList [source]
+  (or (when (instance? ListTuplePipe source) (-take-list! source))
+      (let [rows (FastList.)]
+        (when source (drain-to source rows))
+        rows)))
 
 (defn remove-end-scan
   [tuples]

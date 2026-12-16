@@ -52,7 +52,12 @@ pub use search::SearchEngine;
 use datalevin_codec::nippy::Value as NippyValue;
 use std::fmt;
 #[cfg(feature = "client")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
+#[cfg(feature = "client")]
+use std::{
+    sync::Mutex,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Facade error: kind mirrors the JVM `:error` key; message is the JVM
 /// message text verbatim.
@@ -396,7 +401,7 @@ impl KvDatabase {
     pub fn open_transaction(&self) -> Result<KvTransaction> {
         #[cfg(feature = "client")]
         {
-            let client = self.conn.dedicated_client()?;
+            let client = self.conn.transaction_client()?;
             let req = transaction_request("open-transact-kv", &self.name);
             match client.request(&req).map_err(Error::from)? {
                 datalevin_client::Response::Complete(_) => Ok(KvTransaction {
@@ -423,7 +428,7 @@ impl KvDatabase {
 pub struct KvTransaction {
     store: KvDatabase,
     #[cfg(feature = "client")]
-    client: datalevin_client::Client,
+    client: TransactionClient,
 }
 
 impl KvTransaction {
@@ -505,7 +510,7 @@ impl KvTransaction {
     pub fn commit(self) -> Result<()> {
         #[cfg(feature = "client")]
         {
-            finish_transaction(&self.client, "close-transact-kv", &self.store.name)
+            self.client.finish("close-transact-kv", &self.store.name)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -518,7 +523,7 @@ impl KvTransaction {
     pub fn abort(&self) -> Result<()> {
         #[cfg(feature = "client")]
         {
-            finish_transaction(&self.client, "abort-transact-kv", &self.store.name)
+            self.client.finish("abort-transact-kv", &self.store.name)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -997,7 +1002,7 @@ impl Database {
     pub fn open_transaction(&self) -> Result<Transaction> {
         #[cfg(feature = "client")]
         {
-            let client = self.conn.dedicated_client()?;
+            let client = self.conn.transaction_client()?;
             let req = transaction_request("open-transact", &self.name);
             match client.request(&req).map_err(Error::from)? {
                 datalevin_client::Response::Complete(_) => Ok(Transaction {
@@ -1024,7 +1029,7 @@ impl Database {
 pub struct Transaction {
     db: Database,
     #[cfg(feature = "client")]
-    client: datalevin_client::Client,
+    client: TransactionClient,
 }
 
 impl Transaction {
@@ -1145,7 +1150,7 @@ impl Transaction {
     pub fn commit(self) -> Result<()> {
         #[cfg(feature = "client")]
         {
-            finish_transaction(&self.client, "close-transact", &self.db.name)
+            self.client.finish("close-transact", &self.db.name)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -1158,7 +1163,7 @@ impl Transaction {
     pub fn abort(&self) -> Result<()> {
         #[cfg(feature = "client")]
         {
-            finish_transaction(&self.client, "abort-transact", &self.db.name)
+            self.client.finish("abort-transact", &self.db.name)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -1362,16 +1367,6 @@ fn pull_args(
     ]))
 }
 
-/// Commit or abort one explicit transaction. Both control messages
-/// answer with `:command-complete`; an abort marks the following close
-/// idempotent server-side.
-#[cfg(feature = "client")]
-fn finish_transaction(client: &datalevin_client::Client, ty: &str, db: &str) -> Result<()> {
-    let req = tx_client_request(ty, db, None);
-    client.call(&req).map_err(Error::from)?;
-    Ok(())
-}
-
 #[cfg(feature = "client")]
 fn tx_ack(
     client: &datalevin_client::Client,
@@ -1496,8 +1491,48 @@ struct ConnectionInner {
     #[cfg(feature = "client")]
     config: datalevin_client::ClientConfig,
     #[cfg(feature = "client")]
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
+    #[cfg(feature = "client")]
+    idle_transaction_client: Mutex<Option<datalevin_client::Client>>,
     addr: String,
+}
+
+/// Own a socket for the transaction's lifetime. A transaction with an
+/// unconfirmed outcome drops its client, closing the socket so the server
+/// can release the writer. Reuse is safe after an acknowledged finish.
+#[cfg(feature = "client")]
+struct TransactionClient {
+    conn: Connection,
+    client: Option<datalevin_client::Client>,
+    finished: AtomicBool,
+}
+
+#[cfg(feature = "client")]
+impl TransactionClient {
+    fn finish(&self, ty: &str, db: &str) -> Result<()> {
+        let result = self.call(&tx_client_request(ty, db, None));
+        self.finished.store(result.is_ok(), Ordering::Relaxed);
+        result.map(|_| ()).map_err(Error::from)
+    }
+}
+
+#[cfg(feature = "client")]
+impl std::ops::Deref for TransactionClient {
+    type Target = datalevin_client::Client;
+
+    fn deref(&self) -> &Self::Target {
+        self.client.as_ref().expect("checked-out transaction client")
+    }
+}
+
+#[cfg(feature = "client")]
+impl Drop for TransactionClient {
+    fn drop(&mut self) {
+        if *self.finished.get_mut() {
+            self.conn
+                .return_transaction_client(self.client.take().expect("transaction client"));
+        }
+    }
 }
 
 impl std::fmt::Debug for ConnectionInner {
@@ -1545,7 +1580,8 @@ impl Connection {
                 client: Some(client),
                 addr: config.addr.clone(),
                 config,
-                closed: std::sync::atomic::AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                idle_transaction_client: Mutex::new(None),
             }),
         })
     }
@@ -1566,12 +1602,42 @@ impl Connection {
             .ok_or_else(|| Error::unsupported_feature("client feature disabled"))
     }
 
-    /// One freshly authenticated, one-connection client for an
-    /// explicit transaction. The server pins the transaction to this
-    /// client's socket, so it must not share the ordinary pool.
+    /// Prepare a dedicated socket during store open, as the JVM does.
     #[cfg(feature = "client")]
-    fn dedicated_client(&self) -> Result<datalevin_client::Client> {
-        self.one_connection_client(self.inner.config.timeout)
+    fn prepare_transaction_client(&self) -> Result<()> {
+        if self.inner.idle_transaction_client.lock().unwrap().is_none() {
+            let client = self.one_connection_client(self.inner.config.timeout)?;
+            let socket = client.pool().checkout(Instant::now() + client.timeout())?;
+            client.pool().release(socket);
+            self.return_transaction_client(client);
+        }
+        self.check_open()
+    }
+
+    /// Check out the dedicated client exclusively. Overlapping transactions
+    /// can still acquire independent clients, including on different stores.
+    #[cfg(feature = "client")]
+    fn transaction_client(&self) -> Result<TransactionClient> {
+        self.check_open()?;
+        let idle = self.inner.idle_transaction_client.lock().unwrap().take();
+        let client = match idle {
+            Some(client) => client,
+            None => self.one_connection_client(self.inner.config.timeout)?,
+        };
+        self.check_open()?;
+        Ok(TransactionClient {
+            conn: self.clone(),
+            client: Some(client),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(feature = "client")]
+    fn return_transaction_client(&self, client: datalevin_client::Client) {
+        let mut idle = self.inner.idle_transaction_client.lock().unwrap();
+        if idle.is_none() && !self.is_closed() {
+            *idle = Some(client);
+        }
     }
 
     /// A new client outside the pool, which `close` does not reach, so
@@ -1632,10 +1698,13 @@ impl Connection {
             }
             req = req.with("opts", NippyValue::Map(opt_entries));
             match self.client()?.request(&req).map_err(Error::from)? {
-                datalevin_client::Response::Complete(_) => Ok(Database {
-                    conn: self.clone(),
-                    name: name.to_string(),
-                }),
+                datalevin_client::Response::Complete(_) => {
+                    self.prepare_transaction_client()?;
+                    Ok(Database {
+                        conn: self.clone(),
+                        name: name.to_string(),
+                    })
+                }
                 datalevin_client::Response::Error(e) => Err(e.into()),
                 other => Err(Error::new(
                     ErrorKind::Protocol(format!("unexpected open response {other:?}")),
@@ -1661,11 +1730,14 @@ impl Connection {
                 req = req.with("opts", to_nippy(opts)?);
             }
             match self.client()?.request(&req).map_err(Error::from)? {
-                datalevin_client::Response::Complete(_) => Ok(KvDatabase {
-                    conn: self.clone(),
-                    name: name.to_string(),
-                    owned: true,
-                }),
+                datalevin_client::Response::Complete(_) => {
+                    self.prepare_transaction_client()?;
+                    Ok(KvDatabase {
+                        conn: self.clone(),
+                        name: name.to_string(),
+                        owned: true,
+                    })
+                }
                 datalevin_client::Response::Error(e) => Err(e.into()),
                 other => Err(Error::new(
                     ErrorKind::Protocol(format!("unexpected open-kv response {other:?}")),
@@ -1687,8 +1759,11 @@ impl Connection {
     pub fn close(&self) {
         #[cfg(feature = "client")]
         if let Some(client) = &self.inner.client {
-            let closed = &self.inner.closed;
-            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner.closed.store(true, Ordering::SeqCst);
+            let idle = self.inner.idle_transaction_client.lock().unwrap().take();
+            if let Some(transaction_client) = idle {
+                transaction_client.close();
+            }
             client.close();
         }
     }
@@ -1698,7 +1773,7 @@ impl Connection {
     pub fn is_closed(&self) -> bool {
         #[cfg(feature = "client")]
         {
-            self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+            self.inner.closed.load(Ordering::SeqCst)
         }
         #[cfg(not(feature = "client"))]
         {

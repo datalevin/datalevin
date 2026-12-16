@@ -15,6 +15,7 @@
    datalevin.test.index
    datalevin.test.listen
    datalevin.test.lru
+   datalevin.test.optimizations
    datalevin.test.spill
    datalevin.test.validation
    datalevin.test.subsystems
@@ -24,8 +25,6 @@
    datalevin.native-value-test
    datalevin.serialization-context-test
    datalevin.storage-buffer-test
-   datalevin.tx-compiler-route-test
-   datalevin.tx-compile-test
    datalevin.util-test
    datalevin.wire-buffer-test)
   (:gen-class))
@@ -44,6 +43,7 @@
           'datalevin.test.index
           'datalevin.test.listen
           'datalevin.test.lru
+          'datalevin.test.optimizations
           'datalevin.test.spill
           'datalevin.test.validation
           'datalevin.test.subsystems
@@ -53,8 +53,6 @@
           'datalevin.native-value-test
           'datalevin.serialization-context-test
           'datalevin.storage-buffer-test
-          'datalevin.tx-compiler-route-test
-          'datalevin.tx-compile-test
           'datalevin.util-test
           'datalevin.wire-buffer-test)]
     (System/exit (if (zero? ^long (+ ^long fail ^long error)) 0 1))))

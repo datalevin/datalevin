@@ -18,6 +18,11 @@
     :eav-lookup (cons (:entity inst) (keep (comp :fidx second) (:fields inst)))
     :ave-lookup (filter int? [(:value inst) (:entity inst)
                               (get-in inst [:guard :value])])
+    :hash-join (if (:fixed-input? inst)
+                 (range (:input-width inst))
+                 (map first (:keys inst)))
+    ;; Witness steps may use probe fields beyond their membership key.
+    :semi-join (range (:input-width inst))
     :project-distinct (:outputs inst)
     nil))
 
@@ -33,13 +38,15 @@
              (apply < (map :db/aid props))))))
 
 (defn- advance
-  ^long [^long at {:keys [op fields entity value? mode outputs]}]
+  ^long [^long at {:keys [op fields entity value? mode outputs
+                           build-width keys]}]
   (case op
     :ave-scan (if value? 2 1)
     :project-distinct (count outputs)
     :eav-point (if (= :value mode) 2 1)
     :ave-lookup (if (= :append entity) (inc at) at)
     :eav-lookup (+ at (count (remove (comp :skip? second) fields)))
+    :hash-join (+ at (- (long build-width) (count keys)))
     at))
 
 (defn- unused
@@ -99,6 +106,12 @@
                 :eav-lookup
                 (-> inst (update :entity slot)
                     (update :fields rewrite-fields at dead slot))
+                :hash-join
+                (if (some dead (range at))
+                  (assoc inst
+                         :retained (into [] (remove dead) (range at))
+                         :keys (mapv (fn [[l r]] [(slot l) r]) (:keys inst)))
+                  inst)
                 :tuple-filter (update inst :args #(mapv slot %))
                 :project-distinct (update inst :outputs #(mapv slot %))
                 inst)]
@@ -153,7 +166,7 @@
   producer. Stop at the next access, layout change or opaque operation."
   ^long [ops ^long start]
   (let [end (inc start)]
-    (if (#{:ave-scan :eav-point :eav-lookup :ave-lookup}
+    (if (#{:ave-scan :eav-point :eav-lookup :ave-lookup :hash-join :semi-join}
           (:op (ops start)))
       (loop [i end]
         (case (:op (get ops i))
