@@ -20,7 +20,7 @@
 
 (def version
   "Version number of Datalevin"
-  "1.2.12")
+  "1.2.13")
 
 (def version-file-name
   "Name of the file that stores version on disk"

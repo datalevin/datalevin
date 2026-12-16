@@ -1,6 +1,6 @@
 # Change Log
 
-## WIP
+## 1.2.13 (2026-12-16)
 
 ### Added
 - [Rule] aggregation in rule head, with `:with` for identity. Now Datalevin

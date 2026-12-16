@@ -317,7 +317,7 @@ for EDN data.
 This repository contains several [benchmarks](benchmarks) that compare
 performance of Datalevin with other systems.
 
-The results below use Datalevin 1.2.12 on a 12-core Apple M3 Pro with 36 GB
+The results below use Datalevin 1.2.13 on a 12-core Apple M3 Pro with 36 GB
 of memory. Each benchmark includes commands for running the comparison.
 
 ### Write

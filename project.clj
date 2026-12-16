@@ -1,4 +1,4 @@
-(def version "1.2.12")
+(def version "1.2.13")
 
 (def common-uberjar-exclusions
   [#"datalevin/tx_state([$_.]|$)"
@@ -48,7 +48,7 @@
    [org.clojars.huahaiy/dtlvnative-linux-x86_64 "1.2.6"]
    [org.clojars.huahaiy/dtlvnative-windows-x86_64 "1.2.6"]
    [org.roaringbitmap/RoaringBitmap "1.6.32"]
-   [com.github.luben/zstd-jni "1.6.0-2"]]
+   [com.github.luben/zstd-jni "1.6.0-1"]]
   :dependencies
   [[org.clojure/clojure :scope "provided"]
    [com.alipay.sofa/jraft-core :exclusions [org.rocksdb/rocksdbjni]]
