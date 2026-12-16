@@ -5,7 +5,8 @@
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.counts :as counts]
-   [datalevin.query.optimizer.parallel :as parallel])
+   [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.plan.physical-ir :as ir])
   (:import
    [datalevin.cpp ColumnCounts ColumnFilter ColumnInput EavColumns]
    [datalevin.storage Store]
@@ -98,8 +99,14 @@
                       '[:find (count-distinct ?r) . :where [?e :ref ?r]]
                       '[:find (count-distinct ?n) :where [?e :n ?n]]
                       '[:find (count-distinct ?f) . :where [?e :flag ?f]]]]
-          (let [plan (run form)]
+          (let [plan     (run form)
+                physical (:physical-ir plan)]
             (is (= :ave (:access plan)))
+            (is (= :ave-scan (get-in physical [:input :op])))
+            (is (= physical (get-in (d/explain {} form db)
+                                    [:fused-aggregation :physical-ir])))
+            (is (= (if (= form flags) :posting-counts :distinct-keys)
+                   (:kernel (ir/analyze physical))))
             (is (nil? (get-in plan [:columnar :physical-ir])))))
         (is (empty? (:entries @pool)))
         (is (not= :columns (:access (run refs))))

@@ -1821,9 +1821,13 @@ the body's own except the shared ones. The provider keeps a row when no
 combination of body facts matches its shared values, as SQL `NOT EXISTS`
 does, and declines what it cannot express.
 
-A `[(ground c) ?x]` in a negated body, with a non-nil constant and an
-output no other clause or input names, binds one value whatever the row,
-so the body is planned without it. A negated call of a rule with several
+A negated body over sources may hold flat scalar calls, such as `tuple`
+or arithmetic, as functions or predicates: core evaluates them on the
+body's rows, with native semantics, so a zero divisor or an overflow fails
+the query with `:query-source/arithmetic` as it would natively. A
+`[(ground c) ?x]` with a non-nil constant and an output no other clause or
+input names binds one value whatever the row, so the body is planned
+without it, and a body of facts alone can still run in the provider. A negated call of a rule with several
 bodies inlines as one negation per body, since no row matches the union
 when none matches a body; a `_` argument becomes a fresh variable in each
 body.

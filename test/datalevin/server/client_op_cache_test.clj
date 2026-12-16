@@ -70,3 +70,23 @@
       (swap! clock #(unchecked-add (long %) 60000000000))
       (cache/prune! c)
       (is (.isEmpty ^ConcurrentHashMap (:pending c))))))
+
+(deftest writer-timeout-releases-the-id-and-notifies-waiters
+  (let [c       (cache/create)
+        busy    {:error :server/busy :reason :write-transaction-open
+                 :retryable? true}
+        failure (ex-info "Busy" busy)
+        entry   (pending! c "op")]
+    (cache/fail! c entry failure)
+    (is (= {:status :error :exception failure}
+           (deref (:result-promise entry) 0 ::timeout)))
+    (is (empty? (:pending c)))
+    (is (empty? (:completed c)))
+    (doseq [data [(assoc busy :retryable? false)
+                  (assoc busy :outcome :indeterminate)
+                  (assoc busy :outcome :committed)
+                  {:error :other :retryable? true}]]
+      (let [id (random-uuid)
+            e  (pending! c id)]
+        (cache/fail! c e (ex-info "Retained" data))
+        (is (identical? e (get (:pending c) id)))))))

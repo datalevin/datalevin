@@ -21,6 +21,7 @@
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.partition :as partition]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as storage-scan]
@@ -119,60 +120,39 @@
         observe-batch)
       (read-access-all path demand bounds work db observe-batch))))
 
-(defn- known-entity-clause-present?
-  [db e attr val]
-  (if (some? val)
-    (db/-populated? db :eav e attr val)
-    (db/-ea-populated? db e attr)))
-
 (defn init-execute
-  [db attr pred val range vars know-e? result]
-  (let [get-v? (< 1 (count vars))
-        e      (first vars)]
-    (if result
-      result
-      (cond
-        know-e?
-        (let [src (doto (FastList.) (.add (object-array [e])))]
-          (if get-v?
-            (db/-eav-scan-v-list
-              db src 0 [[attr {:skip? false :pred pred}]])
-            (if (known-entity-clause-present? db e attr val)
-              src
-              (FastList.))))
-        (nil? val)
-        (db/-init-tuples-list
-          db attr (or range [[[:closed c/v0] [:closed c/vmax]]]) pred get-v?)
-        :else
-        (db/-init-tuples-list
-          db attr [[[:closed val] [:closed val]]] nil false)))))
-
-(defn init-execute-pipe
-  [db sink attr pred val range vars know-e? result counting?]
-  (let [get-v? (< 1 (count vars))
-        e      (first vars)]
-    (if result
-      (p/add-batch sink result)
-      (cond
-        know-e?
-        (if get-v?
-          (let [pipe (if counting?
-                       (p/counted-tuple-pipe)
-                       (p/tuple-pipe))
-                src  (doto ^Collection pipe
-                       (.add (object-array [e]))
-                       (p/finish))]
-            (db/-eav-scan-v
-              db src sink 0 [[attr {:skip? false :pred pred}]]))
-          (when (known-entity-clause-present? db e attr val)
-            (.add ^Collection sink (object-array [e]))))
-        (nil? val)
-        (db/-init-tuples
-          db sink attr
-          (or range [[[:closed c/v0] [:closed c/vmax]]]) pred get-v?)
-        :else
-        (db/-init-tuples
-          db sink attr [[[:closed val] [:closed val]]] nil false)))))
+  "Use the same bound access instruction for materialized and piped scans."
+  [db {:keys [vars val pred result] :as step} sink counting? inst]
+  (if result
+    (if sink (p/add-batch sink result) result)
+    (let [{:keys [op attribute predicate? value? mode]} inst
+          test (when predicate? pred)]
+      (case op
+        :ave-scan
+        (let [ranges (index/scan-ranges inst step)]
+          (if sink
+            (db/-init-tuples db sink attribute ranges test value?)
+            (db/-init-tuples-list db attribute ranges test value?)))
+        :eav-point
+        (let [e   (first vars)
+              row (object-array [e])]
+          (if (= :value mode)
+            (let [fields [[attribute {:skip? false :pred test}]]]
+              (if sink
+                (let [pipe (if counting?
+                             (p/counted-tuple-pipe)
+                             (p/tuple-pipe))]
+                  (.add ^Collection pipe row)
+                  (p/finish pipe)
+                  (db/-eav-scan-v db pipe sink 0 fields))
+                (db/-eav-scan-v-list db (doto (FastList.) (.add row))
+                                    0 fields)))
+            (let [present? (case mode
+                             :match (db/-populated? db :eav e attribute val)
+                             :exists (db/-ea-populated? db e attribute))]
+              (if sink
+                (when present? (.add ^Collection sink row))
+                (cond-> (FastList.) present? (doto (.add row)))))))))))
 
 (defn init-sample
   [db attr pred val range vars mcount]
@@ -242,17 +222,24 @@
                 (run input))))
           (finally (i/return-rtx lmdb rtx)))))))
 
-(defn merge-execute-pipe
-  [db source sink index attrs-v result]
-  (if result
+(defn merge-execute
+  [db source sink {:keys [result] :as step} inst]
+  (cond
+    (and result (nil? sink)) result
+    result
     (do (when source
           (loop []
             (when (p/produce source)
               (recur))))
         (p/add-batch sink result))
-    (let [batch-size (long c/query-pipe-batch-size)]
-      (if (zero? batch-size)
-        (db/-eav-scan-v db source sink index attrs-v)
+    :else
+    (let [index      (:entity inst)
+          attrs-v    (index/bind-fields inst step)
+          batch-size (long c/query-pipe-batch-size)]
+      (cond
+        (nil? sink) (db/-eav-scan-v-list db source index attrs-v)
+        (zero? batch-size) (db/-eav-scan-v db source sink index attrs-v)
+        :else
         (let [buffer (p/batch-buffer)]
           (loop []
             (if-let [tuple (p/produce source)]
@@ -266,10 +253,11 @@
                 (p/add-batch
                   sink (db/-eav-scan-v-list db buffer index attrs-v))))))))))
 
-(defn expand-link
+(defn- expand-link
   "Use a shared AVE cursor only for native reference keys in this read view."
-  [db rows {:keys [index attr posting-guard posting-guard-index]}]
-  (let [store (:store db)]
+  [db rows {index :value attr :attribute guard :guard}]
+  (let [store         (:store db)
+        posting-guard (:attribute guard)]
     (or (when (and posting-guard
                    (instance? Store store)
                    (not (db/pending-tx-cache? db)))
@@ -281,28 +269,31 @@
               (storage-scan/scan-postings
                 (.-lmdb ^Store store) rows index attr (:db/aid target)
                 :db.type/ref
-                [(:db/aid check) (or posting-guard-index index)]))))
+                [(:db/aid check) (:value guard)]))))
         (db/-val-eq-scan-e-list db rows index attr))))
 
-(defn link-execute-pipe
-  [db src sink {:keys [index attr var fidx] :as step}]
-  (let [batch-size (long c/query-pipe-batch-size)]
-    (if (zero? batch-size)
-      (cond
-        (int? var) (db/-val-eq-scan-e db src sink index attr var)
-        fidx       (db/-val-eq-filter-e db src sink index attr fidx)
-        :else      (db/-val-eq-scan-e db src sink index attr))
+(defn- link-batch
+  [db rows {:keys [attribute value entity] :as inst} bound]
+  (case entity
+    :bound (db/-val-eq-scan-e-list db rows value attribute bound)
+    :append (expand-link db rows inst)
+    (db/-val-eq-filter-e-list db rows value attribute entity)))
+
+(defn link-execute
+  [db src sink step inst]
+  (let [{:keys [attribute value entity]} inst
+        bound      (:var step)
+        batch-size (long c/query-pipe-batch-size)]
+    (cond
+      (nil? sink) (link-batch db src inst bound)
+      (zero? batch-size)
+      (case entity
+        :bound (db/-val-eq-scan-e db src sink value attribute bound)
+        :append (db/-val-eq-scan-e db src sink value attribute)
+        (db/-val-eq-filter-e db src sink value attribute entity))
+      :else
       (let [buffer (p/batch-buffer)
-            flush! (fn []
-                     (p/add-batch
-                       sink
-                       (cond
-                         (int? var)
-                         (db/-val-eq-scan-e-list db buffer index attr var)
-                         fidx
-                         (db/-val-eq-filter-e-list db buffer index attr fidx)
-                         :else
-                         (expand-link db buffer step))))]
+            flush! #(p/add-batch sink (link-batch db buffer inst bound))]
         (loop []
           (if-let [tuple (p/produce src)]
             (do (.add buffer tuple)

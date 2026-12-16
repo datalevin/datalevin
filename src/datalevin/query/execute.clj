@@ -75,6 +75,7 @@
    [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.count-bitmap :as plan-count-bitmap]
    [datalevin.query.plan.grouped-reference :as plan-grouped-reference]
+   [datalevin.query.plan.tuples :as tuples]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
    [datalevin.relation :as r]
@@ -159,6 +160,9 @@
       result-set))
 
   qplan/ITerminalDistinctSink
+  (-bind-projection! [_ slots]
+    (dotimes [i (alength idxs)]
+      (aset-int idxs i (int (nth slots i)))))
   (-add-distinct-batch! [_ tuples]
     (let [^List tuples tuples
           n            (.size tuples)
@@ -209,9 +213,9 @@
     (int (min Integer/MAX_VALUE (aget input-count 0)))))
 
 (defn- projected-distinct-sink
-  [attrs symbols]
+  [{:keys [outputs]}]
   (let [input-count (long-array 1)
-        idxs        (int-array (map attrs symbols))
+        idxs        (int-array outputs)
         width       (alength idxs)]
     {:sink        (ProjectedDistinctSink.
                     idxs (HashSet.) (FastList.)
@@ -486,11 +490,12 @@
       (if-let [symbols (terminal-collection-symbols context)]
         (let [attrs (qplan/step-attrs all-steps)]
           (if (every? #(contains? attrs %) symbols)
-            (let [{:keys [sink input-count]}
-                  (projected-distinct-sink attrs symbols)]
+            (let [sink-ir (tuples/projection attrs symbols)
+                  {:keys [sink input-count]}
+                  (projected-distinct-sink sink-ir)]
               (if-let [physical-operator
                        (qplan/execute-steps-into
-                         context db all-steps sink symbols)]
+                         context db all-steps sink symbols sink-ir)]
                 (let [result-set
                       (.finishResult ^IProjectedDistinctSink sink)
                       candidate-pairs (:candidate-pairs physical-operator)

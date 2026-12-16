@@ -124,7 +124,6 @@
   (doseq [body ['[[$s ?e :weight ?w] [(clojure.core/odd? ?w)]]
                '[[$s ?e :weight ?w] [(> ?missing 114)]]
                '[[$s ?e :weight ?w] [(> ?w (inc 114))]]
-               '[[$s ?e :weight ?w] [(inc ?w) ?next]]
                '[[$s ?e :weight ?w] (not [$s ?e :tag _])]]]
     (let [s       (provider)
           failure (try (d/q {:find '[?e] :in '[$s [?e ...]]
@@ -132,6 +131,20 @@
                        nil (catch clojure.lang.ExceptionInfo e (ex-data e)))]
       (is (= :query-source/unsupported (:error failure)))
       (is (empty? (filter #(= :acquire (first %)) @(:events s)))))))
+
+(deftest negative-flat-calls-evaluate-in-core
+  ;; inc's output is read by nothing, so the body matches as its pattern.
+  (let [q #(d/q {:find '[?e] :in '[$s [?e ...]]
+                 :where [(apply list 'not-join '[?e] %)]}
+                (provider) [1 2 3 4 5 6 7])]
+    (is (= (q '[[$s ?e :weight ?w]])
+           (q '[[$s ?e :weight ?w] [(inc ?w) ?next]])))
+    (is (= (q '[[$s ?e :weight ?w] [(> ?w 114)]])
+           (q '[[$s ?e :weight ?w] [(inc ?w) ?next] [(> ?next 115)]])))
+    ;; The filter keeps some rows the bare pattern removes.
+    (is (seq (q '[[$s ?e :weight ?w] [(> ?w 114)]])))
+    (is (not= (q '[[$s ?e :weight ?w]])
+              (q '[[$s ?e :weight ?w] [(> ?w 114)]])))))
 
 (deftest incomplete-filtered-absence-never-produces-an-unmatched-row
   (doseq [failure [:fetch :quota :cancel]]

@@ -889,8 +889,7 @@
                  :response-kind response-kind
                  :response      response})
               (catch Throwable t
-                (op-cache/complete! cache pending-entry
-                                    {:status :error :exception t})
+                (op-cache/fail! cache pending-entry t)
                 (throw t)))))))
     {:replay? false
      :response (exec-fn nil)}))

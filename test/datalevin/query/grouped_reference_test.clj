@@ -60,13 +60,20 @@
             explain  (d/explain {:run? true} query @conn 19 50)
             context  (execute/plan-context* (cache/parsed-q query)
                                             [@conn 19 50])
-            candidate (::plan/plan context)]
+            candidate (::plan/plan context)
+            physical  (get-in explain [:fused-aggregation :physical-ir])]
         (is (= wide (set (:result explain))))
         (is (= wide (set (binding [grouped/*enabled?* false]
                              (d/q query @conn 19 50)))))
         (is (= :grouped-reference
                (get-in explain [:executed-plan-alternative :kind])))
         (is (= :scan (get-in explain [:fused-aggregation :access])))
+        (is (= physical (edn/read-string (pr-str physical))))
+        (is (= :reference-scan (:kernel (ir/analyze physical))))
+        (is (= [19 50] (get-in physical [:input :source :input :bounds])))
+        (is (= :ave-scan (get-in physical [:operators 0 :access :op])))
+        (is (= :record/owner (get-in physical [:operators 1 :attribute])))
+        (is (nil? (ir/analyze (assoc-in physical [:operators 1 :entity] 1))))
         (is (= narrow (set (d/q query @conn 19 21))))
         (is (true? (get-in explain [:fused-aggregation
                                    :ordered-owner-lookup?])))
@@ -75,9 +82,12 @@
         (when (is (some? candidate))
           (testing "the materialized date domain can favor batched lookups"
             (let [window [[:closed 19] [:closed 21]]
-                  result (plan/execute context
-                                       (assoc candidate :window window))]
+                  result (plan/execute context (assoc candidate :window window))
+                  ir     (get-in result [:fused-aggregation-plan :physical-ir])]
               (is (= narrow (set (get-in result [:fused-aggregation :rows]))))
+              (is (= :reference-lookup (:kernel (ir/analyze ir))))
+              (is (= :eav-lookup (get-in ir [:operators 0 :access :op])))
+              (is (= [19 21] (get-in ir [:input :source :input :bounds])))
               (is (= :lookup
                      (get-in result [:fused-aggregation-plan :access])))))
           (testing "a stale schema proof is declined"
@@ -215,6 +225,8 @@
         (is (= :scan (:access summary)))
         (is (= [[:closed 10000] [:closed 17000]]
                (get-in summary [:scan-range :window])))
+        (is (= [10000 17000]
+               (get-in summary [:physical-ir :operators 0 :access :bounds])))
         (is (= 3 (get-in summary [:scan-range :root-keys])))
         (is (= 3601 (get-in summary [:scan-range :reference-rows])))))))
 
@@ -253,6 +265,8 @@
                           (is (zero? (:users @pool)))
                           (is (= (= :columns (:access summary))
                                  (some? physical)))
+                          (when (= :columns (:access summary))
+                            (is (nil? (:physical-ir summary))))
                           summary))]
             (i/assoc-opt store :columnar-memory-mib 1)
             (is (nil? (:columnar (check 0 99))))

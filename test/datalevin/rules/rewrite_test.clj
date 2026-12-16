@@ -55,6 +55,17 @@
            (d/q '[:find ?local ?a ?b :in % ?local
                   :where (g 1 ?a) (g 2 ?b)] program 999)))))
 
+(deftest ignored-rule-arguments-keep-independent-body-joins
+  (let [facts   [[1 :left 10] [1 :right 20]
+                 [2 :left 11] [2 :right 20]
+                 [10 :valid true] [20 :valid true]]
+        program '[[(matching ?e ?left ?right)
+                   [?e :left ?left] [?left :valid true]
+                   [?e :right ?right] [?right :valid true]]]]
+    (is (= #{[1]}
+           (d/q '[:find ?e :in $ % :where (matching ?e _ _)]
+                facts program)))))
+
 (defn- rule-heads-in
   [clauses]
   (into #{}

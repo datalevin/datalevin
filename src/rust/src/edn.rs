@@ -1252,11 +1252,56 @@ fn parse_instant(s: &str) -> Option<i64> {
 /// `print-char` would print its code point.
 pub fn write_string(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value);
+    write_value::<true>(&mut out, value);
     out
 }
 
-fn write_value(out: &mut String, value: &Value) {
+/// Clojure `str` for schema coercion. Collections print their elements
+/// readably, while scalar strings, decimals and special floats use Java
+/// text. The wire model sends big integers as java.math.BigInteger, so
+/// they have no `N` suffix even inside collections.
+pub fn jvm_str(value: &Value) -> Option<String> {
+    Some(match value {
+        Value::Nil => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Char(c) => c.to_string(),
+        Value::Uuid(bytes) => uuid_text(bytes),
+        Value::BigDec(d) => java_big_decimal(&d.unscaled.to_num(), d.scale),
+        Value::Float(f) if !f.is_finite() => special_float(f64::from(*f)).into(),
+        Value::Double(f) if !f.is_finite() => special_float(*f).into(),
+        // These require a JVM time zone, object identity or custom printer.
+        Value::Instant(_) | Value::Bytes(_) | Value::Floats(_) | Value::Datom(_) => return None,
+        _ => {
+            let mut out = String::new();
+            write_value::<false>(&mut out, value);
+            out
+        }
+    })
+}
+
+fn special_float(f: f64) -> &'static str {
+    if f.is_nan() {
+        "NaN"
+    } else if f.is_sign_negative() {
+        "-Infinity"
+    } else {
+        "Infinity"
+    }
+}
+
+fn uuid_text(bytes: &[u8; 16]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn write_value<const BIGINT_SUFFIX: bool>(out: &mut String, value: &Value) {
     match value {
         Value::Nil => out.push_str("nil"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -1276,7 +1321,9 @@ fn write_value(out: &mut String, value: &Value) {
         }),
         Value::BigInt(n) => {
             out.push_str(&n.to_num().to_string());
-            out.push('N');
+            if BIGINT_SUFFIX {
+                out.push('N');
+            }
         }
         Value::BigDec(d) => {
             out.push_str(&java_big_decimal(&d.unscaled.to_num(), d.scale));
@@ -1295,15 +1342,9 @@ fn write_value(out: &mut String, value: &Value) {
         }
         Value::Symbol(s) => out.push_str(s.as_str()),
         Value::Uuid(bytes) => {
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            out.push_str(&format!(
-                "#uuid \"{}-{}-{}-{}-{}\"",
-                &hex[..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..]
-            ));
+            out.push_str("#uuid \"");
+            out.push_str(&uuid_text(bytes));
+            out.push('"');
         }
         Value::Instant(ms) => {
             out.push_str("#inst \"");
@@ -1324,8 +1365,8 @@ fn write_value(out: &mut String, value: &Value) {
             let hash = std::hash::Hasher::finish(&hasher) as u32;
             out.push_str(&format!("#object[\"[F\" 0x{hash:x} \"[F@{hash:x}\"]"));
         }
-        Value::Vector(items) => write_seq(out, "[", items, "]"),
-        Value::List(items) => write_seq(out, "(", items, ")"),
+        Value::Vector(items) => write_seq::<BIGINT_SUFFIX>(out, "[", items, "]"),
+        Value::List(items) => write_seq::<BIGINT_SUFFIX>(out, "(", items, ")"),
         // Printed as Clojure holds them: equal elements collapsed.
         Value::Set(items) => {
             out.push_str("#{");
@@ -1333,7 +1374,7 @@ fn write_value(out: &mut String, value: &Value) {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_value(out, item);
+                write_value::<BIGINT_SUFFIX>(out, item);
             }
             out.push('}');
         }
@@ -1343,9 +1384,9 @@ fn write_value(out: &mut String, value: &Value) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_value(out, k);
+                write_value::<BIGINT_SUFFIX>(out, k);
                 out.push(' ');
-                write_value(out, v);
+                write_value::<BIGINT_SUFFIX>(out, v);
             }
             out.push('}');
         }
@@ -1353,9 +1394,9 @@ fn write_value(out: &mut String, value: &Value) {
             out.push_str("#datalevin/Datom [");
             out.push_str(&d.entity.to_string());
             out.push(' ');
-            write_value(out, &d.attribute);
+            write_value::<BIGINT_SUFFIX>(out, &d.attribute);
             out.push(' ');
-            write_value(out, &d.value);
+            write_value::<BIGINT_SUFFIX>(out, &d.value);
             if d.tx != 1 {
                 out.push(' ');
                 out.push_str(&d.tx.to_string());
@@ -1365,13 +1406,18 @@ fn write_value(out: &mut String, value: &Value) {
     }
 }
 
-fn write_seq(out: &mut String, open: &str, items: &[Value], close: &str) {
+fn write_seq<const BIGINT_SUFFIX: bool>(
+    out: &mut String,
+    open: &str,
+    items: &[Value],
+    close: &str,
+) {
     out.push_str(open);
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        write_value(out, item);
+        write_value::<BIGINT_SUFFIX>(out, item);
     }
     out.push_str(close);
 }

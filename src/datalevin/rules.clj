@@ -1494,24 +1494,20 @@
                   branch
 
                   head-vars    (rest head-clause)
-                  ;; For inlining, a `_` argument is a fresh variable in
-                  ;; each body, an existential as `_` is.
-                  mapping      (cond->> (zipmap head-vars args)
-                                 (::fresh-ignored? context)
-                                 (into {} (remove #(= '_ (val %)))))
+                  mapping      (zipmap head-vars args)
                   body-vars    (into
                                  #{}
                                  (mapcat #(u/walk-collect % shape/free-var?))
                                  body-clauses)
                   head-var-set (set head-vars)
+                  ;; Each `_` argument gets one fresh variable per branch
+                  ;; so all uses of its head variable still join.
                   full-map     (reduce
                                  (fn [mapping v]
-                                   (if (or (contains? mapping v)
-                                           (and (contains? head-var-set v)
-                                                (not (::fresh-ignored?
-                                                       context))))
-                                     mapping
-                                     (assoc mapping v (gensym (name v)))))
+                                   (if (or (= '_ (get mapping v))
+                                           (not (contains? head-var-set v)))
+                                     (assoc mapping v (gensym (name v)))
+                                     mapping))
                                  mapping body-vars)
                   new-body     (mapv #(ensure-src-where src %)
                                      (walk/postwalk-replace
@@ -1778,7 +1774,7 @@
    variable the body binds."
   [rules where]
   (let [parsed  (parse-rules rules)
-        context {:rules parsed ::fresh-ignored? true}
+        context {:rules parsed}
         calls   #(filter (fn [x] (rule-call? context x))
                          (tree-seq sequential? seq %))
         heads   (loop [heads #{} pending (map shape/clause-head (calls where))]

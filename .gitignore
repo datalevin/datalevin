@@ -107,6 +107,8 @@ bindings/python/.venv/
 bindings/python/build/
 bindings/python/dist/
 bindings/python/src/*.egg-info/
+bindings/python/src/datalevin/_rust*.so
+bindings/python/src/datalevin/_rust*.pyd
 bindings/javascript/*.tgz
 bindings/python/src/*.dist-info/
 bindings/python/**/__pycache__/

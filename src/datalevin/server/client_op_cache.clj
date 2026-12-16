@@ -44,3 +44,18 @@
              (assoc result :completed-at-nanos (now-nanos)))
     (.addLast completed entry))
   nil)
+
+(defn fail!
+  "A writer slot timeout precedes execution. Let a retry claim the same ID
+  while callers already waiting on this attempt receive its rejection."
+  [{:keys [^ConcurrentHashMap pending] :as cache} entry failure]
+  (let [{:keys [error reason retryable? outcome]} (ex-data failure)
+        result {:status :error :exception failure}]
+    (if (and (= :server/busy error)
+             (= :write-transaction-open reason)
+             (true? retryable?)
+             (or (nil? outcome) (= :not-committed outcome)))
+      (do
+        (.remove pending (get-in entry [:request :client-op-id]) entry)
+        (deliver (:result-promise entry) result))
+      (complete! cache entry result))))

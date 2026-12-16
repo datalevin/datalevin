@@ -77,22 +77,12 @@ fn coerce(value_type: &str, attr: &Value, value: Value) -> Result<Value> {
     Ok(match value_type {
         "db.type/string" => match value {
             Value::String(_) => value,
-            Value::Nil => Value::String(String::new()),
-            Value::Uuid(_) => {
-                let text = edn::write_string(&value);
-                Value::String(
-                    text.trim_start_matches("#uuid ")
-                        .trim_matches('"')
-                        .to_string(),
-                )
-            }
-            Value::Instant(_) | Value::Bytes(_) | Value::Datom(_) => return Err(unable(&value)),
-            other => Value::String(edn::write_string(&other)),
+            other => Value::String(edn::jvm_str(&other).ok_or_else(|| unable(&other))?),
         },
         "db.type/long" | "db.type/ref" => match value {
             Value::Long(_) => value,
-            Value::Double(f) if f.is_finite() => Value::Long(f as i64),
-            Value::Float(f) if f.is_finite() => Value::Long(f as i64),
+            Value::Double(f) => checked_long(f).ok_or_else(|| unable(&value))?,
+            Value::Float(f) => checked_long(f.into()).ok_or_else(|| unable(&value))?,
             Value::BigInt(ref n) => match n.to_i64() {
                 Some(n) => Value::Long(n),
                 None => return Err(unable(&value)),
@@ -107,8 +97,11 @@ fn coerce(value_type: &str, attr: &Value, value: Value) -> Result<Value> {
         },
         "db.type/float" => match value {
             Value::Float(_) => value,
+            // RT.floatCast checks the double before rounding to float.
+            Value::Double(f) if f.abs() > f64::from(f32::MAX) => return Err(unable(&value)),
             Value::Double(f) => Value::Float(f as f32),
-            Value::Long(n) => Value::Float(n as f32),
+            // Boxed Long goes through Number.doubleValue() on the JVM.
+            Value::Long(n) => Value::Float(n as f64 as f32),
             other => return Err(unable(&other)),
         },
         "db.type/bigint" => match value {
@@ -166,6 +159,17 @@ fn coerce(value_type: &str, attr: &Value, value: Value) -> Result<Value> {
         }
         _ => value,
     })
+}
+
+/// RT.longCast compares in double precision. Long.MAX_VALUE rounds to
+/// 2^63, which the JVM accepts and casts to Long.MAX_VALUE. NaN casts
+/// to zero. Both conversions agree with Rust after the range check.
+fn checked_long(n: f64) -> Option<Value> {
+    if n.abs() > i64::MAX as f64 {
+        None
+    } else {
+        Some(Value::Long(n as i64))
+    }
 }
 
 fn invalid(attr: &Value, value: &Value, reason: &str) -> Error {
@@ -228,6 +232,75 @@ mod tests {
             value(&s, &key("other"), Value::Long(1)).unwrap(),
             Value::Long(1)
         );
+    }
+
+    #[test]
+    fn long_and_ref_check_both_limits_before_casting() {
+        let limit = i64::MAX as f64;
+        for ty in ["db.type/long", "db.type/ref"] {
+            let convert = |v| coerce(ty, &key("v"), v);
+            for n in [limit.next_up(), 1e100, f64::INFINITY] {
+                for v in [n, -n] {
+                    let err = convert(Value::Double(v)).unwrap_err();
+                    assert_eq!(err.kind, ErrorKind::Server("transact/syntax".into()));
+                }
+            }
+            for n in [f32::MAX, f32::MIN] {
+                assert!(convert(Value::Float(n)).is_err());
+            }
+            for (n, expected) in [
+                (limit, i64::MAX),
+                (-limit, i64::MIN),
+                (limit.next_down(), i64::MAX - 1023),
+                (-2.7, -2),
+                (f64::NAN, 0),
+            ] {
+                assert_eq!(convert(Value::Double(n)).unwrap(), Value::Long(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn float_checks_the_source_and_rounds_like_boxed_numbers() {
+        let convert = |v| coerce("db.type/float", &key("v"), v);
+        let max = f64::from(f32::MAX);
+        for n in [max.next_up(), 1e100, f64::INFINITY] {
+            assert!(convert(Value::Double(n)).is_err());
+            assert!(convert(Value::Double(-n)).is_err());
+        }
+        for n in [f32::MAX, f32::MIN, -0.0, f32::MIN_POSITIVE] {
+            let Value::Float(f) = convert(Value::Double(n.into())).unwrap() else {
+                panic!("expected float");
+            };
+            assert_eq!(f.to_bits(), n.to_bits());
+        }
+        // Just above a float midpoint, but exactly on it as a double.
+        let n = (1_i64 << 62) + (1_i64 << 38) + 1;
+        assert_eq!(
+            convert(Value::Long(n)).unwrap(),
+            Value::Float(2_f32.powi(62))
+        );
+    }
+
+    #[test]
+    fn string_coercion_uses_jvm_text() {
+        for (input, expected) in [
+            ("9223372036854775810N", "9223372036854775810"),
+            ("-9223372036854775810N", "-9223372036854775810"),
+            ("1.230M", "1.230"),
+            ("1E+7M", "1E+7"),
+            ("##NaN", "NaN"),
+            ("##Inf", "Infinity"),
+            ("##-Inf", "-Infinity"),
+            (
+                "[9223372036854775810N 1.230M]",
+                "[9223372036854775810 1.230M]",
+            ),
+        ] {
+            let v = edn::read_string(input).unwrap();
+            let got = coerce("db.type/string", &key("v"), v).unwrap();
+            assert_eq!(got, Value::String(expected.into()), "{input}");
+        }
     }
 
     #[test]

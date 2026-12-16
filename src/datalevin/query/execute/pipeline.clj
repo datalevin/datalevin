@@ -11,6 +11,7 @@
   "Bind a physical pipeline to a borrowed layout once per execution."
   (:require
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.physical-ir :as ir])
   (:import
    [clojure.lang Util]
@@ -221,6 +222,13 @@
       (let [bitmap (get domains domain)]
         (and (instance? Roaring64Bitmap bitmap)
              (pos? (.getLongCardinality ^Roaring64Bitmap bitmap))))))
+
+(defn prepare-index
+  "Bind an index program once under the caller's schema revision guard."
+  [plan schema]
+  (when-let [analysis (ir/analyze plan)]
+    (when-let [bound (index/bind-index schema analysis)]
+      (assoc bound :kernel (:kernel analysis) :physical-ir plan))))
 
 (defn prepare
   "Bind all slots once per lease. Validate every partition before

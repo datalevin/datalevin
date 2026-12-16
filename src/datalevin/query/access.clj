@@ -289,7 +289,7 @@
     (apply min-key #(get-in % [:estimate :cost] Double/POSITIVE_INFINITY)
            plans)))
 
-(defn plan-summary
+(defn- access-summary
   [{:keys [expr path demand bounds work estimate joins step sample-batch
            correlated? outer-cols outer-joins unavailable?
            unavailable-reason]}]
@@ -332,3 +332,7 @@
                       {:type :access
                        :cols (:cols step)
                        :out  (:out step)})})
+
+(defn plan-summary [{:keys [path] :as plan}]
+  (cond-> (access-summary plan)
+    (:physical-ir path) (assoc :physical-ir (:physical-ir path))))

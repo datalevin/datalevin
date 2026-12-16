@@ -1,0 +1,158 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.tuple-pipeline
+  "Slot liveness and producer fusion for validated tuple programs.")
+
+(def ^:dynamic *enabled?* true)
+
+(defn- reads [inst]
+  (case (:op inst)
+    :tuple-filter (filter int? (:args inst))
+    :eav-lookup (cons (:entity inst) (keep (comp :fidx second) (:fields inst)))
+    :ave-lookup (filter int? [(:value inst) (:entity inst)
+                              (get-in inst [:guard :value])])
+    :project-distinct (:outputs inst)
+    nil))
+
+(defn- narrowable?
+  "The storage reader emits fields in attribute-ID order. Only prune
+  when that order matches the instruction and no field can multiply rows."
+  [schema fields]
+  (let [props (mapv (comp schema first) fields)]
+    (and (every? #(and (:db/aid %)
+                       (not= :db.cardinality/many (:db/cardinality %)))
+                 props)
+         (or (= 1 (count fields))
+             (apply < (map :db/aid props))))))
+
+(defn- advance [at {:keys [op fields entity value? mode outputs]}]
+  (case op
+    :ave-scan (if value? 2 1)
+    :project-distinct (count outputs)
+    :eav-point (if (= :value mode) 2 1)
+    :ave-lookup (if (= :append entity) (inc at) at)
+    :eav-lookup (+ at (count (remove (comp :skip? second) fields)))
+    at))
+
+(defn- unused
+  "Within a projection boundary, slots are appended and never reassigned."
+  [schema ops width]
+  (let [live (into #{} (mapcat reads) ops)]
+    (loop [at      width
+           pending (seq ops)
+           dead    #{}]
+      (if-let [{:keys [op fields value? attribute] :as inst} (first pending)]
+        (let [end (advance at inst)]
+          (recur end (next pending)
+                 (case op
+                   :ave-scan
+                   (if (and value?
+                            (not (live 1))
+                            (narrowable? schema [[attribute]]))
+                     (conj dead 1)
+                     dead)
+                   :eav-lookup
+                   (if (and (not-every? live (range at end))
+                            (narrowable? schema fields))
+                     (into dead (remove live) (range at end))
+                     dead)
+                   dead)))
+        dead))))
+
+(defn- rewrite-fields [fields at dead slot]
+  (loop [i     at
+         todo  (seq fields)
+         out   []]
+    (if-let [[attr opts] (first todo)]
+      (let [skip? (:skip? opts)
+            opts  (cond-> opts
+                    (and (not skip?) (dead i)) (assoc :skip? true)
+                    (:fidx opts) (update :fidx slot))]
+        (recur (if skip? i (inc i)) (next todo) (conj out [attr opts])))
+      out)))
+
+(defn- compact [ops width dead]
+  (let [slot (fn [i] (if (int? i) (- i (count (filter #(< % i) dead))) i))]
+    (loop [at      width
+           pending (seq ops)
+           out     []]
+      (if-let [{:keys [op guard] :as inst} (first pending)]
+        (let [next-at (advance at inst)
+              inst
+              (case op
+                :ave-scan (if (dead 1) (assoc inst :value? false) inst)
+                :ave-lookup
+                (cond-> (-> inst (update :value slot) (update :entity slot))
+                  guard (update-in [:guard :value] slot))
+                :eav-lookup
+                (-> inst (update :entity slot)
+                    (update :fields rewrite-fields at dead slot))
+                :tuple-filter (update inst :args #(mapv slot %))
+                :project-distinct (update inst :outputs #(mapv slot %))
+                inst)]
+          (recur next-at (next pending) (conj out inst)))
+        out))))
+
+(defn narrow
+  "Suppress dead payloads while preserving each required lookup. A stored
+  result replays its original layout. Keep that entire prefix intact."
+  [schema instructions steps width sink]
+  (let [terminal? (= :project-distinct (:op sink))
+        ops       (cond-> instructions terminal? (conj sink))]
+    (loop [start 0
+           i     0
+           width width
+           out   ops]
+      (if (< i (count ops))
+        (let [inst (ops i)]
+          (if (= :project-distinct (:op inst))
+            (let [span (subvec ops start (inc i))
+                  dead (when-not (some :result (subvec steps start i))
+                         (unused schema span width))]
+              (recur (inc i) (inc i) (count (:outputs inst))
+                     (if (seq dead)
+                       (reduce-kv #(assoc %1 (+ start %2) %3)
+                                  out (compact span width dead))
+                       out)))
+            (recur start (inc i) width out)))
+        (when-not (identical? out ops)
+          (if terminal? [(pop out) (peek out)] [out sink]))))))
+
+(defn push-filter?
+  "Only the value of a lone, unrestricted field is visible to its
+  storage predicate. Cached rows bypass the reader entirely."
+  [ops width i params]
+  (let [{:keys [op fields]} (ops i)
+        opts                (second (first fields))
+        test                (get ops (inc i))]
+    (and (= :eav-lookup op)
+         (= :tuple-filter (:op test))
+         (= 1 (count fields))
+         (not (:result params))
+         (not (:skip? opts))
+         (not (:pred opts))
+         (nil? (:fidx opts))
+         (let [value (reduce advance (or width 0) (subvec ops 0 i))]
+           (or (= [value :bound] (:args test))
+               (= [:bound value] (:args test)))))))
+
+(defn fusion-end
+  "Run adjacent pure filters and at most one global projection in the
+  producer. Stop at the next access, layout change or opaque operation."
+  [ops start]
+  (let [end (inc start)]
+    (if (#{:ave-scan :eav-point :eav-lookup :ave-lookup}
+          (:op (ops start)))
+      (loop [i end]
+        (case (:op (get ops i))
+          :tuple-filter (recur (inc i))
+          :project-distinct (inc i)
+          i))
+      end)))

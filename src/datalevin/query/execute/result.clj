@@ -280,10 +280,12 @@
              (w/postwalk
                (fn [e]
                  (if (qplan/plan? e)
-                   (let [{:keys [steps] :as plan} e]
+                   (let [{:keys [steps] :as plan} e
+                         physical (qplan/index-program steps)]
                      (cond->
                          (assoc plan :steps
                                 (mapv #(qplan/step-explain % context) steps))
+                       physical (assoc :physical-ir physical)
                        (and run?
                             qplan/*intermediate-counts?*)
                        (assoc :actual-size

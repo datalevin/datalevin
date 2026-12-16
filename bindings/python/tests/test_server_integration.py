@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from decimal import Decimal
+from importlib.util import find_spec
+import math
 import time
 import uuid
 
 import pytest
 
 from datalevin import connect, datom, fill_db, init_db, new_client
+from datalevin._rust_backend import selected
 from datalevin.errors import DatalevinJavaError
 
 
@@ -60,6 +64,65 @@ def test_remote_bulk_load_corrects_values_by_schema(live_server) -> None:
         assert sorted(ratios) == [2.0, 3.0]
         assert all(isinstance(r, float) for r in ratios)
         assert conn.query("[:find ?e . :where [?e :tag :red]]") == 1
+
+
+def test_remote_bulk_load_numeric_coercion(live_server) -> None:
+    schema = {
+        ":number": {":db/valueType": ":db.type/long"},
+        ":single": {":db/valueType": ":db.type/float"},
+        ":text": {":db/valueType": ":db.type/string"},
+    }
+    max_float = float.fromhex("0x1.fffffep127")
+    limit = float(2**63)
+    big = 2**63 + 2
+    accepted = [
+        (1, ":number", -2.7),
+        (2, ":number", limit),
+        (3, ":number", -limit),
+        (4, ":single", max_float),
+        (5, ":single", 2**62 + 2**38 + 1),
+        (6, ":text", big),
+        (7, ":text", Decimal("1.230")),
+        (8, ":text", math.inf),
+        (9, ":text", [big, Decimal("1.230")]),
+    ]
+    rejected = [
+        (":number", 1e100),
+        (":number", math.nextafter(-limit, -math.inf)),
+        (":single", 1e100),
+        (":single", math.nextafter(max_float, math.inf)),
+        (":single", -math.inf),
+    ]
+
+    def load(backend):
+        uri = live_server.database_uri(f"py-coercion-{uuid.uuid4().hex}")
+        opts = {":backend": backend}
+        with init_db(accepted, dir=uri, schema=schema, opts=opts) as conn:
+            for attr, value in rejected:
+                with pytest.raises(DatalevinJavaError):
+                    fill_db(conn, [(10, ":text", "partial"), (11, attr, value)])
+        # Check persisted values and that no part of a rejected load survived.
+        with connect(uri, opts=opts) as reopened:
+            return {
+                attr: sorted(
+                    tuple(row) for row in reopened.query(
+                        f"[:find ?e ?v :where [?e {attr} ?v]]"
+                    )
+                )
+                for attr in schema
+            }
+
+    # Keep native-only runs JVM-free. When both clients are installed,
+    # compare the same inputs directly against the JVM in the default run.
+    backend = "native" if selected() else "jvm"
+    actual = load(backend)
+    assert actual == {
+        ":number": [(1, -2), (2, 2**63 - 1), (3, -(2**63))],
+        ":single": [(4, max_float), (5, float(2**62))],
+        ":text": [(6, str(big)), (7, "1.230"), (8, "Infinity"), (9, f"[{big} 1.230M]")],
+    }
+    if backend == "jvm" and find_spec("datalevin._rust") is not None:
+        assert load("native") == actual
 
 
 def _wait_for(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool:

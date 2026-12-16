@@ -15,6 +15,8 @@
 ### Fixed
 - [CLI] missing *out* and *in* regression for `exec`.
 - [Server] remote `range-seq` boundary bug.
+- [Server] allow standalone writes to retry after another client releases
+  an explicit transaction.
 - [Server] now reject `open-dbi` within explicit transaction.
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.

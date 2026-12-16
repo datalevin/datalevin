@@ -18,6 +18,7 @@
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.grouped-reference :as optimizer]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.index-ir :as index]
    [datalevin.scan :as scan]
    [datalevin.storage :as storage]
    [datalevin.storage.columns :as columns]
@@ -308,15 +309,16 @@
       (mapv #(take-nth workers (drop % ranges)) (range n)))))
 
 (defn- scan-owners
-  [{:keys [lmdb reference] :as plan} snapshot ids choice samples ordered?]
-  (let [{:keys [window reference-rows]} (:scan-range choice)
+  [{:keys [lmdb reference ordered?] window :scan-window :as plan}
+   snapshot ids choice samples]
+  (let [rows    (get-in choice [:scan-range :reference-rows])
         workers (long (:scan-workers choice))
         split?  (and ordered?
                      (< 1 workers))
         n       (if split?
-                  (min reference-rows (* workers ranges-per-reader))
+                  (min rows (* workers ranges-per-reader))
                   workers)
-        ranks   (long-array (map #(quot (*' % reference-rows) n) (range 1 n)))
+        ranks   (long-array (map #(quot (*' % rows) n) (range 1 n)))
         cuts    (sample-refs lmdb reference window ranks)
         ranges  (half-open-ranges window cuts)]
     (if ordered?
@@ -345,16 +347,13 @@
         {:rows (persistent! out) :root-count root-count
          :input-tuples input-tuples :group-count (.size threads)}))))
 
-(defn- execute-grouping
-  [{:keys [summary] :as plan} snapshot]
-  (let [ids              (window-ids plan snapshot)
-        [choice samples] (choose-access plan ids)
-        ordered?         (and (= :scan (:access choice))
-                              optimizer/*ordered-owner-lookup?*)
-        [parts readers dynamic?]
-        (if (= :scan (:access choice))
+(defn- reduce-index
+  [{:keys [summary physical-ir kernel ordered?] :as plan}
+   snapshot ^Roaring64Bitmap ids choice samples]
+  (let [[parts readers dynamic?]
+        (if (= :reference-scan kernel)
           (let [[parts dynamic?]
-                (scan-owners plan snapshot ids choice samples ordered?)]
+                (scan-owners plan snapshot ids choice samples)]
             [parts (count parts) dynamic?])
           (let [[counts readers]
                 (lookup-counts plan snapshot ids (:lookup-workers choice))]
@@ -362,10 +361,23 @@
         grouped (owner-result parts)]
     {:grouped grouped
      :summary (merge summary choice (dissoc grouped :rows)
-                     {:window-size (.getLongCardinality ids)
+                     {:physical-ir physical-ir
+                      :window-size (.getLongCardinality ids)
                       :ordered-owner-lookup? ordered?
                       :dynamic-ranges? (and dynamic? (< 1 readers))
                       :readers readers})}))
+
+(defn- execute-grouping
+  [{:keys [schema] :as plan} snapshot]
+  (let [source (index/domain plan)]
+    (when-let [scan (pipeline/prepare-index source schema)]
+      (let [ids              (window-ids (merge plan scan) snapshot)
+            [choice samples] (choose-access plan ids)
+            ordered?         (and (= :scan (:access choice))
+                                  optimizer/*ordered-owner-lookup?*)
+            physical         (index/references source plan choice ordered?)]
+        (when-let [bound (pipeline/prepare-index physical schema)]
+          (reduce-index (merge plan bound) snapshot ids choice samples))))))
 
 (defn- build-input
   "Use the shared observation and admission policy. Only start a scan if
@@ -434,8 +446,9 @@
       grouped result
       (:requires-columns? plan) nil
       :else
-      (cond-> (execute-grouping plan snapshot)
-        report (assoc-in [:summary :columnar] report)))))
+      (when-let [result (execute-grouping plan snapshot)]
+        (cond-> result
+          report (assoc-in [:summary :columnar] report))))))
 
 (defn execute
   "Aggregate within the caller's read snapshot. A schema change invalidates

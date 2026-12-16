@@ -13,7 +13,8 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query.access :as access])
+   [datalevin.query.access :as access]
+   [datalevin.query.plan.index-ir :as index])
   (:import
    [datalevin.datom Datom]
    [datalevin.parser Constant FindRel Pattern Predicate Variable]
@@ -117,15 +118,14 @@
     (discover-plans planning-context))
 
   (-open-access [_ path _demand _bounds work source]
-    (let [{:keys [db attr direction start-value batch-size]}
-          (:options path)
-
+    (let [{:keys [db start-value batch-size]} (:options path)
+          {:keys [attribute direction]} (get-in path [:physical-ir :input])
           db             (or source db)
           requested-size (long (or (:sample-size work)
                                    (:batch-size work)
                                    batch-size
                                    default-batch-size))]
-      (AVECursor. db attr (identical? direction :desc) start-value
+      (AVECursor. db attribute (identical? direction :desc) start-value
                   (max 1 requested-size)
                   (:max-candidates work)
                   (volatile! {:frontier (:resume work)
@@ -134,7 +134,7 @@
 
   (-frontier-satisfies? [_ path _demand frontier cutoff]
     (when-let [certificate (:certificate frontier)]
-      (let [direction (get-in path [:options :direction])
+      (let [direction (get-in path [:physical-ir :input :direction])
             c         (compare certificate (:primary-value cutoff))]
         (if (identical? direction :desc)
           (not (pos? c))
@@ -154,12 +154,11 @@
        [[order-term direction]]
        #{:complete :ordered :resumable :monotone :tie-complete :exact-frontier}
        {:db          db
-        :attr        attr
-        :direction   direction
         :start-value start-value
         :batch-size  default-batch-size}
        (access/access-policy :resumable :planning))
-     :quality :exact)))
+     :quality :exact
+     :physical-ir (index/cursor attr direction))))
 
 (defn- finite-limit?
   [limit]

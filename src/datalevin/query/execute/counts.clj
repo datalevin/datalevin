@@ -21,6 +21,7 @@
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
@@ -107,12 +108,14 @@
                  (:entries @pool)))
       :columns)))
 
-(defn- column-plan
-  [schema {:keys [attrs groups distinct tests]}]
+(defn- count-program
+  [schema {:keys [attrs groups distinct tests]} path]
   (let [keys    (mapv #(vector :key %) groups)
         agg     (if distinct [:count-distinct distinct] [:count])
         sink    {:op :group-aggregate :outputs (conj keys agg)}]
-    (ir/terminal-plan schema attrs false tests nil sink)))
+    (if (= path :ave)
+      (index/counts schema (first attrs) sink)
+      (ir/terminal-plan schema attrs false tests nil sink))))
 
 (defn- scalar-plan [database schema parsed elements estimate]
   (let [store ^Store (:store database)]
@@ -125,12 +128,12 @@
                                   :attributes (:attrs p)
                                   :estimated-input estimate}}]
           (when (= schema (:schema snapshot))
-            (if (= path :ave)
-              (assoc base :distinct (:distinct p))
-              (when-let [physical (column-plan schema p)]
+            (when-let [physical (count-program schema p path)]
+              (let [report {:physical-ir physical}]
                 (assoc base :physical-ir physical
-                       :summary (assoc (:summary base) :columnar
-                                       {:physical-ir physical}))))))))))
+                       :summary (merge (:summary base)
+                                       (if (= path :ave)
+                                         report {:columnar report})))))))))))
 
 (defn plan
   [{:keys [sources parsed-q rules rels access-plans plan prepare-call]}]
@@ -206,26 +209,27 @@
     (when @valid? keys)))
 
 (defn- indexed
-  [store lmdb {:keys [attrs distinct revision schema]}]
-  (let [attr (first attrs)
-        rtx  (i/get-rtx lmdb)]
+  [store lmdb {:keys [physical-ir revision schema]}]
+  (let [rtx (i/get-rtx lmdb)]
     (try
       (when (= revision (metadata/schema-revision lmdb))
-        (let [kind   (:db/valueType (schema attr))
-              fixed? (and distinct
-                          (not= :db.type/string kind))
-              keys   (when-not fixed? (small-keys lmdb schema attr))]
-          (when (or fixed? keys)
-            (let [n    (i/a-size store attr)
-                  rows (cond
-                         (zero? n) []
-                         fixed? [[(i/cardinality store attr)]]
-                         distinct [[(long (count keys))]]
-                         :else (mapv (fn [k]
-                                       (parallel/check!)
-                                       [k (i/av-size store attr k)])
-                                     keys))]
-              {:rows rows :group-count (count rows) :input-tuples n}))))
+        (when-let [{:keys [attribute type kernel]}
+                   (pipeline/prepare-index physical-ir schema)]
+          (let [distinct (= :distinct-keys kernel)
+                fixed?   (and distinct
+                              (not= :string type))
+                keys     (when-not fixed? (small-keys lmdb schema attribute))]
+            (when (or fixed? keys)
+              (let [n    (i/a-size store attribute)
+                    rows (cond
+                           (zero? n) []
+                           fixed? [[(i/cardinality store attribute)]]
+                           distinct [[(long (count keys))]]
+                           :else (mapv (fn [k]
+                                         (parallel/check!)
+                                         [k (i/av-size store attribute k)])
+                                       keys))]
+                {:rows rows :group-count (count rows) :input-tuples n})))))
       (finally (i/return-rtx lmdb rtx)))))
 
 (defn execute

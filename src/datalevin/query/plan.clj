@@ -24,11 +24,13 @@
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.hash-join :as hash-join]
+   [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.partition :as partition]
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.plan.scan :as scan]
    [datalevin.query.plan.semi-join :as semi-join]
    [datalevin.query.plan.terminal :as terminal]
+   [datalevin.query.plan.tuples :as tuples]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
    [datalevin.query.shape :as shape]
@@ -96,6 +98,8 @@
   cache."))
 
 (defprotocol ITerminalDistinctSink
+  (-bind-projection! [sink slots]
+    "Bind physical output positions before the first row arrives.")
   (-add-distinct-batch! [sink tuples]
     "Add a batch already distinct in the terminal projection."))
 
@@ -124,6 +128,11 @@
 
 (defn step-explain [step context]
   (-explain step context))
+
+(defn index-program
+  "Describe a complete tuple program for a single planned stage."
+  [steps]
+  (tuples/describe steps -type))
 
 (defn make-context
   [parsed-q run?]
@@ -241,14 +250,13 @@
   IStep
   (-type [_] :init)
 
-  (-execute [_ db _]
-    (scan/init-execute db attr pred val range vars know-e? result))
+  (-execute [this db _]
+    (scan/init-execute db this nil false (index/initial this)))
 
-  (-execute-pipe [_ db _ sink]
-    (scan/init-execute-pipe
-      db sink attr pred val range vars know-e? result
-      (and *explain*
-           *intermediate-counts?*)))
+  (-execute-pipe [this db _ sink]
+    (scan/init-execute db this sink (and *explain*
+                                         *intermediate-counts?*)
+                       (index/initial this)))
 
   (-sample [this db _]
     (if know-e?
@@ -290,13 +298,11 @@
   IStep
   (-type [_] :merge)
 
-  (-execute [_ db source]
-    (if result
-      result
-      (db/-eav-scan-v-list db source index attrs-v)))
+  (-execute [this db source]
+    (scan/merge-execute db source nil this (index/merge-lookup this)))
 
-  (-execute-pipe [_ db source sink]
-    (scan/merge-execute-pipe db source sink index attrs-v result))
+  (-execute-pipe [this db source sink]
+    (scan/merge-execute db source sink this (index/merge-lookup this)))
 
   (-sample [_ db tuples]
     (if (< 0 (.size ^List tuples))
@@ -325,13 +331,10 @@
   (-type [_] :link)
 
   (-execute [this db src]
-    (cond
-      (int? var) (db/-val-eq-scan-e-list db src index attr var)
-      fidx       (db/-val-eq-filter-e-list db src index attr fidx)
-      :else      (scan/expand-link db src this)))
+    (scan/link-execute db src nil this (index/value-lookup this)))
 
   (-execute-pipe [this db src sink]
-    (scan/link-execute-pipe db src sink this))
+    (scan/link-execute db src sink this (index/value-lookup this)))
 
   (-explain [this _]
     (str (when-let [guard (:posting-guard this)]
@@ -347,12 +350,9 @@
   IStep
   (-type [_] :project-distinct)
   (-execute [_ _ input]
-    (:tuples (r/project-distinct (r/relation! (cols->attrs in-cols) input)
-                                 variables)))
-  (-execute-pipe [this db source sink]
-    (let [rows (FastList.)]
-      (p/drain-to source rows)
-      (p/add-batch sink (-execute this db rows))))
+    (tuples/distinct-rows (cols->attrs in-cols) variables input nil))
+  (-execute-pipe [_ _ source sink]
+    (tuples/distinct-rows (cols->attrs in-cols) variables source sink))
   (-explain [_ _] (str "Project distinct " variables
                        " before indexed lookup.")))
 
@@ -690,18 +690,11 @@
   IStep
   (-type [_] :tuple-predicate)
   (-execute [_ _ tuples]
-    (let [[[f & args]] clause
-          pred         (qresolve/-call-fn
-                         {} (r/relation! (cols->attrs cols) tuples) f args)]
-      (r/select-tuples pred tuples)))
+    (let [[[f & args]] clause]
+      (tuples/filter-rows (cols->attrs cols) f args tuples nil)))
   (-execute-pipe [_ _ src sink]
-    (let [[[f & args]] clause
-          pred         (qresolve/-call-fn
-                         {} (r/relation! (cols->attrs cols) nil) f args)]
-      (loop []
-        (when-let [tuple (p/produce src)]
-          (when (pred tuple) (.add ^Collection sink tuple))
-          (recur)))))
+    (let [[[f & args]] clause]
+      (tuples/filter-rows (cols->attrs cols) f args src sink)))
   (-explain [_ _] (str "Filter by " (first clause) ".")))
 
 (defrecord ReferenceMembershipStep [steps access in out cols strata
@@ -785,8 +778,45 @@
 (def ^:private partition-participant-count
   partition/partition-participant-count)
 
+(defrecord ^:private BoundTupleStep [inst params tail out attrs-v result]
+  IStep
+  (-type [_] (-type params))
+  (-execute [_ db source]
+    (tuples/execute inst params tail db source nil false))
+  (-execute-pipe [_ db source sink]
+    (tuples/execute inst params tail db source sink
+                    (and *explain* *intermediate-counts?*))))
+
+(defn- bind-instruction
+  ([inst step] (bind-instruction inst step nil))
+  ([inst step tail]
+   (->BoundTupleStep inst step tail (:out (if tail (second (peek tail)) step))
+                     (:attrs-v step) (:result step))))
+
+(defn- prepare-pipeline [db steps sink target segment]
+  (let [trace    (when *explain* (volatile! []))
+        options  {:database db :trace trace :bind bind-instruction
+                  :fuse? (and (nil? segment)
+                              (not (and *explain* *intermediate-counts?*)))
+                  :bind-sink!
+                  (when (and target
+                             (inl/implements-protocol? ITerminalDistinctSink
+                                                       target))
+                    #(-bind-projection! target %))}
+        schedule (tuples/prepare steps -type sink options)]
+    (if (and trace (seq @trace))
+      (with-meta schedule {::programs @trace})
+      schedule)))
+
+(defn- report-pipelines! [steps]
+  (when *explain*
+    (when-let [programs (::programs (meta steps))]
+      (locking *explain*
+        (vswap! *explain* update :tuple-pipelines (fnil into []) programs)))))
+
 (defn- save-intermediates
   [context steps sinks tuples]
+  (report-pipelines! steps)
   (pipeline/save-intermediates
     (when (and *explain*
                *intermediate-counts?*) (:intermediates context))
@@ -825,6 +855,7 @@
           *explain* first-segment
           (local-minimum-finisher db (:local-minimum-vars context) attrs
                                   (peek steps)))]
+    (report-pipelines! steps)
     (pipeline/save-intermediate-counts
       (when (and *explain*
                  *intermediate-counts?*) (:intermediates context))
@@ -872,20 +903,25 @@
   [context db steps]
   (binding [*sip-domains* (or *sip-domains* (ConcurrentHashMap.))]
     (let [steps (executable-steps steps)
-          n     (count steps)
           attrs (cols->attrs (:cols (peek steps)))
           key   (entity-scan-key db steps)
+          pipe? (< 2 (count steps))
+          segment
+          (when pipe? (partition/first-plan-segment context db steps -type))
+          steps (prepare-pipeline db steps {:op :tuples} nil segment)
+          n     (count steps)
           rel   (case n
                   1 (let [tuples (step-execute (first steps) db nil)]
                       (save-intermediates context steps nil tuples)
                       (r/relation! attrs tuples))
-                  2 (let [src    (step-execute (first steps) db nil)
-                          tuples (step-execute (peek steps) db src)]
-                      (save-intermediates context steps (object-array [src])
-                                          tuples)
-                      (r/relation! attrs tuples))
-                  (if-let [segment (partition/first-plan-segment
-                                     context db steps -type)]
+                  2 (if pipe?
+                      (pipelining context db attrs steps n)
+                      (let [src    (step-execute (first steps) db nil)
+                            tuples (step-execute (peek steps) db src)]
+                        (save-intermediates context steps (object-array [src])
+                                            tuples)
+                        (r/relation! attrs tuples)))
+                  (if segment
                     (segmented-execution context db attrs steps segment)
                     (pipelining context db attrs steps n)))]
       (if key (r/with-unique-key rel key) rel))))
@@ -897,7 +933,9 @@
    specializations for sinks that accept already-distinct projected batches."
   ([context db steps sink]
    (execute-steps-into context db steps sink nil))
-  ([context db steps ^Collection sink terminal-symbols]
+  ([context db steps sink terminal-symbols]
+   (execute-steps-into context db steps sink terminal-symbols {:op :tuples}))
+  ([context db steps ^Collection sink terminal-symbols sink-ir]
    (binding [*sip-domains* (or *sip-domains* (ConcurrentHashMap.))]
      (let [steps (executable-steps steps)
            n     (count steps)]
@@ -920,37 +958,41 @@
              (-add-distinct-batch!
                sink (FastList. ^Collection (:tuples relation)))
              {:operator :unique-projection :key key})
-           (case n
-             1
-             (do
-               (step-execute-pipe (first steps) db nil sink)
-               (save-intermediates context steps (object-array 0) sink)
-               {:operator :pipeline})
+           (let [raw   steps
+                 steps (prepare-pipeline db raw sink-ir sink nil)
+                 n     (count steps)]
+             ;; Keep streaming when fusion leaves two scheduled producers.
+             (case (if (and (= 2 n) (< n (count raw))) :stream n)
+               1
+               (do
+                 (step-execute-pipe (first steps) db nil sink)
+                 (save-intermediates context steps (object-array 0) sink)
+                 {:operator :pipeline})
 
-             2
-             (let [src (or (step-execute (first steps) db nil) (FastList.))]
-               (if-some [{:keys [relation] :as composition}
-                         (when (and terminal-symbols
-                                    (inl/implements-protocol? ITerminalDistinctSink
-                                                              sink)
-                                    *terminal-eav-composition?*)
-                           (terminal/eav-composition
-                             db steps src terminal-symbols -type))]
-                 (do
-                   (-add-distinct-batch! sink (:tuples relation))
-                   (save-intermediates
-                     context steps (object-array [src]) sink)
-                   (dissoc composition :relation))
-                 (do
-                   (step-execute-pipe
-                     (peek steps) db (p/list-tuple-pipe src) sink)
-                   (save-intermediates
-                     context steps (object-array [src]) sink)
-                   {:operator :pipeline})))
+               2
+               (let [src (or (step-execute (first steps) db nil) (FastList.))]
+                 (if-some [{:keys [relation] :as composition}
+                           (when (and terminal-symbols
+                                      (inl/implements-protocol?
+                                        ITerminalDistinctSink sink)
+                                      *terminal-eav-composition?*)
+                             (terminal/eav-composition
+                               db raw src terminal-symbols -type))]
+                   (do
+                     (-add-distinct-batch! sink (:tuples relation))
+                     (save-intermediates
+                       context raw (object-array [src]) sink)
+                     (dissoc composition :relation))
+                   (do
+                     (step-execute-pipe
+                       (peek steps) db (p/list-tuple-pipe src) sink)
+                     (save-intermediates
+                       context steps (object-array [src]) sink)
+                     {:operator :pipeline})))
 
-             (let [pipes (run-pipeline-into db steps n sink)]
-               (save-intermediates context steps pipes sink)
-               {:operator :pipeline}))))))))
+               (let [pipes (run-pipeline-into db steps n sink)]
+                 (save-intermediates context steps pipes sink)
+                 {:operator :pipeline})))))))))
 
 (defn count-steps
   "Execute a component plan and count its output without retaining the final

@@ -641,9 +641,8 @@
                                               #(or
                                                  (instance? Pattern %)
                                                  (and
-                                                   (instance?
-                                                     Predicate
-                                                     %)
+                                                   (or (instance? Predicate %)
+                                                       (instance? Function %))
                                                    (expression/flat-scalar? %)))
                                               (without-constant-projections
                                                 (:clauses node) inputs))
