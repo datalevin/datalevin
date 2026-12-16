@@ -1778,7 +1778,8 @@
                     :post-process post-process})
         raw      (process parsed context)
         ;; Rows are charged one by one but reserved in chunks.
-        charge!  (rt/chunked-charger runtime #(retain! runtime %))
+        owner    (if public-program (:result-owner runtime runtime) runtime)
+        charge!  (rt/chunked-charger owner #(retain! owner %))
         own-row! (fn [row]
                    (check!)
                    (if public-program
@@ -1904,8 +1905,199 @@
                                         parser/parse-where where))
                :rules [])))))
 
-(defn- invoke-query!
-  [runtime query arguments options explain-options reduction]
+(def ^:private semijoin-key
+  "Key values a pre-aggregation driver found for the query it runs: only
+  rows with these values can join the rest of the original query."
+  :datalevin.query.source/semijoin-values)
+
+(defn- prepare-query!
+  [runtime query options explain-options check!]
+  (retain! runtime (rt/charge-metadata! runtime options :context))
+  (retain! runtime (rt/charge-copy! runtime options))
+  (let [options (value/owned-copy options check!)
+        query   (value/query-form query check!)
+        _       (retain! runtime (rt/charge-copy! runtime query))
+        query   (value/owned-copy query check!)
+        parsed  (input-program/parse!
+                  #(parser/parse-query (normalize/normalize runtime % check!))
+                  query)
+        aliases (into #{} (keep #(when (instance? SrcVar (:variable %))
+                                   (get-in % [:variable :symbol])))
+                      (:qin parsed))
+        session-options (session/invocation-options! runtime options aliases)]
+    (when (some? explain-options)
+      (retain! runtime (rt/charge-metadata! runtime explain-options :explain))
+      (when-not (value/plain-map? explain-options)
+        (fail! :query-source/invalid :explain))
+      (when-not (every? #{:run? :intermediate-counts?} (keys explain-options))
+        (fail! :query-source/unsupported :explain))
+      (when-not (every? boolean? (vals explain-options))
+        (fail! :query-source/invalid :explain)))
+    [parsed session-options query]))
+
+(defn- with-program-views
+  [runtime compilation f]
+  (if-let [snapshots (::snapshots runtime)]
+    (f snapshots)
+    (native/with-views (filter db/db? (keep :native (:entries compilation)))
+      f)))
+
+(defn with-shared-sources!
+  "Acquire the original groups once for pricing and all selected stages.
+  If placement wins, the original compilation borrows those groups too."
+  [runtime {:keys [compilation] :as captured} f]
+  (with-program-views runtime compilation
+    (fn [snapshots]
+      (let [[owner borrowed] (session/share! runtime (:prepared compilation))
+            sources          (into {} (map (juxt :symbol identity))
+                                   (get-in captured [:input :entries]))]
+        (f (assoc owner ::input-program/sources sources ::snapshots snapshots)
+           (assoc-in captured [:compilation :prepared] borrowed))))))
+
+(defn- capture-query!
+  [runtime query arguments options explain-options]
+  (let [check!  #(control/check-active! (:control runtime))
+        [parsed session-options form]
+        (prepare-query! runtime query options explain-options check!)
+        runtime (cond-> (dissoc runtime :diagnostics)
+                  explain-options
+                  (assoc :diagnostics
+                         (diagnostics/start!
+                           runtime (get explain-options
+                                        :intermediate-counts? true))))]
+    (binding [rt/*runtime* runtime]
+      (let [prepared (input-program/prepare!
+                       runtime parsed arguments #(joined! runtime check! %1 %2))
+            input    (inline-rules! runtime check! prepared)
+            compilation
+            (planning/capture! runtime (:entries input) (:parsed input)
+                               (:rules input) (:bindings input)
+                               (set (map :variable (:columns input)))
+                               session-options)]
+        {:form form :prepared prepared :input input :compilation compilation
+         :diagnostics (:diagnostics runtime)}))))
+
+(defn- finish-stage!
+  [runtime {:keys [explain-options with-result?]} parsed result operators]
+  (if (nil? explain-options)
+    result
+    (let [rows (:result-rows (control/usage (:control runtime)))
+          plan (diagnostics/finish!
+                 runtime (get explain-options :run? false) rows
+                 (merge {:storage :memory :spill-policy :reject
+                         :distinct :find-and-with :result :retained
+                         :grouping (boolean
+                                     (some parser/aggregate?
+                                           (parser/find-elements
+                                             (:qfind parsed))))}
+                        operators))]
+      ;; Intermediate rows never become part of the public explanation.
+      (if with-result? [plan result] plan))))
+
+(defn- execute-placed!
+  [runtime {:keys [compilation input]} mode snapshots execute?]
+  (let [check!      #(control/check-active! (:control runtime))
+        reduction   (:reduction mode)
+        delegated   (placed-relation! runtime compilation input snapshots
+                                      execute? check! reduction)
+        independent (:independent-driver delegated)]
+    (when (:streamed delegated)
+      (vreset! (:streamed reduction) true))
+    (if (and delegated
+             (not independent))
+      (finish-stage! runtime mode (:parsed input) (:result delegated)
+                     {:relational-fragment? (boolean (:fragment? delegated))})
+      (let [compilation (cond-> compilation
+                          independent
+                          (assoc-in [:prepared :planning :independent-driver]
+                                    independent))
+            program     (compile-program! runtime compilation nil nil snapshots
+                                          (select-keys input
+                                                       [:columns :relation]))
+            result      (when execute? (result! runtime program))]
+        (finish-stage!
+          runtime mode (:parsed input) result
+          (when (:explain-options mode)
+            (cond-> {:replay-spools :none
+                     :empty-input? (.isEmpty ^List (get-in program
+                                                           [:input :tuples]))
+                     :join-indexes :bounded-hash}
+              (:key-demand program)
+              (assoc :key-demand
+                     (key-demand/explanation (:key-demand program))))))))))
+
+(defn- run-delegated!
+  [runtime delegation {:keys [explain-options reduction] :as mode}]
+  (let [result
+        (when (or (nil? explain-options) (:run? explain-options))
+          (if (and reduction
+                   (relational/stream? delegation))
+            (let [{:keys [rf init streamed]} reduction
+                  acc (relational/reduce! runtime delegation rf init)]
+              (vreset! streamed true)
+              acc)
+            (relational/run! runtime delegation)))]
+    (finish-stage! runtime mode (:parsed delegation) result
+                   {:relational? true})))
+
+(defn price-stage!
+  "Negotiate and price a delegated aggregate without opening a cursor.
+  The selected stage runs the exact plan in its original workspace."
+  [runtime query arguments explain-options]
+  (ensure! (::snapshots runtime))
+  (let [{:keys [input compilation diagnostics]}
+        (capture-query! runtime query arguments (get query :query-source {})
+                        explain-options)
+        runtime (assoc runtime :diagnostics diagnostics)]
+    (binding [rt/*runtime* runtime]
+      (when-let [plan (relational/plan! runtime compilation input)]
+        (let [estimate (relational/estimator
+                         runtime (get-in compilation [:prepared :planning]))]
+          (when-let [hint (estimate (:group plan) plan)]
+            {:estimate hint
+             :execute (fn []
+                        (binding [rt/*runtime* runtime]
+                          (run-delegated! runtime plan
+                                          {:explain-options explain-options
+                                           :with-result? true})))}))))))
+
+(defn run-captured!
+  "Place a captured query through the ordinary relational, fragment and
+  region planners. The same path serves the root and generated stages."
+  [runtime {:keys [input compilation diagnostics] :as captured}
+   {:keys [explain-options reduction] :as mode}]
+  (let [runtime  (assoc runtime :diagnostics diagnostics)
+        execute? (or (nil? explain-options) (:run? explain-options))]
+    (binding [rt/*runtime* runtime]
+      (if-let [delegation
+               (relational/plan!
+                 runtime compilation
+                 (cond-> input
+                   reduction              (assoc :reduce? true)
+                   (semijoin-key runtime) (assoc semijoin-key
+                                                 (semijoin-key runtime))))]
+        (run-delegated! runtime delegation mode)
+        (with-program-views runtime compilation
+          #(execute-placed! runtime captured mode % execute?))))))
+
+(defn stage!
+  "Run an internal plan stage on the owner's control, sources and views.
+  Only its output reservations survive the stage's workspace."
+  ([runtime query arguments] (stage! runtime query arguments nil))
+  ([runtime query arguments mode]
+   (ensure! (::snapshots runtime))
+   (let [stage (assoc runtime :result-owner runtime :cleanup (atom []))]
+     (rt/with-workspace stage
+       (fn [child]
+         (let [captured (capture-query! child query arguments
+                                        (get query :query-source {})
+                                        (:explain-options mode))]
+           (run-captured! child captured mode)))))))
+
+(defn with-query!
+  "Admit an invocation and pass the captured root to its planner. The
+  capture owns the inputs, descriptors and cleanup stack for all stages."
+  [runtime query arguments options explain-options f]
   (let [child   (assoc runtime :cleanup (atom []))
         primary (volatile! nil)
         active  (volatile! child)
@@ -1919,165 +2111,15 @@
                                     (vreset! error e)))))
                      (when-let [e @error] (throw e))))]
     (try
-      (let [{:keys [runtime options deadline]} (context/open!
-                                                 child query options)]
+      (let [{:keys [runtime options deadline]}
+            (context/open! child query options)]
         (vreset! active runtime)
         (binding [timeout/*deadline* deadline]
           (rt/with-runtime-context runtime
             (fn [child]
-              (let [check!  #(control/check-active! (:control child))
-                    _
-                    (retain! child
-                             (rt/charge-metadata! child options :context))
-                    _       (retain! child (rt/charge-copy! child options))
-                    options (value/owned-copy options check!)
-                    query   (value/query-form query check!)
-                    _       (retain! child (rt/charge-copy! child query))
-                    parsed  (input-program/parse!
-                              #(parser/parse-query
-                                 (normalize/normalize child % check!))
-                              (value/owned-copy query check!))
-                    session-options
-                    (session/invocation-options! child options
-        (into #{} (keep #(when (instance? SrcVar (:variable %))
-                          (get-in % [:variable :symbol])))
-              (:qin parsed)))
-                    _       (when (some? explain-options)
-                              (retain! child (rt/charge-metadata!
-                                               child explain-options :explain))
-                              (when-not (value/plain-map? explain-options)
-                                (fail! :query-source/invalid :explain))
-                              (when-not (every? #{:run? :intermediate-counts?}
-                                                (keys explain-options))
-                                (fail! :query-source/unsupported :explain))
-                              (when-not (every? boolean? (vals explain-options))
-                                (fail! :query-source/invalid :explain)))
-                    execute?
-                    (or (nil? explain-options)
-                        (get explain-options :run? false))
-                    child   (if (nil? explain-options) child
-                                (assoc child :diagnostics
-                                       (diagnostics/start!
-                                         child (get explain-options
-                                                    :intermediate-counts?
-                                                    true))))]
-                ;; Nested native and source queries see this invocation's
-                ;; control, including the diagnostic owner, during callbacks.
-                (binding [rt/*runtime* child]
-                  (let [input (inline-rules!
-                                child check!
-                                (input-program/prepare! child parsed arguments
-                                                        #(joined! child check!
-                                                                  %1 %2)))
-                        compilation
-                        (planning/capture! child (:entries input)
-                                           (:parsed input)
-                                           (:rules input)
-                          (:bindings input)
-                                           (set
-                                             (map :variable
-                                                  (:columns input)))
-                                           session-options)]
-                    (if-let [delegation (relational/plan!
-                                          child compilation
-                                          (cond-> input
-                                            (and reduction
-                                                 (not (:estimate? reduction)))
-                                            (assoc :reduce? true)))]
-                      (if (:estimate? reduction)
-                        ;; Price the delegated relation; open no cursor.
-                        ((relational/estimator
-                           child (get-in compilation [:prepared :planning]))
-                         (:group delegation) delegation)
-                      (let [result
-                            (when execute?
-                              (if (and reduction
-                                       (relational/stream? delegation))
-                                (let [{:keys [rf init streamed]} reduction
-                                      acc (relational/reduce!
-                                            child delegation rf init)]
-                                  (vreset! streamed true)
-                                  acc)
-                                (relational/run! child delegation)))]
-                        (if (nil? explain-options) result
-                            (diagnostics/finish! child execute?
-                                                 (:result-rows
-                                                   (control/usage
-                                                     (:control child)))
-                              {:storage :memory :spill-policy :reject
-                               :relational? true
-                               :distinct :find-and-with
-                               :grouping (boolean (some parser/aggregate?
-                                                   (parser/find-elements
-                                                     (:qfind parsed))))
-                               :result :retained}))))
-                    (when-not (:estimate? reduction)
-                      (native/with-views
-                        (filter db/db? (keep :native (:entries compilation)))
-                        (fn [snapshots]
-                          (let [delegated   (placed-relation!
-                                              child compilation input snapshots
-                                              execute? check!
-                                              (when (nil? explain-options)
-                                                reduction))
-                                independent (:independent-driver delegated)]
-                            ;; A fragment of distinct result rows streams them
-                            ;; into the reduction and returns its value.
-                            (when (:streamed delegated)
-                              (vreset! (:streamed reduction) true))
-                            (if (and delegated
-                                     (not independent))
-                              (if (nil? explain-options) (:result delegated)
-                                  (diagnostics/finish! child execute?
-                                                       (:result-rows
-                                                         (control/usage
-                                                           (:control child)))
-                                    {:storage :memory :spill-policy :reject
-                                     :relational-fragment?
-                                       (boolean (:fragment? delegated))
-                                     :distinct :find-and-with
-                                     :grouping (boolean
-                                                 (some parser/aggregate?
-                                                       (parser/find-elements
-                                                         (:qfind parsed))))
-                                     :result :retained}))
-                              (let [compilation
-                                    (cond-> compilation independent
-                                      (assoc-in
-                                        [:prepared :planning
-                                         :independent-driver]
-                                        independent))
-                                    program (compile-program! child compilation
-                                                              nil nil snapshots
-                                                              (select-keys
-                                                                input
-                                                                [:columns
-                                                                 :relation]))
-                                    result  (when execute?
-                                              (result! child program))]
-                                (if (nil? explain-options) result
-                                    (diagnostics/finish! child execute?
-                                                         (:result-rows
-                                                           (control/usage
-                                                             (:control child)))
-                                      (cond-> {:storage :memory :spill-policy
-                                                 :reject :replay-spools :none
-                                       :empty-input?
-                                       (.isEmpty ^List (get-in program
-                                                               [:input
-                                                                :tuples]))
-                                       :join-indexes :bounded-hash
-                                               :distinct :find-and-with
-                                       :grouping (boolean
-                                                   (some parser/aggregate?
-                                                         (parser/find-elements
-                                                           (:qfind parsed))))
-                                       :result :retained}
-                                        (:key-demand program)
-                                        (assoc :key-demand
-                                               (key-demand/explanation
-                                                 (:key-demand
-                                                   program))))))))))))))))))))
+              (let [captured (capture-query! child query arguments options
+                                             explain-options)]
+                (f child captured))))))
       (catch Throwable e
         (let [e     (rt/active-error @active e)
               error (rt/redacted-error @active (or (:phase (ex-data e)) :inputs)
@@ -2103,33 +2145,19 @@
                             error))))))))))
 
 (defn query!
-  "Execute ordinary query syntax and :in arguments through the v2
-  compiler. Inputs are owned before descriptor callbacks, and all preparation,
-  compilation and session resources close before the owned result returns.
-  The public driver supplies invocation options and deadlines."
+  "Compile and execute one query through the ordinary placement pipeline."
   ([runtime query arguments] (query! runtime query arguments nil))
   ([runtime query arguments options]
    (query! runtime query arguments options nil))
   ([runtime query arguments options reduction]
-   ;; A reduction {:rf :init :streamed} is applied to a streamable delegated
-   ;; cursor, which then sets :streamed and returns the reduced value; any
-   ;; other plan returns its ordinary result for the caller to reduce.
-   (invoke-query! runtime query arguments options nil reduction)))
-
-(defn estimate!
-  "Price a query that delegates whole to one source: the source's estimate of
-  its relation, {:rows :row-bytes :request-ns :fetch-rows}, or nil when the
-  query does not delegate or the source declines. Opens no cursor."
-  [runtime query arguments]
-  (invoke-query! runtime query arguments nil nil {:estimate? true}))
+   (with-query! runtime query arguments options nil
+     #(run-captured! %1 %2 {:reduction reduction}))))
 
 (defn explain!
-  "Compile a v2 query and return an owned, redacted explanation after cleanup.
-  Plan-only mode acquires authorized sessions and selects complete accesses
-  without opening execution cursors. Executed mode keeps metrics separate from
-  optional intermediate counts; public explain uses this same boundary."
-  ([runtime query arguments explain-options] (explain! runtime query arguments
-                                                       explain-options nil))
+  "Plan or execute a query, returning an owned, redacted explanation."
+  ([runtime query arguments explain-options]
+   (explain! runtime query arguments explain-options nil))
   ([runtime query arguments explain-options options]
-   (invoke-query! runtime query arguments options (if (nil? explain-options) {}
-                                                    explain-options) nil)))
+   (let [explain (if (nil? explain-options) {} explain-options)]
+     (with-query! runtime query arguments options explain
+       #(run-captured! %1 %2 {:explain-options explain})))))

@@ -26,7 +26,8 @@
    [taoensso.timbre :as log])
   (:import
    [java.nio ByteBuffer]
-   [java.nio.channels ClosedChannelException SelectionKey SocketChannel]))
+   [java.nio.channels ClosedChannelException SelectionKey SocketChannel]
+   [java.nio.file FileSystemException]))
 
 (def dispatch-deps-contract
   "Callbacks (and the handler table) `datalevin.server` must inject for
@@ -106,7 +107,10 @@
             (and (string? message)
                  (or (s/includes? message "Connection reset by peer")
                      (s/includes? message "Broken pipe"))))))
-    (take-while some? (iterate ex-cause e)))))
+    ;; A closed file channel can have the same cause as a closed socket.
+    (take-while #(and (some? %)
+                      (not (instance? FileSystemException %)))
+                (iterate ex-cause e)))))
 
 (defn- handled-request-error?
   [e]

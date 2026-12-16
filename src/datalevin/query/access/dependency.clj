@@ -59,10 +59,15 @@
   retaining search state; the caller releases all workspace on return/failure.
   Iterative DFS avoids consuming the JVM stack for long dependency chains.
   Optional visit! accounts for each admitted search frame, independently of
-  cancellation checks while scanning choices. Returns :complete, :infeasible,
-  or :bound without executing any choice."
+  cancellation checks while scanning choices. With :prefer-joins, a predicate
+  on choices, each frame tries a choice it holds for only once nothing ready
+  joins what the frame has bound. A joining choice requires a bound variable,
+  binds one again, or binds nothing; one sharing no variable would multiply
+  the rows. A choice that shares no variable with any other cannot join
+  later and keeps its place. Both groups keep the canonical order. Returns
+  :complete, :infeasible, or :bound without executing any choice."
   [{:keys [inputs required-work required-vars choices check! reserve! max-states
-           visit!]}]
+           visit! prefer-joins]}]
   (check!)
   ;; One admitted scratch envelope covers transitions and memo probes, including
   ;; transitions immediately discarded without retaining a new search frame.
@@ -74,14 +79,46 @@
     (reserve! (if (instance? Long scaled)
                 (+' base (long scaled))
                 (.add (BigInt/valueOf base) ^BigInt scaled))))
-  (let [frame!
+  (let [vars    #(into #{}
+                         (map :variable)
+                         (concat (:requires %) (:columns %)))
+        ;; Choices sharing a variable with another: only those can join
+        ;; later instead of multiplying now.
+        linked  (when prefer-joins
+                  (let [sets (mapv vars choices)]
+                    (into #{}
+                          (filter
+                            (fn [i]
+                              (some #(and (not= i %)
+                                          (seq (set/intersection
+                                                 (sets i) (sets %))))
+                                    (range (count sets)))))
+                          (range (count sets)))))
+        joins?
+        (fn [known index {:keys [requires columns] :as choice}]
+          (or (nil? prefer-joins)
+              (not (prefer-joins choice))
+              (not (contains? linked index))
+              (empty? known)
+              (seq requires)
+              (empty? columns)
+              (some #(contains? known (:variable %)) columns)))
+        frame!
         (fn [known done used index choice]
           (check!)
           (reserve!
             (+ 512 (* 256 (count known)) (* 64 (count done))
-               (* 128 (count used))))
+               (* 128 (count used))
+               (if prefer-joins (* 8 (count choices)) 0)))
           (when visit! (visit!))
-          {:known known :done done :used used :index index :choice choice})
+          (let [indices (range (count choices))
+                joining (filterv #(joins? known % (nth choices %)) indices)]
+            {:known  known :done done :used used :index index :choice choice
+             :order  (if (= (count joining) (count choices))
+                       joining
+                       (into joining
+                             (remove #(joins? known % (nth choices %)))
+                             indices))}))
         initial
         (frame! (into {}
                       (map (juxt :variable identity))
@@ -91,7 +128,7 @@
            failed  #{}
            visited 1]
       (check!)
-      (if-let [{:keys [known done used index] :as frame} (peek stack)]
+      (if-let [{:keys [known done used index order] :as frame} (peek stack)]
         (cond
           (and (= done required-work)
                (set/subset? required-vars (set (keys known))))
@@ -106,7 +143,7 @@
           :else
           (let [{:keys [covers requires columns after resources unavailable?]
                  :as   choice}
-                (nth choices index)
+                (nth choices (nth order index))
                 stack
                 (assoc stack (dec (count stack))
                        (assoc frame :index (inc (long index))))

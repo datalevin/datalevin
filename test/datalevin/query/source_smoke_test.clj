@@ -31,6 +31,73 @@
     (is (= #{[4 "fresh"]} (d/q pairs-query s)))
     (is (= 7 (count (filter #{:acquire} (events s)))))))
 
+(deftest pre-aggregation-explains-the-rows-it-feeds-to-the-join
+  (let [info   (assoc-in (fake/row-info :long)
+                         [:logical-schema :attributes :row/value :cardinality]
+                         :one)
+        labels [[7 :label "A"] [8 :label "A"]]
+        query  '{:find  [?label (count ?id)]
+                 :in    [$s $labels]
+                 :where [[$s ?id :row/value ?key]
+                         [$labels ?key :label ?label]]
+                 :query-source {:limits {:result-rows       1
+                                         :external-requests 1}}}]
+    (doseq [options [nil {:run? false} {:run? true}
+                     {:run? true :intermediate-counts? false}]]
+      (let [first?   (atom true)
+            ;; Force the whole query over budget before it reads any rows.
+            acquire! (fn [{:keys [control]}]
+                       (when (compare-and-set! first? true false)
+                         (source/reserve! control
+                                          {:retained-bytes Long/MAX_VALUE})))
+            facts    (fake/row-facts [[1 7] [2 7] [3 8]])
+            s        (fake/source info facts {:hooks {:acquire acquire!}
+                                              :page-requests? true})
+            result   (if options
+                       (d/explain options query s labels)
+                       (d/q query s labels))
+            opens    (count (filter #{:open} (events s)))]
+        (is (= (if (false? (:run? options)) 0 1) opens) (pr-str options))
+        (if options
+          (let [inner (get-in result [:pre-aggregate :inner])]
+            (is (= (:run? options) (:executed? inner)))
+            (is (= opens (count (:cursors inner))))
+            (when (:run? options)
+              (is (= 1 (:result-rows result)))
+              (let [metrics (get-in inner [:cursors 0 :metrics])]
+                (is (= 3 (:rows metrics)))
+                (is (= 1 (:external-requests metrics))))))
+          (is (= #{["A" 3]} (set result))))))))
+
+(deftest pre-aggregation-declines-when-outer-clauses-need-the-source
+  (let [info   (assoc-in (fake/row-info :long)
+                         [:logical-schema :attributes :row/value :cardinality]
+                         :one)
+        facts  (fake/row-facts [[1 7] [2 8] [8 99]])
+        labels [[7 :label 40] [8 :label 40]]]
+    (doseq [[src clause]
+            '[[$s (not-join [?key] [$s ?key :row/value _])]
+              [$s (or [$s ?key :row/value 99] [$s ?key :row/value 100])]
+              [$ [?key :row/value 99]]]]
+      (let [query    {:find  '[?label (count ?id)]
+                      :in    [src '$labels]
+                      :where [[src '?id :row/value '?key]
+                              '[$labels ?key :label ?label]
+                              clause]}
+            fail?    (atom false)
+            acquire! (fn [{:keys [control]}]
+                       (when (compare-and-set! fail? true false)
+                         (source/reserve! control
+                                          {:retained-bytes Long/MAX_VALUE})))
+            s        (fake/source info facts {:hooks {:acquire acquire!}})]
+        (is (= [[40 1]] (vec (d/q query s labels))) (pr-str clause))
+        ;; With no safe split, keep the original memory limit error.
+        (reset! fail? true)
+        (is (= :query-source/limit
+               (try (d/q query s labels)
+                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+            (pr-str clause))))))
+
 (deftest aliases-share-a-view
   (let [s     (pair-source row-info [[1 "a"] [2 "b"]])
         query '[:find ?id ?name :in $a $b :where [$a ?id :row/value ?name]

@@ -271,6 +271,73 @@
                     (.multiply (BigInteger/valueOf rows)
                                (BigInteger/valueOf row-bytes)))))))
 
+(defn- probed-join
+  "The equijoin hash-join computes, in its order and with its key semantics,
+  probing each tuple of the larger side once. The probe records each
+  tuple's bucket, so the exact output count is known before any output
+  tuple exists; admit! receives it first. check! runs once per tuple read."
+  [rel1 rel2 check! admit!]
+  (let [^List tuples1 (:tuples rel1)
+        ^List tuples2 (:tuples rel2)
+        attrs1        (:attrs rel1)
+        attrs2        (:attrs rel2)
+        common-attrs  (qu/intersect-keys attrs1 attrs2)
+        keep-attrs1   (attr-keys attrs1)
+        keep-attrs2   (diff-keys keep-attrs1 (attr-keys attrs2))
+        keep-idxs1    (int-array (sort (vals attrs1)))
+        keep-idxs2    (int-array (->Eduction (map attrs2) keep-attrs2))
+        [key-fn1 lookup-key-fn1]
+        (tuple-key-fns attrs1 common-attrs)
+        [key-fn2 lookup-key-fn2]
+        (tuple-key-fns attrs2 common-attrs)
+        attrs         (zipmap (concatv keep-attrs1 keep-attrs2) (range))
+        first-small?  (< (.size tuples1) (.size tuples2))
+        ^List small   (if first-small? tuples1 tuples2)
+        ^List large   (if first-small? tuples2 tuples1)
+        build-key     (if first-small? key-fn1 key-fn2)
+        lookup-key    (if first-small? lookup-key-fn2 lookup-key-fn1)
+        checked       (proxy [AbstractList] []
+                        (size [] (.size small))
+                        (get [i] (check!) (.get small i)))
+        lhash         (when (== 1 (count common-attrs))
+                        (hash-long-tuples build-key checked))
+        ^Map hash     (when-not lhash (hash-tuples build-key checked))
+        size          (.size large)
+        buckets       (object-array size)
+        rows          (loop [i 0 rows 0]
+                        (if (< i size)
+                          (let [_      (check!)
+                                k      (lookup-key (.get large i))
+                                bucket (if lhash
+                                         (long-bucket lhash k)
+                                         (.get hash k))]
+                            (aset buckets i bucket)
+                            (recur (unchecked-inc i)
+                                   (+ rows
+                                      (long (cond (nil? bucket)     0
+                                                  (u/array? bucket) 1
+                                                  :else
+                                                  (.size ^List bucket))))))
+                          rows))
+        _             (admit! rows)
+        acc           (FastList. (int (min (long rows) Integer/MAX_VALUE)))
+        emit          (if first-small?
+                        (fn [small-tuple large-tuple]
+                          (.add acc (r/join-tuples small-tuple keep-idxs1
+                                                   large-tuple keep-idxs2)))
+                        (fn [small-tuple large-tuple]
+                          (.add acc (r/join-tuples large-tuple keep-idxs1
+                                                   small-tuple keep-idxs2))))]
+    (dotimes [i size]
+      (when-some [bucket (aget buckets i)]
+        (let [tuple (.get large i)]
+          (if (u/array? bucket)
+            (emit bucket tuple)
+            (let [^List bucket bucket]
+              (dotimes [j (.size bucket)]
+                (emit (.get bucket j) tuple)))))))
+    (r/relation! attrs acc timeout/*deadline*)))
+
 (defn hash-join-bounded
   "Run the shared hash join with explicit allocation and cancellation hooks.
   No hooks are consulted by the ordinary hash-join entry point. reserve! takes
@@ -278,29 +345,40 @@
   retain! owns a successful result reservation, release! releases workspace.
   Input values are borrowed from already owned relations. Output containers
   are admitted before the join creates any output tuple, using exact key/bag
-  multiplicity rather than the Cartesian upper bound for an equijoin."
+  multiplicity rather than the Cartesian upper bound for an equijoin. An
+  equijoin probes each tuple once, keeping its bucket for the output pass."
   [left right {:keys [check! reserve! retain! release!]}]
   (check!)
-  (let [left      (checked-relation left check!)
-        right     (checked-relation right check!)
-        n         (long (if-let [^List xs (:tuples left)] (.size xs) 0))
+  (let [n         (long (if-let [^List xs (:tuples left)] (.size xs) 0))
         m         (long (if-let [^List xs (:tuples right)] (.size xs) 0))
         width     (+ (count (:attrs left)) (count (:attrs right)))
-        workspace (reserve!
-                    0 (allocation-bytes (+ 4096 (* 128 width))
-                                        (min n m) (+ 512 (* 32 width))))
+        ;; Include one bucket reference per probed tuple in the base cost.
+        base      (+ 4096 (* 128 width) (* 16 (max n m)))
+        workspace (reserve! 0 (allocation-bytes base (min n m)
+                                                (+ 512 (* 32 width))))
         retained  (volatile! nil)
-        success?  (volatile! false)]
+        success?  (volatile! false)
+        admit!    (fn [rows]
+                    (vreset! retained
+                             (reserve!
+                               rows (allocation-bytes (+ 2048 (* 128 width))
+                                                      rows
+                                                      (+ 96 (* 16 width))))))]
     (try
-      (let [rows (hash-join-row-count left right check!)]
-        (vreset! retained (reserve!
-                            rows (allocation-bytes (+ 2048 (* 128 width))
-                                                   rows (+ 96 (* 16 width)))))
-        (let [result (hash-join left right)]
-          (check!)
-          (retain! @retained)
-          (vreset! success? true)
-          result))
+      (let [equijoin? (and (some? (:tuples left))
+                           (some? (:tuples right))
+                           (seq (qu/intersect-keys (:attrs left)
+                                                   (:attrs right))))
+            result    (if equijoin?
+                        (probed-join left right check! admit!)
+                        (let [left  (checked-relation left check!)
+                              right (checked-relation right check!)]
+                          (admit! (hash-join-row-count left right check!))
+                          (hash-join left right)))]
+        (check!)
+        (retain! @retained)
+        (vreset! success? true)
+        result)
       (finally
         (release! workspace)
         (when (and @retained

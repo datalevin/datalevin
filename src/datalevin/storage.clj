@@ -4300,7 +4300,9 @@
        :column-pool (if same-index-lmdb?
                       (.-column-pool old)
                       (columns/pool opts*))
-       :read-schema (if (identical? (i/kv-info (.-lmdb old)) (i/kv-info lmdb))
+       ;; Writers carry the reader's cache through the transaction. A new
+       ;; read handle needs its own cache unless it wraps the same LMDB.
+       :read-schema (if same-index-lmdb?
                       (.-read-schema old)
                       (AtomicReference.))
        :opts opts*

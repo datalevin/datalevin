@@ -3004,8 +3004,16 @@
         pending    (if batch (.-encoded batch) tx-data)]
     (if (pos? (.size ^java.util.List tx-data))
       (if (write-txn-open? lmdb)
-        (let [res (i/transact-kv lmdb lmdb-txs)]
-          (txlog-add-pending! (i/kv-info lmdb) pending)
+        (let [info-v (i/kv-info lmdb)
+              res
+              (try
+                (i/transact-kv lmdb lmdb-txs)
+                (catch Exception e
+                  ;; Map growth replaces the native writer. A remote retry
+                  ;; reuses the open transaction and replays the whole body.
+                  (when (l/resized? e) (txlog-reset-pending! info-v))
+                  (throw e)))]
+          (txlog-add-pending! info-v pending)
           res)
         (let [wdb (i/open-transact-kv lmdb)]
           (try

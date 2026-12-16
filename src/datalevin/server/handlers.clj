@@ -1567,7 +1567,9 @@
   [deps server db-name writing? previous]
   (let [wlmdb  (when writing?
                  (l/mark-write ((:get-kv-store deps) server db-name)))
-        store  ((:get-store deps) server db-name writing?)
+        ;; Resize aborts the entire native transaction. Start replay from
+        ;; committed schema and counters, as when opening the writer.
+        store  ((:get-store deps) server db-name)
         store  (if writing? (st/transfer store wlmdb) store)
         new-db (db/carry-runtime-opts (db/new-db store) previous)]
     ((:update-db deps) server db-name

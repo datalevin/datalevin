@@ -9,7 +9,7 @@
 - [Federation] `q-reducible` for streaming results.
 
 ### Changed
-- [Storage] New databases disable EAV prefix compression for faster reads and
+- [Storage] new databases disable EAV prefix compression for faster reads and
   writes at a cost of about 5% more storage. Existing databases keep their
   EAV compression setting without a migration. AVE defaults are unchanged.
 

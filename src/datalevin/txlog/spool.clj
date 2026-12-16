@@ -9,7 +9,7 @@
    [java.nio ByteBuffer]
    [java.nio.channels ClosedChannelException FileChannel
     FileChannel$MapMode]
-   [java.nio.file Files Path StandardOpenOption]
+   [java.nio.file Files FileSystemException Path StandardOpenOption]
    [java.nio.file.attribute FileAttribute]))
 
 (def ^:const default-memory-limit (* 8 1024 1024))
@@ -86,9 +86,14 @@
 
 (defn- write-buffer!
   [^FileChannel channel ^ByteBuffer body ^long offset]
-  (loop [offset offset]
-    (when (.hasRemaining body)
-      (recur (+ offset (.write channel body offset))))))
+  (try
+    (loop [offset offset]
+      (when (.hasRemaining body)
+        (recur (+ offset (.write channel body offset)))))
+    (catch ClosedChannelException e
+      (throw (.initCause (FileSystemException. "WAL scratch file" nil
+                                               "Channel is closed")
+                         e)))))
 
 (defn- spill!
   ^FileChannel [^PendingSpool spool]

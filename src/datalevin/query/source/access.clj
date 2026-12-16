@@ -1080,7 +1080,16 @@
                       (+ 96 (* 16 (max 1 (count live-vars)))))
                 :check!        check!
                 :reserve!      own-work!
-                :max-states    search-bound}
+                :max-states    search-bound
+                ;; On request, plain reads and accesses join what is bound
+                ;; before multiplying it. Unions and scoped alternatives may
+                ;; be opaque qualifications, which keep their place.
+                :prefer-joins
+                (when (:prefer-joins? planning)
+                  #(or (= :access (:kind %))
+                       (and (= :core (:kind %))
+                            (not (alternatives (:value %)))
+                            (not (:union-estimate (:value %))))))}
                (fn [plan]
                  (let [[unknown rows]
                        (count-key plan)]

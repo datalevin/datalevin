@@ -23,22 +23,23 @@
   (:require
    [clojure.set :as set]
    [clojure.walk :as walk]
-   [datalevin.inline :as inl]
-   [datalevin.parser :as parser]
-   [datalevin.query.source :as source]))
+   [datalevin.parser :as parser]))
 
 (defn- lvar? [x] (and (symbol? x) (.startsWith (name x) "?")))
 (defn- src? [x] (and (symbol? x) (.startsWith (name x) "$")))
 
-(defn- vars-of-sources
-  "Explicit source symbols in clauses, including inside rule calls."
-  [form]
-  (into #{} (filter src?) (tree-seq coll? seq form)))
+(defn- clause-sources
+  "Collect nested source references. Unqualified clauses may also read $."
+  [clauses]
+  (cond-> (into #{} (filter src?) (tree-seq coll? seq clauses))
+    (some #(not (and (sequential? %)
+                     (src? (first %)))) clauses)
+    (conj '$)))
 
 (defn- vars [form]
   (into #{} (filter lvar?) (tree-seq coll? seq form)))
 
-(defn- query-map
+(defn query-map
   "The map form of a query, or nil for syntax this rewrite leaves alone."
   [query]
   (cond
@@ -59,6 +60,15 @@
              (lvar? (second element)))
     [(first element) (second element)]))
 
+(defn candidate
+  "The query map for a grouped cross-source rewrite candidate."
+  [form]
+  (when-let [qm (query-map form)]
+    (when (and (vector? (:find qm))
+               (some aggregate (:find qm))
+               (next (filter src? (:in qm))))
+      qm)))
+
 (defn- pattern
   "An explicit-source EAV pattern with a constant attribute."
   [clause]
@@ -73,27 +83,19 @@
 (defn- predicate? [clause]
   (and (vector? clause) (= 1 (count clause)) (seq? (first clause))))
 
-(defn- descriptor
-  [provider]
-  (when (inl/implements-protocol? source/IQuerySource provider)
-    (try (source/-source-info provider) (catch Exception _ nil))))
-
 (defn- reach
   "What the rest of the query joins besides the aggregated source: :context
   for a source in another compute context, :native for native data. Joins
-  within one compute context delegate whole and need neither. A clause
-  without a source reads $."
-  [rest-where sources context-id]
+  within one compute context delegate whole and need neither."
+  [rest-sources sources descriptors context-id]
   (into #{}
         (keep (fn [src]
                 (when (contains? sources src)
-                  (if-let [d (descriptor (sources src))]
+                  (if-let [d (get descriptors src)]
                     (when (not= context-id (:compute-context-id d))
                       :context)
                     :native))))
-        (cond-> (vars-of-sources rest-where)
-          (some #(not (and (sequential? %) (src? (first %)))) rest-where)
-          (conj '$))))
+        rest-sources))
 
 (defn- inputs
   "Argument positions of the :in bindings: sources and scalars. Nil for a
@@ -116,12 +118,12 @@
 
 (defn- side
   "The single source whose one entity carries every aggregated variable."
-  [where sources aggregated]
+  [where descriptors aggregated]
   (let [patterns (keep pattern where)
         by-src   (group-by :source patterns)
         fits     (for [[src ps] by-src
                        :let [entities (set (map :e ps))
-                             d        (descriptor (sources src))]
+                             d        (get descriptors src)]
                        :when (and d
                                   (= 1 (count entities))
                                   (lvar? (first entities))
@@ -159,36 +161,39 @@
                       [name {:params (vec (rest head)) :body (vec body)}]))))
           (group-by ffirst rules))))
 
+(defn- body-expander
+  "Give each expansion its own private variables. A wildcard leaves its
+  parameter private, so all uses of that parameter still join on one value."
+  [taken prefix]
+  (let [n (volatile! 0)]
+    (fn [clause {:keys [params body]}]
+      (let [i       (vreset! n (inc (long @n)))
+            bound   (into {} (remove #(= '_ (val %)))
+                          (zipmap params (rest clause)))
+            private (remove #(contains? bound %) (vars body))
+            rename  (fn [v]
+                      (let [suffix (subs (name v) 1)]
+                        (first
+                          (remove taken
+                                  (map #(symbol (str prefix i "_" % "_" suffix))
+                                       (range))))))
+            subst   (into bound (map (juxt identity rename)) private)]
+        (walk/postwalk-replace subst body)))))
+
 (defn- inline
   "Replace calls to single-body rules with their renamed bodies."
   [where rules taken]
-  (let [defs (single-rules rules)
-        n    (volatile! 0)]
+  (let [defs   (single-rules rules)
+        expand (body-expander taken "?__rule")]
     (if (empty? defs)
       where
       (into []
             (mapcat
               (fn [clause]
-                (let [{:keys [params body]}
-                      (when (rule-call? clause) (defs (first clause)))]
-                  (if (and body (= (count params) (count (rest clause))))
-                    (let [i       (vreset! n (inc (long @n)))
-                          private (remove (set params) (vars body))
-                          renamed (zipmap private
-                                          (map #(first
-                                                  (remove
-                                                    taken
-                                                    (map (fn [j]
-                                                           (symbol
-                                                             (str "?__rule" i
-                                                                  "_" j "_"
-                                                                  (subs (name %)
-                                                                        1))))
-                                                         (range))))
-                                               private))
-                          smap    (merge renamed
-                                         (zipmap params (rest clause)))]
-                      (walk/postwalk-replace smap body))
+                (let [rule (when (rule-call? clause) (defs (first clause)))]
+                  (if (and rule
+                           (= (count (:params rule)) (count (rest clause))))
+                    (expand clause rule)
                     [clause]))))
             where))))
 
@@ -209,8 +214,9 @@
   :probe is the inner query without grouping, and :filtered? tells whether
   the rest of the query filters its rows. :native-rest? tells that the rest
   joins only native data and the query has no :having, so a fragment plan
-  may already group the part."
-  [query arguments]
+  may already group the part. Descriptors are the invocation's captured
+  external definitions keyed by source symbol."
+  [descriptors query arguments]
   (let [qm (query-map query)]
     (when (and qm
                (nil? *math-context*)
@@ -233,7 +239,7 @@
             where      (inline (:where qm) (:rules (inputs in arguments))
                                (vars qm))]
         (when-let [{:keys [source entity patterns] :as a}
-                   (and sources (side where sources aggregated))]
+                   (and sources (side where descriptors aggregated))]
           (let [a-clauses  (set (filter #(= source (:source (pattern %)))
                                         where))
                 a-vars     (vars (vec a-clauses))
@@ -258,7 +264,8 @@
                 inner-where (filterv #(or (a-clauses %) (own %)) where)
                 rest-where  (filterv #(not (or (a-clauses %) (own %))) where)
                 rest-vars   (vars rest-where)
-                reach       (reach rest-where sources
+                outer-refs  (clause-sources rest-where)
+                reach       (reach outer-refs sources descriptors
                                    (:compute-context-id (:descriptor a)))
                 k           (filterv #(contains? (into rest-vars groups) %)
                                      (sort (disj a-vars entity)))
@@ -273,6 +280,8 @@
                                                       :value-type))))]
             (when (and (seq rest-where)
                        (seq k)
+                       ;; The partial rows replace this source in outer :in.
+                       (not (contains? outer-refs source))
                        ;; The inner query takes only sources and scalars. A
                        ;; collection, tuple or relation binding of the
                        ;; source's variables would restrict rows only after
@@ -384,45 +393,46 @@
                                   branches)]))))
           (group-by ffirst rules))))
 
+(defn- within-variant-limit?
+  "Divide the remaining budget by each branch count to avoid overflow."
+  [calls defs ^long limit]
+  (loop [calls  (seq calls)
+         budget limit]
+    (if-let [call (first calls)]
+      (let [n (count (defs (first call)))]
+        (and (<= n budget)
+             (recur (next calls) (quot budget n))))
+      true)))
+
 (defn- choices
   "Each combination of bodies for the calls, as where vectors: at most
   limit, else nil."
   [where defs taken ^long limit]
-  (let [calls (filterv #(and (rule-call? %)
-                             (when-let [bodies (defs (first %))]
-                               (= (count (:params (first bodies)))
-                                  (count (rest %)))))
-                       where)
-        total (long (reduce * 1 (map #(count (defs (first %))) calls)))]
+  (let [calls (filter #(and (rule-call? %)
+                            (when-let [bodies (defs (first %))]
+                              (= (count (:params (first bodies)))
+                                 (count (rest %)))))
+                      where)]
     (when (and (seq calls)
-               (<= total limit))
-      (let [n      (volatile! 0)
-            rename (fn [clause {:keys [params body]}]
-                     (let [i       (vreset! n (inc (long @n)))
-                           private (remove (set params) (vars body))
-                           renamed
-                           (zipmap private
-                                   (map #(first
-                                           (remove
-                                             taken
-                                             (map (fn [j]
-                                                    (symbol
-                                                      (str "?__body" i "_" j
-                                                           "_"
-                                                           (subs (name %) 1))))
-                                                  (range))))
-                                        private))]
-                       (walk/postwalk-replace
-                         (merge renamed (zipmap params (rest clause)))
-                         body)))]
+               (within-variant-limit? calls defs limit))
+      (let [expand (body-expander taken "?__body")]
         (reduce (fn [alternatives clause]
                   (if (some #{clause} calls)
                     (vec (for [where  alternatives
                                branch (defs (first clause))]
-                           (into where (rename clause branch))))
+                           (into where (expand clause branch))))
                     (mapv #(conj % clause) alternatives)))
                 [[]]
                 where)))))
+
+(defn- absence-pattern
+  "Only a negated wildcard rules out every value of the attribute."
+  [clause]
+  (when (and (seq? clause)
+             (= 'not (first clause))
+             (= 2 (count clause)))
+    (when-let [p (pattern (second clause))]
+      (when (= '_ (:v p)) p))))
 
 (defn- disjoint?
   "Whether no entity of the aggregated source satisfies both inner parts:
@@ -435,13 +445,10 @@
                                   (:a p)))
                              (:where inner))))
         absent  (fn [{:keys [inner source entity]}]
-                  (set (keep #(when (and (seq? %)
-                                         (= 'not (first %))
-                                         (= 2 (count %)))
-                                (when-let [p (pattern (second %))]
-                                  (when (and (= source (:source p))
-                                             (= entity (:e p)))
-                                    (:a p))))
+                  (set (keep #(when-let [p (absence-pattern %)]
+                                (when (and (= source (:source p))
+                                           (= entity (:e p)))
+                                  (:a p)))
                              (:where inner))))]
     (and (= (:source a) (:source b))
          (= (:entity a) (:entity b))
@@ -499,6 +506,37 @@
                        (not (contains? out (:e %))))
                  patterns)))))
 
+(defn rest-keys
+  "For a split part, the query that projects the rest of the query, without
+  the partial rows, on the grouping keys its data patterns bind:
+  {:query q :variables keys}, arguments the part's :outer-args. Every
+  partial row the rest joins has its keys among the result, so a source may
+  return only those groups. Nil when the rest mentions a partial aggregate
+  or binds none of the keys."
+  [{:keys [inner outer]}]
+  (let [grouping  (filterv lvar? (:find inner))
+        [joined]  (peek (:in outer))
+        partials  (set (remove (set grouping) joined))
+        where     (:where outer)
+        bound     (into #{}
+                        (comp (filter #(and (vector? %)
+                                            (not (seq? (first %)))))
+                              (mapcat identity)
+                              (filter lvar?))
+                        where)
+        keys      (filterv bound grouping)]
+    (when (and (vector? where)
+               (seq keys)
+               (not-any? partials (vars where)))
+      {:variables keys
+       :query     (cond-> {:find  keys
+                           :in    (pop (:in outer))
+                           :where where}
+                    (:timeout outer)
+                    (assoc :timeout (:timeout outer))
+                    (:query-source outer)
+                    (assoc :query-source (:query-source outer)))})))
+
 (defn- renamed
   "Extend the variable renaming m, from b's variables to a's, so that it
   turns form b into form a; nil when none does. The renaming is one to one."
@@ -519,14 +557,6 @@
               m
               (map vector (seq a) (seq b))))
     :else (when (= a b) m)))
-
-(defn- denial
-  "The pattern a negation of one explicit-source pattern denies, if any."
-  [clause]
-  (when (and (seq? clause)
-             (= 'not (first clause))
-             (= 2 (count clause)))
-    (pattern (second clause))))
 
 (defn- fusion
   "Whether variant parts a and b read their source in one query: their
@@ -551,13 +581,12 @@
                (= (count wa) (count wb)))
       (let [at (filterv (fn [i]
                           (let [p (pattern (wa i))
-                                d (denial (wb i))]
+                                d (absence-pattern (wb i))]
                             (and p d
                                  (= source (:source p) (:source d))
                                  (= entity (:e p) (:e d))
                                  (= (:a p) (:a d))
-                                 (lvar? (:v p))
-                                 (= '_ (:v d)))))
+                                 (lvar? (:v p)))))
                         (range (count wa)))]
         (when (= 1 (count at))
           (let [k     (first at)
@@ -620,7 +649,7 @@
   exact only because every pair of variants is disjoint on the aggregated
   entity. :fused pairs variants whose source parts differ only in one
   attribute's presence: see fusion."
-  [query arguments]
+  [descriptors query arguments]
   (let [qm (query-map query)]
     (when (and qm
                (vector? (:where qm))
@@ -632,7 +661,8 @@
             alts  (when (seq defs)
                     (choices (:where qm) defs (vars qm) 8))
             parts (when alts
-                    (mapv #(split (-> qm
+                    (mapv #(split descriptors
+                                  (-> qm
                                       (assoc :where %)
                                       (dissoc :having))
                                   arguments)

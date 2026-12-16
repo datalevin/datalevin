@@ -61,7 +61,7 @@
 (def ^:private planning-keys
   (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte
                                         :source-ns-per-cost-unit
-                                        :pre-aggregate?]))
+                                        :pre-aggregate? :prefer-joins?]))
 
 (defn- options! [ctl options aliases]
   (fields! options #{} #{:limits :authorization :consistency :sources :planning
@@ -80,7 +80,7 @@
       (ensure! (case k
                  (:max-alternatives :source-ns-per-cost-unit) (positive? v)
                  :cost-model (#{:elapsed :cardinality} v)
-                 :pre-aggregate? (boolean? v)
+                 (:pre-aggregate? :prefer-joins?) (boolean? v)
                  (nonnegative? v)) :context))
     (let [specs (get options :native-extrema {})]
       (ensure! (value/plain-map? specs) :context)
@@ -326,7 +326,36 @@
 (defn prepare-captured!
   "Borrow descriptors admitted and owned by this invocation's capture step."
   [runtime entries options captured]
-  (prepare-entries! runtime entries options captured))
+  (let [prepared (prepare-entries! runtime entries options captured)]
+    (if-let [shared (::groups runtime)]
+      ;; A split may name only some aliases of a physical group. Keep the
+      ;; original session's authorization, consistency and consumption state.
+      (let [borrow
+            (fn [{:keys [aliases entries request]}]
+              (let [group (get shared (first aliases))
+                    owner (:request group)]
+                (ensure!
+                  (and group
+                       (identical? (:control request) (:control owner))
+                       (= (:query-id request) (:query-id owner))
+                       (= (:authorization request) (:authorization owner))
+                       (at-least? (:consistency owner) (:consistency request))
+                       (every? #(identical? group (get shared %)) aliases))
+                  :acquisition)
+                (assoc group :aliases aliases :entries entries)))
+            groups (mapv borrow (:groups prepared))]
+        (assoc prepared
+               :groups (mapv #(select-keys % [:aliases :entries :request])
+                             groups)
+               :borrowed groups))
+      prepared)))
+
+(defn repeatable-inputs?
+  "An optional key pass must leave an open available for the actual join.
+  Native views and captured collections can be read repeatedly."
+  [runtime inputs]
+  (every? #(permissions/repeatable-default? (:consumption %))
+          (keep (::groups runtime) inputs)))
 
 (defn- session-info! [request info]
   (fields! info #{:spi-version :features :session-id :source-instance-id
@@ -369,11 +398,7 @@
   (into {} (mapcat (fn [group] (map #(vector % group) (:aliases group))))
         groups))
 
-(defn acquire!
-  "Acquire and validate every prepared group eagerly, once. Own a returned
-  session before checking cancellation, retain cancellation through close, and
-  immediately unwind all acquired groups on failure. Providers own setup I/O
-  request admission; this helper creates no duplicate backend limiter."
+(defn- open-groups!
   [runtime prepared]
   (let [ctl       (:control runtime)
         closers   (volatile! [])
@@ -386,12 +411,6 @@
                       (own! runtime #(control/release! token))
                       (value/diagnostic-copy identifier
                                              #(control/check-active! ctl))))]
-    (control/check-active! ctl)
-    (ensure! (and (instance? Prepared prepared)
-                  (identical? ctl (:control prepared))
-                  (= (:query-id runtime) (:query-id prepared))
-                  (compare-and-set! (:state prepared) :prepared :acquiring))
-             :acquisition)
     (try
       (let [groups
             (mapv
@@ -461,6 +480,32 @@
                                                (or (:phase (ex-data e))
                                                    :acquisition) e)
                             @closers)))))
+
+(defn acquire!
+  "Acquire prepared groups exactly once. A variant borrows its parent's
+  groups until its own cursors close. Only the owner installs cancellation
+  callbacks and closes sessions, including on partial acquisition failure."
+  [runtime prepared]
+  (let [ctl (:control runtime)]
+    (control/check-active! ctl)
+    (ensure! (and (instance? Prepared prepared)
+                  (identical? ctl (:control prepared))
+                  (= (:query-id runtime) (:query-id prepared))
+                  (compare-and-set! (:state prepared) :prepared :acquiring))
+             :acquisition)
+    (if-let [groups (:borrowed prepared)]
+      (do (reset! (:state prepared) :acquired) groups)
+      (open-groups! runtime prepared))))
+
+(defn share!
+  "Acquire the physical sessions once. Give the original placement the
+  same single-use borrowing rights as each generated stage."
+  [runtime prepared]
+  (let [groups (acquire! runtime prepared)
+        state  (atom :prepared)]
+    (rt/own! runtime #(reset! state :closed))
+    [(assoc runtime ::groups (groups-by-alias groups))
+     (assoc prepared :borrowed groups :state state)]))
 
 (defn explain!
   "Copy per-alias requested/actual guarantees and the physical group minimum.

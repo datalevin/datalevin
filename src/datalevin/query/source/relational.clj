@@ -297,6 +297,9 @@
 (def ^:private anti-values-flag
   :datalevin.query.source/anti-values-relational?)
 
+(def ^:private values-flag
+  :datalevin.query.source/values-relational?)
+
 (defn- relational-request [entries compiled prepared parsed root input elements]
   (let [sources   (into {} (map (juxt :symbol :descriptor)) entries)
         native-extrema
@@ -343,6 +346,14 @@
                      (every? #(true? (get (:descriptor %) anti-values-flag))
                              entries))
             [{:kind :anti-values :variables variables :tuples tuples}]))
+        ;; Key values outside which no row joins the rest of the query.
+        values
+        (when-let [{:keys [variables tuples]}
+                   (:datalevin.query.source/semijoin-values input)]
+          (when (and (set/subset? (set variables) root-vars)
+                     (every? #(true? (get (:descriptor %) values-flag))
+                             entries))
+            [{:kind :values :variables variables :tuples tuples}]))
         pure-unions?
         (and (seq unions)
              (every? #(= 1 (count (:exports %))) unions)
@@ -440,9 +451,11 @@
                                   (inc
                                     (long (reduce max -1 (map :id patterns))))
                                   Long/MAX_VALUE)
-                                (into (into (into (into (into predicates
-                                                              absences)
-                                                        anti-values)
+                                (into (into (into (into (into (into
+                                                                predicates
+                                                                absences)
+                                                              anti-values)
+                                                        values)
                                                   optionals)
                                             (:clauses booleans))
                                       (when pure-unions?
@@ -661,13 +674,14 @@
          raw     ((execute/result-processor query {:check! check!})
                    query {:result-set                 collected
                           :terminal-collected-symbols vars})
-         keep!   (or hold! #(retain! runtime %))
+         owner   (if internal? runtime (:result-owner runtime runtime))
+         keep!   (or hold! #(retain! owner %))
          pending (volatile! 0)
          ;; Rows are charged in chunks. An internal row retains only its
          ;; owned copy; a result row whose copy is the row itself is
          ;; retained once.
          charge! (rt/chunked-charger
-                   runtime
+                   owner
                    (fn [token]
                      (keep! token)
                      (when shaped! (shaped! @pending))
@@ -1013,9 +1027,12 @@
            (let [start (System/nanoTime)]
              (vreset! requests (- (long @requests) needed))
              (try
+               ;; Skip an optional probe if its scratch space does not fit.
+               ;; Once the provider runs, its failures belong to the query.
                (when-let [scratch (try (control/reserve!
                                          ctl {:retained-bytes 1048576})
                                        (catch clojure.lang.ExceptionInfo e
+                                         (control/check-active! ctl)
                                          (when-not (= :query-source/limit
                                                       (:error (ex-data e)))
                                            (throw e))))]
@@ -1042,6 +1059,7 @@
                          finite?
                          #(and (number? %) (Double/isFinite (double %))
                                (not (neg? (compare % 0))))]
+                     (control/check-active! ctl)
                      (when hint
                        (if sample?
                          (ensure! (and (vector? hint)
@@ -1090,8 +1108,5 @@
                                        (pos? (compare (:request-ns hint) 0)))))
                        (value/owned-copy hint)))
                    (finally (control/release! scratch))))
-               (catch clojure.lang.ExceptionInfo e
-                 (when (or sample? (not= :query-source/limit
-                                         (:error (ex-data e)))) (throw e)))
                (finally (vreset! nanos (- (long @nanos)
                                           (- (System/nanoTime) start))))))))))))

@@ -433,7 +433,7 @@ The query-map `:query-source` value accepts these options:
 | `:sources` | Source-symbol map of `{:consistency ...}` overrides for declared external aliases. |
 | `:limits` | Overrides for the shared resource limits shown below. |
 | `:native-extrema` | Optional map from an aggregate input variable to `{:source $alias :attribute :mapped/text}`. Explicitly requests that source column's native text ordering for `min`/`max`; ordinary Datalog extrema retain their usual semantics. Requires the optional session protocol below. |
-| `:planning` | `:max-alternatives` (default `32`), `:estimate-max-age-ms` (default `300000`), `:estimate-budget-ms` (default `100`), `:estimate-max-requests` (default `8`), `:cost-model` (default `:elapsed`, also `:cardinality`), `:local-row-ns` (default `1000`), `:local-column-ns` (default `250`), and `:pre-aggregate?` (default `true`; see [Aggregation before cross-source joins](#aggregation-before-cross-source-joins)). Local cost coefficients are nonnegative integers. Estimate age limits ranking; either preparation cap set to zero disables optional probes. |
+| `:planning` | `:max-alternatives` (default `32`), `:estimate-max-age-ms` (default `300000`), `:estimate-budget-ms` (default `100`), `:estimate-max-requests` (default `8`), `:cost-model` (default `:elapsed`, also `:cardinality`), `:local-row-ns` (default `1000`), `:local-column-ns` (default `250`), `:pre-aggregate?` (default `true`; see [Aggregation before cross-source joins](#aggregation-before-cross-source-joins)), and `:prefer-joins?` (default `false`; when true, a region's plain read or access that shares no variable with what is already bound waits while one that does is ready, unless it shares none with any other, so reads that a later join connects do not multiply first). Local cost coefficients are nonnegative integers. Estimate age limits ranking; either preparation cap set to zero disables optional probes. |
 
 For example, put limits inside `:limits`, rather than directly under
 `:query-source`:
@@ -1013,23 +1013,32 @@ costs, bounded candidate search, and chosen binding inputs.
 ### Aggregation before cross-source joins
 
 A grouped query whose aggregated variables all belong to one entity `?t` of
-one source `$S` can aggregate that source's part first. Before running,
-the driver asks the source to estimate the grouped part through
-`IRelationalEstimateSession`, in a separate runtime. When the estimated
-groups G are under one eighth of the rows before grouping R (`:join-rows`,
-or an ungrouped probe), and the rest of the query has no filters, the
-query runs split. These estimates acquire only the aggregated source and
-open no cursor. A filtered rest lets semijoin placement restrict the source
-by the rest's join keys; pricing that needs the rest's distinct keys, and
-counting them would acquire the rest's sources outside the query,
-consuming one-shot sources and rereading others. Such queries run as
-placed. Any query that fails on its `:retained-bytes` or
-`:spill-bytes` limit reruns split, in a fresh runtime with the remaining
-time; when a one-shot source cannot be acquired again, the limit failure
-is reported. Estimates, execution and the rerun each get a fresh runtime,
-so a failed one cannot cancel the next, but they share one
-`:external-requests` limit: each new runtime starts with the requests that
-earlier ones sent.
+one source `$S` can aggregate that source's part first. The planner considers
+this rewrite after capturing the original bindings and validating the source
+descriptors. Pricing, partial aggregates, rule variants and the final join
+share the same sessions, native read views, cursor permissions and resource
+limits within an attempt.
+
+The planner asks `$S` to estimate the grouped part through
+`IRelationalEstimateSession`. Pricing opens no cursors. If the estimated
+groups are fewer than one eighth of the rows before grouping (`:join-rows`
+or an ungrouped probe), the planner can execute the priced aggregate plan
+directly. A provider can decline initial pricing by returning `nil` or
+reporting `:query-source/unsupported`. Ordinary placement then uses the
+original capture and sessions. Cancellation and all other provider errors
+stop the query, including quota failures during estimation. The planner
+can skip a probe before calling the provider if it lacks scratch space.
+
+A filter on the rest of the query can restrict the
+source by join keys, so the planner tries ordinary placement first in
+that case.
+
+If ordinary placement exceeds `:retained-bytes` or `:spill-bytes` before
+delivering any rows to the caller, an eligible query can retry with the
+split plan. A retry uses the admitted inputs and accepted definitions,
+acquires fresh sessions and keeps the remaining time and external request
+budget. If a one-shot source cannot be acquired again, the original limit
+failure is reported.
 
 Joins with another compute context, and joins with native data, are split;
 joins within one context delegate whole. A fragment plan may already group
@@ -1062,16 +1071,34 @@ with an optional fact, so `?v` is nil when `?t` has no `:a`. Its rows with
 a value are the first variant's partial rows; the rest, without the `?v`
 column, are the second's. Each variant's rest of the query then runs over
 its share. Values are never nil, so the shares cannot mix. The pair fuses
-only when one source runs the fused part whole (`estimate!` prices it);
-otherwise each variant reads its source alone. An explanation lists the
+only when a source offers a priced plan for the entire fused part.
+Otherwise each variant reads its source alone. An explanation lists the
 fused pairs under `[:pre-aggregate :fused]`.
+
+When the whole query runs out of memory and a split reruns it, the rest of
+the query first learns which keys it can join. Without the partial rows,
+it projects the grouping keys its own data patterns bind. This stage shares
+the retry's sessions and skips sources that cannot be read repeatedly.
+It uses a 256 MiB retained memory cap and `:prefer-joins?` (see the planning
+options). With at most 65,536 rows, and
+when the source estimates eight times more groups than there are rows, the
+part's whole relational request carries them as
+`{:kind :values :variables [...] :tuples [...]}`, if its sources set
+`:datalevin.query.source/values-relational?`. The provider must keep every
+row whose values equal a tuple's, as Datalevin's equality would; it may
+keep others, which the rest of the query drops, and declines the request
+when it cannot tell. A fused pair narrows by both variants' keys on the
+variables they share, without the fused attribute's. A key pass that runs
+out of a limit or cannot be planned only declines; a plan-only explanation
+runs none. An explanation reports the number of key values sent as
+`:key-values`, for a split under `:pre-aggregate` and for each fused pair.
 
 A relation of variables, without aggregates, `:with` or a result window,
 that calls such rules is the set union of its variants, disjoint or not.
 When the query as placed runs out of memory, it reruns once per variant,
 since a body alone can plan better, for example as one relational query.
-Each variant charges its rows as results; a row two variants return is
-charged twice.
+Each variant's output stays charged against the invocation's result limits
+after its cursor closes. A row returned by two variants is charged twice.
 
 The rewrite applies only when it gives the same answer: `?t` is in `:find`
 or `:with`, the rest of the query does not use `?t` or the aggregated
@@ -1095,7 +1122,8 @@ query's explanation and the shape of both generated queries: `:find`,
 `:with`, `:in`, and clauses with every constant except pattern attributes
 shown as `_`. Their `:query-source` options, including authorization, are
 not shown. A plan-only explanation plans the outer query over no partial
-rows; it shows the fallback split only when executed.
+rows. An executed explanation feeds the inner stage's actual rows to the
+outer stage in the same pass. Only execution can show a memory fallback.
 
 A nested grouped `q` can use a batched lookup when a mandatory outer EAV
 pattern restricts its single group key by a literal attribute value. The

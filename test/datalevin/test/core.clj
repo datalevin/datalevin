@@ -73,6 +73,17 @@
           (srv/stop server)
           (u/delete-files dir))))))
 
+(defn client-request-once
+  "Send one wire request so server assertions can inspect retryable rejections."
+  [client request]
+  (cl/call-with-request client request
+    (fn []
+      (let [pool (cl/get-pool client)
+            conn (cl/get-connection pool)]
+        (try
+          (cl/send-n-receive conn request)
+          (finally (cl/release-connection pool conn)))))))
+
 (defn db-fixture
   [f]
   (log/set-min-level! :report)

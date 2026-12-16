@@ -35,10 +35,23 @@
   "Describe a captured value without changing its representation. Collections
   and nil use :data; a custom value retains its complete declared identity."
   [x]
-  (cond (nil? x) :data
-        (custom-value? x) (-logical-type x)
-        :else (or (some #(when (matches-type? % x) %) (disj scalar-types :data))
-                  :data)))
+  ;; The scalar types' tests from matches-type?, which no value meets twice.
+  (cond (nil? x)                    :data
+        (custom-value? x)           (-logical-type x)
+        (string? x)                 :string
+        (int? x)                    :long
+        (instance? Double x)        :double
+        (boolean? x)                :boolean
+        (keyword? x)                :keyword
+        (instance? UUID x)          :uuid
+        (instance? BigDecimal x)    :bigdec
+        (or (instance? BigInteger x)
+            (instance? BigInt x))   :bigint
+        (instance? Float x)         :float
+        (symbol? x)                 :symbol
+        (= Date (class x))          :instant
+        (bytes? x)                  :bytes
+        :else                       :data))
 
 (defn fail!
   ([category phase] (fail! category phase {}))

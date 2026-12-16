@@ -98,6 +98,33 @@
         (.addSuppressed ^Throwable primary secondary)))
     (throw primary)))
 
+(defn with-descriptors
+  "Share accepted definitions across attempts, never sessions or plans.
+  Each fresh ledger must account for the definitions it inherits."
+  [runtime ^IdentityHashMap descriptors]
+  (doseq [info (.values descriptors)]
+    (let [token (rt/charge-metadata! runtime info :descriptor 1024)]
+      (rt/own! runtime #(control/release! token)))
+    (let [token (rt/charge-copy! runtime info)]
+      (rt/own! runtime #(control/release! token))))
+  (assoc runtime ::descriptors descriptors))
+
+(defn- capture-descriptors!
+  [runtime entries ^IdentityHashMap seen]
+  (mapv
+    (fn [{:keys [source symbol] :as entry}]
+      (control/check-active! (:control runtime))
+      (if (contains? entry :source)
+        (let [info (or (.get seen source)
+                       (rt/with-context runtime {:source-symbol symbol}
+                         (fn [child]
+                           (let [info (descriptor/capture! child source)]
+                             (.put seen source info)
+                             info))))]
+          (assoc entry :descriptor info))
+        (do (ensure! (some? (:native entry))) entry)))
+    entries))
+
 (defn capture!
   "Capture external descriptors once per provider object, validate all alias
   requirements, and annotate parsed clauses/rules before any acquisition.
@@ -158,31 +185,8 @@
                                (.startsWith (name (:symbol entry)) "$"))))
 
              entries  (collection/capture-entries! child entries)
-             seen     (IdentityHashMap.)
-             entries
-             (mapv
-               (fn [entry]
-                 (ensure!
-                   (and (value/plain-map? entry)
-                        (= #{:symbol (if (contains? entry :source)
-                                       :source
-                                       :native)}
-                           (set (keys entry)))
-                        (symbol? (:symbol entry))
-                        (.startsWith (name (:symbol entry)) "$")))
-                 (rt/with-context child {:source-symbol (:symbol entry)}
-                   (fn [runtime]
-                     (if (contains? entry :source)
-                       (let [provider (:source entry)
-                             info
-                             (or (.get seen provider)
-                                 (let [info (descriptor/capture!
-                                              runtime provider)]
-                                   (.put seen provider info) info))]
-                         (assoc entry :descriptor info))
-                       (do (ensure! (some? (:native entry)))
-                           entry)))))
-               entries)
+             seen     (or (::descriptors runtime) (IdentityHashMap.))
+             entries  (capture-descriptors! child entries seen)
              prepared (session/prepare-captured! child entries options seen)
              compiled
              (region/annotate!

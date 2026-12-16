@@ -200,6 +200,27 @@
           parsed)))
     parsed [:qlimit :qoffset]))
 
+(defn- source-entry!
+  [runtime ^java.util.IdentityHashMap sources symbol input]
+  (cond
+    (db/db? input)
+    (do
+      (rt/with-context runtime {:source-symbol symbol}
+        (fn [_] (native/validate! input)))
+      {:symbol symbol :native input})
+
+    (inl/implements-protocol? source/IQuerySource input)
+    {:symbol symbol :source input}
+
+    (collection/collection? input)
+    {:symbol symbol
+     :native (or (.get sources input)
+                 (let [captured (collection/capture! runtime input)]
+                   (.put sources input captured)
+                   captured))}
+
+    :else (fail! :query-source/unsupported :inputs)))
+
 (defn prepare!
   "Consume the declared number of arguments and bind scalar, tuple, collection
   and nested relation inputs. join! is the compiler's bounded shared hash join.
@@ -225,23 +246,11 @@
               (let [input (first item)]
                 (case kind
                   :source
-                  (update
-                    result :entries conj
-                    (cond
-                      (db/db? input)
-                      (do
-                        (rt/with-context runtime {:source-symbol symbol}
-                          (fn [_] (native/validate! input)))
-                        {:symbol symbol :native input})
-                      (inl/implements-protocol? source/IQuerySource input)
-                      {:symbol symbol :source input}
-                      (collection/collection? input)
-                      {:symbol symbol
-                       :native
-                       (or (.get sources input)
-                           (let [captured (collection/capture! runtime input)]
-                             (.put sources input captured) captured))}
-                      :else (fail! :query-source/unsupported :inputs)))
+                  (update result :entries conj
+                          (if-let [shared (::sources runtime)]
+                            (or (get shared symbol)
+                                (fail! :query-source/invalid :inputs))
+                            (source-entry! runtime sources symbol input)))
                   :rules
                   (do
                     (retain! runtime (rt/charge-copy! runtime input))
@@ -305,3 +314,28 @@
              :bindings (apply dissoc (:bindings prepared) plain)
              :relation (relation/relation!
                          (zipmap (map :variable columns) (range)) rows)))))
+
+(defn replay
+  "Rebuild rewrite arguments from admitted inputs. Tuples and collections
+  can be one-shot producers, so replay their bound columns as a relation.
+  Local source lists are cleared when the initial compilation closes."
+  [{:keys [in] :as query} {:keys [entries raw-rules scalars columns relation]}]
+  (let [simple (filterv symbol? in)
+        extra  (into [] (comp (map :variable) (remove (set simple))) columns)]
+    (when (or (= in simple) (seq extra))
+      (let [bindings
+            (reduce
+              (fn [m {:keys [symbol source native]}]
+                (assoc m symbol
+                       (if (collection/owned? native)
+                         (vec (:rows native))
+                         (or source native))))
+              (assoc scalars '% raw-rules) entries)
+            args (mapv bindings simple)]
+        (if (seq extra)
+          (let [indices (mapv (:attrs relation) extra)
+                project (fn [^objects row]
+                          (mapv #(aget row (int %)) indices))]
+            [(assoc query :in (conj simple [extra]))
+             (conj args (eduction (map project) (:tuples relation)))])
+          [query args])))))
