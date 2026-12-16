@@ -1060,7 +1060,7 @@
                (or (not aggregate?)
                    (every? (fn [[i a]]
                              (every? #(disjoint? witnesses a %)
-                                     (subvec (:branches union) (inc i))))
+                                     (subvec (:branches union) (inc (long i)))))
                            (map-indexed vector (:branches union)))))
       {:elements   elements
        :aggregate? aggregate?
@@ -1298,7 +1298,7 @@
                        :qorig-where others
                        :qwhere (parser/parse-where others))}))))
 
-(def ^:private max-anti-values
+(def ^:private ^:const max-anti-values
   "Body rows sent to a provider to exclude; more are filtered in core."
   65536)
 

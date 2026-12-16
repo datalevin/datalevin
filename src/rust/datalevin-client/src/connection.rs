@@ -7,6 +7,7 @@ use crate::frame::{self, Capabilities, WireOpts};
 use crate::message::{Request, Response};
 use datalevin_codec::nippy::Value as N;
 use std::collections::VecDeque;
+use std::io::ErrorKind::WouldBlock;
 use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -344,6 +345,20 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Probe an exclusively checked-out idle socket before sending a command.
+    /// Any readable bytes or EOF make the socket unsuitable for reuse.
+    pub(crate) fn idle_socket_ready(&self) -> bool {
+        let Ok(stream) = self.stream.lock() else {
+            return false;
+        };
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let result = stream.peek(&mut [0u8; 1]);
+        let ready = matches!(result, Err(e) if e.kind() == WouldBlock);
+        stream.set_nonblocking(false).is_ok() && ready
     }
 
     pub fn close(&self) {

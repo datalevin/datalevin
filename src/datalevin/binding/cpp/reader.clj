@@ -57,17 +57,15 @@
 
 (defn- reusable-reader-rtx
   [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry]
-  (let [thread (Thread/currentThread)]
-    (when-not (.isVirtual thread)
-      (when-let [rtx (.get tl-reader)]
-        (try
-          (l/renew rtx)
-          (catch Exception _
-            ;; Storage faults can leave a cached reader txn stale even though
-            ;; the LMDB env itself remains valid. Drop the stale reader and let
-            ;; the caller open a fresh one instead of surfacing a misleading
-            ;; "multiple connections" error for subsequent reads.
-            (discard-thread-reader! tl-reader reader-registry thread rtx)))))))
+  ;; A virtual thread retains its reader only during a nested borrow.
+  (when-let [rtx (.get tl-reader)]
+    (try
+      (l/renew rtx)
+      (catch Exception _
+        ;; Storage faults can leave a cached reader stale. Reopen it on
+        ;; the still-valid environment.
+        (discard-thread-reader! tl-reader reader-registry
+                                (Thread/currentThread) rtx)))))
 
 (defn- fresh-reader-rtx
   [lmdb ^Env env env-info ^ThreadLocal tl-reader
@@ -142,11 +140,12 @@
         rtx))))
 
 (defn return!
-  [lmdb ^ThreadLocal tl-reader rtx ^ArrayList leases]
+  [lmdb ^ThreadLocal tl-reader rtx ^ArrayList leases depth]
   (let [lease (when-not (.isEmpty leases) (.get leases (dec (.size leases))))]
     (try
       (when-not (i/closed-kv? lmdb)
-        (if (.isVirtual (Thread/currentThread))
+        (if (and (.isVirtual (Thread/currentThread))
+                 (== 1 (long @depth)))
           (try
             (close-rtx-quiet! rtx)
             (finally (.remove tl-reader)))

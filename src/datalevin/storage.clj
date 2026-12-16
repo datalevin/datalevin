@@ -44,6 +44,7 @@
    [datalevin.pull-wire :as wire]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.plan-cache :as plan-cache]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.relation :as r]
    [datalevin.remote :as remote]
    [datalevin.scan :as scan]
@@ -102,6 +103,7 @@
    [datalevin.utl QueryKey QueryKey$KeyMap]
    [java.util.concurrent TimeUnit ScheduledExecutorService ConcurrentHashMap
     ScheduledFuture]
+   [java.util.concurrent.atomic AtomicReference]
    [java.util.concurrent.locks ReentrantReadWriteLock]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
@@ -113,6 +115,7 @@
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo]
    [datalevin.kv.encoding FrozenEAV]
+   [datalevin.query.snapshot SchemaView]
    [datalevin.storage.scan EavScanDimensions]
    [datalevin.interface IStore]
    [datalevin.async IAsyncWork]
@@ -429,6 +432,22 @@
 (defprotocol ^:no-doc IStoreIdocIndices
   (store-idoc-indices [store]))
 
+(defprotocol ^:no-doc IReadSchema
+  (capture-read-schema [store rtx]
+    "Return immutable schema metadata for the given native reader.")
+  (live-schema [store])
+  (live-attrs [store])
+  (live-rschema [store]))
+
+(defmacro ^:private with-read-schema [fields & body]
+  (let [view (with-meta (gensym "view") {:tag 'SchemaView})]
+    `(let [~view (snapshot/schema-view ~'lmdb)
+           ~@(mapcat (fn [field]
+                       (let [accessor (symbol (str ".-" field))]
+                         [field `(if ~view (~accessor ~view) ~field)]))
+                     fields)]
+       ~@body)))
+
 (defn- read-ea-first-value
   [lmdb schema e a decode]
   (let [native (kv/raw-lmdb lmdb)
@@ -466,6 +485,7 @@
                 ^:volatile-mutable schema
                 ^:volatile-mutable rschema
                 ^:volatile-mutable attrs    ; aid -> attr
+                ^AtomicReference read-schema
                 ^:volatile-mutable max-aid
                 ^:volatile-mutable max-gt
                 ^:volatile-mutable giant-id-writer
@@ -480,7 +500,28 @@
   idx/PreparationRead
 
   (preparation-first-v [_ e a]
-    (read-ea-first-value lmdb schema e a idx/avg-buffer->prepared-value))
+    (with-read-schema [schema]
+      (read-ea-first-value lmdb schema e a idx/avg-buffer->prepared-value)))
+
+  IReadSchema
+
+  (capture-read-schema [_ rtx]
+    (let [revision (schemas/schema-revision-at lmdb rtx)
+          cached   ^SchemaView (.get read-schema)]
+      (if (and cached (== revision (.-revision cached)))
+        cached
+        (let [loaded  (schemas/load-schema-at lmdb rtx)
+              live    schema
+              schema* (if (= live loaded) live loaded)
+              view    (SchemaView. revision schema* (init-attrs schema*)
+                                   (schema->rschema schema*))]
+          (when (or (nil? cached) (> revision (.-revision cached)))
+            (.compareAndSet read-schema cached view))
+          view))))
+
+  (live-schema [_] schema)
+  (live-attrs [_] attrs)
+  (live-rschema [_] rschema)
 
   IStoreIdocIndices
 
@@ -514,7 +555,7 @@
       max-gt))
 
   (ensure-current! [this]
-    (when-not (closed? this)
+    (when-not (or (snapshot/schema-view lmdb) (closed? this))
       (let [last-modified-ms (init-state-sync-ms lmdb)]
         (when (< ^long state-sync-ms ^long last-modified-ms)
           (let [schema* (load-schema lmdb)]
@@ -609,11 +650,11 @@
 
   (max-aid [_] max-aid)
 
-  (schema [_] schema)
+  (schema [_] (with-read-schema [schema] schema))
 
   (schema-snapshot [_] (schemas/schema-snapshot lmdb))
 
-  (rschema [_] rschema)
+  (rschema [_] (with-read-schema [rschema] rschema))
 
   (set-schema [this new-schema]
     (if-not (lmdb/writing? lmdb)
@@ -701,7 +742,7 @@
           (select-keys @committed-state [:schema :revision])
           result))))
 
-  (attrs [_] attrs)
+  (attrs [_] (with-read-schema [attrs] attrs))
 
   (index-attr [this attr]
     (vld/validate-attr attr 'index-attr)
@@ -870,74 +911,80 @@
       (load-datoms-with-plan! this datoms)))
 
   (fetch [_ datom]
-    (cd/with-snapshot lmdb
-      (let [lk (index->k :eav lmdb schema datom false)
-            hk (index->k :eav lmdb schema datom true)
-            lv (index->v :eav lmdb schema datom false)
-            hv (index->v :eav lmdb schema datom true)
-            ds (mapv #(retrieved->datom lmdb attrs %)
-                     (list-range lmdb c/eav [:closed lk hk] :id [:closed lv hv]
-                                 :avg))]
-        (if (and (some? (:v datom))
-                 (or (b/giant? lv)
-                     (cd/custom-type? (:db/valueType (schema (:a datom))))))
-          (filterv #(value-equal? (:v datom) (:v %)) ds)
-          ds))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (let [lk (index->k :eav lmdb schema datom false)
+              hk (index->k :eav lmdb schema datom true)
+              lv (index->v :eav lmdb schema datom false)
+              hv (index->v :eav lmdb schema datom true)
+              ds (mapv #(retrieved->datom lmdb attrs %)
+                       (list-range lmdb c/eav [:closed lk hk] :id
+                                   [:closed lv hv] :avg))]
+          (if (and (some? (:v datom))
+                   (or (b/giant? lv)
+                       (cd/custom-type? (:db/valueType (schema (:a datom))))))
+            (filterv #(value-equal? (:v datom) (:v %)) ds)
+            ds)))))
 
   (populated? [_ index low-datom high-datom]
-    (let [^Datom low-datom  low-datom
-          ^Datom high-datom high-datom
-          e                 (.-e low-datom)
-          a                 (.-a low-datom)]
-      (if (and (identical? index :eav)
-               (== e (.-e high-datom))
-               (keyword? a)
-               (= a (.-a high-datom))
-               (identical? (.-v low-datom) c/v0)
-               (identical? (.-v high-datom) c/vmax))
-        (when (ea->avg-buffer schema lmdb e a) true)
-        (let [lk (index->k index lmdb schema low-datom false)
-              hk (index->k index lmdb schema high-datom true)
-              lv (index->v index lmdb schema low-datom false)
-              hv (index->v index lmdb schema high-datom true)]
-          (list-range-first
-            lmdb (index->dbi index)
-            [:closed lk hk] (index->ktype index)
-            [:closed lv hv] (index->vtype index))))))
+    (with-read-schema [schema]
+      (let [^Datom low-datom  low-datom
+            ^Datom high-datom high-datom
+            e                 (.-e low-datom)
+            a                 (.-a low-datom)]
+        (if (and (identical? index :eav)
+                 (== e (.-e high-datom))
+                 (keyword? a)
+                 (= a (.-a high-datom))
+                 (identical? (.-v low-datom) c/v0)
+                 (identical? (.-v high-datom) c/vmax))
+          (when (ea->avg-buffer schema lmdb e a) true)
+          (let [lk (index->k index lmdb schema low-datom false)
+                hk (index->k index lmdb schema high-datom true)
+                lv (index->v index lmdb schema low-datom false)
+                hv (index->v index lmdb schema high-datom true)]
+            (list-range-first
+              lmdb (index->dbi index)
+              [:closed lk hk] (index->ktype index)
+              [:closed lv hv] (index->vtype index)))))))
 
   (size [_ index low-datom high-datom]
-    (list-range-count
-      lmdb (index->dbi index)
-      [:closed
-       (index->k index lmdb schema low-datom false)
-       (index->k index lmdb schema high-datom true)] (index->ktype index)))
+    (with-read-schema [schema]
+      (list-range-count
+        lmdb (index->dbi index)
+        [:closed
+         (index->k index lmdb schema low-datom false)
+         (index->k index lmdb schema high-datom true)] (index->ktype index))))
 
   (e-size [_ e] (list-count lmdb c/eav e :id))
 
   (a-size [this a]
-    (if (:db/aid (schema a))
-      (when-not (.closed? this)
-        (key-range-list-count
-          lmdb c/ave
-          [:closed
-           (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
-           (datom->indexable lmdb schema (d/datom c/emax a nil) true)] :avg))
-      0))
+    (with-read-schema [schema]
+      (if (:db/aid (schema a))
+        (when-not (.closed? this)
+          (key-range-list-count
+            lmdb c/ave
+            [:closed
+             (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
+             (datom->indexable lmdb schema (d/datom c/emax a nil) true)] :avg))
+        0)))
 
   (e-sample [this a]
-    (let [aid ( :db/aid (schema a))]
-      (or (when-let [res (not-empty
-                           (get-range lmdb c/meta
-                                      [:closed-open [aid 0]
-                                       [aid c/init-exec-size-threshold]]
-                                      :int-int :id))]
-            (r/vertical-tuples (sequence (map peek) res)))
-          (e-sample* this a aid))))
+    (with-read-schema [schema]
+      (let [aid ( :db/aid (schema a))]
+        (or (when-let [res (not-empty
+                             (get-range lmdb c/meta
+                                        [:closed-open [aid 0]
+                                         [aid c/init-exec-size-threshold]]
+                                        :int-int :id))]
+              (r/vertical-tuples (sequence (map peek) res)))
+            (e-sample* this a aid)))))
 
   (default-ratio [this a]
-    (let [aid ( :db/aid (schema a))]
-      (or (get-value lmdb c/meta [aid :ratio] :data :double)
-          (default-ratio* this a aid))))
+    (with-read-schema [schema]
+      (let [aid ( :db/aid (schema a))]
+        (or (get-value lmdb c/meta [aid :ratio] :data :double)
+            (default-ratio* this a aid)))))
 
   (start-sampling [this]
     (when (:background-sampling? opts)
@@ -969,198 +1016,220 @@
     :done)
 
   (v-size [_ v]
-    (reduce-kv
-      (fn [total _ props]
-        (if (identical? (:db/valueType props) :db.type/ref)
-          (let [aid (:db/aid props)
-                vt  (idx/storage-type lmdb props)]
-            (+ ^long total
-               ^long (list-count
-                       lmdb c/ave (b/indexable nil aid v vt c/gmax) :avg)))
-          total))
-      0 schema))
+    (with-read-schema [schema]
+      (reduce-kv
+        (fn [total _ props]
+          (if (identical? (:db/valueType props) :db.type/ref)
+            (let [aid (:db/aid props)
+                  vt  (idx/storage-type lmdb props)]
+              (+ ^long total
+                 ^long (list-count
+                         lmdb c/ave (b/indexable nil aid v vt c/gmax) :avg)))
+            total))
+        0 schema)))
 
   (av-size [_ a v]
-    (if (cd/custom-type? (:db/valueType (schema a)))
-      (count (av-entities lmdb schema a v))
-      (let [key (datom->indexable lmdb schema (d/datom c/e0 a v) false)]
-        (if (b/giant? key)
-          (scans/scan-giant-av lmdb list-range-filter-count key)
-          (list-count lmdb c/ave key :avg)))))
+    (with-read-schema [schema]
+      (if (cd/custom-type? (:db/valueType (schema a)))
+        (count (av-entities lmdb schema a v))
+        (let [key (datom->indexable lmdb schema (d/datom c/e0 a v) false)]
+          (if (b/giant? key)
+            (scans/scan-giant-av lmdb list-range-filter-count key)
+            (list-count lmdb c/ave key :avg))))))
 
   (av-range-size ^long [_ a lv hv]
-    (key-range-list-count
-      lmdb c/ave
-      [:closed
-       (datom->indexable lmdb schema (d/datom c/e0 a lv) false)
-       (datom->indexable lmdb schema (d/datom c/emax a hv) true)]
-      :avg))
-
-  (cardinality [_ a]
-    (if (:db/aid (schema a))
-      (key-range-count
+    (with-read-schema [schema]
+      (key-range-list-count
         lmdb c/ave
         [:closed
-         (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
-         (datom->indexable lmdb schema (d/datom c/emax a nil) true)]
-        :avg)
-      0))
+         (datom->indexable lmdb schema (d/datom c/e0 a lv) false)
+         (datom->indexable lmdb schema (d/datom c/emax a hv) true)]
+        :avg)))
+
+  (cardinality [_ a]
+    (with-read-schema [schema]
+      (if (:db/aid (schema a))
+        (key-range-count
+          lmdb c/ave
+          [:closed
+           (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
+           (datom->indexable lmdb schema (d/datom c/emax a nil) true)]
+          :avg)
+        0)))
 
   (head [this index low-datom high-datom]
-    (cd/with-snapshot lmdb
-      (retrieved->datom lmdb attrs
-                        (.populated? this index low-datom high-datom))))
+    (with-read-schema [attrs]
+      (cd/with-snapshot lmdb
+        (retrieved->datom lmdb attrs
+                          (.populated? this index low-datom high-datom)))))
 
   (tail [_ index high-datom low-datom]
-    (cd/with-snapshot lmdb
-      (retrieved->datom
-        lmdb attrs
-        (list-range-first
-          lmdb (index->dbi index)
-          [:closed-back (index->k index lmdb schema high-datom true)
-           (index->k index lmdb schema low-datom false)] (index->ktype index)
-          [:closed-back
-           (index->v index lmdb schema high-datom true)
-           (index->v index lmdb schema low-datom false)]
-          (index->vtype index)))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (retrieved->datom
+          lmdb attrs
+          (list-range-first
+            lmdb (index->dbi index)
+            [:closed-back (index->k index lmdb schema high-datom true)
+             (index->k index lmdb schema low-datom false)] (index->ktype index)
+            [:closed-back
+             (index->v index lmdb schema high-datom true)
+             (index->v index lmdb schema low-datom false)]
+            (index->vtype index))))))
 
   (slice [_ index low-datom high-datom]
-    (cd/with-snapshot lmdb
-      (mapv #(retrieved->datom lmdb attrs %)
-            (list-range
-              lmdb (index->dbi index)
-              [:closed (index->k index lmdb schema low-datom false)
-               (index->k index lmdb schema high-datom true)]
-              (index->ktype index)
-              [:closed (index->v index lmdb schema low-datom false)
-               (index->v index lmdb schema high-datom true)]
-              (index->vtype index)))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (mapv #(retrieved->datom lmdb attrs %)
+              (list-range
+                lmdb (index->dbi index)
+                [:closed (index->k index lmdb schema low-datom false)
+                 (index->k index lmdb schema high-datom true)]
+                (index->ktype index)
+                [:closed (index->v index lmdb schema low-datom false)
+                 (index->v index lmdb schema high-datom true)]
+                (index->vtype index))))))
   (slice [_ index low-datom high-datom n]
-    (cd/with-snapshot lmdb
-      (mapv #(retrieved->datom lmdb attrs %)
-            (scan/list-range-first-n
-              lmdb (index->dbi index) n
-              [:closed (index->k index lmdb schema low-datom false)
-               (index->k index lmdb schema high-datom true)]
-              (index->ktype index)
-              [:closed (index->v index lmdb schema low-datom false)
-               (index->v index lmdb schema high-datom true)]
-              (index->vtype index)))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (mapv #(retrieved->datom lmdb attrs %)
+              (scan/list-range-first-n
+                lmdb (index->dbi index) n
+                [:closed (index->k index lmdb schema low-datom false)
+                 (index->k index lmdb schema high-datom true)]
+                (index->ktype index)
+                [:closed (index->v index lmdb schema low-datom false)
+                 (index->v index lmdb schema high-datom true)]
+                (index->vtype index))))))
 
   (rslice [_ index high-datom low-datom]
-    (cd/with-snapshot lmdb
-      (mapv #(retrieved->datom lmdb attrs %)
-            (list-range
-              lmdb (index->dbi index)
-              [:closed-back (index->k index lmdb schema high-datom true)
-               (index->k index lmdb schema low-datom false)]
-              (index->ktype index)
-              [:closed-back (index->v index lmdb schema high-datom true)
-               (index->v index lmdb schema low-datom false)]
-              (index->vtype index)))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (mapv #(retrieved->datom lmdb attrs %)
+              (list-range
+                lmdb (index->dbi index)
+                [:closed-back (index->k index lmdb schema high-datom true)
+                 (index->k index lmdb schema low-datom false)]
+                (index->ktype index)
+                [:closed-back (index->v index lmdb schema high-datom true)
+                 (index->v index lmdb schema low-datom false)]
+                (index->vtype index))))))
   (rslice [_ index high-datom low-datom n]
-    (cd/with-snapshot lmdb
-      (mapv #(retrieved->datom lmdb attrs %)
-            (list-range-first-n
-              lmdb (index->dbi index) n
-              [:closed-back (index->k index lmdb schema high-datom true)
-               (index->k index lmdb schema low-datom false)]
-              (index->ktype index)
-              [:closed-back(index->v index lmdb schema high-datom true)
-               (index->v index lmdb schema low-datom false)]
-              (index->vtype index)))))
+    (with-read-schema [schema attrs]
+      (cd/with-snapshot lmdb
+        (mapv #(retrieved->datom lmdb attrs %)
+              (list-range-first-n
+                lmdb (index->dbi index) n
+                [:closed-back (index->k index lmdb schema high-datom true)
+                 (index->k index lmdb schema low-datom false)]
+                (index->ktype index)
+                [:closed-back(index->v index lmdb schema high-datom true)
+                 (index->v index lmdb schema low-datom false)]
+                (index->vtype index))))))
 
   (e-datoms [_ e]
-    (cd/with-snapshot lmdb
-      (mapv #(kv->datom lmdb attrs e %)
-            (get-list lmdb c/eav e :id :avg))))
+    (with-read-schema [attrs]
+      (cd/with-snapshot lmdb
+        (mapv #(kv->datom lmdb attrs e %)
+              (get-list lmdb c/eav e :id :avg)))))
 
   (e-first-datom [_ e]
-    (cd/with-snapshot lmdb
-      (when-let [avg (get-value lmdb c/eav e :id :avg true)]
-        (kv->datom lmdb attrs e avg))))
+    (with-read-schema [attrs]
+      (cd/with-snapshot lmdb
+        (when-let [avg (get-value lmdb c/eav e :id :avg true)]
+          (kv->datom lmdb attrs e avg)))))
 
   (av-datoms [_ a v]
-    (mapv #(d/datom % a v) (av-entities lmdb schema a v)))
+    (with-read-schema [schema]
+      (mapv #(d/datom % a v) (av-entities lmdb schema a v))))
 
   (av-first-e [_ a v]
-    (if (cd/custom-type? (:db/valueType (schema a)))
-      (first (av-entities lmdb schema a v))
-      (let [^Indexable i
-            (datom->indexable lmdb schema (d/datom c/e0 a v) false)]
-        (if (b/giant? i)
-          (scans/scan-giant-av lmdb list-range-some i)
-          (get-value lmdb c/ave i :avg :id true)))))
+    (with-read-schema [schema]
+      (if (cd/custom-type? (:db/valueType (schema a)))
+        (first (av-entities lmdb schema a v))
+        (let [^Indexable i
+              (datom->indexable lmdb schema (d/datom c/e0 a v) false)]
+          (if (b/giant? i)
+            (scans/scan-giant-av lmdb list-range-some i)
+            (get-value lmdb c/ave i :avg :id true))))))
 
   (av-first-datom [this a v]
     (when-let [e (.av-first-e this a v)] (d/datom e a v)))
 
   (ea-first-datom [_ e a]
-    (cd/with-snapshot lmdb
-      (when-let [bf (ea->avg-buffer schema lmdb e a)]
-        (idx/avg-buffer->datom lmdb bf e a))))
+    (with-read-schema [schema]
+      (cd/with-snapshot lmdb
+        (when-let [bf (ea->avg-buffer schema lmdb e a)]
+          (idx/avg-buffer->datom lmdb bf e a)))))
 
   (ea-first-v [_ e a]
-    (read-ea-first-value lmdb schema e a idx/avg-buffer->v))
+    (with-read-schema [schema]
+      (read-ea-first-value lmdb schema e a idx/avg-buffer->v)))
 
   (v-datoms [_ v]
-    (mapcat
-      (fn [attr]
-        (let [props (schema attr)
-              aid   (:db/aid props)
-              vt    (idx/storage-type lmdb props)]
-          (when-let [es (not-empty (get-list
-                                     lmdb c/ave
-                                     (b/indexable nil aid v vt c/gmax)
-                                     :avg :id))]
-            (map #(d/datom % attr v) es))))
-      (:db.type/ref rschema)))
+    (with-read-schema [schema rschema]
+      (mapcat
+        (fn [attr]
+          (let [props (schema attr)
+                aid   (:db/aid props)
+                vt    (idx/storage-type lmdb props)]
+            (when-let [es (not-empty (get-list
+                                       lmdb c/ave
+                                       (b/indexable nil aid v vt c/gmax)
+                                       :avg :id))]
+              (map #(d/datom % attr v) es))))
+        (:db.type/ref rschema))))
 
   (size-filter [_ index pred low-datom high-datom]
-    (list-range-filter-count
-      lmdb (index->dbi index)
-      (datom-pred->kv-pred lmdb attrs index pred)
-      [:closed (index->k index lmdb schema low-datom false)
-       (index->k index lmdb schema high-datom true)] (index->ktype index)
-      [:closed (index->v index lmdb schema low-datom false)
-       (index->v index lmdb schema high-datom true)] (index->vtype index)
-      true))
+    (with-read-schema [schema attrs]
+      (list-range-filter-count
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [:closed (index->k index lmdb schema low-datom false)
+         (index->k index lmdb schema high-datom true)] (index->ktype index)
+        [:closed (index->v index lmdb schema low-datom false)
+         (index->v index lmdb schema high-datom true)] (index->vtype index)
+        true)))
 
   (head-filter [_ index pred low-datom high-datom]
-    (list-range-some
-      lmdb (index->dbi index)
-      (datom-pred->kv-pred lmdb attrs index pred)
-      [:closed (index->k index lmdb schema low-datom false)
-       (index->k index lmdb schema high-datom true)] (index->ktype index)
-      [:closed (index->v index lmdb schema low-datom false)
-       (index->v index lmdb schema high-datom true)] (index->vtype index)))
+    (with-read-schema [schema attrs]
+      (list-range-some
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [:closed (index->k index lmdb schema low-datom false)
+         (index->k index lmdb schema high-datom true)] (index->ktype index)
+        [:closed (index->v index lmdb schema low-datom false)
+         (index->v index lmdb schema high-datom true)] (index->vtype index))))
 
   (tail-filter [_ index pred high-datom low-datom]
-    (list-range-some
-      lmdb (index->dbi index)
-      (datom-pred->kv-pred lmdb attrs index pred)
-      [:closed-back (index->k index lmdb schema high-datom true)
-       (index->k index lmdb schema low-datom false)] (index->ktype index)
-      [:closed-back (index->v index lmdb schema high-datom true)
-       (index->v index lmdb schema low-datom false)] (index->vtype index)))
+    (with-read-schema [schema attrs]
+      (list-range-some
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [:closed-back (index->k index lmdb schema high-datom true)
+         (index->k index lmdb schema low-datom false)] (index->ktype index)
+        [:closed-back (index->v index lmdb schema high-datom true)
+         (index->v index lmdb schema low-datom false)] (index->vtype index))))
 
   (slice-filter [_ index pred low-datom high-datom]
-    (list-range-keep
-      lmdb (index->dbi index)
-      (datom-pred->kv-pred lmdb attrs index pred)
-      [:closed (index->k index lmdb schema low-datom false)
-       (index->k index lmdb schema high-datom true)] (index->ktype index)
-      [:closed (index->v index lmdb schema low-datom false)
-       (index->v index lmdb schema high-datom true)] (index->vtype index)))
+    (with-read-schema [schema attrs]
+      (list-range-keep
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [:closed (index->k index lmdb schema low-datom false)
+         (index->k index lmdb schema high-datom true)] (index->ktype index)
+        [:closed (index->v index lmdb schema low-datom false)
+         (index->v index lmdb schema high-datom true)] (index->vtype index))))
 
   (rslice-filter [_ index pred high-datom low-datom]
-    (list-range-keep
-      lmdb (index->dbi index)
-      (datom-pred->kv-pred lmdb attrs index pred)
-      [:closed-back (index->k index lmdb schema high-datom true)
-       (index->k index lmdb schema low-datom false)] (index->ktype index)
-      [:closed-back (index->v index lmdb schema high-datom true)
-       (index->v index lmdb schema low-datom false)] (index->vtype index)))
+    (with-read-schema [schema attrs]
+      (list-range-keep
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [:closed-back (index->k index lmdb schema high-datom true)
+         (index->k index lmdb schema low-datom false)] (index->ktype index)
+        [:closed-back (index->v index lmdb schema high-datom true)
+         (index->v index lmdb schema low-datom false)] (index->vtype index))))
 
   (ave-tuples [store out attr val-range]
     (.ave-tuples store out attr val-range nil false nil))
@@ -1169,33 +1238,34 @@
   (ave-tuples [store out attr val-range vpred get-v?]
     (.ave-tuples store out attr val-range vpred get-v? nil))
   (ave-tuples [_ out attr val-ranges vpred get-v? indices]
-    (when-let [props (schema attr)]
-      (or
-        ;; A pipe receives each chunk as soon as the chunks before it have.
-        (and (nil? indices)
-             (parallel-ave-tuples lmdb schema attr val-ranges vpred get-v?
-                                  #(p/add-batch out %)))
-        (let [aid (props :db/aid)
-              vt  (idx/storage-type lmdb props)]
-          (cond
-            (and vpred
-                 (nil? indices)
-                 (= vt :db.type/string)
-                 (::qpred/value-scan (meta vpred))
-                 (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
-            (scans/string-posting-scan lmdb out aid vpred get-v?)
+    (with-read-schema [schema]
+      (when-let [props (schema attr)]
+        (or
+          ;; A pipe receives each chunk as soon as the chunks before it have.
+          (and (nil? indices)
+               (parallel-ave-tuples lmdb schema attr val-ranges vpred get-v?
+                                    #(p/add-batch out %)))
+          (let [aid (props :db/aid)
+                vt  (idx/storage-type lmdb props)]
+            (cond
+              (and vpred
+                   (nil? indices)
+                   (= vt :db.type/string)
+                   (::qpred/value-scan (meta vpred))
+                   (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
+              (scans/string-posting-scan lmdb out aid vpred get-v?)
 
-            (and get-v?
-                 vpred)
-            (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
+              (and get-v?
+                   vpred)
+              (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
+                                            indices)
+              vpred
+              (ave-tuples-scan-no-v-vpred lmdb out vpred aid vt val-ranges
                                           indices)
-            vpred
-            (ave-tuples-scan-no-v-vpred lmdb out vpred aid vt val-ranges
-                                        indices)
-            get-v?
-            (ave-tuples-scan-need-v lmdb out aid vt val-ranges indices)
-            :else
-            (ave-tuples-scan-no-v lmdb out aid vt val-ranges indices))))))
+              get-v?
+              (ave-tuples-scan-need-v lmdb out aid vt val-ranges indices)
+              :else
+              (ave-tuples-scan-no-v lmdb out aid vt val-ranges indices)))))))
 
   (ave-tuples-list [store attr val-ranges vpred get-v?]
     (let [out (FastList.)]
@@ -1216,141 +1286,149 @@
 
   (eav-scan-v
     [_ in out eid-idx attrs-v]
-    (if (and (seq attrs-v)
-             (scan-attrs-known? schema attrs-v))
-      (let [attr->aid   #(:db/aid (schema %))
-            get-aid     (comp attr->aid first)
-            attrs-v     (sort-by get-aid attrs-v)
-            aids        (mapv get-aid attrs-v)
-            maps        (mapv peek attrs-v)
-            dimensions  (EavScanDimensions. (count aids)
-                                            (count (remove :skip? maps))
-                                            (int eid-idx))
-            skips       (boolean-array (map :skip? maps))
-            ;; Streaming callers can run independent ranges of the same step.
-            preds       (object-array (map (comp qpred/fork-predicate :pred)
-                                           maps))
-            has-fidx?   (boolean (some :fidx maps))
-            cache-eids? (and (not has-fidx?)
-                             (not-any? #(false? (:cache-eids? %)) maps))
-            fidxs       (object-array (map :fidx maps))
-            aids        (int-array aids)
-            seen        (when cache-eids? (LongObjectHashMap.))
-            dbi-name    c/eav]
-        (scan/scan lmdb dbi-name
-          (with-open [^AutoCloseable iter
-                      (lmdb/val-iterator
-                        (lmdb/iterate-list-val-full dbi rtx cur))]
-            (if (single-attrs? schema attrs-v)
-              (loop [tuple (p/produce in)]
-                (when tuple
-                  (eav-scan-v-single* lmdb iter dimensions out tuple
-                                      seen aids preds fidxs skips)
-                  (recur (p/produce in))))
-              (let [gcounts (group-counts aids)
-                    gstarts ^ints (group-starts gcounts)
-                    gcounts (int-array gcounts)]
-                (loop [tuple (p/produce in)]
-                  (when tuple
-                    (eav-scan-v-multi* lmdb iter dimensions out tuple
-                                       seen aids preds fidxs skips gstarts
-                                       gcounts)
-                    (recur (p/produce in)))))))
-          (raise "Fail to eav-scan-v: " e
-                   {:eid-idx eid-idx :attrs-v attrs-v})))
-      ;; Drain a pipe even when a missing attribute makes the result empty,
-      ;; so its producer can complete without waiting on an unread batch.
-      (loop []
-        (when (p/produce in)
-          (recur)))))
-
-  (eav-scan-v-list [_ in eid-idx attrs-v]
-    (when-let [reader (prepare-eav-reader schema attrs-v column-pool)]
-      (reader lmdb in eid-idx)))
-
-  (val-eq-scan-e [_ in out v-idx attr]
-    (if attr
-      (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              aid      (props :db/aid)
-              seen     (QueryKey$KeyMap.)
-              dbi-name c/ave]
+    (with-read-schema [schema]
+      (if (and (seq attrs-v)
+               (scan-attrs-known? schema attrs-v))
+        (let [attr->aid   #(:db/aid (schema %))
+              get-aid     (comp attr->aid first)
+              attrs-v     (sort-by get-aid attrs-v)
+              aids        (mapv get-aid attrs-v)
+              maps        (mapv peek attrs-v)
+              dimensions  (EavScanDimensions. (count aids)
+                                              (count (remove :skip? maps))
+                                              (int eid-idx))
+              skips       (boolean-array (map :skip? maps))
+              ;; Streaming callers can run independent ranges of the same step.
+              preds       (object-array (map (comp qpred/fork-predicate :pred)
+                                             maps))
+              has-fidx?   (boolean (some :fidx maps))
+              cache-eids? (and (not has-fidx?)
+                               (not-any? #(false? (:cache-eids? %)) maps))
+              fidxs       (object-array (map :fidx maps))
+              aids        (int-array aids)
+              seen        (when cache-eids? (LongObjectHashMap.))
+              dbi-name    c/eav]
           (scan/scan lmdb dbi-name
             (with-open [^AutoCloseable iter
                         (lmdb/val-iterator
                           (lmdb/iterate-list-val-full dbi rtx cur))]
+              (if (single-attrs? schema attrs-v)
+                (loop [tuple (p/produce in)]
+                  (when tuple
+                    (eav-scan-v-single* lmdb iter dimensions out tuple
+                                        seen aids preds fidxs skips)
+                    (recur (p/produce in))))
+                (let [gcounts (group-counts aids)
+                      gstarts ^ints (group-starts gcounts)
+                      gcounts (int-array gcounts)]
+                  (loop [tuple (p/produce in)]
+                    (when tuple
+                      (eav-scan-v-multi* lmdb iter dimensions out tuple
+                                         seen aids preds fidxs skips gstarts
+                                         gcounts)
+                      (recur (p/produce in)))))))
+            (raise "Fail to eav-scan-v: " e
+                     {:eid-idx eid-idx :attrs-v attrs-v})))
+        ;; Drain a pipe even when a missing attribute makes the result empty,
+        ;; so its producer can complete without waiting on an unread batch.
+        (loop []
+          (when (p/produce in)
+            (recur))))))
+
+  (eav-scan-v-list [_ in eid-idx attrs-v]
+    (with-read-schema [schema]
+      (when-let [reader (prepare-eav-reader schema attrs-v column-pool)]
+        (reader lmdb in eid-idx))))
+
+  (val-eq-scan-e [_ in out v-idx attr]
+    (with-read-schema [schema]
+      (if attr
+        (when-let [props (schema attr)]
+          (let [vt       (idx/storage-type lmdb props)
+                aid      (props :db/aid)
+                seen     (QueryKey$KeyMap.)
+                dbi-name c/ave]
+            (scan/scan lmdb dbi-name
+              (with-open [^AutoCloseable iter
+                          (lmdb/val-iterator
+                            (lmdb/iterate-list-val-full dbi rtx cur))]
+                (loop [^objects tuple (p/produce in)]
+                  (when tuple
+                    (let [v (aget tuple v-idx)]
+                      (val-eq-scan-e* lmdb iter out tuple seen aid v vt)
+                      (recur (p/produce in))))))
+              (raise "Fail to val-eq-scan-e: " e {:v-idx v-idx :attr attr}))))
+        (loop []
+          (when (p/produce in)
+            (recur))))))
+
+  (val-eq-scan-e-list [_ in v-idx attr]
+    (with-read-schema [schema]
+      (when attr
+        (when-let [props (schema attr)]
+          (scans/scan-postings lmdb in v-idx attr (:db/aid props)
+                               (idx/storage-type lmdb props) nil)))))
+
+  (val-eq-scan-e [_ in out v-idx attr bound]
+    (with-read-schema [schema]
+      (if attr
+        (when-let [props (schema attr)]
+          (let [vt       (idx/storage-type lmdb props)
+                aid      (props :db/aid)
+                dbi-name c/ave]
+            (scan/scan lmdb dbi-name
               (loop [^objects tuple (p/produce in)]
                 (when tuple
                   (let [v (aget tuple v-idx)]
-                    (val-eq-scan-e* lmdb iter out tuple seen aid v vt)
-                    (recur (p/produce in))))))
-            (raise "Fail to val-eq-scan-e: " e {:v-idx v-idx :attr attr}))))
-      (loop []
-        (when (p/produce in)
-          (recur)))))
-
-  (val-eq-scan-e-list [_ in v-idx attr]
-    (when attr
-      (when-let [props (schema attr)]
-        (scans/scan-postings lmdb in v-idx attr (:db/aid props)
-                             (idx/storage-type lmdb props) nil))))
-
-  (val-eq-scan-e [_ in out v-idx attr bound]
-    (if attr
-      (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              aid      (props :db/aid)
-              dbi-name c/ave]
-          (scan/scan lmdb dbi-name
-            (loop [^objects tuple (p/produce in)]
-              (when tuple
-                (let [v (aget tuple v-idx)]
-                  (val-eq-scan-e-bound*
-                    lmdb rtx cur out tuple aid v vt bound)
-                  (recur (p/produce in)))))
-            (raise "Fail to val-eq-scan-e-bound: " e
-                     {:v-idx v-idx :attr attr}))))
-      (loop []
-        (when (p/produce in)
-          (recur)))))
+                    (val-eq-scan-e-bound*
+                      lmdb rtx cur out tuple aid v vt bound)
+                    (recur (p/produce in)))))
+              (raise "Fail to val-eq-scan-e-bound: " e
+                       {:v-idx v-idx :attr attr}))))
+        (loop []
+          (when (p/produce in)
+            (recur))))))
 
   (val-eq-scan-e-list [_ in v-idx attr bound]
-    (when attr
-      (when-let [props (schema attr)]
-        (let [vt  (idx/storage-type lmdb props)
-              in  (sort-tuples-by-val in v-idx vt)
-              aid (props :db/aid)]
-          (ave-filter-bound-id-list*
-            lmdb in v-idx aid vt bound)))))
+    (with-read-schema [schema]
+      (when attr
+        (when-let [props (schema attr)]
+          (let [vt  (idx/storage-type lmdb props)
+                in  (sort-tuples-by-val in v-idx vt)
+                aid (props :db/aid)]
+            (ave-filter-bound-id-list*
+              lmdb in v-idx aid vt bound))))))
 
   (val-eq-filter-e [_ in out v-idx attr f-idx]
-    (if attr
-      (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              dbi-name c/ave
-              aid      (props :db/aid)]
-          (scan/scan lmdb dbi-name
-            (loop [^objects tuple (p/produce in)]
-              (when tuple
-                (let [old-e (aget tuple f-idx)
-                      v     (aget tuple v-idx)]
-                  (val-eq-filter-e*
-                    lmdb rtx cur out tuple aid v vt old-e)
-                  (recur (p/produce in)))))
-            (raise "Fail to val-eq-filter-e: " e
-                     {:v-idx v-idx :attr attr}))))
-      (loop []
-        (when (p/produce in)
-          (recur)))))
+    (with-read-schema [schema]
+      (if attr
+        (when-let [props (schema attr)]
+          (let [vt       (idx/storage-type lmdb props)
+                dbi-name c/ave
+                aid      (props :db/aid)]
+            (scan/scan lmdb dbi-name
+              (loop [^objects tuple (p/produce in)]
+                (when tuple
+                  (let [old-e (aget tuple f-idx)
+                        v     (aget tuple v-idx)]
+                    (val-eq-filter-e*
+                      lmdb rtx cur out tuple aid v vt old-e)
+                    (recur (p/produce in)))))
+              (raise "Fail to val-eq-filter-e: " e
+                       {:v-idx v-idx :attr attr}))))
+        (loop []
+          (when (p/produce in)
+            (recur))))))
 
   (val-eq-filter-e-list [_ in v-idx attr f-idx]
-    (when attr
-      (when-let [props (schema attr)]
-        (let [vt  (idx/storage-type lmdb props)
-              in  (sort-tuples-by-val in v-idx vt)
-              aid (props :db/aid)]
-          (ave-filter-tuple-id-list*
-            lmdb in v-idx f-idx aid vt))))))
+    (with-read-schema [schema]
+      (when attr
+        (when-let [props (schema attr)]
+          (let [vt  (idx/storage-type lmdb props)
+                in  (sort-tuples-by-val in v-idx vt)
+                aid (props :db/aid)]
+            (ave-filter-tuple-id-list*
+              lmdb in v-idx f-idx aid vt)))))))
 
 (defmacro ^:private make-store
   "Build a Store from a literal field map without allocating the map at runtime.
@@ -1360,14 +1438,13 @@
   (let [{:keys [lmdb index-lmdb writer-indexes
                search-engines vector-indices embedding-indices idoc-indices
                embedding-providers counts column-pool opts schema rschema
-               attrs max-aid
-                max-gt
+               attrs read-schema max-aid max-gt
                max-tx state-sync-ms scheduled-sampling write-txn sampling-lock
                local-closed? shared-dir-key]} fields]
     `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
              ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
              ~embedding-providers ~counts ~column-pool ~opts ~schema ~rschema
-             ~attrs ~max-aid
+             ~attrs ~(or read-schema `(AtomicReference.)) ~max-aid
              ~max-gt nil ~max-tx ~state-sync-ms ~scheduled-sampling ~write-txn
              ~sampling-lock ~local-closed? ~shared-dir-key)))
 
@@ -4223,13 +4300,16 @@
        :column-pool (if same-index-lmdb?
                       (.-column-pool old)
                       (columns/pool opts*))
+       :read-schema (if (identical? (i/kv-info (.-lmdb old)) (i/kv-info lmdb))
+                      (.-read-schema old)
+                      (AtomicReference.))
        :opts opts*
        :schema schema*
        :rschema (if reuse-derived-schema-state?
-                  (rschema old)
+                  (live-rschema old)
                   (schema->rschema schema*))
        :attrs (if reuse-derived-schema-state?
-                (attrs old)
+                (live-attrs old)
                 (init-attrs schema*))
        :max-aid (if reuse-derived-schema-state?
                   (max-aid old)
@@ -4259,7 +4339,7 @@
   ;; Reuse its immutable reverse/aid maps and the already observed state
   ;; timestamp instead of rebuilding them (and rereading :last-modified) on
   ;; both sides of every write transaction.
-  (transfer-with-schema old lmdb (schema old) true))
+  (transfer-with-schema old lmdb (live-schema old) true))
 
 (defn- transfer-current
   "Transfer a Store while taking its schema from the LMDB transaction. The
@@ -4272,12 +4352,13 @@
   "Keep committed schema identity for prepared readers, but discard schema
   changes from an explicitly aborted transaction."
   [^Store old lmdb]
-  (let [schema* (load-schema lmdb)]
+  (let [schema* (load-schema lmdb)
+        live    (live-schema old)]
     ;; Schema updates on a writing handle defer document-index initialization
     ;; until commit. Even when the committed schema equals the in-memory one,
     ;; refresh its derived state so newly added document domains are opened.
     (transfer-with-schema old lmdb
-                          (if (= schema* (schema old)) (schema old) schema*)
+                          (if (= schema* live) live schema*)
                           false)))
 
 (defn with-open-opts
@@ -4288,7 +4369,7 @@
   ([^Store old new-opts {:keys [search-engines vector-indices
                                 embedding-indices idoc-indices
                                 embedding-providers]}]
-    (let [schema*   (schema old)
+    (let [schema*   (live-schema old)
           new-opts* (store-visible-opts new-opts)
           lmdb      (.-lmdb old)
           idoc*     (if (= new-opts* (opts old))
@@ -4308,6 +4389,7 @@
                                   (.-embedding-providers old))
          :counts (.-counts old)
          :column-pool (.-column-pool old)
+         :read-schema (.-read-schema old)
          :opts new-opts*
          :schema schema*
          :rschema (schema->rschema schema*)

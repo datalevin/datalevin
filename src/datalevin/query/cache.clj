@@ -10,19 +10,23 @@
 (ns ^:no-doc datalevin.query.cache
   "Query parsing and result cache."
   (:require
+   [clojure.edn :as edn]
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as read-cache]
    [datalevin.interface :refer [db-name dir]]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
    [datalevin.query.execute :as qexec]
    [datalevin.query.resolve :as qresolve]
+   [datalevin.query.shape :as shape]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as s])
   (:import
    [datalevin.db DB]
    [datalevin.parser Aggregate BindScalar Constant Function Pattern Predicate
-    RuleExpr SrcVar]
+    RuleExpr RulesVar SrcVar Variable]
    [datalevin.storage Store]
    [datalevin.utl LRUCache]))
 
@@ -33,14 +37,23 @@
 (defn run-query
   "Execute a cache miss, after the caller establishes its query runtime."
   [parsed-q inputs execute]
-  ;; Prepared access paths inspect schema before reading data. A retained Store
-  ;; may predate any schema change, including cardinality changes on indexed
-  ;; fields. Preserve the private schema of simulated transaction overlays.
-  (doseq [input inputs
-          :when (and (db/db? input)
-                     (not (db/pending-tx-cache? input)))]
-    (s/maybe-ensure-current! (.-store ^DB input)))
-  (if execute (execute inputs) (qexec/q* parsed-q inputs)))
+  ;; Refresh live store metadata, including document indexes. Native queries
+  ;; take their schema from the same reader as the datoms.
+  (letfn [(run [remaining]
+            (if (seq remaining)
+              (let [input (first remaining)
+                    store (when (db/db? input) (.-store ^DB input))]
+                (when (and store (not (db/pending-tx-cache? input)))
+                  (s/maybe-ensure-current! store))
+                (if (and (instance? Store store)
+                         (not (read-cache/writing-view? store)))
+                  (snapshot/with-reader
+                    (.-lmdb ^Store store) (read-cache/cache-for-store store)
+                    #(s/capture-read-schema store %)
+                    #(run (next remaining)))
+                  (recur (next remaining))))
+              (if execute (execute inputs) (qexec/q* parsed-q inputs))))]
+    (run inputs)))
 
 (defn- cache-enabled? []
   (boolean *cache?*))
@@ -83,116 +96,176 @@
     {:all? false :attrs (into (:attrs x #{}) (:attrs y #{}))}))
 
 (defn- pull-deps-reader
-  "Resolve literal or scalar-input pull patterns against their current source.
-  Rules and opaque calls retain the previous invalidate-on-any-write behavior."
+  "Resolve literal or scalar-input pull patterns against the current source."
   [parsed-q]
   (let [pulls (filterv dp/pull? (dp/find-elements (:qfind parsed-q)))]
     (when (seq pulls)
-      (if (seq
-            (dp/collect
-              (fn [node]
-                (cond
-                  (instance? RuleExpr node) true
-                  (instance? Aggregate node)
-                  (not
-                    (contains? built-ins/aggregates (some-> node :fn :symbol)))
-                  (or (instance? Function node) (instance? Predicate node))
-                  (let [fname (some-> node :fn :symbol)]
-                    (or (not (contains? built-ins/query-fns fname))
-                        (#{'apply 'udf 'q} fname)
-                        (seq
-                          (dp/collect #(instance? SrcVar %) (:args node)))))))
-              [(:qwhere parsed-q) (:qfind parsed-q)]))
-        (constantly {:all? true})
-        (let [input-index (into {} (keep-indexed
-                                     (fn [idx binding]
-                                       (when (instance? BindScalar binding)
-                                         [(:variable binding) idx]))
-                                     (:qin parsed-q)))
-              readers
-              (mapv
-                (fn [{:keys [source pattern]}]
-                  (let [source-idx  (get input-index source)
-                        pattern-idx (get input-index pattern)]
-                    (when (and source-idx
-                               (or (instance? Constant pattern) pattern-idx))
-                      (fn [inputs]
-                        (let [source  (nth inputs source-idx)
-                              pattern (if pattern-idx
-                                        (nth inputs pattern-idx)
-                                        (:value pattern))]
-                          (if (db/db? source)
-                            ;; Pull roots and query joins can resolve
-                            ;; lookup refs or idents. Until their exact
-                            ;; provenance is known, retain dependencies
-                            ;; on all possible identifying attributes.
-                            (merge-deps
-                              (pull/pattern-deps source pattern)
-                              {:attrs (conj (db/-attrs-by source :db/unique)
-                                            :db/ident)})
-                            {:all? true}))))))
-                pulls)]
-          (if (some nil? readers)
-            (constantly {:all? true})
-            (fn [inputs]
-              (try
-                (reduce (fn [deps reader]
-                          (let [deps (merge-deps deps (reader inputs))]
-                            (if (:all? deps) (reduced deps) deps)))
-                        {:all? false :attrs #{}} readers)
-                ;; Empty queries need not evaluate pull expressions. Preserve
-                ;; that behavior when a pattern cannot be resolved or parsed.
-                (catch Exception _ {:all? true})))))))))
+      (let [input-index (into {} (keep-indexed
+                                   (fn [idx binding]
+                                     (when (instance? BindScalar binding)
+                                       [(:variable binding) idx]))
+                                   (:qin parsed-q)))
+            readers
+            (mapv
+              (fn [{:keys [source pattern]}]
+                (let [source-idx  (get input-index source)
+                      pattern-idx (get input-index pattern)]
+                  (when (and source-idx
+                             (or (instance? Constant pattern) pattern-idx))
+                    (fn [inputs]
+                      (let [source  (nth inputs source-idx)
+                            pattern (if pattern-idx
+                                      (nth inputs pattern-idx)
+                                      (:value pattern))]
+                        (if (db/db? source)
+                          (pull/pattern-deps source pattern)
+                          {:all? true}))))))
+              pulls)]
+        (if (some nil? readers)
+          (constantly {:all? true})
+          (fn [inputs]
+            (try
+              (reduce (fn [deps reader]
+                        (let [deps (merge-deps deps (reader inputs))]
+                          (if (:all? deps) (reduced deps) deps)))
+                      {:all? false :attrs #{}} readers)
+              ;; Empty queries need not evaluate invalid pull expressions.
+              (catch Exception _ {:all? true}))))))))
 
-(defn- query-cache-deps
-  "Extract conservative dependencies for query-result cache invalidation.
+(defn- add-lookup
+  "An entity or reference value can be a lookup ref or a keyword ident."
+  [attrs term]
+  (let [v (:value term)]
+    (cond
+      (shape/lookup-ref? v) (conj attrs (first v))
+      (keyword? v)          (conj attrs :db/ident)
+      :else                 attrs)))
 
-  If dependency analysis is uncertain, return {:all? true} so the entry is
-  invalidated on any transaction."
-  [parsed-q]
-  (letfn [(keyword-constant [term]
-            (when (instance? Constant term)
-              (let [v (:value ^Constant term)]
-                (when (keyword? v) v))))
-          (pattern-deps [parsed-q]
-            (let [patterns (dp/collect
-                             #(instance? Pattern %) (:qwhere parsed-q))]
-              (loop [ps    patterns
-                     attrs (transient #{})
-                     all?  false]
-                (cond
-                  all?
-                  {:all? true}
+(defn- add-attributes
+  [attrs terms]
+  (when (and (seq terms)
+             (every? #(keyword? (:value %)) terms))
+    (into attrs (map :value) terms)))
 
-                  (empty? ps)
-                  {:all? false :attrs (persistent! attrs)}
+(defn- call-attrs
+  "Return nil for opaque calls, dynamic attributes and nested expressions
+  whose reads cannot be inferred from the outer function."
+  [attrs {:keys [args] :as call}]
+  (let [f (get-in call [:fn :symbol])
+        f (if (and (symbol? f)
+                   (= "datalevin.built-ins" (namespace f)))
+            (symbol (name f))
+            f)]
+    (when-not (some #(list? (:value %)) args)
+      (cond
+        (contains? qresolve/tuple-producing-fns f)
+        (add-attributes attrs [(second args)])
 
-                  :else
-                  (let [^Pattern p (first ps)
-                        attr-term  (nth (:pattern p) 1 nil)]
-                    (cond
-                      (instance? Constant attr-term)
-                      (recur (rest ps)
-                             (conj! attrs (:value ^Constant attr-term))
-                             false)
+        (#{'get-else 'get-some 'get-some-else 'missing?} f)
+        (let [attrs (add-lookup attrs (second args))
+              terms (case f
+                      get-some      (drop 2 args)
+                      get-some-else (drop 3 args)
+                      [(nth args 2 nil)])
+              attr  (:value (first terms))]
+          (if (and (= f 'missing?)
+                   (keyword? attr)
+                   (db/reverse-ref? attr))
+            (conj attrs (db/reverse-ref attr))
+            (add-attributes attrs terms)))
 
-                      :else
-                      (recur nil attrs true)))))))
-          (tuple-fn-deps [parsed-q]
-            (let [fns (dp/collect
-                        #(instance? Function %) (:qwhere parsed-q))]
-              (reduce
-                (fn [acc ^Function f]
-                  (let [fname (some-> (:fn f) :symbol)
-                        args  (:args f)]
-                    (if (contains? qresolve/tuple-producing-fns fname)
-                      (if-let [a (keyword-constant (nth args 1 nil))]
-                        (merge-deps acc {:all? false :attrs #{a}})
-                        {:all? true})
-                      acc)))
-                {:all? false :attrs #{}}
-                fns)))]
-    (merge-deps (pattern-deps parsed-q) (tuple-fn-deps parsed-q))))
+        (and (contains? built-ins/query-fns f)
+             (not (#{'apply 'udf 'q} f))
+             (not-any? #(instance? SrcVar %) args))
+        attrs))))
+
+(defn- dependency-nodes [clauses]
+  (dp/collect #(or (instance? Pattern %)
+                   (instance? Function %)
+                   (instance? Predicate %)
+                   (instance? RuleExpr %)
+                   (instance? Aggregate %))
+              clauses))
+
+(defn- node-attrs [attrs node]
+  (cond
+    (instance? Pattern node)
+    (let [[e a v] (:pattern node)]
+      (when (keyword? (:value a))
+        (-> (conj attrs (:value a)) (add-lookup e) (add-lookup v))))
+
+    (instance? RuleExpr node)
+    (reduce add-lookup attrs (:args node))
+
+    (instance? Aggregate node)
+    (when (contains? built-ins/aggregates (get-in node [:fn :symbol]))
+      attrs)
+
+    :else (call-attrs attrs node)))
+
+(defn- query-cache-deps [nodes]
+  (if-let [attrs (reduce (fn [attrs node]
+                           (or (node-attrs attrs node) (reduced nil)))
+                         #{} nodes)]
+    {:all? false :attrs attrs}
+    {:all? true}))
+
+(defn- rule-deps
+  "Read the supplied % program, including all branches of recursive rules.
+  Walking each definition once avoids expanding cycles."
+  [rules]
+  (try
+    (let [rules (if (string? rules) (edn/read-string rules) rules)
+          nodes (dependency-nodes (dp/parse-rules rules))]
+      (if (seq nodes)
+        (query-cache-deps nodes)
+        {:all? true}))
+    ;; Execution owns validation, including rules on skipped query paths.
+    (catch Exception _ {:all? true})))
+
+(defn- variable-lookup?
+  "Inputs, computed values and join keys can supply lookup refs. Repeated
+  entity variables alone are already resolved entity IDs."
+  [bindings nodes]
+  (let [bound    (into (set (dp/collect-vars-distinct bindings))
+                       (mapcat #(dp/collect-vars-distinct (:binding %)))
+                       nodes)
+        values   (keep #(let [v (nth (:pattern %) 2 nil)]
+                          (when (instance? Variable v) v))
+                       nodes)
+        entities (into bound (keep #(first (:pattern %))) nodes)]
+    (or (some entities values)
+        (not (dp/distinct? values))
+        (some (fn [node]
+                (or (contains? bound (first (:pattern node)))
+                    (and (instance? Variable (second (:args node)))
+                         (instance? SrcVar (first (:args node))))))
+              nodes))))
+
+(defn- input-deps-reader
+  "Rules and pull patterns can vary between executions of a prepared query.
+  For identifiers with unknown provenance, include every unique attribute."
+  [parsed-q nodes]
+  (let [bindings (:qin parsed-q)
+        pulls    (pull-deps-reader parsed-q)
+        rules?   (some #(instance? RuleExpr %) nodes)
+        rule-idx (when rules?
+                   (first (keep-indexed
+                            (fn [i b]
+                              (when (instance? RulesVar (:variable b)) i))
+                            bindings)))]
+    (when (or pulls rules? (variable-lookup? bindings nodes))
+      (fn [inputs]
+        (if-let [source (some #(when (db/db? %) %) inputs)]
+          (let [deps {:attrs (conj (db/-attrs-by source :db/unique) :db/ident)}
+                deps (if pulls (merge-deps deps (pulls inputs)) deps)]
+            (cond
+              (:all? deps) deps
+              rule-idx     (merge-deps deps (rule-deps
+                                              (nth inputs rule-idx nil)))
+              rules?       {:all? true}
+              :else        deps))
+          {:all? true})))))
 
 (defn- cache-input-token
   [input]
@@ -205,15 +278,19 @@
          (s/async-idoc-cache-token store))])
     input))
 
-(deftype ^:no-doc CacheAnalysis [nested? deps udf? qualified? pull-deps])
+(deftype ^:no-doc CacheAnalysis [nested? deps udf? qualified? input-deps])
 
 (defn- analyze-query
   [parsed-q]
-  (CacheAnalysis. (contains-nested-query? parsed-q)
-                  (query-cache-deps parsed-q)
-                  (query-uses-udf? parsed-q)
-                  (boolean (seq (:qwhere-qualified-fns parsed-q)))
-                  (pull-deps-reader parsed-q)))
+  (let [nodes (dependency-nodes [(:qwhere parsed-q) (:qfind parsed-q)
+                                 (:qhaving parsed-q)])
+        deps  (query-cache-deps nodes)]
+    (CacheAnalysis. (contains-nested-query? parsed-q)
+                    deps
+                    (query-uses-udf? parsed-q)
+                    (boolean (seq (:qwhere-qualified-fns parsed-q)))
+                    (when-not (:all? deps)
+                      (input-deps-reader parsed-q nodes)))))
 
 (defn parsed-q
   ([q] (parsed-q q *query-cache*))
@@ -254,35 +331,27 @@
   ([parsed-q inputs analysis execute]
    (q-result parsed-q inputs analysis execute (cache-enabled?) run-query))
   ([parsed-q inputs execute cache? run]
-   (q-result parsed-q inputs (when cache? (query-analysis parsed-q))
-             execute cache? run))
-  ([parsed-q inputs ^CacheAnalysis analysis execute cache? run]
-   (let [parsed-q (qexec/resolve-window parsed-q inputs)]
-     (if (and cache?
-              (not (if analysis (.-nested? analysis)
-                       (contains-nested-query? parsed-q))))
+   (q-result parsed-q inputs nil execute cache? run))
+  ([parsed-q inputs analysis execute cache? run]
+   (let [^CacheAnalysis analysis
+         (when cache? (or analysis (query-analysis parsed-q)))
+         parsed-q (qexec/resolve-window parsed-q inputs)]
+     (if (and analysis
+              (not (.-nested? analysis)))
        (if-let [store (when-let [store (single-input-store inputs)]
                         (when (db/cache-active? store) store))]
-         (let [;; Pull dependencies depend on schema. Capture the generation
-               ;; before analyzing them so a concurrent schema change cannot
-               ;; publish a result with dependencies from the previous schema.
+         (let [;; Capture the generation before resolving schema-dependent
+               ;; inputs so a concurrent change prevents publication.
                token     (db/cache-token store)
-               parsed-q' (if (and analysis
-                                  (not (.-qualified? analysis)))
-                           parsed-q
+               parsed-q' (if (.-qualified? analysis)
                            (update parsed-q :qwhere-qualified-fns
-                                   qualified-fn-cache-token))
-               deps      (if analysis (.-deps analysis)
-                             (query-cache-deps parsed-q'))
-               pull-deps (if analysis (.-pull-deps analysis)
-                             (pull-deps-reader parsed-q'))
-               deps      (if (and pull-deps
-                                  (not (:all? deps)))
-                           (merge-deps deps (pull-deps inputs))
+                                   qualified-fn-cache-token)
+                           parsed-q)
+               deps      (.-deps analysis)
+               deps      (if-let [reader (.-input-deps analysis)]
+                           (merge-deps deps (reader inputs))
                            deps)
-               udf-token (when (if analysis (.-udf? analysis)
-                                   (query-uses-udf? parsed-q'))
-                           (udf-cache-token inputs))
+               udf-token (when (.-udf? analysis) (udf-cache-token inputs))
                ;; Custom decoders can change without a storage write or an
                ;; explicit UDF call in the query. Share index-cache identity.
                k         (db/index-cache-key

@@ -252,7 +252,7 @@
 (defn prepared-executor
   "Compile the projection layout by schema identity. General or transaction
   overlay queries return unsupported so their ordinary planner can run.
-  Encoded readers emit eligible scalar tuples directly from storage."
+  Encoded readers return a writer to run inside the query snapshot."
   ([parsed-q shape] (prepared-executor parsed-q shape false))
   ([parsed-q shape encoded?]
    (if shape
@@ -267,11 +267,7 @@
                              (nil? timeout/*deadline*)
                              (not qplan/*explain*)))
                     (not (db/pending-tx-cache? database)))
-             (let [_
-                   (when encoded?
-                     (storage/maybe-ensure-current! (.-store ^DB database)))
-
-                   schema                     (db/-schema database)
+             (let [schema                     (db/-schema database)
                    ^ProjectionLayout previous (.get state)
                    ^ProjectionLayout layout
                    (if (and previous
@@ -298,12 +294,15 @@
                  (execute-projection
                    parsed-q shape database (second inputs) layout)
                  (.-encode layout)
-                 (when-some [eid (db/entid
-                                   database
-                                   [(:identity shape) (second inputs)])]
-                   (let [store (.-store ^DB database)
-                         write (.-encode layout)]
-                     (enc/read-result #(write store % eid))))
+                 (let [lookup [(:identity shape) (second inputs)]
+                       write  (.-encode layout)]
+                   (fn [out]
+                     ;; run-query refreshes the store for each write attempt.
+                     (if (identical? schema (db/-schema database))
+                       (if-some [eid (db/entid database lookup)]
+                         (write (.-store ^DB database) out eid)
+                         (enc/write-value! out nil))
+                       unsupported)))
                  :else unsupported))
              unsupported))))
      (constantly unsupported))))

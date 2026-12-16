@@ -21,6 +21,7 @@
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-optimizer :as qo]
+   [datalevin.read-encode :as enc]
    [datalevin.interface :as i]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -242,6 +243,22 @@
     (raise "Prepared query sources are unsupported"
            {:error :query-source/unsupported})))
 
+(defn- encoded-result
+  "Pin one query reader per write, including retries after buffer growth.
+  A writer may decline before emitting bytes if its layout no longer applies."
+  [parsed-q inputs write execute]
+  (let [mode qresolve/*resolver-mode*]
+    (enc/read-result
+      (fn [out]
+        (qcache/run-query
+          parsed-q inputs
+          (fn [_]
+            (when (identical? point/unsupported (write out))
+              ;; Serialization can run outside the server's resolver binding.
+              ;; Stay on this reader and bypass the whole-query result cache.
+              (binding [qresolve/*resolver-mode* mode]
+                (enc/write-value! out (execute inputs false))))))))))
+
 (defn- result-reader
   [parsed-q]
   (let [execute       (qcache/prepare-result-reader parsed-q run-native-query)
@@ -255,7 +272,7 @@
       (let [inputs (if (identical? db (nth inputs 0))
                      inputs
                      (assoc inputs 0 db))
-            result
+            write
             (if encoded?
               (if encoded-range
                 (let [resolved     (qexec/resolve-window parsed-q inputs)
@@ -265,12 +282,12 @@
                     range-result))
                 (encoded-point inputs))
               point/unsupported)]
-        (if (identical? result point/unsupported)
+        (if (identical? write point/unsupported)
           (do
             (qexec/mark-parsing-finished!)
             (execute inputs (and qcache/*cache?*
                                  *cache?*)))
-          result)))))
+          (encoded-result parsed-q inputs write execute))))))
 
 (defn query-reader
   "Compile reusable result processing and eligible access paths. Sources,

@@ -4,6 +4,7 @@
   clauses, variables, sources, or provider plans."
   (:refer-clojure :exclude [run!])
   (:require
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.relation :as relation])
   (:import
    [java.math BigInteger]
@@ -42,9 +43,11 @@
                           (get dependencies rule-id))
                 (when-let [rel (evaluate! context rule-id)]
                   (when (relation/rel-not-empty rel) [rule-id rel]))))
-            next-deltas (into {} (keep identity)
-                          (if parallel? (pmap evaluate-one rule-ids)
-                            (map evaluate-one rule-ids)))
+            next-deltas
+            (into {} (keep identity)
+                  (if parallel?
+                    (snapshot/map-tasks pmap evaluate-one rule-ids)
+                    (map evaluate-one rule-ids)))
             next-totals (merge! totals next-deltas)]
         (when growth! (growth! next-totals))
         (when after! (after! totals deltas next-totals next-deltas))

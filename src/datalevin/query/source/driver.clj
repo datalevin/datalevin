@@ -70,19 +70,53 @@
                                :inner-query (structure inner)
                                :outer-query (structure outer)})))))
 
+(defn- delegated-fusions
+  "The fused variant pairs whose source part one source runs whole."
+  [runtime variants fused]
+  (filterv (fn [{:keys [present inner]}]
+             (some? (program/estimate! runtime inner
+                                       (:inner-args (variants present)))))
+           fused))
+
+(defn- fused-rows
+  "Read a fused pair's source part once, then run each variant's rest of
+  the query over its share of the rows: {variant-index rows}."
+  [runtime variants {:keys [present absent inner at]}]
+  (let [{:keys [inner-args]} (variants present)
+        parts  (group-by #(nil? (nth % at))
+                         (program/query! runtime inner inner-args))
+        absent-rows (mapv (fn [row]
+                            (let [row (vec row)]
+                              (into (subvec row 0 at)
+                                    (subvec row (inc at)))))
+                          (get parts true))
+        outer  (fn [{:keys [outer outer-args]} partials]
+                 (program/query! runtime outer (conj outer-args partials)))]
+    {present (outer (variants present) (vec (get parts false)))
+     absent  (outer (variants absent) absent-rows)}))
+
 (defn- combined
   "Run each body variant split, as intermediate rows tagged with its index,
-  then add their aggregates per group. A plan-only explanation plans the
-  combining query over no rows."
-  [runtime {:keys [variants combine]} explain-options reduction]
+  then add their aggregates per group. A fused pair of variants reads its
+  source once for both. A plan-only explanation plans the combining query
+  over no rows."
+  [runtime {:keys [variants combine fused]} explain-options reduction]
   (let [staged (assoc runtime :intermediate? true)
-        rows   #(into []
-                      (comp (map-indexed
-                              (fn [i part]
-                                (map (fn [row] (conj (vec row) i))
-                                     (pre-aggregated staged part nil nil))))
-                            cat)
-                      variants)]
+        fused  (delegated-fusions staged variants fused)
+        rows   #(let [done (into {}
+                                 (map (fn [pair]
+                                        (fused-rows staged variants pair)))
+                                 fused)]
+                  (into []
+                        (comp (map-indexed
+                                (fn [i part]
+                                  (map (fn [row] (conj (vec row) i))
+                                       (if (contains? done i)
+                                         (done i)
+                                         (pre-aggregated staged part nil
+                                                         nil)))))
+                              cat)
+                        variants))]
     (if (nil? explain-options)
       (program/query! runtime combine [(rows)] nil reduction)
       (assoc (program/explain! runtime combine
@@ -93,6 +127,7 @@
                                 {:inner-query (structure inner)
                                  :outer-query (structure outer)})
                               variants)
+              :fused (mapv #(select-keys % [:present :absent :at]) fused)
               :combine-query (structure combine)}))))
 
 (defn- unioned
@@ -154,6 +189,9 @@
                     (< (* (double group-ratio) (double groups))
                        (double read)))))))
 
+(defn- requests-spent ^long [ctl]
+  (long (:external-requests (control/usage ctl))))
+
 (defn run
   "Run or explain a query without native parse/result caches. Accept the
   normal query, argument collection and optional explain map. Embedded context
@@ -175,7 +213,6 @@
        ;; refunded: carry the invocation's total into each new ledger. A
        ;; nested invocation's attempts already share the caller's ledger.
        (let [requests (atom 0)
-             spent    #(long (:external-requests (control/usage %)))
              attempt  (fn [f]
                         (let [ctl (atom nil)]
                           (try
@@ -185,7 +222,7 @@
                                                timeout-ms)}
                               (fn [runtime]
                                 (let [c (:control runtime)
-                                      n (- (long @requests) (spent c))]
+                                      n (- (long @requests) (requests-spent c))]
                                   (reset! ctl c)
                                   (when (pos? n)
                                     (control/reserve!
@@ -194,7 +231,7 @@
                             (finally
                               ;; Read after cleanup, which can send requests.
                               (when-let [c @ctl]
-                                (swap! requests max (spent c)))))))
+                                (swap! requests max (requests-spent c)))))))
              whole    (fn [runtime]
                         (if (nil? explain-options)
                           (program/query! runtime query arguments options

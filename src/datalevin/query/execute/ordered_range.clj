@@ -298,25 +298,21 @@
                 (recur rows))))
           (finally (access/close-cursor cursor)))))))
 
-(defn- encode-key-page
-  [^DB database ^FieldLayout layout ^FastList selected]
+(defn- write-key-page!
+  [^ByteBuffer out ^DB database ^FieldLayout layout ^FastList selected]
   (if (.isEmpty selected)
-    (enc/read-result (fn [^ByteBuffer out] (enc/start-tuple! out 0)))
+    (enc/start-tuple! out 0)
     (let [reader (.-reader layout)
-          n      (.size selected)
-          keys   (object-array n)
-          eids   (object-array n)]
-      (dotimes [i n]
-        (let [tuple ^objects (.get selected i)]
-          (aset keys i (aget tuple 1))
-          (aset eids i (aget tuple 0))))
-      (if-let [rows (reader (.-store database) (vec eids))]
-        (let [write-row (.-write-row layout)]
-          (enc/read-result
-            (fn [^ByteBuffer out]
-              (enc/start-tuple! out n)
-              (dotimes [i n]
-                (write-row out (aget keys i) (aget eids i) (nth rows i))))))
+          eids   (mapv #(aget ^objects % 0) selected)]
+      ;; A missing or giant field requires general execution. Do not emit
+      ;; even the vector header until the entire page is available.
+      (if-let [rows (reader (.-store database) eids)]
+        (let [write-row (.-write-row layout)
+              n         (.size selected)]
+          (enc/start-tuple! out n)
+          (dotimes [i n]
+            (let [^objects tuple (.get selected i)]
+              (write-row out (aget tuple 1) (aget tuple 0) (nth rows i)))))
         unsupported))))
 
 (defn- range-db
@@ -332,11 +328,8 @@
   (when (and (nil? timeout/*deadline*)
              (not qplan/*explain*))
     (when-let [^DB database (range-db inputs)]
-      (let [store (.-store database)]
-        (when (instance? Store store)
-          ;; Encoded execution bypasses run-query's source refresh.
-          (storage/maybe-ensure-current! store)
-          database)))))
+      (when (instance? Store (.-store database))
+        database))))
 
 (defn- prepare-range-reader
   [parsed-q {:keys [attr direction start strict? projection pulls fields]}
@@ -350,13 +343,26 @@
         accepts?      (if (= :asc direction)
                         (if strict? pos? #(not (neg? (long %))))
                         (if strict? neg? #(not (pos? (long %)))))
+        select-page   (fn [database path demand start-value]
+                        (select-key-page database path demand accepts?
+                                         start-value strict?))
         read-page
-        (if (seq fields)
-          (let [project (if encoded? encode-key-page project-key-page)]
-            (fn [database layout path demand start-value _]
-              (project database layout
-                       (select-key-page database path demand accepts?
-                                        start-value strict?))))
+        (cond
+          encoded?
+          (fn [database _ path demand start-value _]
+            (fn [out]
+              ;; Recheck the layout after run-query refreshes the store.
+              (if-let [layout (get-layout (db/-schema database))]
+                (write-key-page! out database layout
+                                 (select-page database path demand start-value))
+                unsupported)))
+
+          (seq fields)
+          (fn [database layout path demand start-value _]
+            (project-key-page database layout
+                              (select-page database path demand start-value)))
+
+          :else
           (range-page-reader parsed-q projection accepts?))
         read-page
         (if (seq pulls)
@@ -392,7 +398,7 @@
 
 (defn prepared-encoded-executor
   "Prepare direct transport encoding for ordered field projections. The
-  reader returns a ReadResult or `unsupported` for general execution."
+  reader returns a writer for the query snapshot or `unsupported`."
   [parsed-q]
   (when (and (nil? (:qtimeout parsed-q))
              (not (pos-int? (:qoffset parsed-q))))

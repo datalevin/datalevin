@@ -940,9 +940,9 @@ DATALEVIN_STRESS=burst pytest tests/test_remote_concurrency.py -k burst
 
 The stress cases run 1,000 explicit transactions with ten writers and
 1,000 add/retract transactions with 100 connected writers. The burst case
-opens 100 explicit transactions concurrently for ten rounds. It also
-exercises connection admission because the native backend authenticates
-a dedicated client for each transaction.
+opens 100 explicit transactions concurrently for ten rounds. Both backends
+prepare dedicated transaction connections during store open and reuse them
+across rounds.
 
 The test suite also executes every case selected by the active release in the
 sibling `dtlvtest` golden spec. It discovers `../dtlvtest` automatically; set

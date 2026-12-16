@@ -184,19 +184,24 @@
   (transact-schema-txs lmdb (for [[attr props] schema]
                             (lmdb/kv-tx :put c/schema attr props :attr :data))))
 
+(defn schema-revision-at ^long [lmdb rtx]
+  (let [dbi (i/get-dbi lmdb c/meta false)]
+    (lmdb/put-key rtx :schema-revision :attr)
+    (if-let [buffer (lmdb/get-kv dbi rtx)]
+      (b/read-buffer buffer :long)
+      0)))
+
+(defn load-schema-at [lmdb rtx]
+  (into {} (custom/metadata-range-at lmdb rtx c/schema [:all] :attr)))
+
 (defn schema-snapshot
   "Detach schema and revision from a single native read or write transaction."
   [lmdb]
   (let [writing? (lmdb/writing? lmdb)
         rtx      (if writing? @(lmdb/write-txn lmdb) (i/get-rtx lmdb))]
     (try
-      (let [schema   (into {} (custom/metadata-range-at lmdb rtx c/schema [:all]
-                                                        :attr))
-            dbi      (i/get-dbi lmdb c/meta false)
-            _        (lmdb/put-key rtx :schema-revision :attr)
-            revision (if-let [buffer (lmdb/get-kv dbi rtx)]
-                       (b/read-buffer buffer :long) 0)]
-        {:schema schema :revision revision})
+      {:schema (load-schema-at lmdb rtx)
+       :revision (schema-revision-at lmdb rtx)}
       (finally (when-not writing? (i/return-rtx lmdb rtx))))))
 
 (defn load-schema

@@ -440,7 +440,8 @@
                 (while (.hasNext iterator)
                   (check!)
                   (let [tuple  (.next iterator)
-                        array? (instance? object-array-class tuple)]
+                        array? (instance? object-array-class tuple)
+                        size   (.size left-rows)]
                     (ensure! (= width (if array?
                                         (alength ^objects tuple)
                                         (when (vector? tuple)
@@ -448,11 +449,11 @@
                              :execution)
                     ;; Row containers are reserved in chunks that grow with
                     ;; the rows held: 16 rows, then up to 1024.
-                    (when (= (.size left-rows) @reserved)
-                      (let [n (min 1024 (max 16 (.size left-rows)))]
+                    (when (= size (long @reserved))
+                      (let [n (min 1024 (max 16 size))]
                         (own! (control/reserve!
                                 ctl {:retained-bytes (* n row-bytes)}))
-                        (vswap! reserved + n)))
+                        (vreset! reserved (+ size n))))
                     (let [values (if array? (vec tuple) tuple)
                           held   (if borrowed?
                                    (filterv

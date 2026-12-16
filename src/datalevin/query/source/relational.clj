@@ -674,7 +674,7 @@
                      (vreset! pending 0)))
          own!    (fn [row]
                    (check!)
-                   (vswap! pending inc)
+                   (vreset! pending (inc (long @pending)))
                    (if internal?
                      (do (charge! row)
                          (value/owned-copy row check!))

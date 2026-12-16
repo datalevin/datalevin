@@ -9,8 +9,9 @@
 - [Federation] `q-reducible` for streaming results.
 
 ### Changed
-- [Storage] disable prefix compression on EAV by default to improve write/read
-  performance, with around 5% storage increase. Existing DB is not changed.
+- [Storage] New databases disable EAV prefix compression for faster reads and
+  writes at a cost of about 5% more storage. Existing databases keep their
+  EAV compression setting without a migration. AVE defaults are unchanged.
 
 ### Fixed
 - [CLI] missing *out* and *in* regression for `exec`.
@@ -21,6 +22,7 @@
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.
 - [Planner] remote `explain` containing compiled predicates.
+- [Datalog] snapshot read consistency in multi-clause Datalog query.
 
 ### Improved
 - [Datalog] planner compiles to a physical IR, which shows in `explain`.

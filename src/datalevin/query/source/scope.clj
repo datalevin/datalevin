@@ -461,8 +461,9 @@
           (reduce (fn [maximum {:keys [variable]}]
                     (if-let [entry (find attrs variable)]
                       (let [index (val entry)]
-                        (ensure! (and (integer? index) (not (neg? index))))
-                        (max maximum index))
+                        (ensure! (and (integer? index)
+                                      (not (value/at-most? index -1))))
+                        (if (pos? (compare index maximum)) index maximum))
                       (do (ensure! (or (zero? n) (contains? restore variable)))
                           maximum)))
                   -1 columns)
@@ -476,7 +477,8 @@
                                         {:retained-bytes (+ 512 (* 64 width))})]
           (try
             (ensure! (and (instance? object-array-class tuple)
-                          (< max-index (alength ^objects tuple))))
+                           (value/at-most? max-index
+                                           (dec (alength ^objects tuple)))))
             (let [row   (mapv (fn [column]
                                 (let [v (:variable column)]
                                   (if (contains? attrs v)

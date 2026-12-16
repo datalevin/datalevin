@@ -1055,6 +1055,17 @@ and a final query adds their aggregates per group, with the original
 `:having`. Disjointness makes the sum exact: no `?t` contributes to two
 variants.
 
+Two variants whose source parts are equal up to renaming, except that one
+binds grouping key `?v` with `[$S ?t :a ?v]` where the other has
+`(not [$S ?t :a _])`, read `$S` once. The fused part replaces the pattern
+with an optional fact, so `?v` is nil when `?t` has no `:a`. Its rows with
+a value are the first variant's partial rows; the rest, without the `?v`
+column, are the second's. Each variant's rest of the query then runs over
+its share. Values are never nil, so the shares cannot mix. The pair fuses
+only when one source runs the fused part whole (`estimate!` prices it);
+otherwise each variant reads its source alone. An explanation lists the
+fused pairs under `[:pre-aggregate :fused]`.
+
 A relation of variables, without aggregates, `:with` or a result window,
 that calls such rules is the set union of its variants, disjoint or not.
 When the query as placed runs out of memory, it reruns once per variant,

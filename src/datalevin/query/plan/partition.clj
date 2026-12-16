@@ -15,6 +15,7 @@
    [datalevin.inline :refer [update]]
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.predicate :as qpred]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as storage]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u])
@@ -187,6 +188,7 @@
             (catch Throwable e
               (.set next-range (int range-count))
               (throw e))))
+        active       (snapshot/current)
         bindings     (get-thread-bindings)
         pool         (ForkJoinPool/commonPool)
         tasks        (ArrayList. (int (dec participants)))]
@@ -195,7 +197,11 @@
         (.add tasks
               (.submit pool ^Callable
                        (reify Callable
-                         (call [_] (with-bindings bindings (run-worker)))))))
+                         (call [_]
+                           ;; The owner drains any ranges left unclaimed.
+                           (with-bindings bindings
+                             (snapshot/on-worker active run-worker
+                                                 (constantly nil))))))))
       (run-worker)
       (doseq [^ForkJoinTask task tasks] (.get task))
       ;; Each range owns a result slot, so completion order cannot reorder

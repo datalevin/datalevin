@@ -818,7 +818,8 @@
 
   (return-rtx
     [this rtx]
-    (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)))
+    (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)
+                    (.-depth ^Rtx rtx)))
 
   (stat
     [this]
@@ -1421,6 +1422,15 @@
                (let [^Info info (Info/create (.-env lmdb))]
       (try (.me_last_txnid ^DTLV$MDB_envinfo (.get info))
            (finally (.close info))))))
+
+(defn thread-reader-current?
+  "An enclosing KV scan can pin an older revision on this thread. Idle
+  readers renew on the next borrow and need no native revision check."
+  [^CppLMDB lmdb]
+  (let [^Rtx rtx (.get ^ThreadLocal (.-tl-reader lmdb))]
+    (or (nil? rtx)
+        (zero? (long @(.-depth rtx)))
+        (== (.id ^Txn (.-txn rtx)) (committed-txn-id lmdb)))))
 
 (defrecord DBISnapshot [dbi-name state close-reader! ^AtomicBoolean closed?]
   AutoCloseable

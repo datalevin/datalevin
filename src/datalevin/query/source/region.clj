@@ -79,7 +79,7 @@
   (let [clauses (vec clauses)]
     (into []
           (keep-indexed
-            (fn [i node]
+            (fn [^long i node]
               (when-not (constant-projection?
                           node
                           (into (subvec clauses 0 i) (subvec clauses (inc i)))

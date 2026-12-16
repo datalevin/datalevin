@@ -78,11 +78,12 @@
    [datalevin.query.plan.tuples :as tuples]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
+   [datalevin.query.snapshot :refer [map+]]
    [datalevin.relation :as r]
    [datalevin.rules :as rules]
    [datalevin.rules.scalar :as scalar]
    [datalevin.timeout :as timeout]
-   [datalevin.util :as u :refer [concatv map+ raise]])
+   [datalevin.util :as u :refer [concatv raise]])
   (:import
    [java.util Collection HashSet List]
    [datalevin.parser BindScalar FindColl FindRel FindScalar FindTuple Variable]

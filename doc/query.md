@@ -67,6 +67,11 @@ The quote keeps Clojure from evaluating the query. Pass the database value
 `:in`, the default input is a single database named `$`. For an existing
 database, use your own connection and skip the setup above.
 
+When you query one database, all data patterns in a single `d/q` call read
+the same snapshot. If another client transfers money between two accounts
+while the query runs, you see both balances before the transfer or both
+after it. Separate calls can see different commits.
+
 ## Inputs and result shapes
 
 To look up several orders in one call, use a collection binding. Each value

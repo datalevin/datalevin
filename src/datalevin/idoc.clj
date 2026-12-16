@@ -22,8 +22,9 @@
    [datalevin.interface :as i
     :refer [open-dbi open-list-dbi get-value visit transact-kv]]
    [datalevin.lmdb :as l]
+   [datalevin.query.snapshot :refer [map+]]
    [datalevin.spill :as sp]
-   [datalevin.util :refer [raise map+]])
+   [datalevin.util :refer [raise]])
   (:import
    [java.util IdentityHashMap HashMap Collections List Map$Entry Set]
    [java.util.concurrent ConcurrentHashMap]

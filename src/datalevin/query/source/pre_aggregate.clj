@@ -172,7 +172,7 @@
                 (let [{:keys [params body]}
                       (when (rule-call? clause) (defs (first clause)))]
                   (if (and body (= (count params) (count (rest clause))))
-                    (let [i       (vswap! n inc)
+                    (let [i       (vreset! n (inc (long @n)))
                           private (remove (set params) (vars body))
                           renamed (zipmap private
                                           (map #(first
@@ -387,17 +387,18 @@
 (defn- choices
   "Each combination of bodies for the calls, as where vectors: at most
   limit, else nil."
-  [where defs taken limit]
+  [where defs taken ^long limit]
   (let [calls (filterv #(and (rule-call? %)
                              (when-let [bodies (defs (first %))]
                                (= (count (:params (first bodies)))
                                   (count (rest %)))))
                        where)
-        total (reduce * 1 (map #(count (defs (first %))) calls))]
-    (when (and (seq calls) (<= total limit))
+        total (long (reduce * 1 (map #(count (defs (first %))) calls)))]
+    (when (and (seq calls)
+               (<= total limit))
       (let [n      (volatile! 0)
             rename (fn [clause {:keys [params body]}]
-                     (let [i       (vswap! n inc)
+                     (let [i       (vreset! n (inc (long @n)))
                            private (remove (set params) (vars body))
                            renamed
                            (zipmap private
@@ -498,13 +499,127 @@
                        (not (contains? out (:e %))))
                  patterns)))))
 
+(defn- renamed
+  "Extend the variable renaming m, from b's variables to a's, so that it
+  turns form b into form a; nil when none does. The renaming is one to one."
+  [m a b]
+  (cond
+    (nil? m) nil
+    (and (lvar? a) (lvar? b))
+    (if-let [to (get m b)]
+      (when (= to a) m)
+      (when-not (contains? (set (vals m)) a)
+        (assoc m b a)))
+    (and (coll? a) (coll? b))
+    (when (and (= (map? a) (map? b))
+               (= (vector? a) (vector? b))
+               (= (seq? a) (seq? b))
+               (= (count a) (count b)))
+      (reduce (fn [m [x y]] (or (renamed m x y) (reduced nil)))
+              m
+              (map vector (seq a) (seq b))))
+    :else (when (= a b) m)))
+
+(defn- denial
+  "The pattern a negation of one explicit-source pattern denies, if any."
+  [clause]
+  (when (and (seq? clause)
+             (= 'not (first clause))
+             (= 2 (count clause)))
+    (pattern (second clause))))
+
+(defn- fusion
+  "Whether variant parts a and b read their source in one query: their
+  source parts are equal up to renaming but at one clause, where a binds
+  grouping key ?v to an attribute of the entity and b denies the attribute.
+  Then {:inner q :at i}: q binds ?v to the value, or to nil when the
+  entity has none, so its rows with a value are a's partial rows and the
+  others, without column i, b's. Values are never nil, so the two cannot
+  mix."
+  [a b]
+  (let [qa     (:inner a)
+        qb     (:inner b)
+        wa     (:where qa)
+        wb     (:where qb)
+        entity (:entity a)
+        source (:source a)]
+    (when (and (= source (:source b))
+               (= entity (:entity b))
+               (= (:in qa) (:in qb))
+               (= (dissoc qa :find :where :with)
+                  (dissoc qb :find :where :with))
+               (= (count wa) (count wb)))
+      (let [at (filterv (fn [i]
+                          (let [p (pattern (wa i))
+                                d (denial (wb i))]
+                            (and p d
+                                 (= source (:source p) (:source d))
+                                 (= entity (:e p) (:e d))
+                                 (= (:a p) (:a d))
+                                 (lvar? (:v p))
+                                 (= '_ (:v d)))))
+                        (range (count wa)))]
+        (when (= 1 (count at))
+          (let [k     (first at)
+                v     (:v (pattern (wa k)))
+                fixed (into {} (map (juxt identity identity))
+                            (cons entity (filter lvar? (:in qa))))
+                m     (reduce (fn [m i]
+                                (if (= i k)
+                                  m
+                                  (or (renamed m (wa i) (wb i))
+                                      (reduced nil))))
+                              fixed
+                              (range (count wa)))
+                fa    (:find qa)
+                i     (.indexOf ^java.util.List fa v)
+                fresh (fn [form] (walk/postwalk-replace m form))]
+            (when (and m
+                       (not (contains? (set (vals m)) v))
+                       (= 1 (count (filter #{v} fa)))
+                       (= 1 (count (filter #{v} (flatten (seq wa)))))
+                       (= (mapv fresh (:find qb))
+                          (into (subvec fa 0 i) (subvec fa (inc i))))
+                       (= (some->> (:with qb) (mapv fresh)) (:with qa)))
+              {:inner (assoc-in qa [:where k]
+                                (list 'or-join [[entity] v]
+                                      (wa k)
+                                      (list 'and
+                                            (list 'not
+                                                  [source entity
+                                                   (:a (pattern (wa k)))
+                                                   '_])
+                                            [(list 'ground [nil]) [v]])))
+               :at    i})))))))
+
+(defn- fusions
+  "Pairs of variant parts that one source query can read, each part in at
+  most one pair: [{:present i :absent j :inner q :at k}]."
+  [parts]
+  (loop [pairs []
+         used  #{}
+         ij    (for [i (range (count parts))
+                     j (range (count parts))
+                     :when (not= i j)]
+                 [i j])]
+    (if-let [[[i j] & more] (seq ij)]
+      (if-let [f (when-not (or (used i) (used j))
+                   (fusion (parts i) (parts j)))]
+        (recur (conj pairs (assoc f :present i :absent j))
+               (conj used i j)
+               more)
+        (recur pairs used more))
+      pairs)))
+
 (defn variants
   "For a grouped query that calls rules with several bodies, one split
   query per combination of bodies, and the query that adds their results:
-  {:variants [split ...] :combine q}, else nil. Each variant runs without
-  :having and returns rows in :find order; :combine takes them as its last
-  input, each row ending with its variant's index. Adding is exact only
-  because every pair of variants is disjoint on the aggregated entity."
+  {:variants [split ...] :combine q :fused [...]}, else nil. Each variant
+  runs without :having and returns rows in :find order; :combine takes them
+  as its last input, each row ending with its variant's index. Adding is
+  exact only because every pair of variants is disjoint on the aggregated
+  entity. :fused pairs variants whose source parts differ only in one
+  attribute's presence: see fusion."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -527,7 +642,7 @@
                    (every? (fn [[i j]]
                              (disjoint? (parts i) (parts j)))
                            (for [i (range (count parts))
-                                 j (range (inc i) (count parts))]
+                                 j (range (inc (long i)) (count parts))]
                              [i j])))
           (let [elements (:find qm)
                 taken    (vars qm)
@@ -554,6 +669,7 @@
                              (list 'sum (by-agg ag))
                              form))]
             {:variants parts
+             :fused    (fusions parts)
              :combine  (cond-> {:find  (mapv combined elements)
                                 :with  [variant]
                                 :in    [[(conj fresh-of variant)]]

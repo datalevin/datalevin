@@ -26,8 +26,9 @@
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.predicate :as qpred]
+   [datalevin.query.snapshot :refer [map+]]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.util :as u :refer [concatv map+]])
+   [datalevin.util :as u :refer [concatv]])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]

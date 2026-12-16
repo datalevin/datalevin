@@ -1521,7 +1521,9 @@ impl std::ops::Deref for TransactionClient {
     type Target = datalevin_client::Client;
 
     fn deref(&self) -> &Self::Target {
-        self.client.as_ref().expect("checked-out transaction client")
+        self.client
+            .as_ref()
+            .expect("checked-out transaction client")
     }
 }
 

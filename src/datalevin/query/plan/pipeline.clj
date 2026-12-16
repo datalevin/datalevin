@@ -15,12 +15,13 @@
    [datalevin.inline :refer [assoc]]
    [datalevin.lmdb :as l]
    [datalevin.pipe :as p]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Collection List]
    [java.util.concurrent Callable ExecutionException ExecutorService Executors
-    Future TimeUnit]
+    Future Phaser TimeUnit]
    [datalevin.db DB]
    [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -73,42 +74,65 @@
       (let [cause (.getCause e)]
         (throw (if (= :query/timeout (:type (ex-data cause))) cause e))))))
 
+(defn- run-stage [active ^Phaser ready work]
+  ;; A bounded pipe cannot start unless every stage has a matching reader.
+  ;; Withdraw the whole pipeline before it produces any rows on a mismatch.
+  (try
+    (snapshot/on-worker
+      active
+      (fn []
+        (when (or (nil? ready)
+                  (not (neg? (.awaitAdvanceInterruptibly ready
+                                                        (.arrive ready)))))
+          (work)))
+      #(.forceTermination ready))
+    (catch Throwable error
+      (when ready (.forceTermination ready))
+      (throw error))))
+
 (defn run-pipeline-into
   "Stream two or more steps between an optional input pipe and a sink."
   ^objects [db steps n input sink counting? step-execute-pipe]
-  (let [n-1      (dec ^long n)
+  (let [last-idx (dec ^long n)
         deadline timeout/*deadline*
-        pipes
-        (object-array
-          (repeatedly n-1 #(if counting?
-                            (p/counted-tuple-pipe deadline)
-                            (p/tuple-pipe deadline))))
-        work     (fn [step ^long i]
-                   (if (zero? i)
-                     (step-execute-pipe step db input (aget pipes 0))
-                     (let [src (aget pipes (dec i))]
-                       (if (= i n-1)
-                         (step-execute-pipe step db src sink)
-                         (step-execute-pipe step db src (aget pipes i))))))
-        finish   #(when (not= % n-1) (p/finish (aget pipes %)))]
-    (if (writing? db)
-      (dotimes [i n]
-        (let [step (nth steps i)]
-          (try
-            (work step i)
-            (finally (finish i)))))
-      (let [bindings (get-thread-bindings)
-            tasks    (mapv (fn [step i]
-                             ^Callable
-                             #(with-bindings bindings
-                                (try
-                                  (work step i)
-                                  (finally
-                                    (finish i)))))
-                           steps (range))]
+        pipes    (object-array last-idx)
+        active   (snapshot/current)
+        ready    (when active (Phaser. (int n)))
+        bindings (get-thread-bindings)
+        work
+        (fn [step ^long i]
+          (let [src (if (zero? i) input (aget pipes (dec i)))
+                out (if (= i last-idx) sink (aget pipes i))]
+            (try
+              (step-execute-pipe step db src out)
+              (finally (when (< i last-idx) (p/finish out))))))
+        serial?  (writing? db)]
+    (when-not serial?
+      (dotimes [i last-idx]
+        (aset pipes i (if counting?
+                        (p/counted-tuple-pipe deadline)
+                        (p/tuple-pipe deadline))))
+      (let [tasks (mapv (fn [step i]
+                          ^Callable
+                          #(with-bindings bindings
+                             (run-stage active ready (fn [] (work step i)))))
+                        steps (range))]
         (doseq [worker (.invokeAll ^ExecutorService
                                    (get-pipe-thread-pool) tasks)]
           (worker-result worker))))
+    (when (or serial?
+              (and ready
+                   (.isTerminated ready)))
+      ;; Run on the original reader. Materialize each intermediate because
+      ;; a bounded queue cannot drain until its producer has returned.
+      (loop [i   0
+             src input]
+        (if (= i last-idx)
+          (step-execute-pipe (nth steps i) db src sink)
+          (let [rows (FastList.)]
+            (aset pipes i rows)
+            (step-execute-pipe (nth steps i) db src rows)
+            (recur (inc i) (p/list-tuple-pipe rows))))))
     pipes))
 
 (defn save-intermediate-counts
@@ -157,7 +181,10 @@
         {:tuples tuples
          :counts (when counting?
                    (conj
-                     (mapv (fn [^long i] (p/total (aget pipes i)))
+                     (mapv (fn [^long i]
+                             (let [pipe (aget pipes i)]
+                               (if (p/pipe? pipe) (p/total pipe)
+                                   (.size ^Collection pipe))))
                            (range (dec n)))
                      (.size tuples)))}))))
 

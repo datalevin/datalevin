@@ -214,8 +214,8 @@ def _check_staged(reader, total, checkpoint):
 
 
 def _read_balances(reader, total, done):
-    # A single index scan reads both balances in one LMDB read transaction.
-    # Separate point lookups can straddle a concurrent commit.
+    # Each query must see a complete transfer. A commit can land between
+    # the two queries, so check the invariant independently for each.
     previous = 0
     while True:
         finished = done.is_set()
@@ -224,10 +224,14 @@ def _read_balances(reader, total, done):
         assert left + right == total
         assert previous <= right <= TRANSFERS[-1]
         assert right == 0 or right % 3 != 0
+        [(other_left, other_right)] = reader.query(PAIR)
+        assert other_left + other_right == total
+        assert right <= other_right <= TRANSFERS[-1]
+        assert other_right == 0 or other_right % 3 != 0
         if finished:
             assert right == TRANSFERS[-1]
             return
-        previous = right
+        previous = other_right
 
 
 def test_readers_see_only_committed_transfers_across_databases(live_server):

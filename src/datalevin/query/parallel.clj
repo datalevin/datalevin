@@ -10,12 +10,11 @@
 (ns ^:no-doc datalevin.query.parallel
   "Execute independent read partitions and drain them before releasing a query."
   (:require
-   [datalevin.binding.cpp.iter :as iter]
    [datalevin.client.request :as request]
    [datalevin.interface :as i]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout])
   (:import
-   [datalevin.cpp Txn]
    [java.util ArrayList]
    [java.util.concurrent Callable ForkJoinPool Future]))
 
@@ -33,7 +32,7 @@
 
 (defn snapshot-id
   ^long [rtx]
-  (.id ^Txn (iter/rtx-txn rtx)))
+  (snapshot/snapshot-id rtx))
 
 (defn map-read
   "Run f once per input with a private thread reader matching snapshot-id.
@@ -41,7 +40,8 @@
   All submitted work finishes before this returns or throws; cancellation never
   releases a database while a sibling still owns a cursor."
   [lmdb snapshot-id f inputs]
-  (let [failure            (atom nil)
+  (let [active             (snapshot/current)
+        failure            (atom nil)
         bindings           (assoc (get-thread-bindings) #'*failure* failure)
         run
         (fn [input]
@@ -52,7 +52,7 @@
                 (try
                   (when (= (long snapshot-id)
                            (datalevin.query.parallel/snapshot-id rtx))
-                    (f input))
+                    (snapshot/on-worker active #(f input) (constantly nil)))
                   (finally (i/return-rtx lmdb rtx))))
               (catch Throwable error
                 (compare-and-set! failure nil error)

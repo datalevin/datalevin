@@ -51,6 +51,57 @@ fn register(listener: &TcpListener) -> TcpStream {
 }
 
 #[test]
+fn explicit_transactions_reuse_the_session_after_idle_socket_closure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (closed, wait_for_close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        authenticate(&listener);
+        let mut regular = register(&listener);
+        receive(&mut regular, "open-kv");
+        reply(&mut regular, "command-complete", None);
+
+        authenticate(&listener);
+        let mut writer = register(&listener);
+        for finish in ["abort-transact-kv", "close-transact-kv"] {
+            receive(&mut writer, "open-transact-kv");
+            reply(&mut writer, "command-complete", None);
+            receive(&mut writer, finish);
+            reply(&mut writer, "command-complete", None);
+        }
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        closed.send(()).unwrap();
+
+        let mut writer = register(&listener);
+        receive(&mut writer, "open-transact-kv");
+        // Exercise a socket loss after sending the open as well as an
+        // already closed idle socket. Both recover under the same session.
+        drop(writer);
+        let mut writer = register(&listener);
+        receive(&mut writer, "open-transact-kv");
+        reply(&mut writer, "command-complete", None);
+        receive(&mut writer, "close-transact-kv");
+        reply(&mut writer, "command-complete", None);
+        receive(&mut writer, "disconnect");
+        receive(&mut regular, "disconnect");
+    });
+    let conn = Connection::connect_with_config(ClientConfig {
+        addr,
+        timeout: TIMEOUT,
+        pool_size: 1,
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let store = conn.kv_database("kv", None).unwrap();
+    store.open_transaction().unwrap().abort().unwrap();
+    store.open_transaction().unwrap().commit().unwrap();
+    wait_for_close.recv_timeout(TIMEOUT).unwrap();
+    store.open_transaction().unwrap().commit().unwrap();
+    conn.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn lost_read_and_write_replies_try_the_next_member() {
     let home = TcpListener::bind("127.0.0.1:0").unwrap();
     let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -66,11 +117,14 @@ fn lost_read_and_write_replies_try_the_next_member() {
         receive(&mut stream, "open");
         let result = N::Map(vec![(kw("ha-retry-endpoints"), members)]);
         reply(&mut stream, "command-complete", Some(("result", result)));
+        authenticate(&home);
+        let mut transaction_stream = register(&home);
 
         let mut dropped = Vec::new();
         loop {
             let request = read_message(&mut stream);
             if field(&request, "type") == Some(&kw("disconnect")) {
+                receive(&mut transaction_stream, "disconnect");
                 return dropped;
             }
             dropped.push(request);
@@ -158,6 +212,8 @@ fn lost_write_reply_then_failed_ha_reopen_preserves_operation() {
         receive(&mut stream, "open");
         let result = N::Map(vec![(kw("ha-retry-endpoints"), members)]);
         reply(&mut stream, "command-complete", Some(("result", result)));
+        authenticate(&home);
+        let _transaction_stream = register(&home);
         receive(&mut stream, TX)
     });
     let alternate = thread::spawn(move || {

@@ -24,6 +24,7 @@
    [datalevin.lmdb :as l]
    [datalevin.native-value :as nv]
    [datalevin.query.shape :as shape]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.remote-cache :as remote-cache]
    [datalevin.storage :as s]
    [datalevin.udf :as udf])
@@ -240,11 +241,19 @@
   [store]
   (.enable (cache-for-store store)))
 
+(defn- current-view? [store cache]
+  (or (not (instance? Store store))
+      (snapshot/cache-current? (.-lmdb ^Store store) cache)))
+
+(defn get-current [store ^LRUCache cache k]
+  (when-some [entry (.get cache k)]
+    (when (current-view? store cache) entry)))
+
 (defn cache-get
   [store k]
   (when-let [^LRUCache cache (when-not (writing-view? store)
                                (cache-for-store store))]
-    (when-some [entry (.get cache k)]
+    (when-some [entry (get-current store cache k)]
       (result-cache/restore entry))))
 
 (defn cache-put
@@ -264,6 +273,7 @@
   [store [^LRUCache cache generation] k entry]
   (and cache
        (not (writing-view? store))
+       (current-view? store cache)
        (identical? cache
                    (cache-for-store store))
        (.putIfGeneration cache k entry (long generation))))
@@ -529,7 +539,7 @@
          key#        (when cache?# (index-cache-key store# ~pattern))]
      ;; A zero entry limit bypasses key construction and the LRU monitor as
      ;; well as retention. Keep the native read and transaction-overlay paths.
-     (if-some [cached# (when key# (.get ^LRUCache cache# key#))]
+     (if-some [cached# (when key# (get-current store# cache# key#))]
        (do
          ;; A positive freshness interval can skip the RPC's termination checks.
          (when remote?# (check-remote-read! store#))

@@ -24,6 +24,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as qpred]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.relation :as r]
    [datalevin.scan :as scan :refer [visit-list*]]
    [datalevin.util :as u :refer [raise]])
@@ -498,6 +499,7 @@
     (if (== 1 participants)
       (f in)
       (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
+            active             (snapshot/current)
             bindings           (get-thread-bindings)
             futures            (ArrayList. (dec participants))]
         (dotimes [offset (dec participants)]
@@ -512,7 +514,7 @@
                     (reify Callable
                       (call [_]
                         (with-bindings bindings
-                          (f chunk))))))))
+                          (snapshot/task active #(f chunk)))))))))
         (try
           (let [first-end   (quot n participants)
                 first-chunk (.subList in 0 (int first-end))
@@ -520,7 +522,7 @@
             (.addAll out ^Collection (f first-chunk))
             (dotimes [i (.size futures)]
               (.addAll out ^Collection
-                       (.get ^Future (.get futures i))))
+                       (snapshot/complete (.get ^Future (.get futures i)))))
             out)
           (catch Throwable e
             (dotimes [i (.size futures)]
@@ -683,6 +685,7 @@
                     k-range :raw :id true)
                   out))
               ^ForkJoinPool pool (ForkJoinPool/commonPool)
+              active             (snapshot/current)
               bindings           (get-thread-bindings)
               futures            (ArrayList.)]
           (try
@@ -694,10 +697,11 @@
                                (reify Callable
                                  (call [_]
                                    (with-bindings bindings
-                                     (scan-chunk k-range))))))))
+                                     (snapshot/task
+                                       active #(scan-chunk k-range)))))))))
             (emit (scan-chunk (.get chunks 0)))
             (dotimes [i (.size futures)]
-              (emit (.get ^Future (.get futures i))))
+              (emit (snapshot/complete (.get ^Future (.get futures i)))))
             true
             (catch ExecutionException e
               (throw (or (.getCause e) e)))

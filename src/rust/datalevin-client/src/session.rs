@@ -432,14 +432,14 @@ impl Pool {
 
     fn notify_disconnect(&self, drained: &[Arc<Connection>]) {
         let deadline = Instant::now() + DISCONNECT_NOTIFY_GRACE;
-        if let Some(conn) = drained.first() {
-            let _ = conn.notify_disconnect(deadline);
+        if let Some(conn) = drained.first()
+            && conn.idle_socket_ready()
+            && conn.notify_disconnect(deadline).is_ok()
+        {
             return;
         }
-        // No idle pooled connection (e.g. the pool never opened one,
-        // but initial authentication still created a session):
-        // register a temporary connection under the pool session
-        // just to carry the notification.
+        // If no idle connection could notify the server, register a
+        // temporary socket under the pool session to carry the notification.
         let (client_id, _) = self.session_snapshot();
         if let Ok(conn) = Connection::open(&self.addr, self.opts, client_id, deadline) {
             let _ = conn.notify_disconnect(deadline);
@@ -573,6 +573,9 @@ impl Pool {
         retry_transport: bool,
     ) -> Result<Response> {
         let mut busy_delay = Duration::from_millis(25);
+        let ty = req.ty.as_ref();
+        let opens_tx = matches!(ty, "open-transact" | "open-transact-kv");
+        let mut retry_transaction_open = opens_tx && retry_transport;
         // Snapshot of the original request while its outcome is
         // unknown (sent, no definitive response yet).
         let mut uncertain: Option<Request> = None;
@@ -610,6 +613,13 @@ impl Pool {
                     return Err(e);
                 }
             };
+            // A dedicated socket may have reached the server's idle timeout
+            // since the previous transaction. Replace it before sending open.
+            if opens_tx && !conn.idle_socket_ready() {
+                conn.close();
+                self.release(conn);
+                continue;
+            }
             let exchanged = conn.exchange(req, deadline);
             match exchanged {
                 Ok(Response::Error(ref e)) if is_retryable_busy(e) => {
@@ -769,6 +779,12 @@ impl Pool {
                     // Transport failure after (possibly) sending.
                     conn.close();
                     self.release(conn);
+                    // A socket can expire between the probe and the exchange.
+                    // An unacknowledged open has no transaction body, and
+                    // closing the socket releases any writer it acquired.
+                    if std::mem::take(&mut retry_transaction_open) {
+                        continue;
+                    }
                     if !is_read_only_type(&req.ty) && uncertain.is_none() {
                         uncertain = Some(req.clone());
                     }

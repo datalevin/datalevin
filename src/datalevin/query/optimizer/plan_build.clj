@@ -31,8 +31,8 @@
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.udf :as udf]
-   [datalevin.util :refer [map+]])
+   [datalevin.query.snapshot :refer [map+]]
+   [datalevin.udf :as udf])
   (:import
    [java.lang.ref WeakReference]
    [java.util IdentityHashMap List]

@@ -198,16 +198,17 @@
                             ;; The cheapest probe of a large relation stays
                             ;; affordable after the time quoting took, with
                             ;; as much again to spare.
-                            allowance (let [work  (work-budget infos)
-                                            floor (when (every? some? infos)
-                                                    (some->
-                                                      (large-probe infos)
-                                                      (* 2)
-                                                      (+ (- (System/nanoTime)
-                                                            begin))))]
-                                        (if (and work floor)
-                                          (max (long work) (long floor))
-                                          (or work floor)))
+                            allowance
+                            (let [work  (work-budget infos)
+                                  probe (when (every? some? infos)
+                                          (large-probe infos))
+                                  floor (when probe
+                                          (+ (* 2 (long probe))
+                                             (- (System/nanoTime) begin)))]
+                              (if (and work
+                                       floor)
+                                (max (long work) (long floor))
+                                (or work floor)))
                             baseline  (when (every? #(some? (:info %)) quotes)
                                         (some->>
                                           quotes
