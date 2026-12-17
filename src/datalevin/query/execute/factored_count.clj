@@ -19,6 +19,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.aggregate :as aggregate]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
    [datalevin.storage.metadata :as metadata]
@@ -52,7 +53,7 @@
          (or (instance? Variable v)
              (instance? Constant v)))))
 
-(defn- column [entity sources grouped? element]
+(defn- column [entity sources element]
   (if (= entity element)
     [:entity :db/id]
     (let [op   (get-in element [:fn :symbol])
@@ -62,16 +63,15 @@
                  (instance? PlainSymbol (:fn element))
                  (= 1 (count args))
                  attr
-                 (or (#{'count 'sum 'avg 'min 'max} op)
-                     (and (= op 'count-distinct)
-                          (or grouped? (= attr :db/id)))))
+                 (#{'count 'count-distinct 'sum 'avg 'min 'max} op))
         [op attr]))))
 
 (defn- layout
-  "One proof per entity and combination of independent values. Dropping
-  any variable from the aggregate basis can merge proofs."
-  [{:keys [qwhere qfind qwith]}]
-  (when (every? entity-pattern? qwhere)
+  "Discharge independence structurally before asking what each branch
+  must contribute. A shared value or a residual test can couple branches."
+  [{:keys [qwhere qfind] :as parsed}]
+  (when (and (every? entity-pattern? qwhere)
+             (apply = (map #(first (:pattern %)) qwhere)))
     (let [patterns (mapv :pattern qwhere)
           [e]      (first patterns)
           branches (filterv #(instance? Variable (nth % 2)) patterns)
@@ -82,25 +82,26 @@
           [_ k v]  (first filters)
           elements (dp/find-elements qfind)
           groups   (filter #(instance? Variable %) elements)
-          grouped? (boolean (seq groups))
-          basis    (into (set (dp/find-vars qfind)) (map :symbol) qwith)]
+          grouped? (boolean (seq groups))]
       (when (and (<= 2 (count branches))
-                 (every? #(= e (first %)) patterns)
-                 (= (inc (count branches)) (count sources))
-                 (= basis (set (map :symbol (keys sources))))
                  (or (empty? filters)
                      (and (= 1 (count filters))
                           (not-any? #{(:value k)} attrs)))
                  (or (not grouped?)
                      (and (instance? FindRel qfind)
                           (= [e] groups))))
-        (let [columns (mapv #(column e sources grouped? %) elements)
+        (let [columns (mapv #(column e sources %) elements)
               aggs    (filterv #(not= :entity (first %)) columns)]
           (when (and (every? some? columns)
                      (seq aggs))
-            {:attrs attrs :columns columns :aggregates aggs
-             :selector (when k {:attr (:value k) :value (:value v)})
-             :grouped? grouped?}))))))
+            (when-let [factors (req/independent-branches
+                                 (req/result parsed) (:symbol e)
+                                 (mapv (fn [v a] {:var (:symbol v) :attr a})
+                                       values attrs))]
+              {:attrs attrs :columns columns :aggregates aggs
+               :factors factors
+               :selector (when k {:attr (:value k) :value (:value v)})
+               :grouped? grouped?})))))))
 
 (defn- comparison?
   "Only inequalities on the same variable can be discharged by one range."
@@ -193,10 +194,19 @@
              (next todo) (assoc slots a offset))
       {:width offset :slots slots})))
 
+(defn- numeric-input [{:keys [needs attr]}]
+  (when (some needs [:sum :min :max]) attr))
+
+(defn- delivery [numeric {:keys [attr] :as factor}]
+  (assoc factor :delivers (if (numeric attr)
+                            #{:multiplicity :sum :min :max}
+                            #{:multiplicity})))
+
 (defn- price-plan
   "Start with the smallest index. Limit the size of the entity table
   and avoid full scans of disproportionately large branches."
-  [store lmdb schema {:keys [attrs selector numeric aggregates] :as spec}]
+  [store lmdb schema
+   {:keys [attrs selector numeric aggregates factors] :as spec}]
   (let [sizes  (into {} (map (fn [a] [a (i/a-size store a)]))
                      (distinct attrs))
         order  (sort-by sizes (keys sizes))
@@ -208,7 +218,10 @@
         bytes  (+ (if selector 256 192) (* 8 (long (:width layout))))
         cap    (quot heap (* 8 bytes))
         [op a] (first aggregates)
-        multi? (< 1 (count aggregates))]
+        weights
+        (keep #(when (:multiplicity (:needs %)) (:attr %)) factors)
+        general? (or (< (count weights) (count factors))
+                     (< 1 (count aggregates)))]
     (when (and (pos? n)
                (if selector
                  (<= (long size) cap)
@@ -217,7 +230,8 @@
       (assoc spec
              :initial-size (min 65536 n)
              :width (:width layout)
-             :offsets (long-array (map (:slots layout) attrs))
+             :checks (long-array (map (:slots layout) order))
+             :offsets (long-array (map (:slots layout) weights))
              :columns (mapv (fn [[f attr]]
                               [f (get (:slots layout) attr -1)])
                             (:columns spec))
@@ -228,13 +242,14 @@
              :scan-size (reduce + (vals sizes))
              :filter-props props
              :summary
-             (cond-> {:operator (if multi?
+             (cond-> {:operator (if general?
                                   :factored-aggregate
                                   (keyword (str "factored-" op)))
                       :attributes attrs
+                      :branches factors
                       :branch-sizes (mapv sizes attrs)}
-               multi? (assoc :aggregates aggregates)
-               (and (not multi?)
+               general? (assoc :aggregates aggregates)
+               (and (not general?)
                     (= op 'sum)) (assoc :sum-attribute a)
                selector (assoc :filter-attribute (:attr selector)
                                :filter-size size)
@@ -250,7 +265,9 @@
             schema (into {} (for [k keys]
                               [k (custom/metadata-value-at
                                    lmdb rtx c/schema k :attr)]))]
-        (when (supported? schema spec)
+        (when (and (supported? schema spec)
+                   (every? #(req/supplies? (:needs %) (:delivers %))
+                           (:factors spec)))
           (when-let [choice (price-plan (.-store database) lmdb schema spec)]
             (assoc choice :database database :lmdb lmdb
                    :schema-revision (metadata/schema-revision lmdb)))))
@@ -261,8 +278,6 @@
   [{:keys [parsed-q graph sources rules rels late-clauses access-plans]}]
   (when (and *enabled?*
              (<= 2 (count (:qwhere parsed-q)))
-             (or (seq (:qwith parsed-q))
-                 (<= 3 (count (dp/find-elements (:qfind parsed-q)))))
              (some dp/aggregate? (dp/find-elements (:qfind parsed-q)))
              (= 1 (count (:qin parsed-q)))
              (= 1 (count sources))
@@ -277,16 +292,14 @@
                       (layout parsed-q))]
       (let [^DB database (sources '$)
             lmdb         (db/standalone-local-kv database)
-            numeric
-            (into #{} (keep (fn [[op attr]]
-                              (when (and (#{'sum 'avg 'min 'max} op)
-                                         (not= :db/id attr))
-                                attr)))
-                  (:aggregates spec))]
+            numeric      (into #{} (keep numeric-input) (:factors spec))]
         (when (and lmdb
                    (instance? CppLMDB (kv/raw-lmdb lmdb))
                    (not (db/pending-tx-cache? database)))
-          (plan-at database lmdb (assoc spec :numeric numeric)))))))
+          (plan-at database lmdb
+                   (assoc spec :numeric numeric
+                          :factors (mapv #(delivery numeric %)
+                                         (:factors spec)))))))))
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 
@@ -428,18 +441,20 @@
      :scan-work  scan-size}))
 
 (defn- multiplicity
-  "Check for missing branches before multiplying, even for large powers."
-  ^long [^longs state ^longs offsets]
+  "Every attribute must be present. Multiply only retained witnesses,
+  including repeated occurrences of the same attribute. An empty product
+  contributes one per qualifying entity."
+  ^long [^longs state ^longs checks ^longs offsets]
   (let [n (alength offsets)]
     (loop [i 0]
       (cond
-        (= i n)
+        (= i (alength checks))
         (loop [j 0
                m 1]
           (if (< j n)
             (recur (inc j) (Math/multiplyExact m (aget state (aget offsets j))))
             m))
-        (zero? (aget state (aget offsets i))) 0
+        (zero? (aget state (aget checks i))) 0
         :else (recur (inc i))))))
 
 (defn- weighted-sum!
@@ -515,7 +530,7 @@
 (defn- reduce-branches
   "Both access paths deliver one state per entity. Probes reuse their
   state as soon as the reducer has consumed it."
-  [{:keys [lmdb branches width grouped? columns offsets initial-size]}
+  [{:keys [lmdb branches width grouped? columns checks offsets initial-size]}
    ids access]
   (let [ops    (object-array (map #(output-column grouped? %) columns))
         rows   (ArrayList.)
@@ -524,7 +539,7 @@
         (reify LongObjectProcedure
           (value [_ e state]
             (let [i (aget totals 2)
-                  n (multiplicity state offsets)]
+                  n (multiplicity state checks offsets)]
               (when (zero? (bit-and i 4095)) (parallel/check!))
               (aset totals 2 (inc i))
               (when (pos? n)

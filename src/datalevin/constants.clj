@@ -787,8 +787,8 @@
   *datalog-async-coalesce-ms* 0)
 
 (def ^{:dynamic true
-       :doc     "Datalog DB starts background sampling or not"}
-  *db-background-sampling?* true)
+       :doc     "Deprecated. Background sampling has been removed."}
+  *db-background-sampling?* false)
 
 (def ^{:dynamic true
        :doc     "Maximum async secondary index jobs processed by each
@@ -1012,16 +1012,6 @@ must be capable of saving before the planner expands their placement states."}
        :doc     "Ratio threshold for SIP optimization. SIP is applied when the
                  consumer size is at least the domain size times this ratio."}
   sip-ratio-threshold 5)
-
-(def ^{:dynamic true
-       :doc     "Time interval between sample processing, in seconds "}
-  sample-processing-interval 10)
-
-(def ^{:dynamic true
-       :doc     "Change ratio of an attribute's values, beyond which
-  re-sampling will be done"}
-  sample-change-ratio 0.05)
-
 
 (def ^{:dynamic true
        :doc     "Max milliseconds to wait for a tuple before failing. nil to

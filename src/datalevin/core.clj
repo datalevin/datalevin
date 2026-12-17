@@ -900,12 +900,12 @@ Only usable for debug output.
 
 (def ^{:arglists '([db]
                    [db attr])
-       :doc      "Collect statistics for an attribute `attr` that are helpful
-  for Datalog query planner.
-  When `attr` is not given, collect statistics for all attributes. Return
-  `:done`.
+       :doc      "Warm the Datalog planner cache for `attr`, or for all
+  indexed user attributes if omitted. Returns `:done`.
 
-  Datalevin runs this function in the background periodically. "}
+  Transactions maintain index counts. The planner uses them to sample
+  entities and compute fan-out on demand. Analysis is optional and does
+  not persist statistics."}
   analyze db/analyze)
 
 (def ^{:arglists '([db index]

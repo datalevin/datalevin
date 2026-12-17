@@ -20,6 +20,7 @@
    [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.sampling :as sampling]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
@@ -226,8 +227,7 @@
 (defn- aggregate-plan
   [parsed columns entity]
   (let [elements (parser/find-elements (:qfind parsed))
-        retained (set (concat (parser/find-vars (:qfind parsed))
-                              (map :symbol (:qwith parsed))))
+        retained (req/basis parsed)
         plans
         (mapv
           (fn [element]

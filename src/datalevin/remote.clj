@@ -436,29 +436,11 @@
   (let [tx (.get read-floor-tx)]
     (when (pos? tx) tx)))
 
-(defn- background-sampling?
-  [open-db-info]
-  (let [opts (:opts @open-db-info)]
-    (and (not= :consensus-lease (:ha-mode opts))
-         (not (false? (:background-sampling? opts))))))
-
-(def ^:private sampling-open-info? ::sampling-open-info?)
-
-(defn- sampling-open-info
-  [db-info]
-  (when-let [opts (not-empty
-                    (select-keys (:opts db-info)
-                                 [:ha-mode :background-sampling?]))]
-    {sampling-open-info? true
-     :opts opts}))
-
-(defn- merge-client-sampling-opts
-  [db-info opts]
-  (let [sampling-opts (select-keys opts [:ha-mode :background-sampling?])]
-    (cond-> db-info
-      (and (map? db-info)
-           (seq sampling-opts))
-      (update :opts #(merge (or % {}) sampling-opts)))))
+(defn- merge-client-ha-mode [db-info opts]
+  (if (and (map? db-info)
+           (contains? opts :ha-mode))
+    (assoc-in db-info [:opts :ha-mode] (:ha-mode opts))
+    db-info))
 
 (defn- datalog-request
   [^AtomicLong read-floor-tx client call args writing?]
@@ -716,7 +698,6 @@
                        open-db-info
                        metadata-cache
                        ^AtomicLong read-floor-tx
-                       ^AtomicBoolean sampling-started?
                        owns-client?
                        ^AtomicBoolean closed?]
   IRemoteReadLifecycle
@@ -758,7 +739,6 @@
                    open-db-info
                    (atom @metadata-cache)
                    read-floor-tx
-                   sampling-started?
                    owns-client?
                    closed?))
 
@@ -796,7 +776,7 @@
                                                [db-name] false))
         (finally
           (reset! metadata-cache {::generation (Object.)})
-          (vreset! open-db-info (sampling-open-info @open-db-info))))))
+          (vreset! open-db-info nil)))))
 
   (closed? [_]
     (if (or (.get closed?) (cl/disconnected? client))
@@ -885,25 +865,6 @@
     (e-datoms [_ e])
     (e-first-datom [_ e]))
 
-  (start-sampling [_]
-    (when (and (background-sampling? open-db-info)
-               (.compareAndSet sampling-started? false true))
-      (try
-        (datalog-request read-floor-tx client :start-sampling
-                         [db-name] writing?)
-        (catch Exception e
-          (.set sampling-started? false)
-          (throw e)))))
-
-  (stop-sampling [_]
-    (when (.compareAndSet sampling-started? true false)
-      (try
-        (datalog-request read-floor-tx client :stop-sampling
-                         [db-name] writing?)
-        (catch Exception e
-          (.set sampling-started? true)
-          (throw e)))))
-
   (defremote-forward (datalog-request read-floor-tx client)
     (analyze [_ attr])
     (av-datoms [_ a v])
@@ -957,13 +918,9 @@
     (let [{:keys [state cached?]}
           (locking metadata-cache
             (let [opening @open-db-info
-                  opening?
-                  (and opening
-                       (not (get opening sampling-open-info?)))
-                  _       (when opening?
-                            (vreset! open-db-info (sampling-open-info opening)))
+                  _       (when opening (vreset! open-db-info nil))
                   state   @metadata-cache
-                  cached? (or (and opening?
+                  cached? (or (and opening
                                    (= (dissoc opening :schema)
                                       (:db-info state)))
                               (and (not writing?)
@@ -1006,12 +963,11 @@
     (let [active-client (disable-ha-transaction-retry! tx-client)]
       (DatalogStore. uri db-name active-client active-client
                      (volatile! :remote-dl-mutex) true
-                     (volatile! (sampling-open-info @open-db-info))
+                     (volatile! nil)
                      (atom (select-keys @metadata-cache [:opts]))
                      (AtomicLong. (long (or (current-read-floor-tx
                                                read-floor-tx)
                                              0)))
-                     sampling-started?
                      owns-client?
                      closed?)))
 
@@ -1026,7 +982,7 @@
                                     tx-client :close-transact db-name))]
       ;; Raw imports can commit before the opening counters are consumed.
       ;; The next DB view must fetch committed metadata and advance its floor.
-      (vreset! open-db-info (sampling-open-info @open-db-info))
+      (vreset! open-db-info nil)
       result))
 
   ILMDB
@@ -1066,30 +1022,24 @@
                       (without-metadata state)))
                   false)
         info    (:db-info result)]
-    (vreset! opening (sampling-open-info @opening))
+    (vreset! opening nil)
     (update-read-floor-tx! (.-read-floor-tx store) (:max-tx info))
     info))
 
 #_{:clj-kondo/ignore [:redefined-var]}
 (defn ->DatalogStore
+  ;; Retain the old constructor arities for callers that pass a sampler flag.
   ([uri db-name client write-txn writing? open-db-info
-    sampling-started? owns-client? closed?]
-   (DatalogStore. uri db-name client client
-                  write-txn writing?
-                  open-db-info
-                  (new-metadata-cache @open-db-info)
-                  (AtomicLong. (long (or (:max-tx @open-db-info) 0)))
-                  sampling-started?
-                  owns-client?
-                  closed?))
+    _ owns-client? closed?]
+   (->DatalogStore uri db-name client client write-txn writing? open-db-info
+                   nil owns-client? closed?))
   ([uri db-name client tx-client write-txn writing? open-db-info
-    sampling-started? owns-client? closed?]
+    _ owns-client? closed?]
    (DatalogStore. uri db-name client tx-client
                   write-txn writing?
                   open-db-info
                   (new-metadata-cache @open-db-info)
                   (AtomicLong. (long (or (:max-tx @open-db-info) 0)))
-                  sampling-started?
                   owns-client?
                   closed?)))
 
@@ -1107,7 +1057,7 @@
    (open-remote-store!
      uri-str client opts owns-client?
      (fn [client db-name query]
-       (merge-client-sampling-opts
+       (merge-client-ha-mode
          (cl/open-database client db-name
                            (or (get query "store") c/db-store-datalog)
                            schema opts true)
@@ -1116,7 +1066,7 @@
        (->DatalogStore uri-str db-name client tx-client
                        (volatile! :remote-dl-mutex) false
                        (volatile! db-info)
-                       (AtomicBoolean. false)
+                       nil
                        owns-client?
                        (AtomicBoolean. false))))))
 

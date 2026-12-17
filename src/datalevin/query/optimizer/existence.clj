@@ -13,6 +13,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape])
   (:import
    [datalevin.parser Constant Not Pattern Predicate]))
@@ -142,8 +143,7 @@
             owners     (frequencies (mapcat identity (vals group-vars)))
             shared
             (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) owners)
-            protected  (into (into (into bound (dp/find-vars (:qfind parsed-q)))
-                                   (map :symbol) (:qwith parsed-q))
+            protected  (into (into bound (req/basis parsed-q))
                              (comp (filter #(instance? Not (parsed %)))
                                    (mapcat #(shape/collect-vars (forms %))))
                              (range (count parsed)))

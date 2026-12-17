@@ -1,5 +1,13 @@
 # Change Log
 
+## WIP
+
+### Fixed
+- [CLI] broken dtlv binary.
+
+### Changed
+- [Datalog] remove background sampler, collecting during txn instead.
+
 ## 1.2.13 (2026-12-16)
 
 ### Added

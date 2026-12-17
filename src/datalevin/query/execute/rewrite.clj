@@ -17,6 +17,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
@@ -271,10 +272,7 @@
                   (get-in context [:parsed-q :qorig-where]))
                 needed?
                 (or (contains? (shape/collect-vars forms) output)
-                    (some #{output}
-                          (dp/find-vars (get-in context [:parsed-q :qfind])))
-                    (some #(= output (:symbol %))
-                          (get-in context [:parsed-q :qwith])))]
+                    (contains? (req/basis (:parsed-q context)) output))]
             ;; Preserve projected bindings; a bound used only for planning
             ;; need not be cross-joined back onto every candidate tuple.
             (cond-> (-> context

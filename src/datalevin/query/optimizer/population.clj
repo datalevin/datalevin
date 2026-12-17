@@ -10,7 +10,6 @@
 (ns ^:no-doc datalevin.query.optimizer.population
   "Data descriptions of the bindings priced by the native optimizer."
   (:require
-   [datalevin.parser :as dp]
    [datalevin.query.optimizer.range :as-alias qr]
    [datalevin.query.shape :as shape])
   (:import
@@ -64,29 +63,11 @@
     (into (describe (select-keys edge [:clause :bound-var :free-vars
                                        :tgt-attr])))))
 
-(defn- aggregates [element]
-  (cond
-    (dp/aggregate? element)
-    [{:fn  (get-in element [:fn :symbol])
-      :var (first (dp/-find-vars element))}]
-    (dp/find-expr? element) (mapcat aggregates (:args element))))
-
 (defn witnesses
-  "Separate final witness identity from variables needed by later clauses."
-  [{:keys [qfind qwith]} required]
-  (let [elements (dp/find-elements qfind)
-        aggs     (into [] (mapcat aggregates) elements)]
-    (describe
-      (cond-> {:find     (set (dp/find-vars qfind))
-               :with     (into #{} (map :symbol) qwith)
-               :required required}
-        (seq aggs)
-        (assoc :aggregates aggs
-               :group-by (into #{}
-                               (comp (remove dp/aggregate?)
-                                     (remove dp/find-expr?)
-                                     (mapcat dp/-find-vars))
-                               elements))))))
+  "Expose final witness identity and the full set of live source bindings."
+  [consumer]
+  (describe (select-keys consumer [:find :with :required
+                                   :aggregates :group-by])))
 
 (defn context
   "Describe this search's stars once. Deferred clauses first restrict a

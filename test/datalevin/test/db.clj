@@ -27,15 +27,38 @@
     (is (not= (cache-key 42) (cache-key 43)))
     (is (not= (cache-key nil) (cache-key 42)))))
 
-(deftest deterministic-entity-sample-cache-key-includes-seed-and-budget
-  (let [cache-key
-        (fn [seed budget]
-          (binding [u/*reservoir-sampling-seed* seed
-                    c/init-exec-size-threshold  budget]
-            (#'db/e-sample-cache-key :movie/title 10000)))]
-    (is (= (cache-key 42 1000) (cache-key 42 1000)))
-    (is (not= (cache-key 42 1000) (cache-key 43 1000)))
-    (is (not= (cache-key 42 1000) (cache-key 42 4000)))))
+(defn- sampled-ids [db]
+  (mapv #(aget ^objects % 0) (db/-e-sample db :score)))
+
+(deftest deterministic-entity-sample-respects-seed-and-budget
+  (with-open [conn (d/create-conn nil {:score {:db/valueType :db.type/long}})]
+    (d/transact! conn (mapv #(vector :db/add % :score %) (range 1 101)))
+    (let [sample (fn [seed budget]
+                   (binding [u/*reservoir-sampling-seed* seed
+                             c/init-exec-size-threshold  budget]
+                     (sampled-ids @conn)))]
+      (is (= (sample 42 10) (sample 42 10)))
+      (is (not= (sample 42 10) (sample 43 10)))
+      (is (= 20 (count (sample 42 20)))))))
+
+(deftest planner-statistics-follow-transaction-visibility
+  (with-open [conn (d/create-conn nil {:score {:db/valueType :db.type/long}}
+                                 {:background-sampling? true})]
+    (let [stats (fn [db] [(sampled-ids db) (db/-default-ratio db :score)])
+          swap  [[:db/retract 1 :score 10] [:db/add 3 :score 20]]]
+      (d/transact! conn [[:db/add 1 :score 10] [:db/add 2 :score 10]])
+      (is (= :done (d/analyze @conn)))
+      (is (= [[1 2] 2.0] (stats @conn)))
+      (d/with-transaction [tx conn]
+        (d/transact! tx swap)
+        (is (= [[2 3] 1.0] (stats @tx)))
+        (d/abort-transact tx))
+      (is (= [[1 2] 2.0] (stats @conn)))
+      ;; The total stays constant while both IDs and fan-out change.
+      (d/transact! conn swap)
+      (is (= [[2 3] 1.0] (stats @conn)))
+      (d/transact! conn [[:db/retract 2 :score 10] [:db/retract 3 :score 20]])
+      (is (= [[] 1.0] (stats @conn))))))
 
 (defn- now [] (System/currentTimeMillis))
 

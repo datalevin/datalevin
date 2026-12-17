@@ -1073,8 +1073,6 @@
   [conn]
   (let [store (.-store ^DB @conn)
         dir   (i/dir store)]
-    ;; Store shutdown waits for in-flight sampling before freeing native state.
-    ;; Clearing through the live LMDB handle bypasses that coordination.
     (close conn)
     (when (instance? Store store)
       ;; Clear invalidates every handle to this database, including aliases

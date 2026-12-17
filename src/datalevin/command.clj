@@ -168,7 +168,7 @@
    :rslice unguarded
    :start-sampling unguarded-write
    :stop-sampling unguarded-write
-   ;; Explicit analysis persists sampling metadata.
+   ;; Keep the existing admission policy for explicit analysis.
    :analyze db-write
    :e-datoms unguarded
    :e-first-datom unguarded

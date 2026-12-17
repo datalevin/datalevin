@@ -29,6 +29,7 @@
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-build.siblings :as siblings]
    [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
@@ -863,12 +864,13 @@
         (reduce-kv
           (fn [c src nodes]
             (let [^DB db         (sources src)
-                  required-vars  (filters/required-plan-vars context src)
-                  projected-vars (set (dp/find-vars (:qfind parsed-q)))
-                  witnesses      (when (and (< 1 (count nodes))
-                                            (evidence/detailed? db))
-                                   (population/witnesses parsed-q
-                                                         required-vars))
+                  consumer       (req/for-source context src)
+                  required-vars  (:required consumer)
+                  projected-vars (:find consumer)
+                  witnesses
+                  (when (and (< 1 (count nodes))
+                             (evidence/detailed? db))
+                    (population/witnesses (req/result parsed-q consumer)))
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses]

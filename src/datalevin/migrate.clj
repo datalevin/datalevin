@@ -205,7 +205,6 @@
 (def fill-db (delay (requiring-resolve 'datalevin.db/fill-db)))
 (def close-db (delay (requiring-resolve 'datalevin.db/close-db)))
 (def count-datoms (delay (requiring-resolve 'datalevin.db/-count)))
-(def analyze-db (delay (requiring-resolve 'datalevin.db/analyze)))
 
 (def mixed-stream-format :datalevin/mixed-migration-v1)
 (def kv-stream-format :datalevin/kv-migration-v1)
@@ -278,7 +277,6 @@
                        {:source-count source-count
                         :loaded-count loaded-count
                         :dir          dir}))
-              (@analyze-db @db)
               (let [db-to-close @db]
                 (vreset! db nil)
                 (@close-db db-to-close)

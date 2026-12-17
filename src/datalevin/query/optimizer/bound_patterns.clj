@@ -26,10 +26,9 @@
             materialized-output-cost projected-pattern-materialization-cost
             relation-size]]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite
-    :refer [collection-input-plugin-threshold
-            find-var-symbols pattern-var-symbol
-            with-var-symbols]]
+    :refer [collection-input-plugin-threshold pattern-var-symbol]]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
@@ -87,8 +86,7 @@
 
 (defn- bound-unique-entity-var?
   [parsed-q sym]
-  (or (contains? (find-var-symbols parsed-q) sym)
-      (contains? (with-var-symbols parsed-q) sym)
+  (or (contains? (req/basis parsed-q) sym)
       (some #(shape/or-join-var? % sym) (:qorig-where parsed-q))))
 
 (defn- protected-unique-constant-patterns

@@ -657,20 +657,6 @@
                  deps server db-name writing? #(apply op store (rest args)))
                (apply op store (rest args))))))))))
 
-(defn- sampling-dt-handler
-  [op]
-  (fn [deps server skey {:keys [args writing?] :as message}]
-    (let [db-name (nth args 0)
-          m       ((:db-state deps) server db-name)]
-      (if (:replica/read-only? m)
-        (write-result! deps skey nil)
-        (let [store (dt-store deps server skey db-name writing?)]
-          (ensure-ha-read-floor! deps server db-name writing? message store)
-          (write-result!
-           deps
-           skey
-           (apply op store (rest args))))))))
-
 (defn- normal-kv-handler
   ([op] (normal-kv-handler op false))
   ([op direct-write?]
@@ -3297,6 +3283,11 @@
       (write-result! deps skey (replica-status-value db-name m))
       (raise "Database is not open" {:db-name db-name}))))
 
+(defn- acknowledge-legacy-sampling
+  ;; Older clients may send :stop-sampling after the store has closed.
+  [deps _server skey _message]
+  (write-result! deps skey nil))
+
 (def ^:private base-handler-map
   {:authentication authentication
    :db-changes db-changes
@@ -3390,9 +3381,9 @@
    :tail (normal-dt-handler i/tail)
    :slice (copying-dt-handler i/slice)
    :rslice (copying-dt-handler i/rslice)
-   :start-sampling (sampling-dt-handler i/start-sampling)
-   :stop-sampling (sampling-dt-handler i/stop-sampling)
-   :analyze (normal-dt-handler i/analyze true)
+   :start-sampling acknowledge-legacy-sampling
+   :stop-sampling acknowledge-legacy-sampling
+   :analyze (normal-dt-handler db/analyze-store true)
    :e-datoms (copying-dt-handler i/e-datoms)
    :e-first-datom (normal-dt-handler i/e-first-datom)
    :av-datoms (copying-dt-handler i/av-datoms)

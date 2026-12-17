@@ -12,7 +12,8 @@
   (:require
    [clojure.set :as set]
    [datalevin.db :as db]
-   [datalevin.parser :as dp])
+   [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req])
   (:import
    [datalevin.parser Pattern PlainSymbol Variable]))
 
@@ -34,10 +35,9 @@
                (empty? (:qwith parsed-q))
                (every? #(or (instance? Variable %) (dp/aggregate? %))
                        elements))
-      (let [groups   (into #{}
-                           (keep #(when (instance? Variable %) (:symbol %)))
-                           elements)
-            inputs   (set (dp/find-vars (:qfind parsed-q)))
+      (let [consumer (req/result parsed-q)
+            groups   (:group-by consumer)
+            inputs   (:basis consumer)
             patterns (filterv #(instance? Pattern %) (:qwhere parsed-q))]
         (into []
               (keep-indexed

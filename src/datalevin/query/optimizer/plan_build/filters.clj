@@ -16,26 +16,15 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
-   [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
    [datalevin.query.plan :as qplan :refer [find-index]])
   (:import
    [datalevin.storage Store]))
 
-(defn required-plan-vars
-  [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]} src]
-  (set/union
-    (set (dp/find-vars (:qfind parsed-q)))
-    (set (map :symbol (:qwith parsed-q)))
-    (into #{} (mapcat (comp keys :attrs)) rels)
-    (shape/collect-vars late-clauses)
-    (shape/collect-vars optimizable-not-joins)
-    (reduce-kv (fn [vars other-src nodes]
-                 (if (= src other-src)
-                   vars
-                   (into vars (shape/collect-vars nodes))))
-               #{} graph)))
+(defn required-plan-vars [context src]
+  (:required (req/for-source context src)))
 
 (defn- component-binds-vars?
   [plans vars]

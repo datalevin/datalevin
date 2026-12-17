@@ -34,7 +34,7 @@
             list-range-first-n get-list list-range-filter-count max-aid
             list-range-some list-range-keep max-gt advance-max-gt max-tx
             open-list-dbi open-dbi attrs add-doc opts swap-attr add-vec
-            remove-vec close-vecs vec-closed? schema closed? a-size db-name]]
+            remove-vec close-vecs vec-closed? schema closed? db-name]]
    [datalevin.kv :as kv]
    [datalevin.kv.encoding :as encoding]
    [datalevin.lmdb :as lmdb :refer [IWriting]]
@@ -45,7 +45,6 @@
    [datalevin.query.predicate :as qpred]
    [datalevin.query.plan-cache :as plan-cache]
    [datalevin.query.snapshot :as snapshot]
-   [datalevin.relation :as r]
    [datalevin.remote :as remote]
    [datalevin.scan :as scan]
    [datalevin.search :as search]
@@ -101,8 +100,7 @@
    [java.util List Collection HashMap LinkedHashMap HashSet IdentityHashMap UUID
     Objects Arrays]
    [datalevin.utl QueryKey QueryKey$KeyMap]
-   [java.util.concurrent TimeUnit ScheduledExecutorService ConcurrentHashMap
-    ScheduledFuture]
+   [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicReference]
    [java.util.concurrent.locks ReentrantReadWriteLock]
    [java.nio ByteBuffer]
@@ -127,8 +125,7 @@
          load-datoms-with-tuples!
          prepare-embedding-plan prepare-secondary-index-plan
          prepare-datoms-kv-plan commit-datoms-kv-plan!
-         migrate-attr-values ->SamplingWork e-sample* default-ratio* analyze*
-         apply-schema-update! transfer transfer-current)
+         migrate-attr-values apply-schema-update! transfer transfer-current)
 
 ;; Retain the existing entry points for storage callers.
 (def attr-tuples schemas/attr-tuples)
@@ -432,6 +429,19 @@
 (defprotocol ^:no-doc IStoreIdocIndices
   (store-idoc-indices [store]))
 
+(defn analyze-attributes
+  "Warm planner statistics for one attribute or all indexed user attributes."
+  [store a sample ratio]
+  (let [attrs (schema store)]
+    (doseq [attr (if a [a] (keys attrs))
+            :let [props (attrs attr)]
+            :when (and (:db/aid props)
+                       (not (:db/noindex props))
+                       (or a (not (contains? c/implicit-schema attr))))]
+      (ratio store attr)
+      (sample store attr)))
+  :done)
+
 (defprotocol ^:no-doc IReadSchema
   (capture-read-schema [store rtx]
     "Return immutable schema metadata for the given native reader.")
@@ -479,7 +489,6 @@
                 embedding-indices
                 ^:volatile-mutable idoc-indices
                 embedding-providers
-                ^ConcurrentHashMap counts   ; aid -> touched times
                 column-pool
                 ^:volatile-mutable opts
                 ^:volatile-mutable schema
@@ -491,9 +500,8 @@
                 ^:volatile-mutable giant-id-writer
                 ^:volatile-mutable max-tx
                 ^:volatile-mutable state-sync-ms
-                scheduled-sampling
                 write-txn
-                ^ReentrantReadWriteLock sampling-lock
+                ^ReentrantReadWriteLock lifecycle-lock
                 ^:volatile-mutable local-closed?
                 shared-dir-key]
 
@@ -615,14 +623,9 @@
 
   (close [this]
     (when-not local-closed?
-      (case (release-shared-local-store! this)
-        :detached
+      (let [last? (= :close (release-shared-local-store! this))]
         (set! local-closed? true)
-
-        :close
-        (do
-          (set! local-closed? true)
-          (close-store-resources! this))))
+        (when last? (close-store-resources! this))))
     nil)
 
   (closed? [_] (or local-closed? (closed-kv? lmdb)))
@@ -969,51 +972,20 @@
              (datom->indexable lmdb schema (d/datom c/emax a nil) true)] :avg))
         0)))
 
+  ;; Each transaction updates AVE's entry and distinct key counts along
+  ;; with its datoms. Read the counts and sampled ranks on one revision.
   (e-sample [this a]
-    (with-read-schema [schema]
-      (let [aid ( :db/aid (schema a))]
-        (or (when-let [res (not-empty
-                             (get-range lmdb c/meta
-                                        [:closed-open [aid 0]
-                                         [aid c/init-exec-size-threshold]]
-                                        :int-int :id))]
-              (r/vertical-tuples (sequence (map peek) res)))
-            (e-sample* this a aid)))))
+    (cd/with-snapshot lmdb
+      (.sample-ave-tuples-list this a (.a-size this a)
+                               [[[:closed c/v0] [:closed c/vmax]]] nil false)))
 
   (default-ratio [this a]
-    (with-read-schema [schema]
-      (let [aid ( :db/aid (schema a))]
-        (or (get-value lmdb c/meta [aid :ratio] :data :double)
-            (default-ratio* this a aid)))))
-
-  (start-sampling [this]
-    (when (:background-sampling? opts)
-      (when-not @scheduled-sampling
-        (let [scheduler ^ScheduledExecutorService (u/get-scheduler)
-              fut       (.scheduleWithFixedDelay
-                          scheduler
-                          ^Runnable #(let [exe (a/get-executor)]
-                                       (when (a/running? exe)
-                                         (a/exec exe
-                                                 (->SamplingWork this exe))))
-                          ^long (rand-int c/sample-processing-interval)
-                          ^long c/sample-processing-interval
-                          TimeUnit/SECONDS)]
-          (vreset! scheduled-sampling fut)))))
-
-  (stop-sampling [_]
-    (when-let [fut @scheduled-sampling]
-      (.cancel ^ScheduledFuture fut true)
-      (vreset! scheduled-sampling nil)))
+    (cd/with-snapshot lmdb
+      (let [card ^long (.cardinality this a)]
+        (if (zero? card) 1.0 (/ (double (.a-size this a)) card)))))
 
   (analyze [this a]
-    (if a
-      (analyze* this a)
-      (doseq [[attr props] schema
-              :when (and (:db/aid props)
-                         (not (contains? c/implicit-schema attr)))]
-        (analyze* this attr)))
-    :done)
+    (analyze-attributes this a i/e-sample i/default-ratio))
 
   (v-size [_ v]
     (with-read-schema [schema]
@@ -1439,16 +1411,16 @@
   (assert (map? fields) "make-store requires a literal field map")
   (let [{:keys [lmdb index-lmdb writer-indexes
                search-engines vector-indices embedding-indices idoc-indices
-               embedding-providers counts column-pool opts schema rschema
+               embedding-providers column-pool opts schema rschema
                attrs read-schema max-aid max-gt
-               max-tx state-sync-ms scheduled-sampling write-txn sampling-lock
+               max-tx state-sync-ms write-txn lifecycle-lock
                local-closed? shared-dir-key]} fields]
     `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
              ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
-             ~embedding-providers ~counts ~column-pool ~opts ~schema ~rschema
+             ~embedding-providers ~column-pool ~opts ~schema ~rschema
              ~attrs ~(or read-schema `(AtomicReference.)) ~max-aid
-             ~max-gt nil ~max-tx ~state-sync-ms ~scheduled-sampling ~write-txn
-             ~sampling-lock ~local-closed? ~shared-dir-key)))
+             ~max-gt nil ~max-tx ~state-sync-ms ~write-txn
+             ~lifecycle-lock ~local-closed? ~shared-dir-key)))
 
 (defn ^:no-doc select-entities
   "Project scalar attributes for resolved IDs in input order with one EAV
@@ -1659,28 +1631,6 @@
             (throw e)))))))
 
 
-(defn e-sample*
-  [^Store store a aid]
-  (when-not (.closed? store)
-    (let [lmdb   (.-lmdb store)
-          counts ^ConcurrentHashMap (.-counts store)
-          as     (.a-size store a)
-          ts     (FastList. (int c/init-exec-size-threshold))]
-      (.put counts aid as)
-      (.sample-ave-tuples store ts a as [[[:closed c/v0] [:closed c/vmax]]]
-                          nil false)
-      (when-not (.closed? store)
-        ;; Sampling metadata is an advisory cache; query reads should still
-        ;; succeed if persisting it loses a WAL race or times out.
-        (try
-          (transact-kv lmdb (map-indexed
-                              (fn [i ^objects t]
-                                [:put c/meta [aid i] ^long (aget t 0)
-                                 :int-int :id])
-                              ts))
-          (catch Exception _)))
-      ts)))
-
 (defn batch-count-size?
   "Amortize batch setup while bounding temporary native memory."
   [n]
@@ -1774,55 +1724,6 @@
                          (+ sum degree)))))
             {:n n :sum sum :hits hits}))
         (throw e)))))
-
-(defn default-ratio*
-  [^Store store a aid]
-  (when-not (.closed? store)
-    (let [card ^long (.cardinality store a)]
-      (if (zero? card)
-        1.0
-        (let [ratio (double (/ ^long (.a-size store a) card))
-              lmdb  (.-lmdb store)]
-          (when-not (.closed? store)
-            (try
-              (transact-kv lmdb
-                           [[:put c/meta [aid :ratio] ratio :data :double]])
-              (catch Exception _)))
-          ratio)))))
-
-(defn- analyze*
-  [^Store store attr]
-  (when-let [aid (:db/aid ((schema store) attr))]
-    (default-ratio* store attr aid)
-    (e-sample* store attr aid)))
-
-(defn sampling
-  "sample a random changed attribute at a time"
-  [^Store store]
-  (let [n          (count (attrs store))
-        [aid attr] (nth (seq (attrs store)) (rand-int n))
-        counts     ^ConcurrentHashMap (.-counts store)
-        acount     ^long (.getOrDefault counts aid 0)]
-    (when-let [^long new-acount (a-size store attr)]
-      (when (< (* acount ^double c/sample-change-ratio)
-               (Math/abs (- new-acount acount)))
-        (analyze* store attr)))))
-
-(deftype SamplingWork [^Store store exe]
-  IAsyncWork
-  (work-key [_] (->> (db-name store) hash (str "sampling") keyword))
-  (do-work [_]
-    (when (a/running? exe)
-      (let [rlock (.readLock ^ReentrantReadWriteLock (.-sampling-lock store))]
-        (when (.tryLock rlock)
-          (try
-            (when-not (closed? store)
-              (sampling store))
-            (catch Throwable _)
-            (finally
-              (.unlock rlock)))))))
-  (combine [_] nil)
-  (callback [_] nil))
 
 (defn- check [store attr old new]
   (vld/validate-schema-mutation store (.-lmdb ^Store store) attr old new))
@@ -2206,23 +2107,17 @@
 
 (defn secondary-index-jobs
   [^Store store]
-  ;; Share sampling's lifetime guard: close takes its write lock, while
-  ;; ordinary writes can progress throughout this read-only snapshot.
-  (let [rlock     (.readLock ^ReentrantReadWriteLock (.-sampling-lock store))
-        read-jobs (fn []
-                    (if (closed? store)
-                      []
-                      (mapv second
-                            (get-range (.-lmdb store)
-                                       c/secondary-index-jobs
-                                       [:all]
-                                       :data
-                                       :data))))]
-    (if (.tryLock rlock)
-      (try (read-jobs) (finally (.unlock rlock)))
-      ;; A caller may already hold the writer monitor. Never wait for close's
-      ;; sampling lock while close is waiting for that same monitor.
-      (locking (.-write-txn store) (read-jobs)))))
+  ;; Only close takes the exclusive lock. A worker arriving during teardown
+  ;; has no jobs to claim and must not wait while holding the writer.
+  (let [lock (.readLock ^ReentrantReadWriteLock (.-lifecycle-lock store))]
+    (if (.tryLock lock)
+      (try
+        (if (closed? store)
+          []
+          (mapv second (get-range (.-lmdb store) c/secondary-index-jobs
+                                  [:all] :data :data)))
+        (finally (.unlock lock)))
+      [])))
 
 (defn- secondary-index-job
   [^Store store job-id]
@@ -2589,10 +2484,8 @@
         ;; Fast local transactions enqueue this work while their outer LMDB
         ;; transaction is still open. Wait for that commit before looking for
         ;; jobs, otherwise an empty pre-commit read can consume the only wakeup.
-        ;; Release the monitor before processing so external embedding provider
-        ;; calls do not hold up source writes. Job reads lock it again to
-        ;; protect
-        ;; their mapped buffers against concurrent close.
+        ;; Release the monitor before scanning jobs or calling providers so
+        ;; source writes can continue.
         (locking (lmdb/write-txn (.-lmdb store)) nil)
         (when (and (a/running? exe)
                    (not (closed? store)))
@@ -4112,7 +4005,6 @@
                                             lmdb e-domains)
                        :idoc-indices (init-idoc-indices lmdb i-domains)
                        :embedding-providers e-providers
-                       :counts (ConcurrentHashMap.)
                        :column-pool (columns/pool store-opts)
                        :opts store-opts
                        :schema schema
@@ -4122,13 +4014,12 @@
                        :max-gt (init-max-gt lmdb)
                        :max-tx (init-max-tx lmdb)
                        :state-sync-ms (init-state-sync-ms lmdb)
-                       :scheduled-sampling (volatile! nil)
                        ;; Keep allocation and commit under the same
                        ;; lock as explicit transactions and KV writes.
                        ;; A separate store mutex would invert the lock
                        ;; order when direct and explicit writes race.
                        :write-txn (lmdb/write-txn lmdb)
-                       :sampling-lock (ReentrantReadWriteLock.)
+                       :lifecycle-lock (ReentrantReadWriteLock.)
                        :local-closed? false
                        :shared-dir-key dir-key})]
     ;; Upgrade composite tuple attributes after the Store exists so
@@ -4298,7 +4189,6 @@
                                               index-lmdb))
        :idoc-indices idoc-indices
        :embedding-providers (.-embedding-providers old)
-       :counts (.-counts old)
        :column-pool (if same-index-lmdb?
                       (.-column-pool old)
                       (columns/pool opts*))
@@ -4326,12 +4216,9 @@
        :state-sync-ms (if reuse-derived-schema-state?
                         (observed-state-sync-ms old)
                         (init-state-sync-ms lmdb))
-       :scheduled-sampling (.-scheduled-sampling old)
        :write-txn (.-write-txn old)
-       ;; Sampling work may still be queued against an older Store wrapper.
-       ;; Keep close/sampling coordination on a shared lock across wrappers
-       ;; that refer to the same logical store/LMDB lifecycle.
-       :sampling-lock (.-sampling-lock old)
+       ;; Older wrappers can still be reading secondary index jobs.
+       :lifecycle-lock (.-lifecycle-lock old)
        :local-closed? false
        :shared-dir-key (.-shared-dir-key old)})))
 
@@ -4391,7 +4278,6 @@
          :idoc-indices idoc*
          :embedding-providers (or embedding-providers
                                   (.-embedding-providers old))
-         :counts (.-counts old)
          :column-pool (.-column-pool old)
          :read-schema (.-read-schema old)
          :opts new-opts*
@@ -4402,26 +4288,21 @@
          :max-gt (max-gt old)
          :max-tx (max-tx old)
          :state-sync-ms (init-state-sync-ms lmdb)
-         :scheduled-sampling (.-scheduled-sampling old)
          :write-txn (.-write-txn old)
-         :sampling-lock (.-sampling-lock old)
+         :lifecycle-lock (.-lifecycle-lock old)
          :local-closed? false
          :shared-dir-key (.-shared-dir-key old)}))))
 
 (defn- close-store-resources!
   [^Store this]
-  (let [^ReentrantReadWriteLock sampling-lock (.-sampling-lock this)
-        wlock                                 (.writeLock sampling-lock)]
-    (.lock wlock)
+  (let [lock (.writeLock ^ReentrantReadWriteLock (.-lifecycle-lock this))]
+    (.lock lock)
     (try
       (when-not (closed-kv? (.-lmdb this))
-        (.stop-sampling this)
-        (doseq [index (vals (.-vector-indices this))]
-          (when-not (vec-closed? index)
-            (close-vecs index)))
-        (doseq [index (vals (.-embedding-indices this))]
-          (when-not (vec-closed? index)
-            (close-vecs index)))
+        (doseq [indices [(.-vector-indices this) (.-embedding-indices this)]
+                index   (vals indices)
+                :when   (not (vec-closed? index))]
+          (close-vecs index))
         ;; Several domains can share one supplied provider instance.
         (let [closed-providers (IdentityHashMap.)]
           (doseq [provider (vals (.-embedding-providers this))
@@ -4429,10 +4310,9 @@
             (emb/close-provider provider)))
         (close-kv (.-lmdb this)))
       (finally
-        (try
-          (columns/close! (.-column-pool this))
-          (plan-cache/evict-store! this)
-          (finally (.unlock wlock)))))))
+        (.unlock lock)
+        (columns/close! (.-column-pool this))
+        (plan-cache/evict-store! this)))))
 
 (defn- release-shared-local-store!
   [^Store store]

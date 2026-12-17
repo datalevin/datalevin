@@ -49,8 +49,8 @@
             ea-first-datom head-filter e-first-datom av-first-datom head
             size-filter e-size av-size a-size v-size
             datom-count populated? rslice cardinality default-ratio
-            av-range-size init-max-eid db-name start-sampling load-datoms
-            stop-sampling close assoc-opt
+            av-range-size init-max-eid db-name load-datoms
+            close assoc-opt
             max-tx abort-transact-kv]])
   (:import
    [datalevin.datom Datom]
@@ -283,10 +283,13 @@
   [:sample-init-tuples a mcount v-ranges pred get-v?
    u/*reservoir-sampling-seed*])
 
-(defn- e-sample-cache-key
-  [a mcount]
-  [:e-sample a mcount c/init-exec-size-threshold
-   u/*reservoir-sampling-seed*])
+(defn- cached-e-sample [store a]
+  (wrap-cache
+    store [:e-sample a c/init-exec-size-threshold u/*reservoir-sampling-seed*]
+    (e-sample store a)))
+
+(defn- cached-default-ratio [store a]
+  (wrap-cache store [:default-ratio a] (default-ratio store a)))
 
 (defn- full-index-value-match?
   [db ^Datom low]
@@ -469,23 +472,9 @@
         store (sample-init-cache-key a mcount v-ranges pred get-v?)
         (sample-ave-tuples-list store a mcount v-ranges pred get-v?))))
 
-  (-e-sample
-    [_ a]
-    (if (some? u/*reservoir-sampling-seed*)
-      (let [mcount (a-size store a)]
-        (wrap-cache
-          store (e-sample-cache-key a mcount)
-          (sample-ave-tuples-list
-            store a mcount [[[:closed c/v0] [:closed c/vmax]]] nil false)))
-      (wrap-cache
-        store [:e-sample a]
-        (e-sample store a))))
+  (-e-sample [_ a] (cached-e-sample store a))
 
-  (-default-ratio
-    [_ a]
-    (wrap-cache
-      store [:default-ratio a]
-      (default-ratio store a)))
+  (-default-ratio [_ a] (cached-default-ratio store a))
 
   (-eav-scan-v
     [_ in out eid-idx attrs-v]
@@ -867,11 +856,16 @@
 
 (defn max-eid [db] (init-max-eid (:store db)))
 
+(defn analyze-store [store attr]
+  (s/analyze-attributes store attr cached-e-sample cached-default-ratio))
+
 (defn analyze
-  ([db] {:pre [(db? db)]}
-   (i/analyze (:store db) nil))
+  ([db] (analyze db nil))
   ([db attr] {:pre [(db? db)]}
-   (i/analyze (:store db) attr)))
+   (let [store (:store db)]
+     (if (remote-store? store)
+       (i/analyze store attr)
+       (analyze-store store attr)))))
 
 ;; ----------------------------------------------------------------------------
 
@@ -989,7 +983,6 @@
        ;; A remote open already supplied the cache options with its counters.
        ;; A follow-up read can require HA admission while peers are starting.
        (get-in info [:opts :cache-limit]))
-     (start-sampling store)
      db)))
 
 (defn transfer
@@ -1068,7 +1061,6 @@
 
 (defn close-db [^DB db]
   (let [store ^IStore (.-store db)]
-    (stop-sampling store)
     (remove-cache store)
     (swap! dbs dissoc (db-name store))
     (close store)

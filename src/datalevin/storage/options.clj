@@ -330,9 +330,7 @@
     force-ha-wal-opts
 
     (= :consensus-lease (:ha-mode opts))
-    ;; Background sampling performs follower-local metadata writes. In HA mode
-    ;; that extra local write traffic obscures replicated progress and can race
-    ;; with follower replay. Keep it disabled on consensus-lease stores.
+    ;; Keep the option disabled for older HA clients.
     (assoc :background-sampling? false)))
 
 (defn- txlog-dir-path

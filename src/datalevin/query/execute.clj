@@ -65,6 +65,7 @@
    [datalevin.query.optimizer.count-bridge :as count-bridge]
    [datalevin.query.optimizer.grouped-reference :as grouped-reference]
    [datalevin.query.optimizer.join-columns :as join-columns]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
@@ -253,7 +254,7 @@
         finite-limit  (when (and (some? query-limit)
                                  (not= -1 query-limit))
                         query-limit)
-        required-vars (set (dp/find-vars (:qfind parsed-q)))]
+        required-vars (req/basis parsed-q)]
     (cond
       (and (seq ordering)
            (some? finite-limit)

@@ -21,6 +21,7 @@
     :refer [variable-ref-count]]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.util :as u
@@ -31,14 +32,6 @@
 
 (def ^:const ^long collection-input-plugin-threshold
   128)
-
-(defn find-var-symbols
-  [parsed-q]
-  (set (dp/find-vars (:qfind parsed-q))))
-
-(defn with-var-symbols
-  [parsed-q]
-  (set (map :symbol (:qwith parsed-q))))
 
 (defn- scalar-coll-bind-var
   [qin]
@@ -112,8 +105,7 @@
       (when-let [values (small-distinct-coll-values (nth inputs input-idx))]
         (when (and (= 1 (count values))
                    (substitutable-input? parsed-q inputs sym (first values))
-                   (not (contains? (find-var-symbols parsed-q) sym))
-                   (not (contains? (with-var-symbols parsed-q) sym))
+                   (not (contains? (req/basis parsed-q) sym))
                    (not (some #(shape/or-join-var? % sym)
                               (:qorig-where parsed-q)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
@@ -303,8 +295,7 @@
 (defn- protected-query-vars
   [parsed-q]
   (set/union
-    (find-var-symbols parsed-q)
-    (with-var-symbols parsed-q)
+    (req/basis parsed-q)
     (form-var-symbols (:qin parsed-q))
     (form-var-symbols (:qhaving parsed-q))
     (form-var-symbols (:qorder parsed-q))))
@@ -494,10 +485,9 @@
   ([parsed-q]
    (unused-var-replacements parsed-q nil))
   ([parsed-q bound-vars]
-  (let [find-vars (set (dp/find-vars (:qfind parsed-q)))
-        with-vars (set (map :symbol (or (:qwith parsed-q) [])))
-        in-vars   (set (map :symbol (dp/collect-vars-distinct (:qin parsed-q))))
-        used      (set/union find-vars with-vars in-vars (set bound-vars))
+  (let [in-vars (into #{} (map :symbol) (dp/collect-vars-distinct
+                                           (:qin parsed-q)))
+        used    (set/union (req/basis parsed-q) in-vars (set bound-vars))
         {:keys [counts kinds protected]}
         (collect-var-usage (:qwhere parsed-q))]
     (into {}
@@ -535,8 +525,10 @@
       (let [qorig-where (mapv #(replace-unused-vars-form % replacements)
                               (:qorig-where parsed-q))
             qwhere      (dp/parse-where qorig-where)]
-        (assoc context :parsed-q
-               (assoc parsed-q :qorig-where qorig-where :qwhere qwhere))))))
+        (cond-> (assoc context :parsed-q
+                       (assoc parsed-q :qorig-where qorig-where :qwhere qwhere))
+          qplan/*explain* (assoc ::req/original-vars
+                                 (set/map-invert replacements)))))))
 
 (def combine-ranges qor/combine-ranges)
 

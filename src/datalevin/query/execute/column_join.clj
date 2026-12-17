@@ -17,6 +17,7 @@
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.parallel :as workers]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
@@ -126,11 +127,11 @@
 (defn expansions
   "Two scalar relations sharing exactly one value. Retaining both entity
   IDs proves every matching pair survives Datalog tuple deduplication."
-  [{:keys [qwhere qfind qwith]} schema]
+  [{:keys [qwhere] :as parsed} schema]
   (let [fields (mapv #(scan/scan-field schema %)
                      (filter #(instance? Pattern %) qwhere))
         nodes  (group-by :entity fields)
-        keep?  (set (concat (dp/find-vars qfind) (map :symbol qwith)))]
+        keep?  (req/basis parsed)]
     (when (and (<= 2 (count fields) 32)
                (= 2 (count nodes))
                (every? some? fields)

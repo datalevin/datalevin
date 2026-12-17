@@ -18,7 +18,9 @@
    [datalevin.query-optimizer :as qo]
    [datalevin.query.access :as qaccess]
    [datalevin.query.aggregate :as qagg]
+   [datalevin.query.optimizer.population :as population]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.relation :as r]
    [datalevin.spill :as sp]
@@ -325,6 +327,9 @@
                :prepare-time (format "%.3f" ppt)
                :execution-time (format "%.3f" et)
                :opt-clauses opt-clauses
+               :consumer-requirements
+               (when-let [parsed (:parsed-q context)]
+                 (population/describe (req/result parsed)))
                :query-graph (explain-graph graph)
                :plan explained-plan
                :deferred-base-samples deferred-base-samples
@@ -338,7 +343,14 @@
                :terminal-result-collection terminal-result-collection
                :unique-group-aggregation unique-group-aggregation
                :column-scan column-scan-plan
-               :fused-aggregation fused-aggregation-plan
+               :fused-aggregation
+               (if-let [names (and (:branches fused-aggregation-plan)
+                                   (::req/original-vars context))]
+                 (update fused-aggregation-plan :branches
+                         (fn [branches]
+                           (mapv #(update % :var (fn [v] (get names v v)))
+                                 branches)))
+                 fused-aggregation-plan)
                :fused-aggregation-fallback fused-aggregation-fallback
                :late-clauses late-clauses
                :access-plans (mapv qaccess/plan-summary access-plans)
