@@ -114,18 +114,30 @@
            (instance? java.util.Map x))))
 
 (defn instant?
-  "Recognize instants without an allocating protocol ancestry walk for the
-  standard extensions. Read the protocol registry so external extensions and
-  direct implementations retain inst?'s semantics; no registry is cached."
+  "Recognize direct Inst implementations and current protocol extensions
+  without walking the class hierarchy of every value."
   [value]
   (or (instance? clojure.core.Inst value)
-      (let [implementations (:impls Inst)]
-        (if (and (= 2 (count implementations))
-                 (contains? implementations java.util.Date)
-                 (contains? implementations java.time.Instant))
+      (let [impls (:impls Inst)]
+        (cond
+          (and (= 2 (count impls))
+               (contains? impls java.util.Date)
+               (contains? impls java.time.Instant))
           (or (instance? java.util.Date value)
               (instance? java.time.Instant value))
-          (inst? value)))))
+
+          (nil? value) (boolean (get impls nil))
+
+          ;; Any matching class or interface suffices for membership.
+          ;; Only inst-ms needs to resolve the most specific implementation.
+          :else
+          (reduce-kv (fn [_ ^Class cls impl]
+                       (if (and cls
+                                impl
+                                (.isInstance cls value))
+                         (reduced true)
+                         false))
+                     false impls)))))
 
 (defmacro some-of
   ([] nil)
