@@ -435,8 +435,8 @@ values;")
   (v-datoms [this v] "Return datoms with given v, for ref attribute only")
   (size-filter
     [this index pred low-datom high-datom]
-    "Return the number of datoms within the given range (inclusive) that
-    return true for (pred x), where x is the datom")
+    "Count datoms within both key and value bounds (inclusive) that satisfy
+    pred. A nil pred counts the whole range without decoding datoms.")
   (head-filter [this index pred low-datom high-datom]
     "Return the first datom within the given range (inclusive) that
     return true for (pred x), where x is the datom")

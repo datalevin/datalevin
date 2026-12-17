@@ -1,0 +1,953 @@
+(ns datalevin.query.optimizer.evidence-test
+  (:require
+   [clojure.edn :as edn]
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.pipe :as pipe]
+   [datalevin.query :as q]
+   [datalevin.query.cache :as cache]
+   [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.optimizer.count-anchor :as anchor]
+   [datalevin.query.optimizer.evidence :as ev]
+   [datalevin.query.optimizer.plan-build.join :as join]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.optimizer.population :as pop]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.plan.pipeline :as pipeline]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
+
+(use-fixtures :each db-fixture)
+
+(def schema
+  {:score {:db/valueType :db.type/long}
+   :rank  {:db/valueType :db.type/long}
+   :owner {:db/valueType :db.type/ref}})
+
+(defn- database []
+  (d/create-conn nil schema {:wal? false :cache-limit 0}))
+
+(deftest known-entity-evidence-counts-only-the-requested-attribute
+  (let [schema (assoc schema
+                      :missing {:db/valueType :db.type/long}
+                      :tags    {:db/valueType   :db.type/string
+                                :db/cardinality :db.cardinality/many})]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :rank 7 :score 10 :owner 2 :x 1 :y 2}
+                         {:db/id 2 :rank 9 :tags ["a" "b" "c"] :x 3}])
+      (let [db       @conn
+            fact     (fn [db e attr cap]
+                       (ev/scan-evidence db e {:attr attr} cap))
+            summary  (juxt :kind :value)
+            explain  (fn [query attr]
+                       (let [plan (d/explain {:evidence? true} query db)]
+                         (first (filter #(= attr (:attr %))
+                                        (get-in plan
+                                                [:evidence :observations])))))]
+        (testing "other attributes and other entities contribute no entries"
+          (is (= [:exact 1] (summary (fact db 1 :rank 1))))
+          (is (= [:exact 0] (summary (fact db 1 :missing 10))))
+          (is (ev/proven-empty? (fact db 1 :tags 10)))
+          (is (ev/proven-empty? (fact db 1 :unknown 10)))
+          (is (= [:exact 3] (summary (fact db 2 :tags 10))))
+          (is (= [:lower-bound 2] (summary (fact db 2 :tags 2)))))
+        (testing "explain reports the same entity-attribute scope"
+          (let [present '[:find ?r ?s :where [1 :rank ?r] [1 :score ?s]]
+                absent  '[:find ?r ?s :where [1 :missing ?r] [1 :score ?s]]
+                fields  (juxt :entity :scope :kind :value)]
+            (is (= [1 :entity-attribute :exact 1]
+                   (fields (explain present :rank))))
+            (is (= [1 :entity-attribute :exact 0]
+                   (fields (explain absent :missing))))
+            (is (= #{[7 10]} (d/q present db)))
+            (is (empty? (d/q absent db)))))
+        (testing "simulated additions and retractions stay in their view"
+          (let [view (:db-after
+                       (d/tx-data->simulated-report
+                         db [[:db/retract 1 :rank 7]
+                             [:db/add 1 :missing 42]
+                             [:db/add 1 :new-attr 33]
+                             [:db/retract 2 :tags "a"]]))]
+            (is (ev/proven-empty? (fact view 1 :rank 10)))
+            (is (= [:exact 1] (summary (fact view 1 :missing 10))))
+            (is (= [:exact 1] (summary (fact view 1 :new-attr 10))))
+            (is (ev/proven-empty? (fact db 1 :new-attr 10)))
+            (is (= [:exact 2] (summary (fact view 2 :tags 10))))
+            (is (= [:lower-bound 1] (summary (fact view 2 :tags 1))))
+            (is (= [:exact 3] (summary (fact db 2 :tags 10))))))))))
+
+(deftest scan-scope-and-certainty
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :score 1}
+                       {:db/id 2 :score 2}
+                       {:db/id 3 :score 3}])
+    (let [db     @conn
+          clause {:attr :score :range [[[:open 1] [:open 3]]]}
+          read!  (fn [cap] (ev/scan-evidence db '?e clause cap))]
+      (testing "inclusive span counts are independent of residual tests"
+        (is (= {:inclusive-spans [[1 3]]} (:scope (read! 4))))
+        (is (= [:exact 3] ((juxt :kind :value) (read! 4))))
+        (is (= [:lower-bound 2] ((juxt :kind :value) (read! 2))))
+        (is (= [:lower-bound 1] ((juxt :kind :value) (read! 1))))
+        (is (= :entity-attribute
+               (:scope (ev/scan-evidence db 1 clause 4)))))
+      (testing "only the live view can prove absence"
+        (let [view (ev/with-estimator db :stale (constantly 400))
+              fact (ev/scan-evidence view '?e {:attr :score :val 4} 10)]
+          (is (ev/proven-empty? fact))
+          (is (= :existence-probe (:source fact)))
+          (is (not (ev/proven-empty? (assoc fact :kind :estimate))))
+          (is (not (ev/proven-empty? (assoc fact :kind :unknown))))
+          (is (not (ev/proven-empty? (assoc fact :quantity :star-rows)))))
+        (is (ev/proven-empty?
+              (ev/scan-evidence db '?e {:attr :score :range :empty-range} 1))))
+      (testing "a simulated transaction has its own index contents"
+        (let [view (:db-after (d/tx-data->simulated-report
+                                db [[:db/add 1 :score 4]]))
+              fact (fn [n]
+                     (ev/scan-evidence view '?e {:attr :score :val n} 10))]
+          (is (= 1 (:value (fact 4))))
+          (is (ev/proven-empty? (fact 1)))
+          (is (= 2 (:value (ev/scan-evidence view '?e clause 4))))
+          (is (= 3 (:value (read! 4)))))))))
+
+(deftest point-probes-match-complete-giant-values
+  (let [schema  {:text {:db/valueType :db.type/string}}
+        prefix  (.repeat "shared" 200)
+        a       (str prefix "a")
+        b       (str prefix "b")
+        missing (str prefix "missing")
+        fact    (fn [db v]
+                  (ev/scan-evidence db '?e {:attr :text :val v} 10))]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :text a}
+                         {:db/id 2 :text b}
+                         {:db/id 3 :text b}])
+      (let [db      @conn
+            view    (ev/with-estimator db :stale (constantly 9))
+            summary (juxt :kind :value)]
+        (testing "an absent value can share a prefix with stored giants"
+          (is (ev/proven-empty?
+                (ev/population view '?e {:attr :text :val missing})))
+          (doseq [source [db view]]
+            (let [absent (fact source missing)]
+              (is (ev/proven-empty? absent))
+              (is (= :existence-probe (:source absent))))))
+        (testing "a match after the first colliding value is still present"
+          (is (= [:exact 2] (summary (fact db b))))
+          (is (= [:estimate 9] (summary (fact view b)))))
+        (testing "simulated writes can add attributes and replace values"
+          (let [tx      [[:db/add 1 :text missing] [:db/add 1 :new-text b]]
+                overlay (:db-after (d/tx-data->simulated-report db tx))
+                priced  (ev/with-estimator overlay :stale (constantly 9))
+                clause  {:attr :new-text :val b}]
+            (is (ev/proven-empty? (fact priced a)))
+            (is (= [:estimate 9] (summary (fact priced missing))))
+            (is (= [:exact 1]
+                   (summary (ev/scan-evidence overlay '?e clause 10))))
+            (is (= [:estimate 9]
+                   (summary (ev/scan-evidence priced '?e clause 10))))
+            (is (ev/proven-empty? (ev/scan-evidence view '?e clause 10)))
+            (is (= [:exact 1] (summary (fact db a))))))))))
+
+(deftest scan-eligibility-precedes-estimation
+  (let [schema {:body {:db/valueType :db.type/string :db/noindex true}}
+        point  {:attr :body :val "stored"}
+        calls  (atom 0)
+        error  (fn [f]
+                 (try (f) nil
+                      (catch clojure.lang.ExceptionInfo ex
+                        (:error (ex-data ex)))))]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :body "stored"}])
+      (let [db   @conn
+            view (ev/with-estimator db :prior (fn [_] (swap! calls inc)))]
+        (doseq [source [db view]]
+          (doseq [clause [point
+                          {:attr :body}
+                          {:attr :body :range :empty-range}]]
+            (is (= :query/unindexed-attribute
+                   (error #(ev/scan-evidence source '?e clause 10)))))
+          (is (= :query/unindexed-attribute
+                 (error #(ev/index-count source nil point 10))))
+          (is (= :query/unindexed-attribute
+                 (error #(ev/population source '?e point))))
+          (is (= [:entity-attribute :exact 1]
+                 ((juxt :scope :kind :value)
+                  (ev/scan-evidence source 1 point 10)))))
+        (is (zero? @calls))))))
+
+(deftest scan-price-and-population
+  (with-open [^Closeable conn (database)]
+    (let [n (inc (long c/init-exec-size-threshold))]
+      (d/transact! conn (mapv (fn [i] {:score i}) (range n)))
+      (let [view  (ev/with-estimator
+                    @conn :low
+                    (fn [{:keys [quantity]}]
+                      (case quantity :scan-entries 0 :star-rows 23 nil)))
+            nodes (scan/update-nodes
+                    view '{?e {:free [{:attr :score :var ?v}] :bound []}})
+            plan  (scan/base-plan view nodes '?e)
+            init  (first (:steps plan))]
+        (is (= 1 (get-in nodes ['?e :mcount])))
+        (is (not (scan/within-scan-limit? view nodes (dec n))))
+        (is (scan/within-scan-limit? view nodes n))
+        (is (= n (:mcount init)))
+        (is (nil? (:result init)))
+        (is (seq (:sample init)))
+        (is (= 23 (:size plan)))))))
+
+(deftest projection-sampling-needs-live-counts
+  (with-open [^Closeable conn (database)]
+    (let [n     (+ 11 (long c/init-exec-size-threshold))
+          rows  (mapcat (fn [^long i]
+                          [{:db/id i :score i}
+                           {:db/id (+ n i) :rank 8 :owner i}])
+                        (range 1 (inc n)))
+          query (fn [r attr]
+                  [:find '?e '?s :where ['?e :rank r]
+                   '[?e :owner ?o] ['?o attr '?s]])]
+      (d/transact! conn (into [{:db/id 1 :rare 11}
+                               {:db/id (inc (* 2 n)) :rank 9 :owner 1}]
+                              rows))
+      (let [db      @conn
+            predict (fn [a value]
+                      (ev/with-estimator
+                        db :prior
+                        (fn [{:keys [quantity attr]}]
+                          (when (and (= quantity :scan-entries)
+                                     (= attr a))
+                            value))))
+            explain (fn [q view] (d/explain {:evidence? true} q view))
+            facts   #(get-in % [:evidence :observations])
+            star    (fn [report e]
+                      (some #(when (and (= :star-rows (:quantity %))
+                                        (= e (:entity %))
+                                        (not= :unknown (:kind %))) %)
+                            (facts report)))
+            broad   (query 8 :score)
+            narrow  (query 9 :score)
+            native  (explain broad db)
+            sample  #(get-in (star % '?o) [:work :sample-rows])]
+        (testing "a scan price of one cannot suppress the other sample"
+          (is (= c/init-exec-size-threshold (sample native)))
+          (is (= n (:value (star native '?e))))
+          (is (nil? (:derived-from (star native '?e))))
+          (doseq [value [0 1]]
+            (let [view   (predict :rank value)
+                  report (explain broad view)
+                  anchor (star report '?e)
+                  origin {:quantity :scan-entries :source :prior :entity '?e
+                          :attr :rank :value value :price 1}]
+              (is (nil? (:deferred-base-samples report)))
+              (is (= :sampled (:acquisition (star report '?o))))
+              (is (= (sample native) (sample report)))
+              (is (= [:native :estimate 1]
+                     ((juxt :source :kind :value) anchor)))
+              (is (= origin (:derived-from anchor)))
+              (is (some #(and (= :join-rows (:quantity %))
+                              (= :native (:source %))
+                              (= origin (:derived-from %)))
+                        (facts report)))
+              (is (= 1 (count (filter #(and (= :rank (:attr %))
+                                            (= :exact (:kind %))
+                                            (= n (:value %)))
+                                      (facts report)))))
+              (is (= (d/q broad db) (d/q broad view))))))
+        (testing "a real singleton can still defer a large projection"
+          (doseq [view [db (predict :rank 0) (predict :rank 10)
+                        (predict :score 1)]]
+            (let [report (explain narrow view)
+                  anchor (star report '?e)]
+              ;; A selective lookup can supersede this candidate.
+              (is (= :deferred (:acquisition (star report '?o))))
+              (is (= [:execution :exact 1 nil]
+                     ((juxt :source :kind :value :derived-from) anchor)))
+              (is (= #{[(inc (* 2 n)) 1]} (d/q narrow view))))))
+        (testing "a high projection price cannot suppress eager execution"
+          (let [report (explain (query 9 :rare) (predict :rare n))]
+            (is (nil? (:deferred-base-samples report)))
+            (is (= :execution (:source (star report '?o))))))
+        (testing "a direct star estimate still reports its acquired sample"
+          (let [view   (ev/with-estimator
+                         db :catalog
+                         (fn [{:keys [quantity]}]
+                           (when (= :star-rows quantity) 44)))
+                report (explain broad view)]
+            (is (= (sample native) (sample report)))
+            (is (= :catalog (:source (star report '?o))))
+            (is (some #(and (= :join-rows (:quantity %))
+                            (= :catalog (get-in % [:derived-from :source]))
+                            (= :star-rows (get-in % [:derived-from :quantity])))
+                      (facts report)))))))))
+
+(deftest native-join-traces-the-advisory-prefix-price
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :owner 2}
+                       {:db/id 2 :owner 3}
+                       {:db/id 3 :rank 8}])
+    (let [query '[:find ?a ?b ?c
+                  :where [?a :owner ?b] [?b :owner ?c] [?c :rank ?r]]
+          view  (ev/with-estimator
+                  @conn :prior
+                  (fn [{:keys [quantity producer]}]
+                    (when (and (= :join-rows quantity)
+                               (= 1 (count (:stars producer))))
+                      {:visits 3 :rows 2})))
+          facts (get-in (d/explain {:evidence? true} query view)
+                        [:evidence :observations])]
+      (is (= #{[1 2 3]} (d/q query view)))
+      (is (some #(and (= :join-rows (:quantity %))
+                      (= :native (:source %))
+                      (= 2 (:input-rows %))
+                      (= :join-rows (get-in % [:derived-from :quantity]))
+                      (= :prior (get-in % [:derived-from :source])))
+                facts)))))
+
+(def query
+  '[:find ?e ?score ?r
+    :where [?e :score ?score] [?e :rank ?r]])
+
+(deftest replaceable-estimator
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :score 20 :rank 10}
+                       {:db/id 2 :score 30 :rank 20}
+                       {:db/id 3 :score 40}])
+    (let [db       @conn
+          calls    (atom [])
+          favor    (fn [attr]
+                     (ev/with-estimator
+                       db :prior
+                       (fn [request]
+                         (swap! calls conj request)
+                         (when (= :scan-entries (:quantity request))
+                           (if (= attr (:attr request)) 0 100)))))
+          score    (favor :score)
+          rank     (favor :rank)
+          expected #{[1 20 10] [2 30 20]}]
+      (testing "replacing a catalog invalidates even a same-name plan"
+        (binding [q/*cache?* false]
+          (is (= expected (d/q query score)))
+          (is (seq @calls))
+          (reset! calls [])
+          (is (= expected (d/q query rank)))
+          (is (seq @calls))
+          (is (every? (comp int? :revision) @calls))
+          (is (= expected (d/q query db)))))
+      (testing "advisory estimates can change the chosen scan"
+        (let [explain #(d/explain {:evidence? true} query %)
+              left    (explain score)
+              right   (explain rank)
+              facts   (get-in left [:evidence :observations])]
+          (is (not= (:plan left) (:plan right)))
+          (is (some #(= :prior (:source %)) facts))
+          (is (some #(and (= :estimate (:kind %))
+                          (zero? (long (:value %))))
+                    facts))
+          (is (some #(= :index (:source %)) facts))
+          (is (every? (comp int? :revision) facts))
+          (is (nil? (:evidence (d/explain {} query db))))))
+      (testing "unknown estimates fall back and malformed ones fail closed"
+        (let [view (ev/with-estimator db :none (constantly nil))
+              fact (fn [db]
+                     (ev/scan-evidence db '?e {:attr :score} 10))]
+          (is (= (fact db) (fact view)))
+          (doseq [bad [-1 ##NaN ##Inf {:kind :exact :value 0}]]
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (fact (ev/with-estimator db :bad
+                                                  (constantly bad)))))))))))
+
+(deftest join-work-and-output
+  (with-open [^Closeable conn (database)]
+    (let [view   (ev/with-estimator @conn :catalog
+                                    (constantly {:visits 9 :rows 3}))
+          prev   {:size 10 :fanout-count-floors {:owner 12}}
+          prices (fn [type]
+                   (join/estimate-join-size
+                     view nil nil '?e {:type type :attr :owner}
+                     nil nil prev 0 {:size 7}))]
+      (is (= [nil 3] (prices :ref)))
+      (is (= [12 3] (prices :_ref)))
+      (is (= [9 3] (prices :val-eq)))
+      (is (nil? (ev/join-sizes view '?e {:type :or-join} 10 7))))))
+
+(deftest scan-caps-follow-observations
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn (mapv #(hash-map :rank 8 :score %) (range 10)))
+    (let [node '{?e {:bound [{:attr :rank :val 8}]
+                     :free  [{:attr :score :var ?s
+                              :range [[[:closed 0] [:closed 8]]]}]}}
+          caps (fn [price]
+                 (let [seen (atom [])
+                       view (ev/with-estimator
+                              @conn :prior
+                              (fn [{:keys [attr cap observations]}]
+                                (swap! seen conj
+                                       [attr cap (:value (first observations))])
+                                (when (= attr :rank) price)))]
+                   (scan/update-nodes view node)
+                   @seen))]
+      (is (= [[:rank Long/MAX_VALUE 10] [:score 11 9]]
+             (caps nil) (caps 0) (caps 100))))))
+
+(deftest measured-degree-work
+  (let [schema (assoc schema :key {:db/valueType :db.type/long
+                                   :db/unique    :db.unique/value})]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :key 8} {:db/id 2 :key 9 :owner 1}])
+      (let [db    @conn
+            cache (java.util.IdentityHashMap.)
+            rows  (mapv #(object-array [%]) (repeat 64 8))
+            read! (fn [database]
+                    (let [ctx (acq/join-context {})]
+                      (acq/sample-degrees ctx database cache rows :key 0 1.0)
+                      (first (:observations @ctx))))
+            upper (read! db)
+            reuse (read! db)
+            full  (read! (ev/with-acquisition-policy db :all
+                                                     (constantly :full)))]
+        (is (= [:upper-bound 1] ((juxt :kind :max-degree) upper)
+               ((juxt :kind :max-degree) reuse)))
+        (is (nil? (:sum upper)))
+        (is (= 1 (get-in reuse [:work :summary-reuses])))
+        (is (= [:sample 64 64.0] ((juxt :kind :n :sum) full)))
+        (is (= (if (= :cursor (:method full)) 1 64)
+               (get-in full [:work :degree-lookups])))
+        (testing "whole-input evidence respects the transaction overlay"
+          (let [view  (:db-after (d/tx-data->simulated-report
+                                   db [[:db/add 3 :owner 1]]))
+                total (fn [source]
+                        (let [ctx (acq/join-context {})]
+                          (acq/complete-total
+                            ctx source cache [(object-array [1])] :owner 0)
+                          (get-in @ctx [:observations 0 :sum])))]
+            (is (= 1 (total db)))
+            (is (= 2 (total view)))))
+        (testing "an invalid provider response cannot enter the cost model"
+          (doseq [bad [[1] (vec (repeat 64 -1))]]
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (read! (ev/with-provider db :bad
+                                                  (constantly bad)))))))))))
+
+(deftest independent-count-policy-and-provider
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8} {:db/id 2 :rank 8}])
+    (let [point    {:attr :rank :val 8}
+          calls    (atom [])
+          observed (atom [])
+          provider (ev/with-provider
+                     @conn :synopsis
+                     (fn [req]
+                       (swap! calls conj req)
+                       {:kind :upper-bound :value 50}))
+          view     (ev/with-estimator
+                     provider :model
+                     (fn [req]
+                       (reset! observed (:observations req))
+                       0))
+          read!    #(ev/scan-evidence % '?e point 10)
+          scan     (read! view)
+          probe    (ev/with-acquisition-policy view :cheap (constantly :probe))]
+      (is (= [:estimate :model 0 1]
+             ((juxt :kind :source :value :price) scan)))
+      (is (= [[:lower-bound :existence-probe 1] [:upper-bound :synopsis 50]]
+             (mapv (juxt :kind :source :value) @observed)))
+      (is (= (:scope scan) (:scope (first @calls))))
+      (is (= 2 (:value (ev/population view '?e point))))
+      (is (= 1 (ev/scan-size (read! probe))))
+      (is (= [:existence-probe] (mapv :source @observed)))
+      (is (= 1 (count @calls)))
+      (is (ev/proven-empty?
+            (ev/scan-evidence view '?e {:attr :rank :val 99} 10)))
+      (let [zero (ev/with-provider @conn :stale
+                                   (constantly {:kind :exact :value 0}))]
+        (is (not (ev/proven-empty? (read! zero))))
+        (is (= #{[1] [2]} (d/q '[:find ?e :where [?e :rank 8]] zero))))
+      (doseq [bad [{:kind :estimate :value 4} {:kind :exact :value -1}]]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (read! (ev/with-provider @conn :bad (constantly bad))))))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (read! (ev/with-acquisition-policy
+                            @conn :bad (constantly :skip))))))))
+
+(deftest degree-acquisition-and-estimator-are-independent
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :rank 9}
+                       {:db/id 3 :owner 1 :score 12}
+                       {:db/id 4 :owner 1 :score 14}])
+    (let [query '[:find ?e ?s :where
+                  [?o :rank 8] [?e :owner ?o] [?e :score ?s]]
+          read! (fn [view]
+                  (let [report (d/explain {:evidence? true} query view)]
+                    (some #(when (and (= :join-rows (:quantity %))
+                                      (= :_ref (get-in % [:scope :type]))
+                                      (= :estimate (:kind %))) %)
+                          (get-in report [:evidence :observations]))))
+          calls (atom [])
+          seen  (atom [])
+          model (fn [request]
+                  (when (and (= :join-rows (:quantity request))
+                             (= :_ref (get-in request [:link :type])))
+                    (let [facts (:observations request)
+                          n     (or (:sum (first facts)) 7)]
+                      (reset! seen facts)
+                      {:visits n :rows n})))
+          view  (ev/with-estimator @conn :model model)
+          given (ev/with-provider
+                  view :degree-table
+                  (fn [request]
+                    (when (= :degrees (:quantity request))
+                      (swap! calls conj request)
+                      [11])))
+          skip  (ev/with-acquisition-policy
+                  given :no-degrees
+                  #(when (= :degrees (:quantity %)) :skip))
+          live  (read! @conn)
+          model (read! view)]
+      (is (= 1 (get-in live [:work :degree-lookups])))
+      (is (= (:observations live) (:observations model) @seen))
+      (is (= 1 (get-in model [:work :degree-lookups])))
+      (is (= [:degrees :exact 1 2]
+             ((juxt :quantity :kind :n :sum) (first @seen))))
+      (is (= [:model 11] ((juxt :source :value) (read! given))))
+      (is (= :degree-table (:source (first @seen))))
+      (is (= [1] (:keys (first @calls))))
+      (is (= (get-in live [:producer :stars])
+             (get-in (first @calls) [:producer :stars])))
+      (reset! calls [])
+      (let [skipped (read! skip)]
+        (is (= 7 (:value skipped)))
+        (is (= 0 (get-in skipped [:work :degree-lookups])))
+        (is (= :unknown (:kind (first @seen))))
+        (is (empty? @calls)))
+      (is (= #{[3 12] [4 14]} (d/q query skip) (d/q query given)))
+      (is (= @calls (edn/read-string (pr-str @calls)))))))
+
+(deftest degree-work-distinguishes-reuse
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :owner 1} {:db/id 3 :owner 1}])
+    (let [ratios (java.util.concurrent.ConcurrentHashMap.)
+          cache  (java.util.IdentityHashMap.)
+          link   {:type :_ref :attr :owner :tgt '?e}
+          rows   (mapv #(object-array [%]) [1 1 9 1])
+          step   (plan/map->InitStep {:cols '[?o] :vars '[?o] :sample rows})
+          base   {:size 40 :steps [step]}
+          trace  (fn [plan]
+                   (binding [ev/*trace* (atom {:observations [] :omitted 0})]
+                     (join/estimate-join-size
+                       @conn nil nil '?o link ratios cache plan 0
+                       {:size 2 :steps []})
+                     (first (:observations @ev/*trace*))))
+          first  (trace base)
+          second (trace base)
+          reuse  (trace (assoc-in base [:steps 0 :sample] nil))
+          fact   (fn [r q] (some #(when (= q (:quantity %)) %)
+                                 (:observations r)))]
+      (is (= [:estimate :native 2.0]
+             ((juxt :kind :source :value) (fact first :fanout-ratio))))
+      (is (= 1 (get-in first [:work :default-ratios])))
+      (is (= 4 (get-in first [:work :degree-lookups])))
+      (is (= [:sample 4 3 6.0]
+             ((juxt :kind :n :hits :sum) (fact first :degrees))))
+      (is (= 0 (get-in second [:work :degree-lookups])))
+      (is (= 1 (get-in second [:work :summary-reuses])))
+      (is (= 0 (get-in reuse [:work :degree-lookups])))
+      (is (= 1 (get-in reuse [:work :ratio-reuses])))
+      (is (= (:value first) (:value second) (:value reuse))))))
+
+(deftest or-join-observations-and-prices
+  (let [schema (assoc schema :x (:score schema) :y (:score schema))
+        query  '[:find ?o ?e :where [?o :rank 8]
+                 (or-join [?o ?k] [?o :x ?k] [?o :y ?k])
+                 [?e :score ?k]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :rank 8 :x 20 :y 30}
+                         {:db/id 2 :rank 8 :y 20}
+                         {:db/id 3 :score 20} {:db/id 4 :score 30}
+                         {:db/id 5 :score 20}])
+      (let [calls (atom [])
+            read! (fn [view]
+                    (let [plan (d/explain {:evidence? true} query view)]
+                      (some #(when (and (= :join-rows (:quantity %))
+                                        (= :or-join (get-in % [:scope :type]))
+                                        (= :estimate (:kind %))) %)
+                            (get-in plan [:evidence :observations]))))
+            given (ev/with-provider
+                    @conn :catalog
+                    (fn [{:keys [keys scope] :as request}]
+                      (when (= :or-join (:via scope))
+                        (swap! calls conj request)
+                        (mapv {20 7 30 3} keys))))
+            model (ev/with-estimator
+                    given :model
+                    (fn [{:keys [quantity link observations]}]
+                      (when (and (= quantity :join-rows)
+                                 (= :or-join (:type link)))
+                        {:visits (:sum (first observations)) :rows 2})))
+            skip  (ev/with-acquisition-policy
+                    given :cheap
+                    #(when (= :or-join (get-in % [:scope :via])) :skip))
+            live  (read! @conn)
+            price (read! model)
+            fact  (first (:observations price))]
+        (is (= 2 (get-in live [:work :degree-lookups])))
+        (is (= 5 (get-in live [:observations 0 :sum])))
+        (is (= #{20 30} (set (:keys (first @calls)))))
+        (is (= '{:var ?k :producer #{[:or-join ?o]}
+                 :target #{[:value ?e :score]}}
+               (:join-key (first @calls))))
+        (is (= :advisory (:authority fact)))
+        (is (= {:provider-reads 1 :degree-values 2 :or-builds 1}
+               (:work fact)))
+        (is (= 0 (get-in price [:work :degree-lookups])))
+        (is (= [:model 17 2] ((juxt :source :visits :value) price)))
+        (is (= @calls (edn/read-string (pr-str @calls))))
+        (reset! calls [])
+        (let [skipped (read! skip)]
+          (is (= :unknown (get-in skipped [:observations 0 :kind])))
+          (is (nil? (get-in skipped [:work :or-builds])))
+          (is (= 0 (get-in skipped [:work :degree-lookups])))
+          (is (= 20 (:value skipped)))
+          (is (empty? @calls)))
+        (is (= #{[1 3] [1 4] [1 5] [2 3] [2 5]}
+               (d/q query @conn) (d/q query model) (d/q query skip)))))))
+
+(deftest distinct-domain-prices
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn (mapv #(hash-map :rank % :score 7) (range 4)))
+    (let [db       @conn
+          link     '{:type :val-eq :var ?k :tgt ?e}
+          input    '{:size 10 :steps [{:cols [?o ?k ?r]}]}
+          target   '{:size 4 :steps [{:cols [?e #{:score ?k} #{:rank ?r}]}]}
+          seen     (atom nil)
+          result   (fn [view]
+                     (let [model (ev/with-estimator
+                                   view :model
+                                   (fn [req]
+                                     (when (= :join-rows (:quantity req))
+                                       (reset! seen req)
+                                       {:visits 90 :rows 90})))]
+                       (join/estimate-join-size
+                         model nil nil '?o link nil nil input 0 target)))
+          calls    (atom [])
+          supplied (ev/with-provider
+                     db :catalog
+                     (fn [request]
+                       (swap! calls conj request)
+                       {:kind :exact :value 9}))
+          skip     (ev/with-acquisition-policy supplied :cheap
+                                               (constantly :skip))]
+      (is (= [90 45] (result db)))
+      (is (= 1 (get-in @seen [:work :cardinalities])))
+      (binding [ev/*trace* (atom {:observations [] :omitted 0})]
+        (result db)
+        (is (= 2 (get-in @ev/*trace* [:observations 0 :work :predictions]))))
+      (is (= [90 30] (result supplied)))
+      (is (= [:distinct-values :rank '?r :additional-key :stored-ave-keys]
+             ((juxt :quantity :attr :var :purpose :scope) (first @calls))))
+      (is (= :advisory (get-in @seen [:observations 0 :authority])))
+      (is (= 3.0 (:additional-key-divisor @seen)))
+      (is (= [90 90] (result skip)))
+      (is (= :unknown (get-in @seen [:observations 0 :kind])))
+      (is (= 1 (count @calls)))
+      (let [access (fn [view]
+                     (anchor/key-access
+                       view schema '{?e {:free [{:attr :rank :var ?r}]}}
+                       '?e '?r))
+            priced (ev/with-estimator
+                     supplied :model
+                     #(when (= :distinct-values (:quantity %)) 2))]
+        (is (= [4 9] ((juxt :rows :domain) (access supplied))))
+        (is (= [4 2] ((juxt :rows :domain) (access priced))))
+        (is (= [4 4] ((juxt :rows :domain) (access skip)))))
+      (let [bad (ev/with-provider db :bad
+                                 (constantly {:kind :exact :value -1}))]
+        (is (thrown? clojure.lang.ExceptionInfo (result bad))))
+      (testing "a price cannot determine eligibility for reverse sampling"
+        (let [model (ev/with-estimator db :zero (constantly 0))]
+          (is (= 1 (ev/distinct-values model :rank :value-scan)))
+          (is (= 4 (ev/distinct-values model :rank :reverse-sample))))))))
+
+(deftest join-priors-and-normalization
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :owner 1} {:db/id 3 :owner 1}])
+    (let [db       @conn
+          ctx      (acq/join-context {:revision 7})
+          calls    (atom [])
+          supplied (ev/with-provider
+                     db :catalog
+                     (fn [request]
+                       (swap! calls conj request)
+                       (case (:quantity request)
+                         :fanout-ratio 1.25
+                         :scan-entries {:kind :exact :value 10})))
+          skip     (ev/with-acquisition-policy supplied :cheap
+                                               (constantly :skip))]
+      (is (= 1.25 (ev/fanout-prior supplied ctx :owner)))
+      (is (= 10 (ev/normalization-rows supplied ctx :owner :coverage)))
+      (is (= 2 (get-in @ctx [:work :provider-reads])))
+      (is (= [:visits :coverage] (mapv :purpose @calls)))
+      (is (every? #(= 7 (:revision %)) @calls))
+      (is (= 1.0 (ev/fanout-prior skip ctx :owner)))
+      (is (zero? (ev/normalization-rows skip ctx :owner :coverage)))
+      (is (= 2 (count @calls)))
+      (is (= 2 (ev/normalization-rows db ctx :owner :coverage)))
+      (is (= 1 (get-in @ctx [:work :counts])))
+      (doseq [bad [-1 ##NaN ##Inf "large"]]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (ev/fanout-prior
+                       (ev/with-provider db :bad (constantly bad))
+                       ctx :owner)))))))
+
+(deftest replaceable-sample-ranks
+  (with-open [^Closeable conn (database)]
+    (let [n     (+ 3 (long c/init-exec-size-threshold))
+          query '[:find ?o ?e :where [?o :rank ?r] [?e :owner ?o]]]
+      (d/transact! conn
+                   (conj (mapv #(hash-map :db/id % :rank %)
+                               (range 1 (inc n)))
+                         {:db/id (inc n) :owner 1}))
+      (let [ranked (fn [ranks]
+                     (ev/with-provider
+                       @conn :ranks
+                       #(when (= :star-sample (:quantity %)) ranks)))
+            view   (ranked [0 2 4])
+            skip   (ev/with-acquisition-policy
+                     view :cheap
+                     #(when (= :star-sample (:quantity %)) :skip))
+            star   (fn [database]
+                     (let [report (d/explain {:evidence? true} query database)]
+                       (some #(when (and (= :star-rows (:quantity %))
+                                         (= '?o (:entity %))) %)
+                             (get-in report [:evidence :observations]))))]
+        (is (= 3 (get-in (star view) [:work :sample-rows])))
+        (is (= :ranks (get-in (star view) [:observations 0 :source])))
+        (is (= :skipped (:acquisition (star skip))))
+        (is (= #{[1 (inc n)]} (d/q query view) (d/q query skip)))
+        (doseq [bad [[0 0] [-1] [n] [2 1]]]
+          (is (thrown? Exception (star (ranked bad)))))))))
+
+(deftest joined-query-evidence
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 7}
+                       {:db/id 2 :owner 1 :score 12}
+                       {:db/id 3 :owner 1 :score 14}])
+    (let [db     @conn
+          query  '[:find ?e ?r ?s
+                   :where [?e :owner ?o] [?o :rank ?r] [?e :score ?s]]
+          view   (ev/with-estimator
+                   db :stale
+                   (fn [{:keys [quantity]}]
+                     (when (= :join-rows quantity) {:visits 0 :rows 0})))
+          facts  (fn [db]
+                   (get-in (d/explain {:evidence? true :run? true} query db)
+                           [:evidence :observations]))
+          native (facts db)
+          stale  (facts view)]
+      (is (= #{[2 7 12] [3 7 14]} (d/q query view)))
+      (is (= #{:scan-entries :star-rows :join-rows}
+             (set (map :quantity native))))
+      (is (some #(= :unknown (:kind %)) stale))
+      (is (some #(and (= :join-rows (:quantity %))
+                      (= :stale (:source %))
+                      (= :estimate (:kind %)))
+                stale))
+      (is (every? (comp int? :revision) stale))
+      (is (= 1 (count (distinct (map :revision stale))))))))
+
+(deftest join-estimates-condition-on-the-restricted-key-population
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :rank 9}
+                       {:db/id 3 :owner 1 :score 12}
+                       {:db/id 4 :owner 1 :score 14}])
+    (let [query (fn [r] [:find '?e '?s :where
+                         ['?o :rank r] ['?e :owner '?o] ['?e :score '?s]])
+          calls (atom [])
+          rank  (fn [side] (get-in side [:stars '?o :bound 0 :val]))
+          view  (ev/with-estimator
+                  @conn :conditioned
+                  (fn [{:keys [quantity producer target] :as req}]
+                    (when (= :join-rows quantity)
+                      (swap! calls conj req)
+                      (let [n ({8 2 9 0} (or (rank producer) (rank target)))]
+                        {:rows n :visits n}))))
+          run   (fn [r]
+                  (reset! calls [])
+                  (let [result (d/explain {:evidence? true} (query r) view)]
+                    (is (some #(and (= :conditioned (:source %))
+                                    (= (if (= r 8) 2 0) (:value %))
+                                    (= r (rank (:producer %))))
+                              (get-in result [:evidence :observations])))
+                    (into {} (map (juxt #(get-in % [:link :type]) identity))
+                          @calls)))
+          left  (run 8)
+          right (run 9)]
+      (is (= #{[3 12] [4 14]} (d/q (query 8) view)))
+      (is (empty? (d/q (query 9) view)))
+      (is (= [1 2] ((juxt :input-rows :target-rows) (:_ref left))))
+      (is (= (dissoc (:_ref left) :producer :observations)
+             (dissoc (:_ref right) :producer :observations)))
+      (is (= [2 0] (mapv #(get-in % [:_ref :observations 0 :sum])
+                          [left right])))
+      (is (= [8 9] (mapv (comp rank :producer :_ref) [left right])))
+      (is (= [8 9] (mapv (comp rank :target :ref) [left right])))
+      (is (= '{:var ?o :producer #{[:entity ?o]}
+               :target #{[:value ?e :owner]}}
+             (:join-key (:_ref left)))))))
+
+(deftest join-prefix-and-consumer-requirements
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8 :owner 5}
+                       {:db/id 2 :rank 9 :owner 6}
+                       {:db/id 3 :owner 1 :score 12}
+                       {:db/id 4 :owner 1 :score 12}
+                       {:db/id 5 :rank 15}
+                       {:db/id 6 :rank 16}])
+    (let [query '[:find ?s (count ?o) :with ?e
+                  :where [?o :rank ?r] [(< ?r 10)] [(even? ?r)]
+                  [?e :owner ?o] [?e :score ?s] [?o :owner ?d] [?d :rank 15]]
+          calls (atom [])
+          view  (ev/with-estimator @conn :fallback
+                                    (fn [req] (swap! calls conj req) nil))
+          facts (get-in (d/explain {:evidence? true} query view)
+                        [:evidence :observations])
+          joins (filter #(and (= :join-rows (:quantity %))
+                              (= '?o (:entity %))
+                              (= '?e (get-in % [:link :tgt]))) @calls)
+          stars (map #(get-in % [:producer :stars]) joins)]
+      (is (= [[12 2]] (d/q query view)))
+      (is (some #(= '#{?o} (set (keys %))) stars))
+      (is (some #(= 15 (get-in % ['?d :bound 0 :val])) stars))
+      (is (every? #(not (contains? % '?e)) stars))
+      (is (some #(some (fn [c]
+                         (and (= :rank (:attr c))
+                              (= [:open 10] (get-in c [:range 0 1]))
+                              (= '[(even? ?r)] (:pred c))))
+                       (get-in % ['?o :free]))
+                stars))
+      (is (= '{:find #{?s ?o} :with #{?e} :required #{?s ?o ?e}
+               :group-by #{?s} :aggregates [{:fn count :var ?o}]}
+             (:witnesses (first joins))))
+      (is (some #(and (= :native (:source %))
+                      (= (:producer (first joins)) (:producer %)))
+                facts))
+      (is (= @calls (edn/read-string (pr-str @calls)))))))
+
+(deftest equality-domains-and-detached-restrictions
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8 :score 1}
+                       {:db/id 2 :rank 1 :score 8}])
+    (let [calls (atom [])
+          view  (ev/with-estimator @conn :fallback
+                                    (fn [req] (swap! calls conj req) nil))
+          query '[:find ?e ?o
+                  :where [?o :rank ?r] [?e :score ?r] [(even? ?r)]
+                  [?o :score ?k] [?e :rank ?k]]]
+      (d/explain {:evidence? true} query view)
+      (let [req (some #(when (and (= '?o (:entity %))
+                                  (= '?r (get-in % [:join-key :var]))) %)
+                      @calls)]
+        (is (= '#{[:value ?o :rank]} (get-in req [:join-key :producer])))
+        (is (= '#{[:value ?e :score]} (get-in req [:join-key :target])))
+        (is (= '#{?k} (:additional-keys req)))
+        (is (= '[(even? ?r)] (get-in req [:link :pred])))
+        (is (= @calls (edn/read-string (pr-str @calls)))))))
+  (let [raw  (byte-array [1 2])
+        data (pop/clause {:attr :score :pred odd?
+                          :val [(with-meta '?k {:f even?}) raw]})]
+    (aset-byte raw 0 (byte 7))
+    (is (nil? (meta (get-in data [:val 0]))))
+    (is (= [1 2] (get-in data [:val 1 ::pop/bytes])))
+    (is (= ::pop/opaque (:pred data)))))
+
+(deftest conditioned-prefix-membership
+  (let [nodes  '{?o {:bound [{:attr :rank :val 8}]}
+                 ?e {:free [{:attr :owner :var ?o}]}}
+        groups '{:later {:owner ?e :clauses [{:attr :score :var ?s}]}}
+        ctx    (pop/context nodes (keys nodes) groups {})
+        left   (pop/side ctx '[?o] '[?o] nil)
+        right  (pop/side ctx '[?e] '[?e ?o] nil)
+        full   (pop/extend-side left right false)
+        exists (pop/extend-side left right true)
+        later  (pop/side ctx '[?o ?e :later] '[?o ?e ?s] nil)]
+    (is (= (:stars full) (:stars exists)))
+    (is (= '#{?e} (:existential exists)))
+    (is (= '#{?o} (set (keys (:bindings exists)))))
+    (is (= '#{[:entity ?o] [:value ?e :owner]}
+           (get-in full [:bindings '?o])))
+    (is (= full (pop/side ctx '[?o ?e] '[?o ?e] nil)))
+    (is (= 1 (count (get-in full [:stars '?e :free]))))
+    (is (= 2 (count (get-in later [:stars '?e :free]))))
+    (is (= '#{[:value ?e :score]} (get-in later [:bindings '?s])))))
+
+(deftest cached-join-prices-respect-the-consumer
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :owner 1 :score 12}
+                       {:db/id 3 :owner 1 :score 12}])
+    (let [seen (atom #{})
+          view (ev/with-estimator
+                 @conn :witness
+                 (fn [{:keys [quantity witnesses]}]
+                   (when (= :join-rows quantity)
+                     (swap! seen conj (:aggregates witnesses)))
+                   nil))]
+      ;; The graph and both sets of required variables are identical.
+      (binding [q/*cache?* false]
+        (doseq [op '[count sum]]
+          (d/explain {} [:find (list op '?s) :with '?e :where
+                         '[?o :rank 8] '[?e :owner ?o] '[?e :score ?s]]
+                     view)))
+      (is (= '#{[{:fn count :var ?s}] [{:fn sum :var ?s}]} @seen)))))
+
+(deftest count-planning-and-execution-share-the-reader
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :score 20 :rank 10}])
+    (let [started (promise)
+          resume  (promise)
+          view    (ev/with-estimator
+                    @conn :pause
+                    (fn [{:keys [revision]}]
+                      (deliver started revision)
+                      (when-not (deref resume 10000 false)
+                        (throw (ex-info "Writer timed out" {})))
+                      nil))
+          count!  (future (q/count-plan query view))]
+      (try
+        (is (int? (deref started 10000 nil)))
+        (d/transact! conn [{:db/id 2 :score 30 :rank 20}])
+        (finally (deliver resume true)))
+      (is (= 1 (deref count! 10000 ::timeout)))
+      (is (= 2 (q/count-plan query @conn))))))
+
+(deftest bounded-reduction-stays-on-the-planned-revision
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :score 10}])
+    (let [db       @conn
+          revision (fn []
+                     (:revision (ev/scan-evidence db '?e {:attr :score} 5)))
+          emit     (fn [_ _ _ sink]
+                     (pipe/add-batch sink [1 2 3 4 5]))
+          reduce!  (fn []
+                     (pipeline/reduce-step-batches
+                       db [:emit] 2
+                       (fn [out rows] (conj out [(revision) (vec rows)]))
+                       [] emit))]
+      (cache/run-query
+        nil [db]
+        (fn [_]
+          (let [id       (revision)
+                expected [[id [1 2]] [id [3 4]] [id [5]]]]
+            (is (int? id))
+            (is (= expected (reduce!)))
+            (is (= :done (deref (future
+                                  (d/transact! conn [{:score 20}])
+                                  :done)
+                                10000 ::timeout)))
+            (is (= expected (reduce!)))))))))

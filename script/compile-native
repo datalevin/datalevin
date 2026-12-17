@@ -14,6 +14,7 @@ echo $JAVA_HOME
 
 args_app=(
     "--verbose"
+    "--initialize-at-build-time=datalevin.main,datalevin.main__init"
     # Allow slow macOS CI builds an hour without recorded compiler activity.
     "-H:DeadlockWatchdogInterval=60"
     "-jar" "target/main.uberjar.jar"

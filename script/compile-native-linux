@@ -14,6 +14,7 @@ echo $JAVA_HOME
 
 args_app=(
     "--verbose"
+    "--initialize-at-build-time=datalevin.main,datalevin.main__init"
     "--gc=G1"
     "--native-compiler-path=/usr/bin/gcc-12"
     "-jar" "target/main.uberjar.jar"

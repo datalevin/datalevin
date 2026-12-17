@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.count :as count-optimizer]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
@@ -126,9 +127,11 @@
                 predicates     (count (filter (comp :pred second) checks))
                 check-cost     (+ (* fields (double c/magic-cost-merge-scan-v))
                                   predicates)
-                group-cost     (double c/magic-cost-link-probe)]
+                group-cost     (double c/magic-cost-link-probe)
+                domain         (evidence/distinct-values
+                                 database attr :count-anchor)]
             {:attr          attr :attrs-v checks :rows rows
-             :domain        (max 1 (long (db/-cardinality database attr)))
+             :domain        (max 1 (long (or domain rows)))
              :key-scan-cost (* rows
                                (+ (double c/magic-cost-init-scan-e)
                                   check-cost group-cost))

@@ -881,7 +881,7 @@ Only usable for debug output.
        ; count datoms for entity id == 1, attribute == :likes and value ==
        \"pizza\"
        (count-datoms db 1 :likes \"pizza\")
-       ; => 2
+       ; => 1
 
        ; count datoms that have attribute == `:likes` and value == `\"pizza\"`
        (any entity id)

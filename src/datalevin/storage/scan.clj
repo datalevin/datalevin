@@ -735,6 +735,25 @@
       :avg true)
     (aget seen 0)))
 
+(defn bounded-ea-count
+  "Count just the EAV duplicates for one attribute of one entity. Stop at
+  cap without decoding values or fetching giant datoms."
+  [lmdb schema e attr cap]
+  (let [seen (long-array 1)
+        cap  (long cap)
+        key  (d/datom e attr nil)]
+    (i/visit-list-range
+      lmdb c/eav
+      (fn [_]
+        (let [n (inc (aget seen 0))]
+          (aset seen 0 n)
+          (when (zero? (bit-and n 4095)) (parallel/check!))
+          (when (= n cap) :datalevin/terminate-visit)))
+      [:closed e e] :id
+      [:closed (datom->indexable lmdb schema key false)
+       (datom->indexable lmdb schema key true)] :avg true)
+    (aget seen 0)))
+
 (defn- snapshot-schema-revision [lmdb rtx]
   (let [dbi (i/get-dbi lmdb c/meta false)]
     (lmdb/put-key rtx :schema-revision :attr)

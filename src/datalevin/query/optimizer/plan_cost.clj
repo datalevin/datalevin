@@ -194,10 +194,10 @@
                 (:datalevin.query.optimizer.range/residuals (meta pred)))]
     (if (seq forms)
       (reduce (fn [^long n form]
-                (+ n (if (and (seq? form)
-                              (#{'and 'or} (first form)))
-                       (count (rest form))
-                       1)))
+                (if (and (seq? form)
+                         (#{'and 'or} (first form)))
+                  (+ n (count (rest form)))
+                  (inc n)))
               0 forms)
       1)))
 

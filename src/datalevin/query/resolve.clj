@@ -1051,19 +1051,24 @@
 
 (defn or-join-build-cached
   "Reuse an or-join build for the same input list and immutable link shape."
-  [^IdentityHashMap cache sources rules ^List tuples clause bound-var bound-idx
-   free-vars]
-  (let [^HashMap builds (or (.get cache tuples)
-                            (let [m (HashMap.)]
-                              (.put cache tuples m)
-                              m))
-        build-key       [clause bound-var bound-idx free-vars]]
-    (if (.containsKey builds build-key)
-      (.get builds build-key)
-      (let [built (or-join-build sources rules tuples clause bound-var
-                                 bound-idx free-vars)]
-        (.put builds build-key built)
-        built))))
+  ([cache sources rules tuples clause bound-var bound-idx free-vars]
+   (or-join-build-cached cache sources rules tuples clause bound-var
+                         bound-idx free-vars nil))
+  ([^IdentityHashMap cache sources rules tuples clause bound-var bound-idx
+    free-vars report!]
+   (let [^HashMap builds (or (.get cache tuples)
+                             (let [m (HashMap.)]
+                               (.put cache tuples m)
+                               m))
+         build-key       [clause bound-var bound-idx free-vars]
+         reuse?          (.containsKey builds build-key)]
+     (when report! (report! (if reuse? :or-reuse :or-build) 1))
+     (if reuse?
+       (.get builds build-key)
+       (let [built (or-join-build sources rules tuples clause bound-var
+                                  bound-idx free-vars)]
+         (.put builds build-key built)
+         built)))))
 
 (defn or-join-execute-link
   ([db sources rules ^List tuples clause bound-var bound-idx free-vars
@@ -1094,40 +1099,47 @@
      (FastList.))))
 
 (defn or-join-count-built
-  "Count target tuples from an existing or-join build."
-  [db ^List tuples bound-idx tgt-attr built]
-  (if-let [{:keys [or-by-bound free-var-idx]} built]
-    (let [size    (.size tuples)
-          fanouts (HashMap.)]
-      (loop [i     (long 0)
-             total (long 0)]
-        (if (< i size)
-          (let [^objects in-tuple (.get tuples i)
-                bv                (aget in-tuple bound-idx)
-                ^List matches     (.get ^HashMap or-by-bound bv)
-                total
-                (if matches
-                  (loop [j     (long 0)
-                         total (long total)]
-                    (if (< j (.size matches))
-                      (let [^objects match (.get matches j)
-                            fv             (aget match free-var-idx)
-                            cached         (.get fanouts fv)
-                            fanout         (if cached
-                                             (long cached)
-                                             (let [n (long
-                                                       (db/-count
-                                                         db [nil tgt-attr fv]
-                                                         Long/MAX_VALUE))]
-                                               (.put fanouts fv n)
-                                               n))]
-                        (recur (unchecked-inc j)
-                               (unchecked-add total fanout)))
-                      total))
-                  total)]
-            (recur (unchecked-inc i) (long total)))
-          total)))
-    0))
+  "Count target tuples from an existing or-join build. A caller may
+  supply posting sizes in a private map for this count only."
+  ([db tuples bound-idx tgt-attr built]
+   (or-join-count-built db tuples bound-idx tgt-attr built nil))
+  ([db ^List tuples bound-idx tgt-attr built report!]
+   (or-join-count-built db tuples bound-idx tgt-attr built report! nil))
+  ([db ^List tuples bound-idx tgt-attr built report! sizes]
+   (if-let [{:keys [or-by-bound free-var-idx]} built]
+     (let [size             (.size tuples)
+           ^HashMap fanouts (or sizes (HashMap.))
+           supplied         (.size fanouts)]
+       (loop [i     (long 0)
+              total (long 0)]
+         (if (< i size)
+           (let [^objects in-tuple (.get tuples i)
+                 bv                (aget in-tuple bound-idx)
+                 ^List matches     (.get ^HashMap or-by-bound bv)
+                 total
+                 (if matches
+                   (loop [j     (long 0)
+                          total (long total)]
+                     (if (< j (.size matches))
+                       (let [^objects match (.get matches j)
+                             fv             (aget match free-var-idx)
+                             cached         (.get fanouts fv)
+                             fanout         (if cached
+                                              (long cached)
+                                              (let [n (long
+                                                        (db/-count
+                                                          db [nil tgt-attr fv]
+                                                          Long/MAX_VALUE))]
+                                                (.put fanouts fv n)
+                                                n))]
+                         (recur (unchecked-inc j)
+                                (Math/addExact total fanout)))
+                       total))
+                   total)]
+             (recur (unchecked-inc i) (long total)))
+           (do (when report! (report! :scalar (- (.size fanouts) supplied)))
+               total))))
+     (do (when report! (report! :scalar 0)) 0))))
 
 (defn or-join-count-link
   "Count linked or-join tuples without materializing the final target tuples."

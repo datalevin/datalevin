@@ -12,9 +12,9 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost count-init-follows count-init-follows-summary-cached
-            count-or-join-follows sampled-link-ratio
+    :refer [add-plan-cost sampled-link-ratio
             estimate-hash-join-cost estimate-link-cost
             estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -23,6 +23,7 @@
             prepared-merge-scan-cost merge-scan-step]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
+   [datalevin.query.optimizer.population :as population]
    [datalevin.query.optimizer.predicate-probe :as predicate-probe]
    [datalevin.query.optimizer.range :as qr]
    [datalevin.query.plan :as qplan :refer [find-index]]
@@ -95,13 +96,12 @@
                       (assoc layout ::filtered-keys rows)
                       layout))))))
 
-(defn multi-key-result-size
+(defn- multi-key-divisor
   "Estimate selectivity contributed by additional equality keys.
   Full independence is too aggressive for graph data, so each extra key
   contributes the square root of its observed value-domain cardinality."
-  [db link-e link prev-plan new-base-plan result-size]
-  (let [result-size (long result-size)
-        in-cols     (:cols (peek (:steps prev-plan)))
+  [db link-e link prev-plan new-base-plan ledger]
+  (let [in-cols     (:cols (peek (:steps prev-plan)))
         primary-var (case (:type link)
                       :val-eq (:var link)
                       :_ref   link-e
@@ -112,21 +112,27 @@
         ;; With several target columns, index the input once instead of
         ;; resolving its column variables separately for each equality.
         input-vars  (when (< 1 (count columns))
-                      (into #{} (map col-var) in-cols))
-        divisor
-        (double
-          (reduce
-            (fn [^double d [v a]]
-              (if (and (not= v primary-var)
-                       (if input-vars
-                         (contains? input-vars v)
-                         (some #(= v (col-var %)) in-cols)))
-                (* d (Math/sqrt (double (max 1 (long (db/-cardinality db a))))))
-                d))
-            1.0 columns))]
-    (if (> divisor 1.0)
-      (max 1 (estimate-round (/ (double result-size) divisor)))
-      result-size)))
+                      (into #{} (map col-var) in-cols))]
+    (reduce
+      (fn [^double d [v a]]
+        (if (and (not= v primary-var)
+                 (if input-vars
+                   (contains? input-vars v)
+                   (some #(= v (col-var %)) in-cols)))
+          (let [keys (evidence/distinct-values db ledger a v)]
+            (* d (Math/sqrt (double (max 1 (long (or keys 1)))))))
+          d))
+      1.0 columns)))
+
+(defn- corrected-size ^long [^long rows ^double divisor]
+  (if (> divisor 1.0)
+    (max 1 (estimate-round (/ (double rows) divisor)))
+    rows))
+
+(defn multi-key-result-size
+  [db link-e link prev-plan new-base-plan result-size]
+  (let [divisor (multi-key-divisor db link-e link prev-plan new-base-plan nil)]
+    (corrected-size (long result-size) (double divisor))))
 
 (defn merge-join-cols
   "Merge input and target cols for hash join output, preserving input order.
@@ -361,36 +367,46 @@
 
 (def ^:private ^:const min-dimension-hits 4)
 
-(defn- estimate-link-size
-  [db link-e {:keys [type attr attrs tgt var]} ^ConcurrentHashMap ratios
-   ^IdentityHashMap build-cache prev-size prev-plan index]
+(defn- prior-size
+  [db attr ^ConcurrentHashMap ratios ratio-key prev-plan index prev-size ledger]
+  (if-some [entry (.get ratios ratio-key)]
+    (let [ratio (reusable-link-ratio entry prev-plan index)]
+      (when ledger (acq/ratio! ledger attr ratio))
+      (* ^long prev-size (double ratio)))
+    (let [ratio (evidence/fanout-prior db ledger attr)]
+      (.put ratios ratio-key ratio)
+      (* ^long prev-size ratio))))
+
+(defn- estimate-link-size*
+  [db link-e {:keys [type attr attrs tgt] :as link} ^ConcurrentHashMap ratios
+   ^IdentityHashMap build-cache prev-size prev-plan index ledger]
   (let [prev-steps              (:steps prev-plan)
         attr                    (or attr (attrs tgt))
-        ratio-key               (link-ratio-key link-e {:type  type
-                                                        :attr  attr
-                                                        :var   var
-                                                        :attrs attrs
-                                                        :tgt   tgt})
+        ratio-key               (link-ratio-key link-e link)
         {:keys [result sample]} (peek prev-steps)
         ^long ssize             (if sample (.size ^List sample) 0)
         ^long rsize             (if result (.size ^List result) 0)]
     (estimate-round
       (cond
         (< 0 ssize)
-        (let [matching-degree (double (db/-default-ratio db attr))
+        (let [matching-degree (evidence/fanout-prior db ledger attr)
               floor           (max matching-degree (double c/magic-link-ratio))
-              {:keys [^long n ^double sum hits]}
-              (count-init-follows-summary-cached
-                db build-cache sample attr index floor)
-              mean            (if (pos? n) (/ sum (double n)) 0.0)
+              summary         (acq/sample-degrees
+                                ledger db build-cache sample attr index floor)
+              n               (long (or (:n summary) 0))
+              hits            (:hits summary)
+              mean            (if (pos? n)
+                                (/ (double (:sum summary)) (double n))
+                                0.0)
               guarded         (max floor mean)
               ratio
               (if (and (some? hits)
                        (pos? n))
                 (sampled-link-ratio n hits mean matching-degree)
                 guarded)]
-          (record-ratio! ratios ratio-key prev-plan index ratio
-                         (when (< ratio guarded) guarded))
+          (when summary
+            (record-ratio! ratios ratio-key prev-plan index ratio
+                           (when (< ratio guarded) guarded)))
           ;; This lookup starts with the sampled dimension itself. Use its
           ;; observed match rate, retaining the degree guard for skew among
           ;; matching keys. Later producers still use the guarded evidence.
@@ -404,22 +420,26 @@
                ratio)))
 
         (< 0 rsize)
-        (let [^long size (count-init-follows db result attr index)
-              ratio      (/ size rsize)]
-          (record-ratio! ratios ratio-key prev-plan index ratio nil)
-          size)
+        (if-some [size (acq/complete-total ledger db build-cache
+                                            result attr index)]
+          (do (record-ratio! ratios ratio-key prev-plan index
+                             (/ (long size) rsize) nil)
+              size)
+          (prior-size db attr ratios ratio-key prev-plan index
+                      prev-size ledger))
 
         :else
-        (if-some [entry (.get ratios ratio-key)]
-          (* ^long prev-size
-             (double (reusable-link-ratio entry prev-plan index)))
-          (let [ratio (db/-default-ratio db attr)]
-            (.put ratios ratio-key ratio)
-            (* ^long prev-size ^double ratio)))))))
+        (prior-size db attr ratios ratio-key prev-plan index
+                      prev-size ledger)))))
+
+(defn- estimate-link-size
+  [db link-e link ratios build-cache prev-size prev-plan index]
+  (estimate-link-size* db link-e link ratios build-cache prev-size prev-plan
+                       index nil))
 
 (defn- estimate-or-join-size
   [db sources rules ^ConcurrentHashMap ratios
-   ^IdentityHashMap build-cache prev-plan link]
+   ^IdentityHashMap build-cache prev-plan link ledger]
   (let [prev-size               (:size prev-plan)
         prev-steps              (:steps prev-plan)
         last-step               (peek prev-steps)
@@ -429,28 +449,27 @@
 
         {:keys [result sample]} last-step
         ^long ssize             (if sample (.size ^List sample) 0)
-        ^long rsize             (if result (.size ^List result) 0)]
+        ^long rsize             (if result (.size ^List result) 0)
+        total
+        (cond
+          (pos? ssize) (acq/or-total ledger db sources rules build-cache
+                                     sample link bound-idx :sample)
+          (pos? rsize) (acq/or-total ledger db sources rules build-cache
+                                     result link bound-idx :result))]
     (estimate-round
-      (cond
-        (< 0 ssize)
-        (let [^long size (count-or-join-follows db sources rules build-cache
-                                                sample link bound-idx)
-              ratio      (max (double (/ size ssize))
-                              ^double c/magic-or-join-ratio)]
-          (record-ratio! ratios ratio-key prev-plan bound-idx ratio nil)
-          (* ^long prev-size ratio))
-
-        (< 0 rsize)
-        (let [^long size (count-or-join-follows db sources rules build-cache
-                                                result link bound-idx)
-              ratio      (/ size rsize)]
-          (record-ratio! ratios ratio-key prev-plan bound-idx ratio nil)
-          size)
-
-        :else
+      (if-some [size total]
+        (if (pos? ssize)
+          (let [ratio (max (double (/ (long size) ssize))
+                           ^double c/magic-or-join-ratio)]
+            (record-ratio! ratios ratio-key prev-plan bound-idx ratio nil)
+            (* ^long prev-size ratio))
+          (do (record-ratio! ratios ratio-key prev-plan bound-idx
+                             (/ (long size) rsize) nil)
+              size))
         (if-some [entry (.get ratios ratio-key)]
-          (* ^long prev-size
-             (double (reusable-link-ratio entry prev-plan bound-idx)))
+          (let [ratio (reusable-link-ratio entry prev-plan bound-idx)]
+            (when ledger (acq/ratio! ledger (:tgt-attr link) ratio))
+            (* ^long prev-size (double ratio)))
           (do (.put ratios ratio-key c/magic-or-join-ratio)
               (* ^long prev-size ^double c/magic-or-join-ratio)))))))
 
@@ -458,14 +477,17 @@
   "Estimate the fraction of source postings pointing into a target range.
   A complete target enumeration gives the posting total directly. Scale a
   sample by its range population only when several sampled keys have hits."
-  [db build-cache attr init rows]
+  [db build-cache attr init rows ledger side]
   (let [schema (db/-schema db)]
     (if (or (:db/noindex (schema attr))
             (= :db.cardinality/many (:db/cardinality (schema (:attr init)))))
       1.0
-      (let [total (long (db/-count db [nil attr nil]))
-            {:keys [n sum hits]}
-            (count-init-follows-summary-cached db build-cache rows attr 0)]
+      (let [{:keys [n sum hits]}
+            (acq/coverage ledger db build-cache rows attr side
+                          (if (:result init) :result :sample))
+            total (if n
+                    (evidence/normalization-rows db ledger attr :coverage)
+                    0)]
         (cond
           (zero? total)  1.0
           (:result init) (min 1.0 (/ (double sum) total))
@@ -509,7 +531,8 @@
           (sampled-link-ratio (.size rows) hits 0.0 1.0))))))
 
 (defn- reference-filter-size
-  [db source link ^ConcurrentHashMap ratios build-cache base prev-plan]
+  [db source link ^ConcurrentHashMap ratios build-cache base prev-plan
+   ledger side]
   (let [steps (:steps base)
         size  (estimate-scan-v-size (:size prev-plan) steps)
         rows  (::filtered-keys base)]
@@ -517,11 +540,13 @@
              (source-posting-prefix? prev-plan source))
       (let [attr     (:attr link)
             k        [::reference-filter attr (:tgt link)]
-            fraction (or (.get ratios k)
-                         (let [f (covered-reference-fraction
-                                   db build-cache attr (first steps) rows)]
-                           (.put ratios k f)
-                           f))]
+            fraction
+            (if-some [cached (.get ratios k)]
+              (acq/reused-fraction ledger attr :coverage cached)
+              (let [f (covered-reference-fraction
+                        db build-cache attr (first steps) rows ledger side)]
+                (.put ratios k f)
+                f))]
         ;; The fraction prices the initial restriction. Scalar lookups later
         ;; in the target still contribute their own measured yield.
         (if (pos? (long size))
@@ -531,7 +556,7 @@
 
 (defn- reverse-range-size
   [db dimension link ^ConcurrentHashMap ratios build-cache prev-plan index fact
-   size]
+   size ledger]
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
     (if (and (:range root)
@@ -550,70 +575,117 @@
         (min (long size)
              (long (reference-filter-size
                      db (:tgt link) (assoc link :tgt dimension)
-                     ratios build-cache prev-plan fact)))
+                     ratios build-cache prev-plan fact ledger :producer)))
         ;; Without coverage evidence, use the range's share of the fact
         ;; column. This assumes the range is independent of the reference.
         (let [attr (:attr init)
               k    [::range-fraction attr (:range init)]
-              frac (or (.get ratios k)
-                       (let [total (max 1 (long (db/-count db [nil attr nil])))
-                             f     (min 1.0 (/ (double (:mcount init)) total))]
-                         (.put ratios k f)
-                         f))]
+              frac (if-some [cached (.get ratios k)]
+                     (acq/reused-fraction ledger attr :range-fraction cached)
+                     (let [total (evidence/normalization-rows
+                                   db ledger attr :range-fraction)
+                           f     (if (pos? total)
+                                   (min 1.0 (/ (double (:mcount init)) total))
+                                   1.0)]
+                       (.put ratios k f)
+                       f))]
           (estimate-round (* (double size) (double frac)))))
       size)))
 
+(defn- guarded-visits [prev-plan link visits]
+  (if-let [floors (when (= :_ref (:type link))
+                    (:fanout-count-floors prev-plan))]
+    (max (long visits) (long (get floors (:attr link) 0)))
+    visits))
+
 (defn- primary-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
-   new-base-plan predicted]
+   new-base-plan ledger]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
     (case (:type link)
       :ref
-      (or predicted
-          [nil (if-let [fraction (sampled-singleton-reference
-                                   prev-plan steps index)]
-                 (max 1 (estimate-round (* (double prev-size)
-                                           (double fraction))))
-                 (reference-filter-size
-                   db link-e link ratios build-cache new-base-plan prev-plan))])
+      [nil (if-let [fraction (sampled-singleton-reference
+                               prev-plan steps index)]
+             (max 1 (estimate-round (* (double prev-size) (double fraction))))
+             (reference-filter-size db link-e link ratios build-cache
+                                    new-base-plan prev-plan ledger :target))]
 
       :or-join
-      (let [n (estimate-or-join-size
-                db sources rules ratios build-cache prev-plan link)]
+      (let [n (estimate-or-join-size db sources rules ratios build-cache
+                                     prev-plan link ledger)]
         [n n])
 
-      ;; Reverse references and value equality pay for all visited entries.
-      (let [visits (or (first predicted)
-                       (estimate-link-size db link-e link ratios build-cache
-                                           prev-size prev-plan index))
-            floors (when (= :_ref (:type link))
-                     (:fanout-count-floors prev-plan))
-            visits (if floors
-                     (max (long visits) (long (get floors (:attr link) 0)))
-                     visits)]
-        [visits (or (second predicted)
-                    (reverse-range-size
-                      db link-e link ratios build-cache prev-plan
-                      index new-base-plan
-                      (estimate-scan-v-size visits steps)))]))))
+      (let [raw    (if ledger
+                     (estimate-link-size* db link-e link ratios build-cache
+                                          prev-size prev-plan index ledger)
+                     (estimate-link-size db link-e link ratios build-cache
+                                         prev-size prev-plan index))
+            visits (guarded-visits prev-plan link raw)]
+        [visits (reverse-range-size db link-e link ratios build-cache prev-plan
+                                    index new-base-plan
+                                    (estimate-scan-v-size visits steps)
+                                    ledger)]))))
+
+(defn- plan-population [ctx plan]
+  (let [step (peek (:steps plan))]
+    (population/side ctx (:out step) (map col-var (:cols step))
+                     (:seen-or-joins step))))
+
+(defn prepare-population [ctx plan]
+  (assoc plan ::population/context
+         (assoc ctx :side (plan-population ctx plan))))
+
+(defn extend-population
+  "Extend only surviving prefixes. Reconstruct the emitted variables for
+  deferred groups, or-joins and scans that elide predicate-only values."
+  [ctx choice plan]
+  (let [prefix (:side ctx)
+        target (:side (::population/context (:base choice)))
+        side   (if (and target
+                        (not (:predicate-only-vars (peek (:steps plan)))))
+                 (population/extend-side prefix target (= :semi (:kind choice)))
+                 (merge (select-keys prefix [:existential])
+                        (plan-population ctx plan)))]
+    (assoc plan ::population/context (assoc ctx :side side))))
 
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
    new-base-plan]
-  (let [predicted (evidence/join-sizes db link-e link (:size prev-plan)
-                                       (:size new-base-plan))
-        [visits rows :as primary]
-        (primary-join-size db sources rules link-e link ratios build-cache
-                           prev-plan index new-base-plan predicted)]
+  (let [ctx       (::population/context new-base-plan)
+        ledger    (when (or ctx (evidence/detailed? db))
+                    (let [producer
+                          (when ctx
+                            (or (:side (::population/context prev-plan))
+                                (plan-population ctx prev-plan)))]
+                      (acq/join-context
+                        (evidence/join-request
+                          db link-e link (:size prev-plan) (:size new-base-plan)
+                          producer ctx))))
+        ;; Standalone cost requests can lack a native search context.
+        native    (when ratios
+                    (primary-join-size db sources rules link-e link ratios
+                                       build-cache prev-plan index new-base-plan
+                                       ledger))
+        divisor   (case (:type link)
+                    (:ref :or-join) 1.0
+                    (double (multi-key-divisor db link-e link prev-plan
+                                               new-base-plan ledger)))
+        _         (when (and ledger
+                             (> divisor 1.0))
+                    (vswap! ledger assoc :additional-key-divisor divisor))
+        predicted (when ledger (evidence/join-sizes db @ledger))
+        [visits rows :as primary] (or predicted native)]
     (when (and evidence/*trace*
                (nil? predicted))
       (evidence/trace-native-join!
-        db link-e link (:size prev-plan) (:size new-base-plan) primary))
-    (case (:type link)
-      (:ref :or-join) primary
-      [visits (multi-key-result-size
-                db link-e link prev-plan new-base-plan rows)])))
+        @ledger primary (evidence/price-origin prev-plan)))
+    (evidence/inherit-price
+      (case (:type link)
+        (:ref :or-join) primary
+        [(if predicted (guarded-visits prev-plan link visits) visits)
+         (corrected-size (long rows) divisor)])
+      (or predicted prev-plan))))
 
 (defn- estimate-e-plan-cost
   [prev-size e-size cur-steps]
@@ -695,15 +767,18 @@
   [base-plans new-e db sources rules ratios build-cache prev-plan link
    last-step new-key link-e]
   (let [new-base  (base-plans [new-e])
-        or-size   (estimate-or-join-size db sources rules ratios build-cache
-                                         prev-plan link)
+        [visits rows :as prices]
+        (estimate-join-size db sources rules link-e link ratios build-cache
+                            prev-plan nil new-base)
         cur-steps (or-join-plan* db sources rules last-step link new-key
                                  new-base)
-        or-cost   (estimate-e-plan-cost (:size prev-plan) or-size cur-steps)]
-    (qplan/->Plan cur-steps
-               (add-plan-cost (:cost prev-plan) or-cost)
-               or-size
-               (- ^long (find-index link-e (:strata last-step))))))
+        or-cost   (estimate-e-plan-cost (:size prev-plan) visits cur-steps)]
+    (evidence/inherit-price
+      (qplan/->Plan cur-steps
+                    (add-plan-cost (:cost prev-plan) or-cost)
+                    rows
+                    (- ^long (find-index link-e (:strata last-step))))
+      prices)))
 
 (defn- target-plan-scans-attr?
   [steps attr]

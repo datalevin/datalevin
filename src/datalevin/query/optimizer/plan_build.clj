@@ -18,6 +18,7 @@
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
             incoming-link-counts]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
@@ -27,6 +28,7 @@
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-build.siblings :as siblings]
+   [datalevin.query.optimizer.population :as population]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
@@ -169,7 +171,7 @@
         base-plans new-e db sources rules ratios build-cache
         prev-plan link last-step new-key link-e)
       (let [new-base     (base-plans [new-e])
-            [e-size result-size]
+            [e-size result-size :as prices]
             (join/estimate-join-size
               db sources rules link-e link ratios build-cache prev-plan
               index new-base)
@@ -184,14 +186,15 @@
             hash?        (and hash-cost
                               (< (long hash-cost) (long indexed-cost)))
             semi?        (and semi-join?
-                              (< (long (:size prev-plan)) (long result-size)))]
+                              (< (long (:size prev-plan)) (long result-size)))
+            kind         (cond hash? :hash semi? :semi :else :indexed)]
         ;; Equal-cost regular joins keep the indexed path. An eligible semi
         ;; join has that same cost and a smaller size, so it wins the same tie.
-        (->JoinChoice (if hash? hash-cost indexed-cost)
-                      (if (and semi?
-                               (not hash?)) (:size prev-plan) result-size)
-                      (cond hash? :hash semi? :semi :else :indexed)
-                      link index new-base e-size result-size)))))
+        (evidence/inherit-price
+          (->JoinChoice (if hash? hash-cost indexed-cost)
+                        (if (= kind :semi) (:size prev-plan) result-size)
+                        kind link index new-base e-size result-size)
+          (if (= kind :semi) prev-plan prices))))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
@@ -424,12 +427,18 @@
         plans   (update-vals
                   kept
                   (fn [^PendingExtension entry]
-                    (let [prev (.-previous entry)
-                          plan (join/inherit-key-sources
-                                 prev (materialize-join-choice
-                                        db prev (.-source entry)
-                                        (.-output entry)
-                                        (.-choice entry)))]
+                    (let [prev   (.-previous entry)
+                          choice (.-choice entry)
+                          plan   (join/inherit-key-sources
+                                   prev (materialize-join-choice
+                                          db prev (.-source entry)
+                                          (.-output entry) choice))
+                          plan   (evidence/inherit-price
+                                   plan (if (instance? JoinChoice choice)
+                                          choice prev))
+                          plan   (if-let [ctx (::population/context prev)]
+                                   (join/extend-population ctx choice plan)
+                                   plan)]
                       (if shrink?
                         (update plan :steps
                                 (fn [ss]
@@ -468,11 +477,11 @@
             plan  (table (dp-table-key table node-ids in))]
         (cons (if (zero? (long i))
                 (dissoc plan ::join/merge-layout ::join/value-columns
-                        ::join/filtered-keys
+                        ::join/filtered-keys ::population/context
                         ::join/key-sources)
-                (dissoc plan ::join/key-sources))
+                (dissoc plan ::join/key-sources ::population/context))
               plans)))
-    [(dissoc finish ::join/key-sources)]
+    [(dissoc finish ::join/key-sources ::population/context)]
     (range (dec n-1) -1 -1)))
 
 (defn- trace-steps
@@ -526,24 +535,30 @@
       bases)))
 
 (defn- plan-component
-  ([db sources rules nodes incoming-link-counts required-vars component
-    deferred]
-   (plan-component db sources rules nodes incoming-link-counts required-vars
-                   component deferred {} component nil))
-  ([db sources rules nodes incoming-link-counts required-vars component deferred
-    groups dp-component]
-   (plan-component db sources rules nodes incoming-link-counts required-vars
-                   component deferred groups dp-component nil))
-  ([db sources rules nodes incoming-link-counts required-vars component deferred
-    groups dp-component entity-order]
+  ([witnesses db sources rules nodes incoming-link-counts required-vars
+    component deferred]
+   (plan-component witnesses db sources rules nodes incoming-link-counts
+                   required-vars component deferred {} component nil))
+  ([witnesses db sources rules nodes incoming-link-counts required-vars
+    component deferred groups dp-component entity-order]
    (let [n                 (count dp-component)
          materialized-vars (plan-materialized-vars nodes required-vars)]
      (if (= n 1)
        [(scan/base-plan db nodes (first component) true true materialized-vars)]
-       (let [base-plans (scan/build-base-plans
-                          db nodes component deferred materialized-vars)
-             base-plans (fanout/guard-bases db nodes base-plans)
-             node-ids   (dp-node-ids dp-component)]
+       (let [base-plans  (scan/build-base-plans
+                           db nodes component deferred materialized-vars)
+             base-plans  (fanout/guard-bases db nodes base-plans)
+             ;; Strip population descriptions along with the other search
+             ;; annotations when tracing the winning execution plan.
+             populations (when witnesses
+                           (population/context nodes component groups
+                                               witnesses))
+             base-plans  (if populations
+                           (update-vals base-plans
+                                        (partial join/prepare-population
+                                                 populations))
+                           base-plans)
+             node-ids    (dp-node-ids dp-component)]
          (if (empty? base-plans)
            [nil]
            (let [raw-pairs     (into (vec (connected-pairs nodes component))
@@ -616,8 +631,9 @@
 (def ^:private connected-components qog/connected-components)
 
 (defn build-plan*
-  [db sources rules nodes required-vars projected-vars]
-  (let [cc              (connected-components nodes)
+  [db sources rules nodes required-vars projected-vars witnesses]
+  (let [plan-component  (partial plan-component witnesses)
+        cc              (connected-components nodes)
         incoming-counts (incoming-link-counts nodes)
         components      (mapv
                           (fn [component]
@@ -849,9 +865,13 @@
             (let [^DB db         (sources src)
                   required-vars  (filters/required-plan-vars context src)
                   projected-vars (set (dp/find-vars (:qfind parsed-q)))
+                  witnesses      (when (and (< 1 (count nodes))
+                                            (evidence/detailed? db))
+                                   (population/witnesses parsed-q
+                                                         required-vars))
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
-                                  projected-vars runtime-key]
+                                  projected-vars runtime-key witnesses]
                   cache          (plan-cache)
                   cacheable?     (cache-data? k)
                   cached         (when cacheable? (.get ^LRUCache cache k))]
@@ -876,7 +896,7 @@
                     (let [{:keys [plans deferred attribute-group-planning]}
                           (if (< 1 (count nodes))
                             (build-plan* db sources rules nodes required-vars
-                                         projected-vars)
+                                         projected-vars witnesses)
                             {:plans
                              [[(scan/base-plan
                                  db nodes (ffirst nodes) true true

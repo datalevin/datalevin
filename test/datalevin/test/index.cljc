@@ -166,6 +166,33 @@
     (d/close-db db)
     (u/delete-files dir)))
 
+(deftest count-datoms-with-bound-entity
+  (let [schema {:likes {:db/cardinality :db.cardinality/many
+                        :db/valueType   :db.type/string}}
+        conn   (d/create-conn nil schema {:kv-opts {:inmemory? true}})]
+    (try
+      (d/transact! conn [{:db/id 1 :likes ["pizza" "fries"] :active false}])
+      (let [db @conn]
+        (are [a v n] (= n (d/count-datoms db 1 a v))
+          nil      nil      3
+          :likes   nil      2
+          :likes   "pizza"  1
+          :likes   "soup"   0
+          :active  false    1
+          :active  true     0
+          :missing nil      0))
+      (testing "large values sharing an index prefix"
+        (let [prefix (apply str (repeat 1024 "x"))
+              value  (str prefix "a")]
+          (d/transact! conn [[:db/add 1 :likes value]])
+          (is (= 3 (d/count-datoms @conn 1 :likes nil)))
+          (is (= 1 (d/count-datoms @conn 1 :likes value)))
+          (is (zero? (d/count-datoms @conn 1 :likes (str prefix "b"))))
+          (d/transact! conn [[:db/retract 1 :likes value]])
+          (is (= 2 (d/count-datoms @conn 1 :likes nil)))
+          (is (zero? (d/count-datoms @conn 1 :likes value)))))
+      (finally (d/close conn)))))
+
 ;; should not expect attributes in lexicographic order
 (deftest test-rseek-datoms
   (let [dir  (u/tmp-dir (str "rseek-test-" (UUID/randomUUID)))

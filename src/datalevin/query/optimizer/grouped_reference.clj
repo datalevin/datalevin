@@ -16,6 +16,7 @@
    [datalevin.kv :as kv]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.storage.columns :as columns])
@@ -239,7 +240,8 @@
                                              (second (first window))
                                              (second (second window))))
         refs     (long (db/-count database [nil ref-attr nil]))
-        root-keys (long (db/-cardinality database ref-attr))
+        domain   (evidence/distinct-values database ref-attr :grouped-reference)
+        root-keys (long (or domain refs))
         date-size (max 1 (long (db/-count database [nil date-attr nil])))
         fraction  (min 1.0 (/ (double n) date-size))
         live-keys (* root-keys fraction)

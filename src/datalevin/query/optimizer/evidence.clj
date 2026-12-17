@@ -1,0 +1,555 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.evidence
+  "Observations about one native read view and optional pricing estimates."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.datom :as dd]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.query.optimizer.acquisition :as acq :refer [cardinality]]
+   [datalevin.query.optimizer.estimates :as estimates]
+   [datalevin.query.optimizer.population :as pop]
+   [datalevin.query.snapshot :as snapshot]
+   [datalevin.storage.scan :as scans]
+   [datalevin.validate :as validate])
+  (:import
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [java.util List]))
+
+(defn with-estimator
+  "Return a DB view with a thread-safe, advisory cardinality estimator.
+  predict receives a request map. Return nil to use native estimation, a
+  nonnegative integer for :scan-entries, :distinct-values or :star-rows,
+  or {:rows n :visits m} for :join-rows. Requests describe the producer,
+  key domains and witnesses as data. Forward references need only :rows.
+  Use a new view when changing catalogs to isolate cached plans."
+  [database id predict]
+  (acq/install database ::estimator id predict))
+
+(defn with-provider
+  "Supply a count or bound map for :scan-entries or :distinct-values,
+  a nonnegative finite :fanout-ratio, AVE ranks for :star-sample or a
+  vector of degrees for :degrees. Return nil to use the live provider."
+  [database id observe]
+  (acq/install database ::acq/provider id observe))
+
+(defn with-acquisition-policy
+  "Choose one of the request's :choices, or nil for its :default.
+  Required checks always use the live view."
+  [database id decide]
+  (acq/install database ::acq/policy id decide))
+
+(defn estimator [database] (db/runtime-opt database ::estimator))
+
+(defn revision [^DB database]
+  (let [store (.-store database)]
+    (when (and (instance? Store store)
+               (not (db/pending-tx-cache? database)))
+      (snapshot/revision (.-lmdb ^Store store)))))
+
+(def ^:dynamic *trace* nil)
+
+(defn detailed? [db]
+  (or *trace*
+      (let [opts (db/runtime-opts db)]
+        (or (::estimator opts) (::acq/provider opts) (::acq/policy opts)))))
+
+(defn price-origin [priced]
+  (when *trace* (::price-origin (meta priced))))
+
+(defn with-price-origin
+  "Follow an advisory price through search without changing candidate
+  equality or putting physical plans in the trace."
+  [priced origin]
+  (if origin (vary-meta priced assoc ::price-origin origin) priced))
+
+(defn inherit-price
+  "A native extension uses the preceding row price unless the estimator
+  supplied a new one."
+  [priced input]
+  (if *trace*
+    (with-price-origin priced (price-origin input))
+    priced))
+
+(defn- record!
+  "Keep explain bounded even during exhaustive join enumeration. Never
+  retain executable predicates, plans, database handles or the catalog."
+  [observation]
+  (when *trace*
+    (swap! *trace*
+           (fn [trace]
+             (if (< (count (:observations trace)) 256)
+               (update trace :observations conj observation)
+               (update trace :omitted inc)))))
+  observation)
+
+(defn- prediction
+  [provider request]
+  (let [answer ((:invoke provider) request)]
+    (when (and (nil? answer)
+               *trace*)
+      (record! (assoc (dissoc request :node :clause :link :observations)
+                      :source (:id provider) :kind :unknown
+                      :work {:predictions 1})))
+    answer))
+
+(defn- price ^long [^long n]
+  ;; Zero predictions cannot short-circuit planning. Long/MAX_VALUE is
+  ;; reserved for an uninitialized scan or an infeasible plan.
+  (max 1 (min (dec Long/MAX_VALUE) n)))
+
+(defn- endpoint [v]
+  (when-not (or (identical? v c/v0) (identical? v c/vmax)) v))
+
+(defn- range-count
+  ^long [db attr ranges ^long cap]
+  (if (identical? ranges :empty-range)
+    0
+    (loop [rs  (seq ranges)
+           sum 0]
+      (if rs
+        (let [[[_ lo] [_ hi]] (first rs)
+              lo              (endpoint lo)
+              hi              (endpoint hi)
+              left            (- cap sum)
+              n               (if (db/pending-tx-cache? db)
+                                (bounded-count
+                                  left (db/-index-range db attr lo hi))
+                                (db/-index-range-size db attr lo hi))
+              n               (long n)]
+          (if (>= n left) cap (recur (next rs) (+ sum n))))
+        sum))))
+
+(defn- entity-attribute-count
+  "A key count covers every attribute of e. Inspect the attribute's own
+  EAV span before claiming an exact population."
+  ^long [^DB db e attr ^long cap]
+  (let [store (.-store db)]
+    (if (or (db/pending-tx-cache? db)
+            (not (instance? Store store)))
+      ;; An overlay can introduce an attribute before it has a stored ID.
+      (min cap (long (bounded-count cap (db/-search db [e attr nil]))))
+      (let [schema (db/-schema db)
+            props  (schema attr)]
+        (cond
+          (nil? (:db/aid props)) 0
+          (= :db.cardinality/many (:db/cardinality props))
+          (scans/bounded-ea-count (.-lmdb ^Store store) schema e attr cap)
+          :else (if (db/-ea-populated? db e attr) 1 0))))))
+
+(defn- validate-scan [db e attr]
+  ;; A bound entity uses EAV even when the attribute has no AVE index.
+  (when-not (int? e)
+    (validate/validate-indexed-attr (db/-schema db) attr)))
+
+(defn- count-span
+  ^long [^DB db e {:keys [attr val range]} ^long cap]
+  (cond
+    (int? e)    (entity-attribute-count db e attr cap)
+    (some? val) (if (db/pending-tx-cache? db)
+                  (db/-count db [nil attr val] cap)
+                  (i/av-size (.-store db) attr val))
+    range       (range-count db attr range cap)
+    :else       (db/-count db [nil attr nil] cap)))
+
+(defn index-count
+  "Count the inclusive index spans before residual predicates. A count
+  reaching the cap may be partial. Count transaction overlays in the view."
+  ^long [db e clause ^long cap]
+  (validate-scan db e (:attr clause))
+  (count-span db e clause cap))
+
+(defn- present?
+  "Confirm absence against actual entries. Count metadata once reported
+  zero for a populated attribute (issue #371)."
+  [^DB db {:keys [attr val range]}]
+  (let [store (.-store db)]
+    (cond
+      ;; Pending writes can introduce an attribute before it has a stored ID.
+      (db/pending-tx-cache? db)
+      (if (and range
+               (nil? val))
+        (pos? (range-count db attr range 1))
+        (db/-first db [nil attr val]))
+
+      (nil? (:db/aid ((db/-schema db) attr))) false
+
+      ;; Giant values can share an AVE prefix. Check the full value.
+      (some? val) (some? (i/av-first-e store attr val))
+
+      range
+      (when-not (identical? range :empty-range)
+        (some (fn [[[_ lo] [_ hi]]]
+                (i/populated? store :ave
+                              (dd/datom c/e0 attr (endpoint lo))
+                              (dd/datom c/emax attr (endpoint hi))))
+              range))
+
+      :else
+      (i/populated? store :ave (dd/datom c/e0 attr nil)
+                    (dd/datom c/emax attr nil)))))
+
+(defn- scan-request [db e {:keys [attr val range]} cap]
+  ;; A known entity scan checks any value restriction after reading EAV.
+  ;; Range counts include open endpoints. Preserve the measured scope.
+  {:quantity :scan-entries :revision (revision db) :entity (pop/describe e)
+   :attr attr :cap cap
+   :scope    (cond
+               (int? e)    :entity-attribute
+               (some? val) {:value (pop/describe val)}
+               range       {:inclusive-spans
+                            (if (= range :empty-range)
+                              []
+                              (mapv (fn [[[_ lo] [_ hi]]]
+                                      (pop/describe
+                                        [(endpoint lo) (endpoint hi)]))
+                                    range))}
+               :else       :attribute)})
+
+(deftype ^:private ScanCount [^long value kind source])
+
+(defn- probe [db clause]
+  (if (present? db clause)
+    (ScanCount. 1 :lower-bound :existence-probe)
+    (ScanCount. 0 :exact :existence-probe)))
+
+(defn- live-count
+  "Shared proof rules for the compact planner path and detailed requests."
+  ^ScanCount [db e clause ^long cap]
+  (let [n (count-span db e clause cap)]
+    (cond
+      (and (zero? n)
+           (not (int? e))) (probe db clause)
+      (and (>= n cap)
+           (if (int? e)
+             (db/multival? db (:attr clause))
+             (or (and (nil? (:val clause))
+                      (:range clause))
+                 (db/pending-tx-cache? db))))
+      (ScanCount. n :lower-bound :index)
+      :else (ScanCount. n :exact :index))))
+
+(defn- describe-count [request ^ScanCount fact counted?]
+  (let [source (.-source fact)]
+    (assoc request :kind (.-kind fact) :source source :value (.-value fact)
+           :work (cond-> {}
+                   counted? (assoc :counts 1)
+                   (= source :existence-probe) (assoc :probes 1)))))
+
+(defn proven-empty? [{:keys [quantity kind value authority]}]
+  (and (= :scan-entries quantity)
+       (not= :advisory authority)
+       (= :exact kind)
+       (zero? (long value))))
+
+(defn scan-kind [fact]
+  (if (instance? ScanCount fact) (.-kind ^ScanCount fact) (:kind fact)))
+
+(defn- scan-value ^long [fact]
+  (if (instance? ScanCount fact)
+    (.-value ^ScanCount fact)
+    (long (:value fact))))
+
+(defn exact-count
+  "Return a count only for a complete, live scan observation."
+  [fact]
+  (when (and (= :exact (scan-kind fact))
+             (or (instance? ScanCount fact)
+                 (and (= :scan-entries (:quantity fact))
+                      (not= :advisory (:authority fact)))))
+    (scan-value fact)))
+
+(defn scan-size
+  "Use a conservative price when a probe contradicted the index count."
+  ^long [fact]
+  (let [n (scan-value fact)]
+    (cond
+      (= :estimate (scan-kind fact)) (price n)
+      (and (= :lower-bound (scan-kind fact))
+           (= :existence-probe (if (instance? ScanCount fact)
+                                 (.-source ^ScanCount fact)
+                                 (:source fact))))
+      (long estimates/verified-non-empty-size)
+      :else n)))
+
+(defn- report-stat! [ledger fact]
+  (if ledger
+    (acq/observe! ledger (dissoc fact :work) (:work fact))
+    (record! fact)))
+
+(defn- attribute-fact
+  [db {:keys [quantity attr] :as request} base decision]
+  (cond
+    (= :skip decision)
+    (assoc base :source :policy :kind :unknown :work {})
+
+    (= :probe decision)
+    (describe-count base (probe db {:attr attr}) false)
+
+    (= :fanout-ratio quantity)
+    (merge base (acq/fanout db request))
+
+    :else
+    (if-some [given (acq/supplied-count db request)]
+      (merge base given)
+      (if (= quantity :scan-entries)
+        (describe-count base (live-count db nil {:attr attr} Long/MAX_VALUE)
+                        true)
+        (assoc base :source :index :kind :exact
+               :value (db/-cardinality db attr)
+               :work {:cardinalities 1})))))
+
+(defn- domain-price [model ledger request base fact]
+  (let [answer ((:invoke model) (assoc request :observations [fact]))
+        result (when-some [n answer] (price (cardinality n)))]
+    (report-stat! ledger
+                  (cond-> (assoc base :kind :unknown :source (:id model)
+                                 :work {:predictions 1})
+                    result (assoc :kind :estimate :value answer :price result)))
+    (or result (:value fact))))
+
+(defn- attribute-stat
+  "Acquire a cost input for the whole attribute. Keep the consuming
+  join's restrictions in the request, outside the measured scope."
+  [db ledger attr quantity purpose variable]
+  (validate-scan db nil attr)
+  (let [rows?    (= quantity :scan-entries)
+        domain?  (= quantity :distinct-values)
+        base     (cond-> {:quantity quantity :attr attr :purpose purpose
+                          :revision (if ledger (:revision @ledger)
+                                        (revision db))
+                          :scope (if domain? :stored-ave-keys :attribute)}
+                   variable (assoc :var (pop/describe variable))
+                   rows? (assoc :cap Long/MAX_VALUE :clause {:attr attr}))
+        request  (merge base (acq/conditioning ledger))
+        decision (if rows?
+                   (acq/decide db request :count #{:count :probe :skip})
+                   (acq/decide db request :native #{:native :skip}))
+        base     (assoc base :policy (:id (acq/policy db)) :decision decision)
+        fact     (attribute-fact db request base decision)]
+    (report-stat! ledger fact)
+    ;; Predictions cannot decide which degree probes or samples to acquire.
+    (if-some [model (when (and domain?
+                               (not= purpose :reverse-sample))
+                      (estimator db))]
+      (domain-price model ledger request base fact)
+      (when-not (= :probe decision) (:value fact)))))
+
+(defn distinct-values
+  "Price a value domain. A skipped observation leaves the caller's prior."
+  ([db attr purpose]
+   (if (detailed? db)
+     (attribute-stat db nil attr :distinct-values purpose nil)
+     (db/-cardinality db attr)))
+  ([db ledger attr variable]
+   (if (or ledger (detailed? db))
+     (attribute-stat db ledger attr :distinct-values :additional-key variable)
+     (db/-cardinality db attr))))
+
+(defn fanout-prior
+  "The stored average is a prior, even under a pinned reader."
+  ^double [db ledger attr]
+  (if ledger
+    (double (or (attribute-stat db ledger attr :fanout-ratio :visits nil)
+                c/magic-link-ratio))
+    (double (db/-default-ratio db attr))))
+
+(defn normalization-rows
+  "A missing denominator supplies no selectivity discount."
+  ^long [db ledger attr purpose]
+  (if (or ledger (detailed? db))
+    (long (or (attribute-stat db ledger attr :scan-entries purpose nil) 0))
+    (long (db/-count db [nil attr nil]))))
+
+(defn- priced-scan [db e clause cap request]
+  (let [query     (assoc request :clause (pop/clause clause))
+        decision  (acq/decide db query :count #{:count :probe})
+        request   (if-let [policy (acq/policy db)]
+                    (assoc request :policy (:id policy) :decision decision)
+                    request)
+        supplied  (when (= decision :count)
+                    (when-let [fact (acq/supplied-count db query)]
+                      (merge query fact)))
+        count?    (and (= decision :count) (nil? supplied))
+        live      (describe-count request
+                                  (if count?
+                                    (live-count db e clause (long cap))
+                                    (probe db clause))
+                                  count?)
+        facts     (cond-> [live] supplied (conj supplied))
+        estimator (estimator db)
+        predicted (when (and estimator
+                             (not (proven-empty? live)))
+                    (prediction estimator (assoc query :observations facts)))
+        source    (if (some? predicted) (:id estimator) (:source supplied))]
+    (if (or (proven-empty? live) (nil? source))
+      (do (when (and *trace*
+                     supplied)
+            (record! supplied))
+          (record! live))
+      (let [value (if (some? predicted) predicted (:value supplied))
+            size  (cardinality value)]
+        (when *trace* (run! record! facts))
+        (record!
+          (with-meta
+            (assoc request :kind :estimate :value size :price (price size)
+                   :source source
+                   :work (if (some? predicted) {:predictions 1} {}))
+            {::live live}))))))
+
+(defn scan-evidence
+  "Describe a scoped observation or the advisory price derived from it."
+  [db e clause ^long cap]
+  (when-not (pos? cap)
+    (throw (ex-info "Expected a positive count cap" {:cap cap})))
+  (validate-scan db e (:attr clause))
+  (let [request (scan-request db e clause cap)]
+    (if (or (int? e)
+            (not (or (estimator db) (acq/configured? db))))
+      (record! (describe-count request (live-count db e clause cap) true))
+      (priced-scan db e clause cap request))))
+
+(defn planner-count
+  "Ordinary planning uses no request, scope, revision or trace maps."
+  [db e clause ^long cap]
+  (if (detailed? db)
+    (scan-evidence db e clause cap)
+    (do (validate-scan db e (:attr clause))
+        (live-count db e clause cap))))
+
+(defn population
+  "Sampling ranks and the eager execution threshold require a live count."
+  [db e clause]
+  (validate-scan db e (:attr clause))
+  (record! (describe-count (scan-request db e clause Long/MAX_VALUE)
+                           (live-count db e clause Long/MAX_VALUE) true)))
+
+(defn planner-population [db e clause]
+  (if (detailed? db)
+    (population db e clause)
+    (planner-count db e clause Long/MAX_VALUE)))
+
+(defn- star-request [db e node]
+  {:quantity :star-rows :entity (pop/describe e) :revision (revision db)
+   :scope    (mapv :attr (concat (:bound node) (:free node)))
+   :star     (pop/star node pop/clause)})
+
+(defn- star-acquisition
+  "Record the work on this candidate even if another plan ultimately wins."
+  [request steps]
+  (let [{:keys [result sample deferred-projection?]} (peek steps)
+        init (first steps)]
+    (cond
+      result (assoc request :acquisition :executed
+                    :work {:rows (.size ^List result)})
+      sample
+      (let [source (or (::acq/sample-source init) :native)
+            rows   (.size ^List sample)
+            input  (.size ^List (:sample init))
+            fact   {:quantity :star-sample :kind :sample :source source
+                    :revision (:revision request) :scope (:star request)
+                    :entity (:entity request) :attr (:attr init)
+                    :population (:mcount init) :output-rows rows
+                    :sample-input-size (:sample-input-size init)
+                    :sample-hit-count (:sample-hit-count init)
+                    :root-rows input}]
+        (assoc request :acquisition :sampled :observations [fact]
+               :work {:sample-rows rows :root-rows input}))
+      deferred-projection? (assoc request :acquisition :deferred :work {})
+      :else (assoc request :acquisition :skipped :work {}))))
+
+(defn star-size
+  "Ask for surviving rows when the star has not already executed."
+  [db e node steps]
+  (when-let [provider (estimator db)]
+    (let [request (star-acquisition (star-request db e node) steps)]
+      (when-some [n (prediction provider (assoc (pop/describe request)
+                                               :node (pop/priced-star node)))]
+        (let [size (cardinality n)]
+          (record! (-> request
+                       (assoc :kind :estimate :source (:id provider)
+                              :value size :price (price size))
+                       (assoc-in [:work :predictions] 1)))
+          (price size))))))
+
+(defn trace-native-star! [db e node steps size origin]
+  (let [request (star-acquisition (star-request db e node) steps)]
+    (record!
+      (if-let [n (get-in request [:work :rows])]
+        (assoc request :kind :exact :source :execution :value n :price size)
+        (cond-> (assoc request :kind :estimate :source :native :value size)
+          origin (assoc :derived-from origin))))))
+
+(defn join-request [db e link input-rows target-rows producer context]
+  (let [source  (pop/describe e)
+        edge    (pop/link link)
+        target  (:side context)
+        input   (:bindings producer)
+        output  (:bindings target)
+        primary (case (:type edge)
+                  :ref (:tgt edge)
+                  :_ref source
+                  :val-eq (:var edge)
+                  :or-join (first (:free-vars edge))
+                  nil)]
+    {:quantity        :join-rows
+     :entity          source
+     :revision        (revision db)
+     :scope           edge
+     :input-rows      input-rows
+     :target-rows     target-rows
+     :producer        producer
+     :target          target
+     :join-key        {:var primary
+                       :producer (if (= :or-join (:type edge))
+                                   #{[:or-join (:bound-var edge)]}
+                                   (get input primary))
+                       :target (get output primary)}
+     :additional-keys (pop/additional-keys input output primary)
+     :witnesses       (:witnesses context)}))
+
+(defn join-sizes
+  "Predict after acquisition, before additional equality corrections."
+  ([db e link input-rows target-rows]
+   (join-sizes db (join-request db e link input-rows target-rows nil nil)))
+  ([db e link input-rows target-rows producer context]
+   (join-sizes db (join-request db e link input-rows target-rows
+                                producer context)))
+  ([db {:keys [entity scope] :as request}]
+   (when-let [est (estimator db)]
+     (when (or (not= :or-join (:type scope))
+               (and (:clause scope)
+                    (:bound-var scope)
+                    (seq (:free-vars scope))
+                    (:tgt-attr scope)))
+       (when-some [answer (prediction est (assoc request :link scope))]
+         (let [visits (when-not (= :ref (:type scope))
+                        (cardinality (:visits answer)))
+               rows   (cardinality (:rows answer))
+               sizes  [(when visits (price (long visits))) (price rows)]]
+           (when *trace*
+             (record! (-> request
+                          (assoc :kind :estimate :source (:id est)
+                                 :value rows :visits visits
+                                 :price (second sizes))
+                          (update-in [:work :predictions] (fnil inc 0)))))
+           (if *trace*
+             (with-price-origin
+               sizes {:quantity :join-rows :source (:id est)
+                      :entity entity :value rows :price (second sizes)})
+             sizes)))))))
+
+(defn trace-native-join! [request [visits rows] origin]
+  (record!
+    (cond-> (assoc request :kind :estimate :source :native
+                   :value rows :visits visits)
+      origin (assoc :derived-from origin))))

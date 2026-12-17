@@ -181,6 +181,22 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (println "\n\n[ Checking all 146 STATS-CEB bindings against SQL counts ]\n")
   (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/stats-ceb"))
 
+(defn- test-native-cli []
+  (println "\n\n[ Testing native dtlv ]\n")
+  (let [banner (str "Datalevin (version: " (current-version) ")")
+        repl   (sh "./dtlv" :in "(exit)\n")]
+    (when-not (str/includes? repl banner)
+      (throw (ex-info "Unexpected dtlv REPL banner" {:expected banner}))))
+  (let [code
+        '(let [conn (create-conn nil {} {:kv-opts {:inmemory? true}})]
+           (try
+             (transact! conn [{:db/id 1 :answer 42}])
+             (q '[:find ?x . :where [_ :answer ?x]] @conn)
+             (finally (close conn))))
+        result (str/trim (sh "./dtlv" "exec" (pr-str code)))]
+    (when-not (= "42" result)
+      (throw (ex-info "Unexpected dtlv query result" {:result result})))))
+
 (defn run-tests []
   (println "\n\n[ Running lein tests ]\n")
   (sh "./lein-test" :dir "script")
@@ -233,6 +249,7 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
 
   (println "\n\n[ Running native tests ]\n")
   (sh "script/compile-native")
+  (test-native-cli)
   (sh "./dtlv-test0")
   (sh "./script/compile-native-test1" :dir dtlvtest-dir)
   (sh "./dtlv-test1" :dir dtlvtest-dir)

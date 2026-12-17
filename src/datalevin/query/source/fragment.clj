@@ -1539,22 +1539,23 @@
                        :qorig-where others
                        :qwhere (parser/parse-where others))})))
 
+(defn- projection-time ^double [planning hint scale]
+  (let [link (double (site-join/transfer-cost hint (:rows hint) 1 0 planning))]
+    (if scale
+      (+ link (* (double scale) (double (:source-cost hint))))
+      link)))
+
 (defn- prefer-distinct?
   "Only pay for source deduplication when it should save rows and cost."
   [planning projected keyed]
-  (let [scale (when (and (= :elapsed (:cost-model planning))
-                         (:source-cost projected)
-                         (:source-cost keyed))
-                (:source-ns-per-cost-unit planning))
-        cost  (fn [hint]
-                (let [link (site-join/transfer-cost
-                             hint (:rows hint) 1 0 planning)]
-                  (if scale
-                    (+ link (* (double scale) (double (:source-cost hint))))
-                    link)))]
-    (and keyed
-         (< (:rows projected) (:rows keyed))
-         (< (cost projected) (cost keyed)))))
+  (and keyed
+       (neg? (compare (:rows projected) (:rows keyed)))
+       (or (= :cardinality (:cost-model planning))
+           (let [scale (when (and (:source-cost projected)
+                                  (:source-cost keyed))
+                         (:source-ns-per-cost-unit planning))]
+             (< (projection-time planning projected scale)
+                (projection-time planning keyed scale))))))
 
 (defn- local-projection!
   "Negotiate the same branch with and without optional entity keys. Only
@@ -1562,9 +1563,9 @@
   [runtime {:keys [prepared] :as branch} input fetched inputs]
   (let [planning  (:planning prepared)
         keyed     (relational/branch-plan! runtime branch input)
-        price?    (and (> (:max-alternatives planning) 1)
-                       (>= (:estimate-max-requests planning) 2)
-                       (pos? (:estimate-budget-ms planning)))
+        price?    (and (> (long (:max-alternatives planning)) 1)
+                       (>= (long (:estimate-max-requests planning)) 2)
+                       (pos? (long (:estimate-budget-ms planning))))
         projected (when (and inputs
                              (or (nil? keyed) price?))
                     (relational/branch-plan!

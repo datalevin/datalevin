@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.plan :as plan]
@@ -70,7 +71,8 @@
         ;; The reverse lookup starts with all target rows carrying the
         ;; reference.
         survival (when (point-sampled-target? schema attr base)
-                   (let [population (long (db/-count database [nil attr nil]))]
+                   (let [population (evidence/normalization-rows
+                                      database nil attr :sibling)]
                      (when (pos? population)
                        (min 1.0 (/ (double (:size base)) population)))))]
     {:link     {:type :_ref :attr attr :tgt (:var step)}
@@ -86,15 +88,16 @@
               last-step    (peek (:steps prev))
               index        (join/index-by-link (:cols last-step) parent link)
               key          (conj (:out last-step) (:tgt link))
-              [raw output] (join/estimate-join-size
-                             database sources rules parent link
-                             local-ratios build-cache prev index base)
+              [raw output :as prices]
+              (join/estimate-join-size database sources rules parent link
+                                       local-ratios build-cache prev index base)
               size         (if survival
                              (estimate-round (* (double raw) (double survival)))
                              output)
               stage        (join/e-plan
                              database prev index parent link key base raw size)]
-          (conj stages (join/inherit-key-sources prev stage))))
+          (conj stages (evidence/inherit-price
+                         (join/inherit-key-sources prev stage) prices))))
       [prefix] siblings)))
 
 (defn- compare-orders

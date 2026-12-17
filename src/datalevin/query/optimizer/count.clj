@@ -13,6 +13,7 @@
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.terminal :as terminal]
    [datalevin.query.predicate :as qpred]
@@ -170,7 +171,8 @@
 (defn- posting-cost
   [database {:keys [attr attrs-v] :as branch} ^long input-size]
   (let [rows         (long (db/-count database [nil attr nil]))
-        domain       (max 1 (long (db/-cardinality database attr)))
+        keys         (evidence/distinct-values database attr :posting-count)
+        domain       (max 1 (long (or keys rows)))
         degree       (/ (double rows) domain)
         check-cost   (* (double c/magic-cost-merge-scan-v) (count attrs-v))
         ;; Indexed expansion buffers posting IDs before appending each pair.

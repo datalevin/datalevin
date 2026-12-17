@@ -13,7 +13,7 @@
         a     '(like ?v "A%")
         b     '(like ?v "B%")
         c     '(like ?v "%200%")
-        unit  (price [a])]
+        unit  (long (price [a]))]
     (is (= unit (price nil)))
     (is (= (* 2 unit) (price [(list 'or a b)])))
     (is (= (* 3 unit) (price [(list 'or a b) c])))))

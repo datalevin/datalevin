@@ -98,6 +98,9 @@
         (run (assoc q :query-source
                     {:planning (assoc opts :cost-model :cardinality)})
              2 #{[8] [9]} '[?v] 2)))
+    (testing "cardinality compares estimates before rounding to double"
+      (run (assoc-in q [:query-source :planning :cost-model] :cardinality)
+           9999.9999999999999M #{[8] [9]} '[?v] 2))
     (testing "observable entities never compete with a narrower projection"
       (run (assoc q :find '[(count ?x)] :with '[?e]) 2 #{[3]} '[?e ?v] 0)
       (run (assoc q :find '[?e ?x]) 2 #{[1 8] [2 8] [3 9]} '[?e ?v] 0)

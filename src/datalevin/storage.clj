@@ -1184,7 +1184,9 @@
     (with-read-schema [schema attrs]
       (list-range-filter-count
         lmdb (index->dbi index)
-        (datom-pred->kv-pred lmdb attrs index pred)
+        (if (nil? pred)
+          (constantly true)
+          (datom-pred->kv-pred lmdb attrs index pred))
         [:closed (index->k index lmdb schema low-datom false)
          (index->k index lmdb schema high-datom true)] (index->ktype index)
         [:closed (index->v index lmdb schema low-datom false)

@@ -10,26 +10,16 @@
 (ns ^:no-doc datalevin.query.optimizer.estimates
   "Cost estimation"
   (:require
-   [clojure.core.reducers :as rd]
    [clojure.walk :as w]
    [datalevin.constants :as c]
-   [datalevin.util :as u]
    [datalevin.db :as db]
-   [datalevin.custom-datalog :as cd]
-   [datalevin.interface :refer [av-size]]
-   [datalevin.lmdb :as lmdb]
-   [datalevin.storage :as storage]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
-   [datalevin.pipe :as p]
+   [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-util :as qu])
   (:import
-   [java.util BitSet HashMap IdentityHashMap List Random]
-   [java.util.concurrent ThreadLocalRandom]
-   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-   [datalevin.db DB]
-   [datalevin.storage Store]
+   [java.util List]
    [datalevin.parser Variable ]))
 
 (declare estimate-hash-join-cost estimate-link-cost)
@@ -337,64 +327,17 @@
                   :mcount (long (or (:count clause) Long/MAX_VALUE)))
       (assoc node :mpath nil :mcount Long/MAX_VALUE))))
 
-(defn count-init-follows
-  [^DB db tuples attr index]
-  (let [store      (.-store db)
-        ^List rows (p/remove-end-scan tuples)]
-    (if-let [degrees (when (instance? Store store)
-                       (storage/long-key-batch-counts store attr rows index))]
-      (areduce degrees i total 0 (+ total (aget degrees i)))
-      (let [counts (rd/map #(av-size store attr (aget ^objects % index)) rows)]
-        ;; A write transaction belongs to the calling thread.
-        (if (and (instance? Store store)
-                 (lmdb/writing? (.-lmdb ^Store store)))
-          (reduce + 0 counts)
-          (rd/fold + counts))))))
+(defn count-init-follows [db tuples attr index]
+  (degree/total db tuples attr index nil))
 
-(defn- repeated-probes?
-  "The sample cursor already shares adjacent probes. Prefer native grouping
-  only when the first 32 rows show substantial nonadjacent reuse."
-  [^List rows index]
-  (let [seen (LongHashSet. 32)]
-    (loop [i       0
-           prev    0
-           repeats 0]
-      (cond
-        (>= repeats 6) true
-        (= i 32)       false
-        :else
-        (let [v (aget ^objects (.get rows i) index)]
-          (when (instance? Long v)
-            (let [k (long v)]
-              (recur (inc i) k
-                     (if (or (.add seen k) (= k prev))
-                       repeats
-                       (inc repeats))))))))))
+(defn count-init-follows-summary-cached
+  ([db cache tuples attr index]
+   (degree/summary-cached db cache tuples attr index nil nil))
+  ([db cache tuples attr index floor]
+   (degree/summary-cached db cache tuples attr index floor nil)))
 
-(defn- count-init-follows-summary
-  [^DB db ^List rows attr index]
-  (let [store   (.-store db)
-        n       (.size rows)
-        local?  (instance? Store store)
-        degrees (when (and local?
-                           (storage/batch-count-size? n)
-                           (repeated-probes? rows index))
-                  (storage/long-key-batch-counts store attr rows index))]
-    (or (when (and local?
-                   (>= n 32)
-                   (nil? degrees))
-          (storage/long-key-fanout-summary store attr rows index))
-        (loop [i    0
-               hits 0
-               sum  0.0]
-          (if (< i n)
-            (let [degree (if degrees
-                           (aget degrees i)
-                           (let [^objects row (.get rows i)]
-                             (long (av-size store attr (aget row index)))))]
-              (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
-                     (+ sum degree)))
-            {:n n :sum sum :hits hits})))))
+(defn count-or-join-follows [db sources rules cache tuples link index]
+  (degree/or-total db sources rules cache tuples link index nil))
 
 (defn sampled-link-ratio
   "Floor the observed mean by the one-sided 95% Wilson upper match rate
@@ -407,121 +350,6 @@
                     (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
                  (+ 1.0 q))]
     (max mean (* upper matching-degree))))
-
-(defn- stable-fanout?
-  [n population sum bound floor]
-  ;; Two-sided Hoeffding–Serfling interval, sharing 5% error across
-  ;; the interim looks. Compare the guarded estimate at 10% tolerance.
-  (let [n          (long n)
-        population (long population)
-        bound      (double bound)
-        floor      (double floor)
-        mean       (/ (double sum) n)
-        radius     (* bound
-                      (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
-                                       (if (> population 128) (Math/log 80.0)
-                                         (Math/log 40.0)))
-                                    (* 2.0 n))))
-        ratio      (max floor mean)]
-    (and (>= (max floor (- mean radius)) (* 0.90 ratio))
-         (<= (max floor (min bound (+ mean radius))) (* 1.10 ratio)))))
-
-(defn- bounded-fanout-summary
-  [^DB db ^List rows attr index bound floor]
-  (let [store       (.-store db)
-        bound       (long bound)
-        size        (.size rows)
-        last-look   (if (> size 128) 128 32)
-        seen        (BitSet. size)
-        ;; Separate the target draws from the seeded source-row sampler.
-        ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
-                      (Random. (bit-xor (long seed) 0x67cf529d))
-                      (ThreadLocalRandom/current))]
-    (loop [n   0
-           sum 0.0]
-      (let [rank         (loop [i (.nextInt rng size)]
-                           (if (.get seen i) (recur (.nextInt rng size)) i))
-            ^objects row (.get rows rank)
-            d            (long (av-size store attr (aget row index)))
-            count'       (inc n)
-            total        (+ sum d)]
-        (.set seen rank)
-        (cond
-          (and (<= d bound)
-               (or (= count' 32) (= count' 128))
-               (stable-fanout? count' size total bound floor))
-          {:n count' :sum total}
-
-          ;; Finish in source order after the last look or a contradicted bound.
-          (or (> d bound) (= count' last-look))
-          (loop [i   (.nextClearBit seen 0)
-                 sum total]
-            (if (< i size)
-              (let [^objects t (.get rows i)]
-                (recur (.nextClearBit seen (inc i))
-                       (+ sum (double (av-size store attr (aget t index))))))
-              {:n size :sum sum}))
-
-          :else (recur count' total))))))
-
-(defn- sampled-fanout-summary
-  [^DB db ^List rows attr index floor]
-  (cond
-    (nil? floor) (count-init-follows-summary db rows attr index)
-
-    ;; For a unique AV, every possible mean is already at or below the floor.
-    (and (>= (double floor) 1.0)
-         (:db/unique ((db/-schema db) attr)))
-    {:n 0 :sum 0.0}
-
-    :else
-    (let [snapshot (db/runtime-opt db :sample-fanout-bounds)
-          bound    (get (:attributes snapshot) attr)
-          store    (.-store db)]
-      (if (and (integer? bound)
-               (<= 0 bound 4)
-               (or (<= (long bound) (double floor)) (> (.size rows) 32))
-               (= (:max-tx snapshot) (.-max-tx db))
-               (instance? Store store)
-               (not (db/pending-tx-cache? db))
-               (not (lmdb/writing? (.-lmdb ^Store store))))
-        (let [kv (.-lmdb ^Store store)]
-          ;; A retained DB can share a live index with a newer DB. Read the
-          ;; durable revision and the degree lookups in one native snapshot.
-          (cd/with-snapshot kv
-            (cond
-              (not= (.-max-tx db) (storage/transaction-max-tx kv))
-              (count-init-follows-summary db rows attr index)
-              (<= (long bound) (double floor)) {:n 0 :sum 0.0}
-              :else (bounded-fanout-summary db rows attr index bound floor))))
-        (count-init-follows-summary db rows attr index)))))
-
-(defn count-init-follows-summary-cached
-  "Cache fanout probes by sample identity. Ordinary samples also report the
-  number of matching keys. The bounded shortcut is certified for the
-  guarded ratio and omits hits so its caller retains that guard."
-  ([db cache tuples attr index]
-   (count-init-follows-summary-cached db cache tuples attr index nil))
-  ([^DB db ^IdentityHashMap cache tuples attr index floor]
-   (let [^HashMap entries (or (.get cache tuples)
-                              (let [m (HashMap.)]
-                                (.put cache tuples m)
-                                m))
-         k                [::link-follow-summary attr index floor]]
-     (or (.get entries k)
-         (let [summary (sampled-fanout-summary
-                         db (p/remove-end-scan tuples) attr index floor)]
-           (.put entries k summary)
-           summary)))))
-
-(defn count-or-join-follows
-  "Count the linked output of an or-join sample."
-  [db sources rules ^IdentityHashMap build-cache tuples
-   {:keys [clause bound-var free-vars tgt-attr]} bound-idx]
-  (qresolve/or-join-count-built
-    db tuples bound-idx tgt-attr
-    (qresolve/or-join-build-cached build-cache sources rules tuples clause
-                                   bound-var bound-idx free-vars)))
 
 (defn estimate-link-cost
   [^long outer-size ^long result-size]

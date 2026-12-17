@@ -16,6 +16,7 @@
    [datalevin.lmdb :as l]
    [datalevin.pipe :as pipe]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -76,22 +77,66 @@
   [db e {:keys [bound free] :as node}]
   (reduce
     (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [cap  (count-cap (long mcount))
-            fact (evidence/scan-evidence db e clause cap)
+      ;; A new price can win the scan without capping the next measurement.
+      (let [best (long (or (::measured-min node) mcount))
+            cap  (count-cap best)
+            fact (evidence/planner-count db e clause cap)
+            kind (evidence/scan-kind fact)
             size (evidence/scan-size fact)]
-        (if (evidence/proven-empty? fact)
+        (if (and (= :exact kind)
+                 (zero? size))
           (reduced (assoc node :mcount 0))
           ;; Deferring attributes can change the winning clause later.
-          (let [priced (cond-> (assoc clause :count size)
-                         (not= :exact (:kind fact))
-                         (assoc ::count-kind (:kind fact)))]
+          (let [live   (when (= :estimate kind)
+                         (::evidence/live (meta fact)))
+                priced (cond-> (assoc clause :count size)
+                         (not= :exact kind) (assoc ::count-kind kind)
+                         (and live
+                              (evidence/exact-count live))
+                         (assoc ::population live)
+                         (and evidence/*trace*
+                              (= :estimate kind))
+                         (assoc ::prediction
+                                (select-keys fact [:quantity :entity :source
+                                                   :attr :value :price])))]
             (cond-> (assoc-in node [k i] priced)
+              (or live (::measured-min node))
+              (assoc ::measured-min
+                     (min best (if live (evidence/scan-size live) size)))
               (better-init? node size mcount clause)
               (assoc :mcount size :mpath [k i]))))))
     (assoc node :mcount Long/MAX_VALUE)
     (let [flat (fn [k clauses]
                  (map-indexed (fn [i clause] [k i clause]) clauses))]
       (concat (flat :bound bound) (flat :free free)))))
+
+(defn- count-node [db e node]
+  (let [{:keys [mpath mcount] :as priced} (count-datoms db e node)
+        priced                            (dissoc priced ::measured-min)
+        clause                            (get-in priced mpath)]
+    ;; Acquire the selected scan's live population before deciding whether
+    ;; to sample. Keep its price separate for the cost model.
+    (if (and (::count-kind clause)
+             (nil? (::population clause))
+             (pos? (long mcount)))
+      (assoc-in priced mpath
+                (assoc clause ::population
+                       (evidence/planner-population db e clause)))
+      priced)))
+
+(defn exact-root-count
+  "Return the exact size of the selected scan span, if established."
+  [{:keys [mpath] :as node}]
+  (when mpath
+    (let [clause (get-in node mpath)
+          fact   (::population clause)]
+      (if (::count-kind clause)
+        (evidence/exact-count fact)
+        (:count clause)))))
+
+(defn- live-population [db e clause]
+  ;; A deferred alternative can pick a different clause after count-node.
+  (or (::population clause) (evidence/planner-population db e clause)))
 
 (defn- add-back-range
   [v {:keys [pred range]}]
@@ -196,7 +241,9 @@
   (every? (fn [{:keys [type attr]}]
             (and (= :_ref type)
                  (not (:db/noindex ((db/-schema db) attr)))
-                 (< 0 (long (db/-cardinality db attr)) population)))
+                 (when-some [keys (evidence/distinct-values
+                                    db attr :reverse-sample)]
+                   (< 0 (long keys) population))))
           links))
 
 (defn- dimension-point-sample
@@ -252,7 +299,7 @@
                        ^List (-sample step db (FastList. (.subList rows i j))))
               (recur j))))))))
 
-(defn- sample-base-steps
+(defn- native-base-steps
   [[{:keys [mcount] :as init} step :as steps] db {:keys [links]}]
   (if (<= (long mcount) (long c/init-exec-size-threshold))
     (let [rows (qplan/step-execute init db nil)]
@@ -294,6 +341,40 @@
                    rows)
             (merge-sample initial step db)
             (assoc steps 0 initial))))))
+
+(defn- ranked-sample
+  "Custom ranks are relative to one unfiltered point or attribute span."
+  [^DB db [init step] request]
+  (when (and (acq/provider db)
+             (instance? Store (.-store db))
+             (not (db/pending-tx-cache? db))
+             (not (:know-e? init))
+             (not (:range init))
+             (not (:pred init)))
+    (when-let [^longs ranks (acq/sample-ranks db request)]
+      (let [{:keys [attr val vars]} init
+            rows  (FastList. (alength ranks))
+            span  [[[:closed (if (some? val) val c/v0)]
+                    [:closed (if (some? val) val c/vmax)]]]
+            _     (i/ave-tuples (.-store db) rows attr span nil
+                                (< 1 (count vars)) ranks)
+            first (assoc init :sample (pipe/remove-end-scan rows)
+                         ::acq/sample-source (:id (acq/provider db)))]
+        (if step (merge-sample first step db) [first])))))
+
+(defn- sample-base-steps [steps db node]
+  (let [init (first steps)
+        n    (:mcount init)]
+    (if (and (> (long n) (long c/init-exec-size-threshold))
+             (acq/configured? db)
+             (exact-root-count node))
+      (let [request (acq/star-request db (first (:vars init)) node
+                                      (evidence/revision db) n)]
+        (case (acq/decide db request :sample #{:sample :skip})
+          :skip   steps
+          :sample (or (ranked-sample db steps request)
+                      (native-base-steps steps db node))))
+      (native-base-steps steps db node))))
 
 (defn- literal-like?
   [var form]
@@ -346,7 +427,7 @@
                (and (= :db.type/string (:db/valueType props))
                     (not (:db/noindex props))
                     (not= :db.cardinality/many (:db/cardinality props)))))
-    (let [keys (long (db/-cardinality db attr))]
+    (let [keys (long (or (evidence/distinct-values db attr :value-scan) 0))]
       (when (and (pos? keys)
                  (<= (* 8.0 keys) (double (:count clause))))
         keys))))
@@ -377,7 +458,7 @@
                           value-keys (vary-meta assoc ::qpred/value-scan true)))
 
         population    (if (::count-kind clause)
-                        (evidence/scan-size (evidence/population db e clause))
+                        (evidence/scan-size (live-population db e clause))
                         (:count clause))
         init          (cond-> (qplan/map->InitStep
                                 {:attr attr :vars [e] :out [e]
@@ -482,7 +563,7 @@
 
 (defn- priced-base [db e node steps sample?]
   (let [rows       (:result (peek steps))
-        prediction (when-not rows (evidence/star-size db e node))
+        prediction (when-not rows (evidence/star-size db e node steps))
         size       (cond
                      prediction prediction
                      (and rows
@@ -490,11 +571,18 @@
                                          (get-in node (:mpath node)))))
                      (max 1 (.size ^List rows))
                      sample? (estimate-base-size (:mcount node) steps)
-                     :else   (:mcount node))]
+                     :else   (:mcount node))
+        origin     (when (and evidence/*trace*
+                              (nil? rows))
+                     (if prediction
+                       {:quantity :star-rows :entity e :price size
+                        :source (:id (evidence/estimator db))}
+                       (::prediction (get-in node (:mpath node)))))]
     (when (and evidence/*trace*
                (nil? prediction))
-      (evidence/trace-native-star! db e node steps size))
-    (qplan/->Plan steps (estimate-base-cost node steps) size 0)))
+      (evidence/trace-native-star! db e node steps size origin))
+    (evidence/with-price-origin
+      (qplan/->Plan steps (estimate-base-cost node steps) size 0) origin)))
 
 (defn- cheaper-string-scan
   "A range filter can visit more rows than testing another attribute's
@@ -504,7 +592,9 @@
     (fn [best i {:keys [attr] :as clause}]
       (or (when (literal-string-filter? clause)
             (let [n      (db/-count db [nil attr nil])
-                  clause (-> clause (assoc :count n) (dissoc ::count-kind))
+                  clause (-> clause
+                             (assoc :count n)
+                             (dissoc ::count-kind ::population ::prediction))
                   keys   (value-scan-keys db clause)]
               (when (and keys
                          (< (long keys) (long (:mcount node))))
@@ -558,8 +648,8 @@
 (defn update-nodes
   [db nodes]
   (if (= (count nodes) 1)
-    (let [[e node] (first nodes)] {e (count-datoms db e node)})
-    (let [f (bound-fn [e] [e (count-datoms db e (get nodes e))])]
+    (let [[e node] (first nodes)] {e (count-node db e node)})
+    (let [f (bound-fn [e] [e (count-node db e (get nodes e))])]
       (into {} (if (writing? db)
                  (map f (keys nodes))
                  (map+ f (keys nodes)))))))
@@ -572,9 +662,8 @@
     (fn [[e {:keys [mpath mcount] :as node}]]
       (let [clause (get-in node mpath)]
         (if (::count-kind clause)
-          (let [fact (evidence/population db e clause)]
-            (and (= :exact (:kind fact))
-                 (<= 1 (long (:value fact)) limit)))
+          (when-some [n (evidence/exact-count (live-population db e clause))]
+            (<= 1 (long n) limit))
           (<= 1 (long mcount) limit))))
     nodes))
 

@@ -1,0 +1,256 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.acquisition
+  "Optional planning work on a database view. Neither callback can
+  authorize a semantic shortcut or change the rows read by execution."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.pipe :as pipe]
+   [datalevin.query.optimizer.degree :as degree]
+   [datalevin.query.optimizer.population :as pop])
+  (:import
+   [java.util List]))
+
+(defn install [database role id f]
+  (when-not (and (keyword? id)
+                 (ifn? f))
+    (throw (ex-info "Expected a component name and function" {:id id})))
+  (db/with-runtime-opts
+    database (assoc (db/runtime-opts database) role {:id id :invoke f})))
+
+(defn provider [database] (db/runtime-opt database ::provider))
+(defn policy [database] (db/runtime-opt database ::policy))
+
+(defn configured? [database]
+  (let [opts (db/runtime-opts database)]
+    (or (::provider opts) (::policy opts))))
+
+(defn decide
+  "Ask only about optional work. The caller specifies the legal choices
+  for this scope, including the default if the policy declines."
+  [database request default choices]
+  (if-let [{:keys [id invoke]} (policy database)]
+    (let [answer (invoke (assoc request :default default :choices choices))]
+      (cond
+        (nil? answer) default
+        (contains? choices answer) answer
+        :else (throw (ex-info "Invalid evidence acquisition decision"
+                              {:policy id :quantity (:quantity request)
+                               :decision answer :choices choices}))))
+    default))
+
+(defn supply
+  "A nil answer delegates this observation to the live provider."
+  [database request]
+  (when-let [{:keys [invoke]} (provider database)]
+    (invoke request)))
+
+(defn cardinality ^long [x]
+  (when-not (and (int? x)
+                 (<= 0 (long x)))
+    (throw (ex-info "Expected a nonnegative long cardinality" {:value x})))
+  (long x))
+
+(defn supplied-count [database request]
+  (when-some [answer (supply database request)]
+    (let [{:keys [kind value]} answer]
+      (when-not (#{:exact :lower-bound :upper-bound} kind)
+        (throw (ex-info "Invalid count observation" {:kind kind})))
+      {:kind kind :value (cardinality value)
+       :authority :advisory :source (:id (provider database))
+       :work {:provider-reads 1}})))
+
+(defn fanout [database request]
+  (if-some [v (supply database request)]
+    (do
+      (when-not (and (number? v)
+                     (Double/isFinite (double v))
+                     (not (neg? (compare v 0))))
+        (throw (ex-info "Invalid fanout ratio" {:value v})))
+      {:kind :estimate :source (:id (provider database))
+       :value (double v) :authority :advisory :work {:provider-reads 1}})
+    {:kind :estimate :source :native
+     :value (db/-default-ratio database (:attr request))
+     :work {:default-ratios 1}}))
+
+(defn sample-ranks
+  "Validate a provider's ordered, distinct ranks in the live AVE span.
+  Only the engine reads the corresponding rows."
+  [database {:keys [population limit] :as request}]
+  (when-some [ranks (supply database request)]
+    (when-not (and (vector? ranks)
+                   (<= 1 (count ranks) (long limit))
+                   (every? int? ranks)
+                   (apply < -1 (conj ranks population)))
+      (throw (ex-info "Invalid sample ranks" {:limit limit})))
+    (long-array ranks)))
+
+(defn star-request [database e node revision population]
+  (let [{:keys [attr] :as clause} (get-in node (:mpath node))]
+    {:quantity   :star-sample
+     :revision   revision
+     :entity     (pop/describe e)
+     :attr       attr
+     :scope      (pop/clause clause)
+     :population population
+     :limit      c/init-exec-size-threshold
+     :policy     (:id (policy database))}))
+
+(defn join-context
+  "One candidate owns its work ledger. The observation scope inherits
+  the join's producer, target, keys and witnesses."
+  [request]
+  (volatile! (assoc request :observations [] :work {:degree-lookups 0})))
+
+(defn observe! [context fact work]
+  (vswap! context
+          (fn [request]
+            (-> request
+                (update :observations conj (assoc fact :work work))
+                (update :work #(merge-with + % work))))))
+
+(defn- read-work [method n]
+  (case method
+    :or-build {:or-builds n}
+    :or-reuse {:or-build-reuses n}
+    :batch {:degree-batches 1 :batch-keys n}
+    :reuse {:summary-reuses 1}
+    (:scalar :cursor) {:degree-lookups n}
+    :provider {:provider-reads 1 :degree-values n}
+    {}))
+
+(defn- degree-values [database request keys]
+  (when-some [values (supply database (assoc request :keys keys))]
+    (when-not (and (vector? values)
+                   (= (count keys) (count values)))
+      (throw (ex-info "Expected one degree per key position"
+                      {:positions (count keys)})))
+    (mapv cardinality values)))
+
+(defn- supplied-degrees [database request rows index]
+  (when (provider database)
+    (let [keys (mapv #(pop/describe (aget ^objects % index)) rows)]
+      (when-some [values (degree-values database request keys)]
+        {:n (count values) :hits (count (filter pos? values))
+         :sum (reduce + 0 values)}))))
+
+(defn conditioning [context]
+  (when context
+    (assoc (select-keys @context [:revision :producer :target :join-key
+                                  :additional-keys :witnesses])
+           :link (:scope @context))))
+
+(defn- degree-observation
+  "Decide before resolving any keys. Both direct and disjunctive lookups
+  preserve the multiplicity of the producer in their posting totals."
+  [context database attr scope measure]
+  (let [request  (assoc (conditioning context)
+                        :quantity :degrees :attr attr :scope scope)
+        decision (decide database request :native #{:native :full :skip})
+        base     (assoc (select-keys request [:quantity :revision :attr :scope])
+                        :decision decision :policy (:id (policy database)))]
+    (if (= :skip decision)
+      (do (observe! context (assoc base :kind :unknown :source :policy) {})
+          nil)
+      (let [measured (volatile! {})
+            report!  (fn [method n]
+                       (vswap! measured merge (read-work method n)
+                               {::method method}))
+            summary  (measure request decision report!)
+            method   (::method @measured)
+            supplied (= :provider method)
+            source   (if supplied (:id (provider database)) :index)
+            fact     (assoc base :source source :method method)
+            fact     (cond
+                       (:max-degree (meta summary))
+                       (merge fact (meta summary) {:kind :upper-bound})
+                       (zero? (long (:n summary)))
+                       (assoc fact :kind :unknown)
+                       :else
+                       (assoc (merge fact summary)
+                              :kind (if (= :result (:input scope))
+                                      :exact :sample)))]
+        (observe! context
+                  (cond-> fact supplied (assoc :authority :advisory))
+                  (dissoc @measured ::method))
+        summary))))
+
+(defn- acquire-degrees
+  [context database cache tuples attr index floor side input purpose]
+  (let [rows (pipe/remove-end-scan tuples)
+        n    (.size ^List rows)]
+    (degree-observation
+      context database attr
+      {:side side :input input :positions n :purpose purpose}
+      (fn [request decision report!]
+        (if-some [summary (supplied-degrees database request rows index)]
+          (do (report! :provider n) summary)
+          (if (and (= input :result)
+                   (= purpose :visits))
+            {:n n :sum (degree/total database rows attr index report!)}
+            (degree/summary-cached
+              database cache rows attr index
+              (when (= :native decision) floor) report!)))))))
+
+(defn sample-degrees [context db cache rows attr index floor]
+  (if context
+    (acquire-degrees context db cache rows attr index floor
+                     :producer :sample :visits)
+    (degree/summary-cached db cache rows attr index floor nil)))
+
+(defn complete-total [context db cache rows attr index]
+  (if context
+    (:sum (acquire-degrees context db cache rows attr index nil
+                           :producer :result :visits))
+    (degree/total db rows attr index nil)))
+
+(defn coverage [context db cache rows attr side input]
+  (if context
+    (acquire-degrees context db cache rows attr 0 nil side input :coverage)
+    (degree/summary-cached db cache rows attr 0 nil nil)))
+
+(defn or-total
+  "The policy sees producer positions before resolution. A provider sees
+  the distinct resolved free values, one degree per key."
+  [context db sources rules cache rows link index input]
+  (if context
+    (let [n (.size ^List rows)]
+      (:sum
+        (degree-observation
+          context db (:tgt-attr link)
+          {:side :producer :input input :via :or-join
+           :positions n :purpose :visits}
+          (fn [request _ report!]
+            (let [supply! (when (provider db)
+                            (fn [keys]
+                              (degree-values db request
+                                             (mapv pop/describe keys))))]
+              {:n n :sum (degree/or-total db sources rules cache rows link
+                                           index report! supply!)})))))
+    (degree/or-total db sources rules cache rows link index nil)))
+
+(defn ratio!
+  "A reused ratio prices a new input. It cannot establish a degree bound."
+  [context attr value]
+  (observe! context
+            {:quantity :fanout-ratio :kind :estimate :attr attr
+             :revision (:revision @context) :source :reuse :value value
+             :scope (:scope @context)}
+            {:ratio-reuses 1}))
+
+(defn reused-fraction [context attr purpose value]
+  (when context
+    (observe! context
+              {:quantity :selectivity :kind :estimate :attr attr
+               :purpose purpose :source :reuse :value value
+               :scope (:scope @context) :revision (:revision @context)}
+              {:ratio-reuses 1}))
+  value)

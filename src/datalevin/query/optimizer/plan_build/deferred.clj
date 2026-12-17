@@ -14,9 +14,11 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-round final-plan-size recount-node]]
-   [datalevin.query.optimizer.plan-build.scan :refer [aid]]
+   [datalevin.query.optimizer.plan-build.scan :refer [aid exact-root-count]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost fast-clause-count final-plan-cost]]
    [datalevin.query.optimizer.reference-filters :as reference-filters]
@@ -130,10 +132,9 @@
             :groups    groups
             :component (into (vec component) (map first raw-groups))}))))))
 
-(defn- selective-anchor-node?
-  [{:keys [bound mcount]}]
-  (and (= 1 (long mcount))
-       (seq bound)))
+(defn- selective-anchor-node? [node]
+  (and (seq (:bound node))
+       (= 1 (exact-root-count node))))
 
 (defn- projection-only-clause?
   [db projected-vars connection-vars {:keys [attr var val range pred]}]
@@ -149,21 +150,29 @@
 (defn deferred-base-sample-entities
   "Return unbound, cardinality-one projection nodes whose global root sample
    cannot compete with an exact one-row anchor in the same connected
-   component. Their catalog count remains available to join enumeration; only
-   the speculative 1,000-row value sample is deferred."
+   component. Use live counts for both thresholds. Join enumeration keeps
+   the scan prices even when the speculative sample is deferred."
   [db nodes component projected-vars]
   (if (some #(selective-anchor-node? (get nodes %)) component)
     (let [connection-vars (component-connection-vars nodes component)]
       (into #{}
             (filter
               (fn [e]
-                (let [{:keys [bound free mcount]} (get nodes e)]
+                (let [{:keys [bound free] :as node} (get nodes e)]
                   (and (empty? bound)
-                       (< (long c/init-exec-size-threshold) (long mcount))
+                       (< (long c/init-exec-size-threshold)
+                          (long (or (exact-root-count node) 0)))
                        (seq free)
                        (every? #(projection-only-clause?
                                   db projected-vars connection-vars %)
-                               free)))))
+                               free)
+                       (or (nil? (acq/policy db))
+                           (= :defer
+                              (acq/decide
+                                db (acq/star-request
+                                     db e node (evidence/revision db)
+                                     (exact-root-count node))
+                                :defer #{:defer :sample})))))))
             component))
     #{}))
 

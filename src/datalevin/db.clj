@@ -47,7 +47,7 @@
             eav-scan-v-list val-eq-scan-e val-eq-scan-e-list val-eq-filter-e
             val-eq-filter-e-list fetch slice slice-filter e-datoms av-datoms
             ea-first-datom head-filter e-first-datom av-first-datom head
-            size size-filter e-size av-size a-size v-size
+            size-filter e-size av-size a-size v-size
             datom-count populated? rslice cardinality default-ratio
             av-range-size init-max-eid db-name start-sampling load-datoms
             stop-sampling close assoc-opt
@@ -635,10 +635,10 @@
             (count (content-search-tuples store e a v))
             (case-tree
               [e a (some? v)]
-              [(if (cd/custom-type? (:db/valueType ((schema store) a)))
-                 (count (fetch store (datom e a v)))
-                 (size store :eav (datom e a v) (datom e a v))) ; e a v
-               (size store :eav (datom e a c/v0) (datom e a c/vmax)) ; e a _
+              [(count (fetch store (datom e a v))) ; e a v
+               ;; Older servers require a predicate. Every datom has an ID.
+               (size-filter store :eav (when (remote-store? store) :e)
+                            (datom e a c/v0) (datom e a c/vmax)) ; e a _
                (size-filter store :eav
                             (fn [^Datom d] ((s/vpred v) (.-v d)))
                             (datom e nil nil) (datom e nil nil))  ; e _ v
