@@ -1,7 +1,7 @@
 # Benchmarks
 
-Datalevin 1.2.12 was measured on a 12-core Apple M3 Pro with 36 GB of memory.
-The comparisons include existing results for the other systems.
+Measurements used a 12-core Apple M3 Pro with 36 GB of memory. See each
+benchmark for the versions tested and results from earlier runs.
 
 The current benchmark suite includes:
 
@@ -11,12 +11,14 @@ The current benchmark suite includes:
   are reported separately. It also studies Datalevin's KV writes in various
   settings.
 * [Join Order Benchmark](JOB-bench) compares Datalevin, PostgreSQL, and SQLite
-  on all 113 queries in the standard IMDB workload. Its complex multiway joins
-  stress query optimization; the publication protocol uses one complete warmup
-  pass followed by one retained measurement pass.
+  on 113 IMDb queries with complex multiway joins. Datalevin 1.2.13 completed
+  the full workload in **13.68 seconds** after one warmup pass.
 * [STATS-CEB](stats-ceb) compares Datalevin and PostgreSQL on 146 join-count
   queries over the `stats_simplified` dataset. The correctness check verifies
   every count against the published answers.
+* [TPC-C-derived](tpcc-bench) compares Datalevin with SQLite in embedded
+  mode and PostgreSQL in client/server mode. All three run the same mix of
+  five transaction types with hot-row contention and synchronous WAL commits.
 * [TPC-H](tpch-bench) compares Datalevin, PostgreSQL, and SQLite on 22
   analytical queries over the same generated data, with a SQLite correctness
   check and a complete warmup pass followed by a measurement pass.

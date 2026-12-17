@@ -12,103 +12,103 @@
 <path d="M63 185.0 H1104" stroke="#cbd1d6"/><text x="55" y="189.0" text-anchor="end" font-size="13">1 s</text>
 <path d="M63 131.0 H1104" stroke="#cbd1d6"/><text x="55" y="135.0" text-anchor="end" font-size="13">10 s</text>
 <path d="M63 77.0 H1104" stroke="#cbd1d6"/><text x="55" y="81.0" text-anchor="end" font-size="13">100 s</text>
-<rect x="71.0" y="270.71" width="8" height="22.29" fill="#00766c"><title>Family 1, Datalevin: 25.9 ms</title></rect>
+<rect x="71.0" y="260.42" width="8" height="32.58" fill="#00766c"><title>Family 1, Datalevin: 40.1 ms</title></rect>
 <rect x="81.0" y="237.81" width="8" height="55.19" fill="#396a9a"><title>Family 1, PostgreSQL: 105.2 ms</title></rect>
 <text x="80.0" y="313" text-anchor="middle" font-size="13">1</text>
-<rect x="102.6" y="230.32" width="8" height="62.68" fill="#00766c"><title>Family 2, Datalevin: 144.8 ms</title></rect>
+<rect x="102.6" y="232.45" width="8" height="60.55" fill="#00766c"><title>Family 2, Datalevin: 132.2 ms</title></rect>
 <rect x="112.6" y="181.37" width="8" height="111.63" fill="#396a9a"><title>Family 2, PostgreSQL: 1,167.6 ms</title></rect>
 <text x="111.6" y="313" text-anchor="middle" font-size="13">2</text>
-<rect x="134.2" y="232.11" width="8" height="60.89" fill="#00766c"><title>Family 3, Datalevin: 134.1 ms</title></rect>
+<rect x="134.2" y="236.46" width="8" height="56.54" fill="#00766c"><title>Family 3, Datalevin: 111.4 ms</title></rect>
 <rect x="144.2" y="206.04" width="8" height="86.96" fill="#396a9a"><title>Family 3, PostgreSQL: 407.7 ms</title></rect>
 <text x="143.2" y="313" text-anchor="middle" font-size="13">3</text>
-<rect x="165.8" y="247.46" width="8" height="45.54" fill="#00766c"><title>Family 4, Datalevin: 69.7 ms</title></rect>
+<rect x="165.8" y="255.41" width="8" height="37.59" fill="#00766c"><title>Family 4, Datalevin: 49.7 ms</title></rect>
 <rect x="175.8" y="220.12" width="8" height="72.88" fill="#396a9a"><title>Family 4, PostgreSQL: 223.7 ms</title></rect>
 <text x="174.8" y="313" text-anchor="middle" font-size="13">4</text>
-<rect x="197.4" y="232.68" width="8" height="60.32" fill="#00766c"><title>Family 5, Datalevin: 130.9 ms</title></rect>
+<rect x="197.4" y="231.92" width="8" height="61.08" fill="#00766c"><title>Family 5, Datalevin: 135.3 ms</title></rect>
 <rect x="207.4" y="224.57" width="8" height="68.43" fill="#396a9a"><title>Family 5, PostgreSQL: 185.0 ms</title></rect>
 <text x="206.4" y="313" text-anchor="middle" font-size="13">5</text>
-<rect x="229.0" y="181.05" width="8" height="111.95" fill="#00766c"><title>Family 6, Datalevin: 1,183.5 ms</title></rect>
+<rect x="229.0" y="199.13" width="8" height="93.87" fill="#00766c"><title>Family 6, Datalevin: 547.4 ms</title></rect>
 <rect x="239.0" y="131.09" width="8" height="161.91" fill="#396a9a"><title>Family 6, PostgreSQL: 9,960.2 ms</title></rect>
 <text x="238.0" y="313" text-anchor="middle" font-size="13">6</text>
-<rect x="260.6" y="193.27" width="8" height="99.73" fill="#00766c"><title>Family 7, Datalevin: 702.8 ms</title></rect>
+<rect x="260.6" y="192.81" width="8" height="100.19" fill="#00766c"><title>Family 7, Datalevin: 716.7 ms</title></rect>
 <rect x="270.6" y="159.05" width="8" height="133.95" fill="#396a9a"><title>Family 7, PostgreSQL: 3,024.1 ms</title></rect>
 <text x="269.6" y="313" text-anchor="middle" font-size="13">7</text>
-<rect x="292.2" y="214.65" width="8" height="78.35" fill="#00766c"><title>Family 8, Datalevin: 282.4 ms</title></rect>
+<rect x="292.2" y="218.45" width="8" height="74.55" fill="#00766c"><title>Family 8, Datalevin: 240.2 ms</title></rect>
 <rect x="302.2" y="156.58" width="8" height="136.42" fill="#396a9a"><title>Family 8, PostgreSQL: 3,360.1 ms</title></rect>
 <text x="301.2" y="313" text-anchor="middle" font-size="13">8</text>
-<rect x="323.8" y="192.19" width="8" height="100.81" fill="#00766c"><title>Family 9, Datalevin: 736.0 ms</title></rect>
+<rect x="323.8" y="194.69" width="8" height="98.31" fill="#00766c"><title>Family 9, Datalevin: 661.6 ms</title></rect>
 <rect x="333.8" y="163.19" width="8" height="129.81" fill="#396a9a"><title>Family 9, PostgreSQL: 2,534.6 ms</title></rect>
 <text x="332.8" y="313" text-anchor="middle" font-size="13">9</text>
-<rect x="355.4" y="190.14" width="8" height="102.86" fill="#00766c"><title>Family 10, Datalevin: 803.2 ms</title></rect>
+<rect x="355.4" y="172.95" width="8" height="120.05" fill="#00766c"><title>Family 10, Datalevin: 1,671.5 ms</title></rect>
 <rect x="365.4" y="137.32" width="8" height="155.68" fill="#396a9a"><title>Family 10, PostgreSQL: 7,638.8 ms</title></rect>
 <text x="364.4" y="313" text-anchor="middle" font-size="13">10</text>
-<rect x="387.0" y="235.72" width="8" height="57.28" fill="#00766c"><title>Family 11, Datalevin: 115.0 ms</title></rect>
+<rect x="387.0" y="213.95" width="8" height="79.05" fill="#00766c"><title>Family 11, Datalevin: 291.0 ms</title></rect>
 <rect x="397.0" y="194.83" width="8" height="98.17" fill="#396a9a"><title>Family 11, PostgreSQL: 657.6 ms</title></rect>
 <text x="396.0" y="313" text-anchor="middle" font-size="13">11</text>
-<rect x="418.6" y="210.53" width="8" height="82.47" fill="#00766c"><title>Family 12, Datalevin: 336.7 ms</title></rect>
+<rect x="418.6" y="190.04" width="8" height="102.96" fill="#00766c"><title>Family 12, Datalevin: 806.5 ms</title></rect>
 <rect x="428.6" y="201.70" width="8" height="91.30" fill="#396a9a"><title>Family 12, PostgreSQL: 490.7 ms</title></rect>
 <text x="427.6" y="313" text-anchor="middle" font-size="13">12</text>
-<rect x="450.2" y="187.02" width="8" height="105.98" fill="#00766c"><title>Family 13, Datalevin: 917.4 ms</title></rect>
+<rect x="450.2" y="189.85" width="8" height="103.15" fill="#00766c"><title>Family 13, Datalevin: 813.3 ms</title></rect>
 <rect x="460.2" y="171.17" width="8" height="121.83" fill="#396a9a"><title>Family 13, PostgreSQL: 1,803.4 ms</title></rect>
 <text x="459.2" y="313" text-anchor="middle" font-size="13">13</text>
-<rect x="481.8" y="226.28" width="8" height="66.72" fill="#00766c"><title>Family 14, Datalevin: 172.0 ms</title></rect>
+<rect x="481.8" y="217.28" width="8" height="75.72" fill="#00766c"><title>Family 14, Datalevin: 252.5 ms</title></rect>
 <rect x="491.8" y="190.10" width="8" height="102.90" fill="#396a9a"><title>Family 14, PostgreSQL: 804.5 ms</title></rect>
 <text x="490.8" y="313" text-anchor="middle" font-size="13">14</text>
-<rect x="513.4" y="223.40" width="8" height="69.60" fill="#00766c"><title>Family 15, Datalevin: 194.5 ms</title></rect>
+<rect x="513.4" y="226.22" width="8" height="66.78" fill="#00766c"><title>Family 15, Datalevin: 172.5 ms</title></rect>
 <rect x="523.4" y="191.59" width="8" height="101.41" fill="#396a9a"><title>Family 15, PostgreSQL: 755.0 ms</title></rect>
 <text x="522.4" y="313" text-anchor="middle" font-size="13">15</text>
-<rect x="545.0" y="181.49" width="8" height="111.51" fill="#00766c"><title>Family 16, Datalevin: 1,161.2 ms</title></rect>
+<rect x="545.0" y="199.13" width="8" height="93.87" fill="#00766c"><title>Family 16, Datalevin: 547.5 ms</title></rect>
 <rect x="555.0" y="123.38" width="8" height="169.62" fill="#396a9a"><title>Family 16, PostgreSQL: 13,840.5 ms</title></rect>
 <text x="554.0" y="313" text-anchor="middle" font-size="13">16</text>
-<rect x="576.6" y="170.04" width="8" height="122.96" fill="#00766c"><title>Family 17, Datalevin: 1,892.8 ms</title></rect>
+<rect x="576.6" y="181.03" width="8" height="111.97" fill="#00766c"><title>Family 17, Datalevin: 1,184.6 ms</title></rect>
 <rect x="586.6" y="95.45" width="8" height="197.55" fill="#396a9a"><title>Family 17, PostgreSQL: 45,528.3 ms</title></rect>
 <text x="585.6" y="313" text-anchor="middle" font-size="13">17</text>
-<rect x="608.2" y="194.96" width="8" height="98.04" fill="#00766c"><title>Family 18, Datalevin: 653.9 ms</title></rect>
+<rect x="608.2" y="189.04" width="8" height="103.96" fill="#00766c"><title>Family 18, Datalevin: 841.6 ms</title></rect>
 <rect x="618.2" y="142.76" width="8" height="150.24" fill="#396a9a"><title>Family 18, PostgreSQL: 6,057.8 ms</title></rect>
 <text x="617.2" y="313" text-anchor="middle" font-size="13">18</text>
-<rect x="639.8" y="192.15" width="8" height="100.85" fill="#00766c"><title>Family 19, Datalevin: 737.2 ms</title></rect>
+<rect x="639.8" y="184.13" width="8" height="108.87" fill="#00766c"><title>Family 19, Datalevin: 1,037.7 ms</title></rect>
 <rect x="649.8" y="161.34" width="8" height="131.66" fill="#396a9a"><title>Family 19, PostgreSQL: 2,742.9 ms</title></rect>
 <text x="648.8" y="313" text-anchor="middle" font-size="13">19</text>
-<rect x="671.4" y="171.36" width="8" height="121.64" fill="#00766c"><title>Family 20, Datalevin: 1,789.0 ms</title></rect>
+<rect x="671.4" y="204.30" width="8" height="88.70" fill="#00766c"><title>Family 20, Datalevin: 439.1 ms</title></rect>
 <rect x="681.4" y="145.80" width="8" height="147.20" fill="#396a9a"><title>Family 20, PostgreSQL: 5,319.2 ms</title></rect>
 <text x="680.4" y="313" text-anchor="middle" font-size="13">20</text>
-<rect x="703.0" y="255.46" width="8" height="37.54" fill="#00766c"><title>Family 21, Datalevin: 49.6 ms</title></rect>
+<rect x="703.0" y="244.74" width="8" height="48.26" fill="#00766c"><title>Family 21, Datalevin: 78.3 ms</title></rect>
 <rect x="713.0" y="221.76" width="8" height="71.24" fill="#396a9a"><title>Family 21, PostgreSQL: 208.6 ms</title></rect>
 <text x="712.0" y="313" text-anchor="middle" font-size="13">21</text>
-<rect x="734.6" y="209.64" width="8" height="83.36" fill="#00766c"><title>Family 22, Datalevin: 349.8 ms</title></rect>
+<rect x="734.6" y="196.14" width="8" height="96.86" fill="#00766c"><title>Family 22, Datalevin: 621.9 ms</title></rect>
 <rect x="744.6" y="160.04" width="8" height="132.96" fill="#396a9a"><title>Family 22, PostgreSQL: 2,898.9 ms</title></rect>
 <text x="743.6" y="313" text-anchor="middle" font-size="13">22</text>
-<rect x="766.2" y="242.82" width="8" height="50.18" fill="#00766c"><title>Family 23, Datalevin: 85.0 ms</title></rect>
+<rect x="766.2" y="233.74" width="8" height="59.26" fill="#00766c"><title>Family 23, Datalevin: 125.2 ms</title></rect>
 <rect x="776.2" y="206.12" width="8" height="86.88" fill="#396a9a"><title>Family 23, PostgreSQL: 406.3 ms</title></rect>
 <text x="775.2" y="313" text-anchor="middle" font-size="13">23</text>
-<rect x="797.8" y="251.50" width="8" height="41.50" fill="#00766c"><title>Family 24, Datalevin: 58.7 ms</title></rect>
+<rect x="797.8" y="241.94" width="8" height="51.06" fill="#00766c"><title>Family 24, Datalevin: 88.2 ms</title></rect>
 <rect x="807.8" y="207.02" width="8" height="85.98" fill="#396a9a"><title>Family 24, PostgreSQL: 391.1 ms</title></rect>
 <text x="806.8" y="313" text-anchor="middle" font-size="13">24</text>
-<rect x="829.4" y="204.99" width="8" height="88.01" fill="#00766c"><title>Family 25, Datalevin: 426.5 ms</title></rect>
+<rect x="829.4" y="198.41" width="8" height="94.59" fill="#00766c"><title>Family 25, Datalevin: 564.5 ms</title></rect>
 <rect x="839.4" y="135.18" width="8" height="157.82" fill="#396a9a"><title>Family 25, PostgreSQL: 8,367.0 ms</title></rect>
 <text x="838.4" y="313" text-anchor="middle" font-size="13">25</text>
-<rect x="861.0" y="217.79" width="8" height="75.21" fill="#00766c"><title>Family 26, Datalevin: 247.0 ms</title></rect>
+<rect x="861.0" y="217.51" width="8" height="75.49" fill="#00766c"><title>Family 26, Datalevin: 250.0 ms</title></rect>
 <rect x="871.0" y="168.37" width="8" height="124.63" fill="#396a9a"><title>Family 26, PostgreSQL: 2,032.4 ms</title></rect>
 <text x="870.0" y="313" text-anchor="middle" font-size="13">26</text>
-<rect x="892.6" y="238.16" width="8" height="54.84" fill="#00766c"><title>Family 27, Datalevin: 103.6 ms</title></rect>
+<rect x="892.6" y="227.38" width="8" height="65.62" fill="#00766c"><title>Family 27, Datalevin: 164.1 ms</title></rect>
 <rect x="902.6" y="233.49" width="8" height="59.51" fill="#396a9a"><title>Family 27, PostgreSQL: 126.5 ms</title></rect>
 <text x="901.6" y="313" text-anchor="middle" font-size="13">27</text>
-<rect x="924.2" y="227.69" width="8" height="65.31" fill="#00766c"><title>Family 28, Datalevin: 162.0 ms</title></rect>
+<rect x="924.2" y="226.14" width="8" height="66.86" fill="#00766c"><title>Family 28, Datalevin: 173.0 ms</title></rect>
 <rect x="934.2" y="182.57" width="8" height="110.43" fill="#396a9a"><title>Family 28, PostgreSQL: 1,109.4 ms</title></rect>
 <text x="933.2" y="313" text-anchor="middle" font-size="13">28</text>
-<rect x="955.8" y="233.71" width="8" height="59.29" fill="#00766c"><title>Family 29, Datalevin: 125.3 ms</title></rect>
+<rect x="955.8" y="229.77" width="8" height="63.23" fill="#00766c"><title>Family 29, Datalevin: 148.2 ms</title></rect>
 <rect x="965.8" y="218.19" width="8" height="74.81" fill="#396a9a"><title>Family 29, PostgreSQL: 242.9 ms</title></rect>
 <text x="964.8" y="313" text-anchor="middle" font-size="13">29</text>
-<rect x="987.4" y="207.24" width="8" height="85.76" fill="#00766c"><title>Family 30, Datalevin: 387.4 ms</title></rect>
+<rect x="987.4" y="205.38" width="8" height="87.62" fill="#00766c"><title>Family 30, Datalevin: 419.4 ms</title></rect>
 <rect x="997.4" y="129.06" width="8" height="163.94" fill="#396a9a"><title>Family 30, PostgreSQL: 10,862.9 ms</title></rect>
 <text x="996.4" y="313" text-anchor="middle" font-size="13">30</text>
-<rect x="1019.0" y="228.60" width="8" height="64.40" fill="#00766c"><title>Family 31, Datalevin: 155.8 ms</title></rect>
+<rect x="1019.0" y="219.80" width="8" height="73.20" fill="#00766c"><title>Family 31, Datalevin: 226.8 ms</title></rect>
 <rect x="1029.0" y="173.31" width="8" height="119.69" fill="#396a9a"><title>Family 31, PostgreSQL: 1,646.0 ms</title></rect>
 <text x="1028.0" y="313" text-anchor="middle" font-size="13">31</text>
-<rect x="1050.6" y="274.46" width="8" height="18.54" fill="#00766c"><title>Family 32, Datalevin: 22.0 ms</title></rect>
+<rect x="1050.6" y="268.77" width="8" height="24.23" fill="#00766c"><title>Family 32, Datalevin: 28.1 ms</title></rect>
 <rect x="1060.6" y="245.39" width="8" height="47.61" fill="#396a9a"><title>Family 32, PostgreSQL: 76.2 ms</title></rect>
 <text x="1059.6" y="313" text-anchor="middle" font-size="13">32</text>
-<rect x="1082.2" y="241.90" width="8" height="51.10" fill="#00766c"><title>Family 33, Datalevin: 88.4 ms</title></rect>
+<rect x="1082.2" y="238.53" width="8" height="54.47" fill="#00766c"><title>Family 33, Datalevin: 102.0 ms</title></rect>
 <rect x="1092.2" y="222.85" width="8" height="70.15" fill="#396a9a"><title>Family 33, PostgreSQL: 199.1 ms</title></rect>
 <text x="1091.2" y="313" text-anchor="middle" font-size="13">33</text>
 <text x="582" y="342" text-anchor="middle" font-size="15">Query family</text>
