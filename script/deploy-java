@@ -5,6 +5,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: ./script/deploy-java [--automatic|--user-managed] [--dry-run] [--no-sign]
+       ./script/deploy-java --status DEPLOYMENT_ID
 
 Build the org.datalevin/datalevin-java and org.datalevin/datalevin-java-server
 Maven Central bundle and upload it to the Sonatype Central Publisher Portal.
@@ -14,6 +15,7 @@ Options:
   --user-managed  Upload with publishingType=USER_MANAGED.
   --dry-run       Build the bundle but skip the upload.
   --no-sign       Build the bundle without GPG signatures.
+  --status ID     Resume polling an existing deployment without uploading.
   --help          Show this message.
 
 Environment:
@@ -34,7 +36,9 @@ EOF
 json_string_field() {
   local json=$1
   local field=$2
-  printf '%s\n' "$json" | sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\\1/p" | head -n1
+  printf '%s\n' "$json" |
+    sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\\1/p" |
+    head -n1
 }
 
 poll_status() {
@@ -43,18 +47,38 @@ poll_status() {
   local poll_interval=$3
   local max_polls=$4
   local status_url="${central_base}/api/v1/publisher/status?id=${deployment_id}"
-  local attempt=1
+  local attempt response status_json deployment_state code http
 
-  while (( attempt <= max_polls )); do
-    local status_json
-    status_json=$(
-      curl --fail-with-body --silent --show-error \
-        --request POST \
-        --header "Authorization: Bearer ${auth_header}" \
-        "$status_url"
-    )
+  for ((attempt = 1; attempt <= max_polls; attempt++)); do
+    if (( attempt > 1 )); then
+      sleep "$poll_interval"
+    fi
 
-    local deployment_state
+    # Only the status POST is safe to repeat. Count failed polls against
+    # the same limit as successful ones.
+    if response=$(
+      printf 'Authorization: Bearer %s\n' "$auth_header" |
+        curl --fail-with-body --silent --show-error \
+          --connect-timeout 10 --max-time 30 --request POST --header @- \
+          --write-out '\n%{http_code}' "$status_url"
+    ); then
+      status_json=${response%$'\n'*}
+    else
+      code=$?
+      http=${response##*$'\n'}
+      case "$code:$http" in
+        5:*|6:*|7:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5??)
+          echo "Temporary status check failure ($attempt/$max_polls)." >&2
+          continue
+          ;;
+        *)
+          echo "Could not check deployment ${deployment_id} (curl $code)." >&2
+          echo "Resume with ./script/deploy-java --status ${deployment_id}" >&2
+          return "$code"
+          ;;
+      esac
+    fi
+
     deployment_state=$(json_string_field "$status_json" deploymentState)
 
     if [[ -z "$deployment_state" ]]; then
@@ -67,11 +91,11 @@ poll_status() {
 
     case "$deployment_state" in
       PENDING|VALIDATING|PUBLISHING)
-        sleep "$poll_interval"
+        continue
         ;;
       VALIDATED)
         echo
-        echo "Deployment validated and is waiting for manual publish in Sonatype Central."
+        echo "Deployment validated. Publish it manually in Sonatype Central."
         printf '%s\n' "$status_json"
         return 0
         ;;
@@ -94,13 +118,11 @@ poll_status() {
         return 1
         ;;
     esac
-
-    ((attempt++))
   done
 
   echo "Timed out waiting for Sonatype Central deployment ${deployment_id}." >&2
-  echo "The deployment may still finish in Central; do not upload the bundle again." >&2
-  echo "Check https://central.sonatype.com/publishing/deployments before retrying." >&2
+  echo "The deployment may still finish. Do not upload the bundle again." >&2
+  echo "Resume with ./script/deploy-java --status ${deployment_id}" >&2
   return 1
 }
 
@@ -113,6 +135,17 @@ dry_run=false
 central_base=${SONATYPE_CENTRAL_URL:-https://central.sonatype.com}
 poll_interval=${SONATYPE_CENTRAL_POLL_INTERVAL:-10}
 max_polls=${SONATYPE_CENTRAL_MAX_POLLS:-180}
+deployment_id=
+
+if [[ ${1:-} == --status ]]; then
+  uuid='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+  if [[ $# -ne 2 || ! ${2:-} =~ $uuid ]]; then
+    echo "Usage: ./script/deploy-java --status DEPLOYMENT_ID" >&2
+    exit 1
+  fi
+  deployment_id=$2
+  shift 2
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -141,30 +174,36 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-version=$(sed -n 's/^(def version "\(.*\)")/\1/p' project.clj | head -n1)
-bundle_path="target/java-central/datalevin-java-${version}-central-bundle.zip"
+if [[ -z "$deployment_id" ]]; then
+  version=$(sed -n 's/^(def version "\(.*\)")/\1/p' project.clj | head -n1)
+  bundle_path="target/java-central/datalevin-java-${version}-central-bundle.zip"
 
-if [[ "$sign_bundle" == true ]]; then
-  clojure -T:build central-java-bundle
-else
-  clojure -T:build central-java-bundle :sign false
-fi
+  if [[ "$sign_bundle" == true ]]; then
+    clojure -T:build central-java-bundle
+  else
+    clojure -T:build central-java-bundle :sign false
+  fi
 
-if [[ ! -f "$bundle_path" ]]; then
-  echo "Expected bundle not found at ${bundle_path}" >&2
-  exit 1
-fi
+  if [[ ! -f "$bundle_path" ]]; then
+    echo "Expected bundle not found at ${bundle_path}" >&2
+    exit 1
+  fi
 
-if [[ "$dry_run" == true ]]; then
-  echo "Built Java Central bundle at ${bundle_path}"
-  echo "Dry run only; skipping Sonatype Central upload."
-  exit 0
+  if [[ "$dry_run" == true ]]; then
+    echo "Built Java Central bundle at ${bundle_path}"
+    echo "Dry run only; skipping Sonatype Central upload."
+    exit 0
+  fi
 fi
 
 if [[ -n "${SONATYPE_CENTRAL_BEARER_TOKEN:-}" ]]; then
   auth_header=$SONATYPE_CENTRAL_BEARER_TOKEN
-elif [[ -n "${SONATYPE_CENTRAL_USERNAME:-}" && -n "${SONATYPE_CENTRAL_PASSWORD:-}" ]]; then
-  auth_header=$(printf '%s:%s' "$SONATYPE_CENTRAL_USERNAME" "$SONATYPE_CENTRAL_PASSWORD" | base64 | tr -d '\n')
+elif [[ -n "${SONATYPE_CENTRAL_USERNAME:-}" &&
+        -n "${SONATYPE_CENTRAL_PASSWORD:-}" ]]; then
+  auth_header=$(
+    printf '%s:%s' "$SONATYPE_CENTRAL_USERNAME" "$SONATYPE_CENTRAL_PASSWORD" |
+      base64 | tr -d '\n'
+  )
 else
   cat >&2 <<'EOF'
 Missing Sonatype Central credentials.
@@ -175,20 +214,26 @@ EOF
   exit 1
 fi
 
-upload_url="${central_base}/api/v1/publisher/upload?publishingType=${publish_type}"
+if [[ -n "$deployment_id" ]]; then
+  poll_status "$deployment_id" "$auth_header" "$poll_interval" "$max_polls"
+  exit 0
+fi
 
-echo "Uploading ${bundle_path} to Sonatype Central with publishingType=${publish_type}..."
+upload_url="${central_base}/api/v1/publisher/upload"
+
+echo "Uploading ${bundle_path} to Sonatype Central" \
+  "with publishingType=${publish_type}..."
 deployment_id=$(
-  curl --fail-with-body --silent --show-error \
-    --request POST \
-    --header "Authorization: Bearer ${auth_header}" \
-    --form "bundle=@${bundle_path};type=application/octet-stream" \
-    "$upload_url"
+  printf 'Authorization: Bearer %s\n' "$auth_header" |
+    curl --fail-with-body --silent --show-error \
+      --request POST --header @- \
+      --form "bundle=@${bundle_path};type=application/octet-stream" \
+      "${upload_url}?publishingType=${publish_type}"
 )
 deployment_id=$(printf '%s' "$deployment_id" | tr -d '\r\n')
 
 if [[ -z "$deployment_id" ]]; then
-  echo "Sonatype Central upload succeeded but did not return a deployment id." >&2
+  echo "Sonatype Central upload returned no deployment ID." >&2
   exit 1
 fi
 

@@ -93,11 +93,31 @@ Useful environment variables:
 - `SONATYPE_CENTRAL_POLL_INTERVAL`
   Defaults to `10`
 - `SONATYPE_CENTRAL_MAX_POLLS`
-  Defaults to `180`, giving Central 30 minutes at the default polling interval.
+  Defaults to `180` attempts, including temporary status check failures.
 
-If status polling times out, the upload may still be validating or publishing
-in Central. Check the deployment in the Portal before uploading the same
-version again.
+## Resume status checks
+
+After the upload, the script prints a deployment ID. Temporary DNS failures,
+connection timeouts and retryable HTTP responses count toward the polling
+limit. If polling stops, Central can still finish publishing the bundle.
+
+Set `DEPLOYMENT_ID` to the original ID and use the same Portal credentials.
+This skips the build, signing and upload steps.
+
+```bash
+./script/deploy-java --status "$DEPLOYMENT_ID"
+```
+
+At `PUBLISHING`, Central has accepted the bundle and is publishing it to the
+repository. The
+[Publisher API](https://central.sonatype.org/publish/publish-portal-api/)
+provides no client action to restart this stage. If it stays there, include
+the deployment ID and artifact coordinates in a
+[Central Support request](https://central.sonatype.org/pages/support/).
+
+If the upload itself was interrupted before an ID appeared, check the
+[Central Portal](https://central.sonatype.com/publishing/deployments)
+before attempting another upload.
 
 ## Browse The Javadoc
 
