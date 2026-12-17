@@ -427,6 +427,37 @@ message and tag joins, negation, and ranked aggregates. Each pass reports
 query latency in EDN and checks all 75 ordered answers against the reference
 SQL. A failed binding makes the command exit nonzero.
 
+### Datalevin BI results
+
+On December 14, 2026, Datalevin took **3.439 s** of query time for all
+75 SF1 bindings. All 75 ordered results matched the reference SQL.
+BI9 took the most time at 875 ms, about 25% of the total.
+
+The [BI runner](src/ldbc_snb_bench/bi/runner.clj) ran each binding once
+in a single shuffled pass with the query result cache disabled. Each row
+summarizes five different parameter bindings. Times include planning and
+execution and exclude database loading and answer verification.
+
+| Variant | Median per binding (ms) | Total for five bindings (ms) |
+| --- | ---: | ---: |
+| BI2a | 23.798 | 314.518 |
+| BI2b | 12.704 | 60.878 |
+| BI3 | 57.772 | 299.558 |
+| BI5 | 6.451 | 36.875 |
+| BI7 | 36.578 | 189.265 |
+| BI8a | 31.086 | 142.728 |
+| BI8b | 12.123 | 68.849 |
+| BI9 | 144.927 | 874.538 |
+| BI11 | 23.939 | 162.872 |
+| BI14a | 83.411 | 445.128 |
+| BI14b | 19.388 | 117.852 |
+| BI16a | 36.404 | 214.439 |
+| BI16b | 5.092 | 24.281 |
+| BI17 | 36.420 | 311.879 |
+| BI18 | 30.061 | 175.759 |
+
+### Run the BI benchmark
+
 Use the SF1 composite-merged-fk graph and SF1 parameters from the
 [LDBC SNB BI data downloads][bi-data]. Check out the [BI reference][bi-ref].
 Set `BI_GRAPH` to the extracted `graphs/csv/bi/composite-merged-fk` directory,

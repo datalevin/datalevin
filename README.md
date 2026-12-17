@@ -335,7 +335,7 @@ Datalevin supports multiple database paradigms.
 #### Relational
 
 Datalevin completed all 113 [Join Order Benchmark](benchmarks/JOB-bench)
-queries in **13.26 seconds**, compared with **135.17 seconds** for PostgreSQL
+queries in **13.68 seconds**, compared with **135.17 seconds** for PostgreSQL
 18.6. Both totals include planning.
 
 #### Graph
