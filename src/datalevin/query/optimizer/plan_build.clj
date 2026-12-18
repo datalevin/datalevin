@@ -29,6 +29,7 @@
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-build.siblings :as siblings]
    [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
@@ -133,6 +134,18 @@
 (defrecord ^:private JoinChoice
     [cost size kind link index base e-size result-size])
 
+(defn- leaf-frontier
+  "The leaf's private bindings are dead. Compare the two extensions on
+  the surviving prefix. A cheaper hash join can still expand many more
+  tuples than an indexed existence check."
+  [key cols full semi]
+  (let [projected {:bindings (into #{} (keep scan/col-var) cols)
+                   :complete? true :quality :exact}
+        variant   #(assoc % :logical-key key :properties projected)
+        [best smaller]
+        (props/retain-property-alternative [(variant full)] (variant semi))]
+    (if smaller (assoc best ::smaller smaller) best)))
+
 (defn- compare-plans
   "Compare two plans. Prefer lower cost, then lower size as tiebreaker."
   [p1 p2]
@@ -184,18 +197,27 @@
                            (add-plan-cost
                              (:cost prev-plan) (or (:cost new-base) 0)
                              (hash-join-work prev-plan new-base result-size)))
-            hash?        (and hash-cost
-                              (< (long hash-cost) (long indexed-cost)))
             semi?        (and semi-join?
                               (< (long (:size prev-plan)) (long result-size)))
-            kind         (cond hash? :hash semi? :semi :else :indexed)]
-        ;; Equal-cost regular joins keep the indexed path. An eligible semi
-        ;; join has that same cost and a smaller size, so it wins the same tie.
-        (evidence/inherit-price
-          (->JoinChoice (if hash? hash-cost indexed-cost)
-                        (if (= kind :semi) (:size prev-plan) result-size)
-                        kind link index new-base e-size result-size)
-          (if (= kind :semi) prev-plan prices))))))
+            hash?        (and hash-cost
+                              (< (long hash-cost) (long indexed-cost)))
+            full
+            (when (or hash? (not semi?))
+              (evidence/inherit-price
+                (->JoinChoice (if hash? hash-cost indexed-cost) result-size
+                              (if hash? :hash :indexed)
+                              link index new-base e-size result-size)
+                prices))]
+        (if semi?
+          (let [semi (evidence/inherit-price
+                       (->JoinChoice indexed-cost (:size prev-plan) :semi
+                                     link index new-base e-size result-size)
+                       prev-plan)]
+            ;; An indexed expansion ties on cost and loses on size.
+            (if full
+              (leaf-frontier new-key (:cols last-step) full semi)
+              semi))
+          full)))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
@@ -309,10 +331,8 @@
 (defn- plans
   [db sources rules node-ids visit-edges
    base-plans groups predecessors prev-plans ratios build-cache]
-  (persistent!
-    (reduce
-      (fn [plans [prev-key prev-plan]]
-        (let [prev-key-set (when-not node-ids (set prev-key))]
+  (let [extend
+        (fn [plans prev-key prev-key-set prev-plan]
           (visit-edges
             (fn [plans ^SearchEdge edge]
               (let [link-e (.-source edge)
@@ -359,8 +379,16 @@
                           plans))
                       plans))
                   plans)))
-            plans prev-key prev-key-set)))
-      (transient {}) prev-plans)))
+            plans prev-key prev-key-set))]
+    (persistent!
+      (reduce
+        (fn [plans [key prefix]]
+          (let [members (when-not node-ids (set key))
+                plans   (extend plans key members prefix)]
+            (if-let [smaller (::smaller prefix)]
+              (extend plans key members smaller)
+              plans)))
+        (transient {}) prev-plans))))
 
 (def ^:private connected-pairs qog/connected-pairs)
 
@@ -418,35 +446,45 @@
     (into (empty plans) (take 32 (sort-by (comp :cost val) plans)))
     plans))
 
+(defn- build-extension
+  [db ^PendingExtension entry choice shrink?]
+  (let [prev (.-previous entry)
+        plan (join/inherit-key-sources
+               prev (materialize-join-choice
+                      db prev (.-source entry) (.-output entry) choice))
+        plan (evidence/inherit-price
+               plan (if (instance? JoinChoice choice) choice prev))
+        plan (if-let [ctx (::population/context prev)]
+               (join/extend-population ctx choice plan)
+               plan)]
+    (cond-> plan
+      ;; A subset key alone identifies the cheapest predecessor. Only
+      ;; extensions of its smaller rival need an explicit backpointer.
+      (::secondary? prev) (assoc ::parent prev)
+      shrink? (update :steps
+                      (fn [ss]
+                        (if (= 1 (count ss))
+                          [(update (first ss) :out set)]
+                          [(first ss) (update (peek ss) :out set)]))))))
+
 (defn- finish-layer
-  "Apply both existing reductions to costed extensions before building their
-  steps. The next layer needs layout and key provenance only for survivors."
+  "Apply the order and width budgets before building steps. For a surviving
+  order keep at most one smaller leaf alternative for the next extension."
   [db layer node-ids order-limit budget?]
   (let [shrink? (< (long order-limit) (count layer))
         reduced (if shrink? (shrink-space layer node-ids) layer)
         kept    (if budget? (limit-wide-layer reduced) reduced)
-        plans   (update-vals
-                  kept
-                  (fn [^PendingExtension entry]
-                    (let [prev   (.-previous entry)
-                          choice (.-choice entry)
-                          plan   (join/inherit-key-sources
-                                   prev (materialize-join-choice
-                                          db prev (.-source entry)
-                                          (.-output entry) choice))
-                          plan   (evidence/inherit-price
-                                   plan (if (instance? JoinChoice choice)
-                                          choice prev))
-                          plan   (if-let [ctx (::population/context prev)]
-                                   (join/extend-population ctx choice plan)
-                                   plan)]
-                      (if shrink?
-                        (update plan :steps
-                                (fn [ss]
-                                  (if (= 1 (count ss))
-                                    [(update (first ss) :out set)]
-                                    [(first ss) (update (peek ss) :out set)])))
-                        plan))))]
+        plans
+        (update-vals
+          kept
+          (fn [^PendingExtension entry]
+            (let [choice (.-choice entry)
+                  plan   (build-extension db entry choice shrink?)]
+              (if-let [smaller (::smaller choice)]
+                (assoc plan ::smaller
+                       (assoc (build-extension db entry smaller shrink?)
+                              ::secondary? true))
+                plan))))]
     [plans (not (identical? kept reduced))]))
 
 (defn- plan-tables
@@ -471,19 +509,20 @@
 
 (defn- trace-finish
   [^List tables ^long n-1 node-ids finish]
-  (reduce
-    (fn [plans i]
-      (let [table (.get tables i)
-            in    (:in (first (:steps (first plans))))
-            plan  (table (dp-table-key table node-ids in))]
-        (cons (if (zero? (long i))
-                (dissoc plan ::join/merge-layout ::join/value-columns
-                        ::join/filtered-keys ::population/context
-                        ::join/key-sources)
-                (dissoc plan ::join/key-sources ::population/context))
-              plans)))
-    [(dissoc finish ::join/key-sources ::population/context)]
-    (range (dec n-1) -1 -1)))
+  (loop [i     n-1
+         plan  finish
+         plans ()]
+    (let [stage (dissoc plan ::join/key-sources ::population/context
+                        ::smaller ::secondary? ::parent)]
+      (if (zero? i)
+        (cons (dissoc stage ::join/merge-layout ::join/value-columns
+                      ::join/filtered-keys)
+              plans)
+        (let [table (.get tables (dec i))
+              in    (:in (first (:steps plan)))
+              prev  (or (::parent plan)
+                        (table (dp-table-key table node-ids in)))]
+          (recur (dec i) prev (cons stage plans)))))))
 
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]

@@ -36,6 +36,43 @@ LMDB suggests that:
 > by newer write transactions, thus the database can grow quickly. Write
 > transactions prevent other write transactions, since writes are serialized.
 
+## Read transactions
+
+Use `d/with-read-transaction` when several reads must agree, even if another
+thread commits between them. The snapshot starts on entry. A connection or
+DB binds a DB that you can pass directly to Datalog reads. Application KV
+tables in the same database share that snapshot.
+
+```clojure
+;; Open the application table once, before reading.
+(d/open-dbi (d/datalog-kv conn) "app-state")
+
+(d/with-read-transaction [db conn]
+  {:total (d/q '[:find (sum ?v) . :where [_ :balance ?v]] db)
+   :first-account (d/pull db [:balance] 1)
+   :revision (d/get-value (d/datalog-kv db) "app-state" :revision)})
+```
+
+For a standalone KV store, pass its handle. The binding is then a KV handle.
+
+```clojure
+(d/with-read-transaction [view kv]
+  [(d/get-value view "accounts" 1)
+   (d/get-value view "accounts" 2)])
+```
+
+Nested reads in the same environment reuse the snapshot. The body runs on
+the calling thread and releases its reader on return or exception. Create
+and access lazy entities inside the body, and finish consuming cursors there.
+Returning the DB or KV handle does not retain the snapshot. A future started
+from the body gets its own view.
+
+Other threads can continue writing. To read staged writes, pass the view
+from `d/with-transaction` or `d/with-transaction-kv`. Write outside the
+read-only body. Each embedded environment has its own snapshot. For remote
+databases, use an explicit server-side write transaction if several calls
+must see the same state.
+
 ## Empty and unchanged Datalog transactions
 
 A successful Datalog transaction consumes a transaction ID even when its report

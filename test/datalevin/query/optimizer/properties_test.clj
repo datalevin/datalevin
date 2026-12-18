@@ -1,0 +1,158 @@
+(ns datalevin.query.optimizer.properties-test
+  (:require
+   [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.parser :as dp]
+   [datalevin.query.optimizer.access-plan :as access]
+   [datalevin.query.optimizer.plan-build :as build]
+   [datalevin.query.optimizer.properties :as props]
+   [datalevin.query.plan :as plan]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]
+   [java.util IdentityHashMap]
+   [java.util.concurrent ConcurrentHashMap]))
+
+(use-fixtures :each db-fixture)
+
+(deftest dominance-requires-the-same-population-and-enough-information
+  (let [scope    '[?p :i ?i]
+        variant  (fn [cost key need]
+                   {:logical-key :branch
+                    :cost        cost
+                    :size        10
+                    :properties  {:bindings      '#{?p}
+                                  :complete?     true
+                                  :contributions {key #{need}}}})
+        exists   (variant 3 scope :existence)
+        counts   (variant 2 scope :multiplicity)
+        distinct (variant 4 scope :distinct-keys)
+        other    (assoc exists :logical-key :other)
+        frontier (reduce props/retain-property-alternative []
+                         [exists distinct counts other])]
+    (is (= [distinct counts other] frontier))
+    (is (props/alternative-satisfies? counts (:properties exists)))
+    (doseq [wrong ['[?p :i ?k] '[?q :i ?i] '[?p :k ?i]]]
+      (is (not (props/alternative-satisfies? (variant 1 wrong :multiplicity)
+                                            (:properties exists)))))
+    (is (not (props/alternative-satisfies? counts {:required-vars '#{?i}})))))
+
+(deftest joins-propagate-live-bindings-independently-of-order
+  (let [input {:bindings '#{?e} :ordering '[?e] :resumable? true}
+        join  {:type :index-join :produces '[?v] :preserves-outer-order? true}
+        index (props/propagate-physical-properties input join)
+        hash  (props/propagate-physical-properties
+                input (assoc join :type :hash-join))]
+    (is (= '#{?e ?v} (:bindings index) (:bindings hash)))
+    (is (= '[?e] (:ordering index)))
+    (is (nil? (:ordering hash)))
+    (is (not (:resumable? hash)))))
+
+(deftest access-must-export-witnesses-and-residual-join-keys
+  (doseq [form ['[:find ?p :with ?i :where [?p :i ?i] [?p :l ?l]]
+                '[:find ?p :where [?p :i ?i] [?i :l ?l]]]]
+    (let [parsed (dp/parse-query form)
+          check  (fn [cols]
+                   (access/check-access-bindings
+                     parsed {:expr {:covers #{(first (:qwhere parsed))}}
+                             :step {:cols cols}}))]
+      (is (= :missing-consumer-bindings
+             (:unavailable-reason (check '[?p]))))
+      (is (not (:unavailable? (check '[?p ?i])))))))
+
+(deftest prepared-access-cannot-win-by-dropping-a-witness
+  (let [parsed (dp/parse-query '[:find ?p :with ?i :where [?p :i ?i]])
+        demand {:quality :exact :required-vars '#{?p ?i}}
+        source (fn [cols cost]
+                 {:prepared? true
+                  :expr      {:covers (set (:qwhere parsed))}
+                  :step      {:cols cols}
+                  :demand    demand
+                  :path      {:quality :exact :capabilities #{:complete}}
+                  :estimate  {:rows 1 :cost cost :per-row cost
+                              :conventional-cost 300}})
+        paths  [(source '[?p] 1) (source '[?p ?i] 2)]
+        plan   (props/build-property-memo
+                 {:parsed-q parsed :access-plans paths})
+        winner (props/selected-alternative plan)]
+    (is (= 1 (count (:access-plans plan))))
+    (is (= :access (:kind winner)))
+    (is (= '#{?p ?i} (get-in winner [:properties :bindings])))
+    (is (= '[?p ?i] (get-in winner [:plan :fragment-cols])))))
+
+(deftest witness-cost-can-change-the-aggregate-winner
+  (let [many {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}]
+    (with-open [^Closeable conn (d/create-conn nil {:i many :l many}
+                                               {:wal? false :cache-limit 0})]
+      (d/transact! conn [{:db/id 1 :i [1 2 3] :l [1 2 3 4]}
+                         {:db/id 2 :i [1 2]}
+                         {:db/id 3 :l [1 2]}])
+      (doseq [[witness attr winner answer]
+              [['?i :i :conventional 3] ['?l :l :factored-aggregate 4]]]
+        (let [form   (into [:find '(count ?p) '. :with witness]
+                           '[:where [?p :i ?i] [?p :l ?l]])
+              plan   (d/explain {:run? true} form @conn)
+              demand (:physical-plan-demand plan)
+              paths  (:physical-plan-alternatives plan)]
+          (is (= answer (:result plan)))
+          (is (= '#{?p} (:required-vars demand)))
+          (is (= #{:multiplicity}
+                 (get (:contributions demand) ['?p attr witness])))
+          (is (= #{'[?p :i ?i] '[?p :l ?l]}
+                 (set (keys (:contributions demand)))))
+          (is (= [:conventional :factored-aggregate] (mapv :kind paths)))
+          (is (every? #(props/alternative-satisfies? % demand) paths))
+          (is (= winner (get-in plan [:selected-plan-alternative :kind])
+                 (get-in plan [:executed-plan-alternative :kind]))))))))
+
+(defn- three-way-plan [required ids limit]
+  (let [root    (plan/->Plan
+                  [(plan/map->InitStep {:out '[?e] :cols '[?e]
+                                       :strata '[#{?e}] :seen-or-joins #{}})]
+                  7 100 0)
+        base    (fn [target attr cost size]
+                  (let [init (plan/map->InitStep
+                               {:attr attr :vars [target '?e]
+                                :cols [target #{attr '?e}]})]
+                    (plan/->Plan [init] cost size 0)))
+        bases   {'[?a] (base '?a :a 0 1000)
+                 '[?b] (base '?b :b 100000 100)}
+        edge    (fn [target attr needs]
+                  (#'build/->SearchEdge
+                    '?e target (get ids '?e) (get ids target)
+                    [{:type :_ref :attr attr :tgt target}] needs))
+        visit   (#'build/frontier-reducer
+                  [(edge '?a :a required) (edge '?b :b nil)] ids)
+        ratios  (doto (ConcurrentHashMap.)
+                  (.put [:_ref :a] 10.0)
+                  (.put [:_ref :b] 1.0))
+        advance (fn [previous]
+                  (#'build/finish-layer
+                    nil (#'build/plans nil {} {} ids visit bases {}
+                                       '{?b #{?a}} previous ratios
+                                       (IdentityHashMap.))
+                    ids limit true))
+        initial {'[?e] root}
+        start   (if ids (#'build/dp-initial-plans initial ids) initial)
+        tables  (#'build/plan-tables 3 start advance)]
+    [(first (vals (second tables))) (#'build/trace-steps tables 2 ids)]))
+
+(deftest cheaper-hash-prefix-can-lose-on-the-next-join
+  (binding [c/hash-join-min-input-size          0
+            c/magic-cost-hash-join              0.0
+            c/magic-cost-hash-join-output-tuple 0.0
+            c/magic-cost-hash-join-output-cell  0.0]
+    ;; Check both key representations before and after order pruning.
+    (doseq [ids   [nil '{?e 0 ?a 1 ?b 2}]
+            limit [0 20]]
+      (let [[prefix compact] (three-way-plan [] ids limit)
+            [live expanded]  (three-way-plan '[?a] ids limit)
+            kind             #(plan/-type (first (:steps %)))]
+        (is (= :hash-join (kind prefix) (kind live) (kind (second expanded))))
+        (is (= :semi-join (kind (second compact))))
+        (is (< (long (:cost (last compact))) (long (:cost (last expanded)))))
+        (is (not-any? #(or (::build/secondary? %)
+                           (::build/smaller %)
+                           (::build/parent %))
+                      compact))))))

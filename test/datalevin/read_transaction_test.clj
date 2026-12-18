@@ -1,0 +1,163 @@
+(ns datalevin.read-transaction-test
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.protocol :as protocol]
+   [datalevin.pull-api :as pull]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]
+   [java.nio ByteBuffer]))
+
+(use-fixtures :each db-fixture)
+
+(def schema
+  {:balance {:db/valueType :db.type/long}
+   :friend  {:db/valueType :db.type/ref}
+   :name    {:db/unique :db.unique/identity}})
+
+(def balance '[:find ?v . :where [1 :balance ?v]])
+
+(defn- commit! [conn ^long n]
+  (d/with-transaction [tx conn]
+    (d/transact! tx [{:db/id 1 :balance n :friend 2}
+                     {:db/id 2 :balance (- 100 n)}])
+    (d/transact-kv (d/datalog-kv tx) "app" [[:put :balance n]])))
+
+(defn- concurrent-commit! [conn n]
+  ;; Fill the newer revision's query and index caches on the writer thread.
+  (let [writer (future
+                 (commit! conn n)
+                 (d/pull @conn [:balance] 2)
+                 (d/q balance @conn))]
+    (is (= n (deref writer 10000 ::timeout)))))
+
+(deftest shared-read-transaction
+  (doseq [wal? [false true]
+          source [identity deref d/datalog-kv]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
+      (d/open-dbi (d/datalog-kv conn) "app")
+      (commit! conn 70)
+      (let [db     @conn
+            query  (d/prepare-q db balance)
+            lookup (d/prepare-pull db [:balance])]
+        (is (= :done
+               (d/with-read-transaction [view (source conn)]
+                 ;; Pin on entry, even before the first user read.
+                 (concurrent-commit! conn 60)
+                 (let [kv (if (d/db? view) (d/datalog-kv view) view)]
+                   (is (= 70 (d/get-value kv "app" :balance)))
+                   (is (= 70 (d/q balance db) (query [])))
+                   (is (= {:balance 30} (lookup 2)))
+                   (d/with-read-transaction [nested kv]
+                     (is (= [[:balance 70]]
+                            (d/get-range nested "app" [:all])))
+                     (is (= [{:balance 70} {:balance 30}]
+                            (d/pull-many db [:balance] [1 2]))))
+                   (is (= 70 (d/get-value kv "app" :balance))))
+                 :done)))
+        (is (= 60 (query [])))
+        (is (= {:balance 40} (lookup 2)))
+        (is (= 60 (d/get-value (d/datalog-kv conn) "app" :balance)))))))
+
+(deftest pull-pins-the-whole-traversal
+  (doseq [mode [:pull :prepared :many]]
+    (testing (name mode)
+      (with-open [^Closeable conn (d/create-conn nil schema)]
+        (d/open-dbi (d/datalog-kv conn) "app")
+        (commit! conn 70)
+        (let [fired   (atom false)
+              opts    {:visitor
+                       (fn [_ e _ _]
+                         (when (and (= e 1)
+                                    (compare-and-set! fired false true))
+                           (concurrent-commit! conn 60)))}
+              pattern [:balance {:friend [:balance]}]
+              db      @conn
+              result  (case mode
+                        :pull     (d/pull db pattern 1 opts)
+                        :prepared ((d/prepare-pull db pattern opts) 1)
+                        :many     (d/pull-many db [:balance] [1 2] opts))]
+          (is @fired)
+          (is (= (if (= mode :many)
+                   [{:balance 70} {:balance 30}]
+                   {:balance 70 :friend {:balance 30}})
+                 result))
+          (is (= {:balance 60 :friend {:balance 40}}
+                 (d/pull db pattern 1))))))))
+
+(deftest read-only-and-exception-cleanup
+  (with-open [^Closeable conn (d/create-conn nil schema)]
+    (d/open-dbi (d/datalog-kv conn) "app")
+    (commit! conn 70)
+    (is (thrown-with-msg? Exception #"stop"
+          (d/with-read-transaction [db conn]
+            (let [kv (d/datalog-kv db)]
+              (is (thrown-with-msg? Exception #"read transaction"
+                    (d/transact! conn [{:db/id 1 :balance 0}])))
+              (is (thrown-with-msg? Exception #"read transaction"
+                    (d/transact-kv kv "app" [[:put :balance 0]])))
+              (is (thrown-with-msg? Exception #"read transaction"
+                    (d/with-transaction [tx conn] @tx)))
+              (is (thrown-with-msg? Exception #"read transaction"
+                    (d/with-transaction-kv [tx kv] tx)))
+              (is (= 70 (d/q balance db)))
+              (throw (ex-info "stop" {}))))))
+    (commit! conn 55)
+    (is (= 55 (d/q balance @conn)))
+    (d/with-transaction [tx conn]
+      (d/transact! tx [{:db/id 1 :balance 10}])
+      (d/with-read-transaction [db tx]
+        (is (= 10 (d/q balance db)))
+        (is (= {:balance 10} (d/pull db [:balance] 1))))
+      (d/abort-transact tx))
+    (is (= 55 (d/q balance @conn)))))
+
+(deftest standalone-kv-read-transaction
+  (d/with-kv [kv nil]
+    (d/open-dbi kv "a")
+    (d/open-dbi kv "b")
+    (d/transact-kv kv [[:put "a" 1 10] [:put "b" 1 20]])
+    (d/with-read-transaction [view kv]
+      (is (= 10 (d/get-value view "a" 1)))
+      (let [writer (future
+                     (d/transact-kv kv [[:put "a" 1 11] [:put "b" 1 21]]))]
+        (is (= :transacted (deref writer 10000 ::timeout))))
+      (is (= 20 (d/get-value view "b" 1)))
+      (is (thrown-with-msg? Exception #"read transaction"
+            (d/update-kv view "a" 1 inc))))
+    (is (= 21 (d/get-value kv "b" 1)))))
+
+(deftest read-transaction-includes-the-schema
+  (with-open [^Closeable conn (d/create-conn nil schema)]
+    (d/transact! conn [{:db/id 1 :name "a" :balance 70}])
+    (d/with-read-transaction [kv (d/datalog-kv conn)]
+      (let [rename (future
+                     (d/update-schema conn {} nil {:balance :renamed}))]
+        (is (map? (deref rename 10000 ::timeout))))
+      (is (contains? (d/schema conn) :balance))
+      (d/with-read-transaction [db conn]
+        (is (identical? kv (d/datalog-kv db)))
+        (is (= 70 (d/q balance db)))
+        (is (= {:balance 70} (d/pull db [:balance] [:name "a"])))
+        (is (= 70 (:balance (d/touch (d/entity db 1)))))
+        (is (= [:balance] (mapv :a (d/datoms db :ave :balance))))))
+    (is (= {:renamed 70} (d/pull @conn [:renamed] 1)))))
+
+(deftest encoded-pulls-resolve-lookup-refs-at-encoding
+  (with-open [^Closeable conn (d/create-conn nil schema)]
+    (d/transact! conn [{:db/id 1 :name "a" :balance 70}
+                       {:db/id 2 :name "b" :balance 30}])
+    (let [db      @conn
+          pattern [:db/id :balance]
+          ref     [:name "a"]
+          reader  (pull/pull-reader pattern nil)
+          results [(pull/read-result db pattern ref nil) (reader db ref true)]]
+      (d/transact! conn [[:db/retract 1 :name "a"]
+                         [:db/add 1 :balance 60]
+                         [:db/add 2 :name "a"]])
+      (doseq [result results]
+        (let [buffer (ByteBuffer/allocate 4096)]
+          (protocol/write-message-bf buffer {:result result})
+          (is (= {:db/id 2 :balance 30}
+                 (:result (first (protocol/receive-one-message buffer))))))))))

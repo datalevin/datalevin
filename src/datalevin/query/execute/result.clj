@@ -267,9 +267,12 @@
            memo-summary     (some-> property-memo qo/property-memo-summary)
            special-plan     (or column-scan-plan triangle-join-plan
                                 fused-aggregation-plan)
-           selected-summary (if special-plan
-                              {:kind (:operator special-plan)}
-                              (:selected memo-summary))
+           selected-summary
+           (if (and special-plan
+                    (not= (:operator special-plan)
+                          (get-in memo-summary [:selected :kind])))
+             {:kind (:operator special-plan)}
+             (:selected memo-summary))
            runtime-post-top-k
            (:post-top-k-enrichment @qplan/*explain*)
            conventional-cost
@@ -299,6 +302,8 @@
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
+             fused-aggregation-fallback
+             {:kind :conventional :fallback fused-aggregation-fallback}
              special-plan           selected-summary
              access-path-execution
              (cond-> selected-summary
@@ -349,6 +354,7 @@
                (= :access (get-in memo-summary [:selected :kind]))
                :physical-plan-alternatives (:alternatives memo-summary)
                :physical-plan-subsets (:subsets memo-summary)
+               :physical-plan-demand (:demand memo-summary)
                :selected-plan-alternative selected-summary
                :recommended-plan-alternative selected-summary
                :executed-plan-alternative executed-summary)))))

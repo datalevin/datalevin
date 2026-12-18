@@ -37,6 +37,26 @@
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
+;; A public read transaction is thread-local, just like its native reader.
+;; Use environment identity so aliases share the same write restriction.
+(def ^:private ^ThreadLocal read-only-envs (ThreadLocal.))
+
+(defn with-read-only [kv f]
+  (let [previous (.get read-only-envs)]
+    (.set read-only-envs (conj previous (kv-info kv)))
+    (try (f)
+         (finally
+           (if previous
+             (.set read-only-envs previous)
+             (.remove read-only-envs))))))
+
+(defn assert-writable! [kv]
+  (when-let [envs (.get read-only-envs)]
+    (let [env (kv-info kv)]
+      (when (some #(identical? env %) envs)
+        (raise "Cannot write inside a read transaction"
+               {:error :transaction/read-only})))))
+
 (defprotocol IWriterContext
   (^WriterContext writer-context [view]
     "Return the native writer's owned mutable context, or nil for other
@@ -842,6 +862,7 @@
   [[db orig-db opts] & body]
   `(let [orig-db# ~orig-db
          opts#    ~opts]
+     (assert-writable! orig-db#)
      (if-let [control# (some-> (kv-info orig-db#) deref :independent-control)]
        (do (datalevin.interface/check-ready orig-db#)
            (cond
@@ -950,5 +971,6 @@
   ([this dbi-name txs k-type v-type]
    (transact-kv-async this dbi-name txs k-type v-type nil))
   ([this dbi-name txs k-type v-type callback]
+   (assert-writable! this)
    (a/exec (a/get-executor)
            (->AsyncKVTx this dbi-name txs k-type v-type callback))))

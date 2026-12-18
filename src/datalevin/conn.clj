@@ -21,6 +21,7 @@
    [datalevin.db.tx.template :as txtemplate]
    [datalevin.prepare :as prepare]
    [datalevin.prepared :as prepared]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.lmdb :as l]
    [datalevin.storage :as s]
    [datalevin.async :as a]
@@ -32,6 +33,7 @@
    [datalevin.tx-group.compat :as group]
    [datalevin.validate :as vld])
   (:import
+   [datalevin.binding.cpp CppLMDB]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.remote DatalogStore]
@@ -65,6 +67,30 @@
       :else
       (raise "Datalog DB does not expose a KV handle"
                {:store store}))))
+
+(defn read-transaction
+  "Call f with a DB or KV handle under an embedded read transaction."
+  [source f]
+  (let [view  (if (instance? clojure.lang.IDeref source) @source source)
+        db?   (instance? DB view)
+        store (when db? (.-store ^DB view))
+        lmdb  (if db?
+                (when (instance? Store store) (.-lmdb ^Store store))
+                view)]
+    (when-not (instance? CppLMDB (kv/raw-lmdb lmdb))
+      (raise "A read transaction requires an embedded connection, DB or KV"
+             {:error :transaction/unsupported-read-source}))
+    (i/check-ready lmdb)
+    (let [run #(l/with-read-only lmdb (fn [] (f view)))]
+      (cond
+        db?               (db/with-read-view view run)
+        (l/writing? lmdb) (run)
+        :else             (snapshot/with-reader lmdb nil run)))))
+
+(defn ^:no-doc assert-writable! [conn]
+  (let [store (:store @conn)]
+    (when (instance? Store store)
+      (l/assert-writable! (.-lmdb ^Store store)))))
 
 (deftype ^:private CloseableConn [^clojure.lang.Atom state]
   clojure.lang.IDeref
@@ -148,6 +174,7 @@
 (defn close
   [conn]
   (when conn
+    (assert-writable! conn)
     (let [detached? (volatile! false)]
       (try
         (when-let [listeners (:db-listeners (meta conn))]
@@ -247,6 +274,7 @@
   [[conn orig-conn opts] & body]
   `(let [orig-conn# ~orig-conn
          opts#      ~opts]
+     (assert-writable! orig-conn#)
      (if-let [control# (datalog/control orig-conn#)]
        (datalog/with-transaction! control# orig-conn# (fn [~conn] ~@body) opts#)
        (with-compatibility-transaction [~conn orig-conn# opts#] ~@body))))
@@ -605,6 +633,7 @@
 (defn- transact-request!
   ([conn tx-data tx-meta] (transact-request! conn tx-data tx-meta nil))
   ([conn tx-data tx-meta submitted]
+   (assert-writable! conn)
    (let [submitted (or submitted (prepare-automatic-request conn tx-data))]
      ;; Remote preparation must run under the server's writer, including when
      ;; callers share a connection. Client-side simulated batching could
@@ -837,7 +866,8 @@
   "Return the schema of Datalog DB"
   [conn]
   {:pre [(conn? conn)]}
-  (i/schema ^Store (.-store ^DB @conn)))
+  (let [database @conn]
+    (db/with-read-view database #(db/-schema database))))
 
 (defn schema-snapshot
   "Return the complete schema and its revision from one storage snapshot."
@@ -871,6 +901,7 @@
    (update-schema conn schema-update del-attrs nil))
   ([conn schema-update del-attrs rename-map]
    {:pre [(conn? conn)]}
+   (assert-writable! conn)
    (vld/validate-schema-update schema-update)
    (let [^DB db       (db conn)
          ^Store store (.-store db)
@@ -887,6 +918,7 @@
    (update-schema-if-revision conn revision schema-update del-attrs nil))
   ([conn revision schema-update del-attrs rename-map]
    {:pre [(conn? conn)]}
+   (assert-writable! conn)
    (when-not (and (int? revision)
                   (not (neg? (long revision))))
      (raise "Expected schema revision must be a nonnegative long"
@@ -901,6 +933,7 @@
 (defn index-attr
   [conn attr]
   {:pre [(conn? conn)]}
+  (assert-writable! conn)
   (locking conn
     (let [store  (.-store ^DB (db conn))
           result (i/index-attr store attr)]
@@ -1020,6 +1053,7 @@
   ([conn tx-data] (transact-async conn tx-data nil))
   ([conn tx-data tx-meta] (transact-async conn tx-data tx-meta nil))
   ([conn tx-data tx-meta callback]
+   (assert-writable! conn)
    (a/exec (executor/get-executor)
            (->AsyncDLTx conn tx-data tx-meta callback))))
 

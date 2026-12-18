@@ -67,12 +67,14 @@
   false)
 
 (defn- check-writable! [db]
+  (l/assert-writable! db)
   (when-let [reason (:wal-read-only-reason @(i/kv-info db))]
     (raise "WAL database is open read-only"
            {:error reason :dir (i/env-dir db)})))
 
 (defn- write-control
   [db]
+  (l/assert-writable! db)
   (let [control (independent-control db)]
     (when-not (and (:server? control)
                    *server-write-slot-held?*)
@@ -573,6 +575,7 @@
 
   (close-kv
     [_]
+    (l/assert-writable! db)
     (when (and (l/writing? db)
                (independent-control db))
       (let [control (independent-control db)]
@@ -644,6 +647,7 @@
   (open-dbi [this dbi-name] (.open-dbi this dbi-name nil))
   (open-dbi
     [this dbi-name opts]
+    (l/assert-writable! db)
     (with-catalog-writer db dbi-name
       (when-let [check! (:check! (independent-control db))] (check!))
       (when (and (:embedded? (independent-control db))
@@ -664,6 +668,7 @@
   (open-list-dbi [this list-name] (.open-list-dbi this list-name nil))
   (open-list-dbi
     [this list-name opts]
+    (l/assert-writable! db)
     (with-catalog-writer db list-name
       (when-let [check! (:check! (independent-control db))] (check!))
       (when (and (:embedded? (independent-control db))

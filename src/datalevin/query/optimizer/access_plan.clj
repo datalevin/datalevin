@@ -29,6 +29,7 @@
             over-count-cap relation-size scaled-row-estimate]]
    [datalevin.query.optimizer.plan-cost
     :refer [adjusted-scan-ratio fast-clause-count]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.sampling
     :refer [access-sample-relation estimated-access-sample-stage-cost
             sample-context-size sample-relation-projection-count
@@ -986,6 +987,20 @@
                                 reusable? aborted? abort))
     plan))
 
+(defn check-access-bindings
+  "Reject a missing correlation key or witness before spending the
+  sampling budget or allowing a path into the subset memo."
+  [parsed {:keys [expr step outer-joins] :as plan}]
+  (if (or (::boundary plan) (nil? step) (nil? parsed))
+    plan
+    (let [boundary (req/access-boundary parsed expr outer-joins
+                                        (req/basis parsed))
+          plan     (assoc plan ::boundary boundary)]
+      (if (req/covers? {:bindings (set (:cols step))} boundary)
+        plan
+        (assoc plan :unavailable? true
+               :unavailable-reason :missing-consumer-bindings)))))
+
 (defn plan-access-joins
   "Add a greedy order for indexed pattern joins reachable from each access
    plan's initially produced variables. This is called only when access plans
@@ -1012,16 +1027,20 @@
                           (or (when (:step plan) plan)
                               (schedule-correlated-access
                                 plan-db parsed-q inputs plan))]
-                   (let [plan (assoc
-                                plan
-                                :sample-cost-budget remaining
-                                :joins
-                                (order-access-joins plan-db parsed-q plan)
-                                :join-candidates
-                                (access-join-candidates plan-db parsed-q plan))]
-                     (if (:correlated? plan)
+                   (let [plan (check-access-bindings parsed-q plan)]
+                     (if (:unavailable? plan)
                        plan
-                       (adjust-access-plan plan-db parsed-q inputs plan)))
+                       (let [plan
+                             (assoc plan
+                                    :sample-cost-budget remaining
+                                    :joins
+                                    (order-access-joins plan-db parsed-q plan)
+                                    :join-candidates
+                                    (access-join-candidates
+                                      plan-db parsed-q plan))]
+                         (if (:correlated? plan)
+                           plan
+                           (adjust-access-plan plan-db parsed-q inputs plan)))))
                    (assoc plan :unavailable? true))
                  plan)
                sample-cost

@@ -455,11 +455,13 @@
   ([^DB db pattern id] (pull* db pattern id {}))
   ([^DB db pattern id {:keys [timeout] :as opts}]
    {:pre [(db/db? db)]}
-   (if (and (nil? timeout)
-            (nil? timeout/*deadline*))
-     (pull-impl (parse-opts db pattern opts) id)
-     (binding [timeout/*deadline* (timeout/to-deadline timeout)]
-       (pull-impl (parse-opts db pattern opts) id)))))
+   (db/with-read-view db
+     (fn []
+       (if (and (nil? timeout)
+                (nil? timeout/*deadline*))
+         (pull-impl (parse-opts db pattern opts) id)
+         (binding [timeout/*deadline* (timeout/to-deadline timeout)]
+           (pull-impl (parse-opts db pattern opts) id)))))))
 
 (defn- remote-pull-result
   [db operation pattern ids opts execute]
@@ -483,93 +485,86 @@
   ([db pattern id]
    (pull db pattern id {})))
 
-(defn read-result
-  "Prepare a scalar pull for direct storage encoding. Other patterns, custom
-  codecs, deadlines and transaction overlays retain the ordinary pull path."
-  [^DB db pattern id {:keys [visitor timeout] :as opts}]
-  (let [store (.-store db)]
-    (if (and (instance? Store store)
-             (nil? visitor)
-             (nil? timeout)
-             (nil? timeout/*deadline*)
-             (not (db/pending-tx-cache? db)))
-      (let [_ (storage/maybe-ensure-current! store)
-            {^FlatPattern flat :flat :as parsed}
-            (parse-opts db pattern opts)]
-        (if (and flat
-                 (< (alength ^objects (.-names flat))
-                    (long c/+wire-datom-batch-size+))
-                 (not-any?
-                   #(cd/custom-type? (idx/value-type (get (.-schema flat) %)))
-                   (.-names flat)))
-          (when-some [eid (db/entid db id)]
-            (enc/read-result
-              #(storage/write-entity! store % eid (.-keys flat) (.-aids flat)
-                                      (.-id? flat))))
-          (pull-impl parsed id)))
-      (pull db pattern id opts))))
+(defn- direct-pattern?
+  [^FlatPattern flat]
+  (and flat
+       (< (alength ^objects (.-names flat)) (long c/+wire-datom-batch-size+))
+       (not-any? #(cd/custom-type? (idx/value-type (get (.-schema flat) %)))
+                 (.-names flat))))
+
+(defn- encoded-pull
+  "Resolve lookup refs in the same reader as the actual wire projection.
+  Buffer growth can retry the encoder on a newer schema."
+  [^DB db pattern id ^FlatPattern flat writer]
+  (enc/read-result
+    (fn [out]
+      (db/with-read-view db
+        (fn []
+          (if (identical? (.-schema flat) (db/-schema db))
+            (if-some [eid (db/entid db id)]
+              (do
+                (when writer (wire/select-layout! writer (.-layout flat)))
+                (storage/write-entity! (.-store db) out eid (.-keys flat)
+                                       (.-aids flat) (.-id? flat) writer))
+              (enc/write-value! out nil))
+            (enc/write-value! out (pull* db pattern id))))))))
 
 (deftype ^:no-doc PreparedPatternState [schema db parsed direct?])
 
+(defn- pattern-state
+  ^PreparedPatternState [^AtomicReference state db pattern opts]
+  (let [schema (db/-schema db)
+        ^PreparedPatternState previous (when state (.get state))]
+    (if (and previous
+             (identical? db (.-db previous))
+             (identical? schema (.-schema previous)))
+      previous
+      (let [parsed  (if (and previous
+                             (identical? schema (.-schema previous)))
+                      (assoc (.-parsed previous) :context
+                             (Context. db (:visitor opts)))
+                      (parse-opts db pattern opts))
+            current (PreparedPatternState. schema db parsed
+                                            (direct-pattern? (:flat parsed)))]
+        (when state (.set state current))
+        current))))
+
+(defn- read-pull
+  [^DB db pattern id {:keys [visitor timeout] :as opts} state encoded? writer]
+  (db/with-read-view db
+    (fn []
+      (let [current (pattern-state state db pattern opts)
+            parsed  (.-parsed current)]
+        (cond
+          (or timeout timeout/*deadline*)
+          (binding [timeout/*deadline* (timeout/to-deadline timeout)]
+            (pull-impl parsed id))
+
+          (and encoded?
+               (nil? visitor)
+               (.-direct? current)
+               (instance? Store (.-store db))
+               (not (db/pending-tx-cache? db)))
+          (let [^FlatPattern flat (:flat parsed)]
+            (encoded-pull db pattern id flat (when (.-layout flat) writer)))
+
+          :else (pull-impl parsed id))))))
+
+(defn read-result
+  "Prepare a scalar pull for direct storage encoding. Other patterns, custom
+  codecs, deadlines and transaction overlays retain the ordinary pull path."
+  [db pattern id opts]
+  (read-pull db pattern id opts nil true nil))
+
 (defn pull-reader
-  "Prepare a pull's fixed pattern and options. Retain its parsed projection
-  and context while the schema and DB view match; never retain a snapshot."
+  "Retain parsed projections while the schema and DB view match. Acquire
+  the current snapshot for each invocation."
   ([pattern opts] (pull-reader pattern opts nil))
-  ([pattern {:keys [visitor timeout] :as opts} response-writer]
+  ([pattern opts response-writer]
    (let [state (AtomicReference.)]
-     (fn [^DB db id encoded?]
+     (fn [db id encoded?]
        (when response-writer (wire/begin-response! response-writer))
-       (let [store  (.-store db)
-
-             _      (when (instance? Store store)
-                      (storage/maybe-ensure-current! store))
-
-             schema (db/-schema db)
-             ^PreparedPatternState previous
-             (.get state)
-             ^PreparedPatternState current
-             (if (and previous
-                      (identical? db (.-db previous))
-                      (identical? schema (.-schema previous)))
-               previous
-               (let [parsed
-                     (if (and previous
-                              (identical? schema (.-schema previous)))
-                       (assoc (.-parsed previous) :context
-                              (Context. db visitor))
-                       (parse-opts db pattern opts))
-                     ^FlatPattern flat (:flat parsed)
-                     direct?
-                     (and flat
-                          (nil? visitor)
-                          (nil? timeout)
-                          (< (alength ^objects (.-names flat))
-                             (long c/+wire-datom-batch-size+))
-                          (not-any? #(cd/custom-type?
-                                       (idx/value-type (get schema %)))
-                                    (.-names flat)))
-                     current
-                     (PreparedPatternState. schema db parsed direct?)]
-                 (.set state current)
-                 current))
-             parsed (.-parsed current)]
-         (if (and encoded?
-                  (.-direct? current)
-                  (instance? Store store)
-                  (nil? timeout/*deadline*)
-                  (not (db/pending-tx-cache? db)))
-           (when-some [eid (db/entid db id)]
-             (let [^FlatPattern flat (:flat parsed)
-                   writer            (when (.-layout flat) response-writer)]
-               (when writer (wire/select-layout! writer (.-layout flat)))
-               (enc/read-result
-                 #(storage/write-entity! store % eid (.-keys flat)
-                                         (.-aids flat) (.-id? flat) writer))))
-           (if (and (nil? timeout)
-                    (nil? timeout/*deadline*))
-             (pull-impl parsed id)
-             (binding [timeout/*deadline* (timeout/to-deadline timeout)]
-               (pull-impl parsed id)))))))))
+       (read-pull db pattern id opts state encoded? response-writer)))))
 
 (defn prepare-pull
   "Prepare a reusable pull for a DB view. Execute it with an entity ID or
@@ -592,7 +587,8 @@
              k               [pattern opts]
              reader          (or (.get cache k)
                                  (let [r (pull-reader pattern opts)]
-                                   (parse-opts db pattern opts)
+                                   (db/with-read-view db
+                                     #(parse-opts db pattern opts))
                                    (.put cache k r)
                                    r))]
          (prepared/prepared-read #(reader db % false)
@@ -603,20 +599,19 @@
   ([^DB db pattern ids {:keys [timeout] :as opts}]
    {:pre [(db/db? db)]}
    (binding [timeout/*deadline* (timeout/effective-deadline timeout)]
-     (let [store (.-store db)
-
-           _     (when (instance? Store store)
-                   (storage/maybe-ensure-current! store))
-
-           {^FlatPattern flat :flat :as parsed-opts}
-           (parse-opts db pattern opts)]
-       (if (and flat
-                (nil? (:visitor opts))
-                (instance? Store store)
-                (not (db/pending-tx-cache? db)))
-         (storage/select-entities store (mapv #(db/entid db %) ids)
-                                  (.-names flat) (.-aids flat) (.-id? flat))
-         (mapv #(pull-impl parsed-opts %) ids))))))
+     (db/with-read-view db
+       (fn []
+         (let [store (.-store db)
+               {^FlatPattern flat :flat :as parsed}
+               (parse-opts db pattern opts)]
+           (if (and flat
+                    (nil? (:visitor opts))
+                    (instance? Store store)
+                    (not (db/pending-tx-cache? db)))
+             (storage/select-entities
+               store (mapv #(db/entid db %) ids)
+               (.-names flat) (.-aids flat) (.-id? flat))
+             (mapv #(pull-impl parsed %) ids))))))))
 
 (defn pull-many
   ([db pattern id opts]

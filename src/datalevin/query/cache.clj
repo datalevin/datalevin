@@ -14,14 +14,12 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.db.read-cache :as read-cache]
    [datalevin.interface :refer [db-name dir]]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
    [datalevin.query.execute :as qexec]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.shape :as shape]
-   [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as s])
   (:import
    [datalevin.db DB]
@@ -37,20 +35,11 @@
 (defn run-query
   "Execute a cache miss, after the caller establishes its query runtime."
   [parsed-q inputs execute]
-  ;; Refresh live store metadata, including document indexes. Native queries
-  ;; take their schema from the same reader as the datoms.
   (letfn [(run [remaining]
             (if (seq remaining)
-              (let [input (first remaining)
-                    store (when (db/db? input) (.-store ^DB input))]
-                (when (and store (not (db/pending-tx-cache? input)))
-                  (s/maybe-ensure-current! store))
-                (if (and (instance? Store store)
-                         (not (read-cache/writing-view? store)))
-                  (snapshot/with-reader
-                    (.-lmdb ^Store store) (read-cache/cache-for-store store)
-                    #(s/capture-read-schema store %)
-                    #(run (next remaining)))
+              (let [input (first remaining)]
+                (if (db/db? input)
+                  (db/with-read-view input #(run (next remaining)))
                   (recur (next remaining))))
               (if execute (execute inputs) (qexec/q* parsed-q inputs))))]
     (run inputs)))

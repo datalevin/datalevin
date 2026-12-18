@@ -2,11 +2,21 @@
 
 ## WIP
 
+### Added
+- [Storage] `d/with-read-transaction` to ensure all reads are against a
+  consistent snapshot.
+
 ### Fixed
 - [CLI] broken dtlv binary.
+- [Datalog] `or-join` missing constraints
+[#400](https://github.com/datalevin/datalevin/issues/400).
 
 ### Changed
 - [Datalog] remove background sampler, collecting during txn instead.
+
+### Improved
+- [Datalog] avoid slow down when transacting values containing
+`clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
 
 ## 1.2.13 (2026-12-16)
 

@@ -17,8 +17,6 @@
    [datalevin.index :as index]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
-   [datalevin.storage :as storage]
-   [datalevin.storage.schema :as schema]
    [datalevin.query.source :as source]
    [datalevin.query.source.native-compression :as compression]
    [datalevin.query.source.native-value :as native-value]
@@ -46,26 +44,28 @@
   [databases f]
   (doseq [database databases]
     (validate! database))
-  (letfn [(pin [stores snapshots]
-            (if-let [^Store store (first stores)]
-              (let [kv (.-lmdb store)]
-                (storage/maybe-ensure-current! store)
-                (custom/with-snapshot kv
-                  (let [schema   (schema/load-schema kv)
-                        closed?  (atom false)
-                        context  ^datalevin.custom_datalog.ReadContext
-                        (.get custom/read-context)
-                        snapshot {:kv      kv
-                                  :schema  schema
-                                  :closed? closed?
-                                  :thread  (Thread/currentThread)
-                                  :rtx     (.-rtx context)}]
-                    (try
-                      (pin (next stores) (assoc snapshots store snapshot))
-                      (finally
-                        (reset! closed? true))))))
+  (letfn [(pin [remaining snapshots]
+            (if-let [^DB database (first remaining)]
+              (let [^Store store (.-store database)
+                    kv           (.-lmdb store)]
+                (if (contains? snapshots store)
+                  (recur (next remaining) snapshots)
+                  (db/with-read-view database
+                    (fn []
+                      (custom/with-snapshot kv
+                        (let [closed? (atom false)
+                              ^datalevin.custom_datalog.ReadContext context
+                              (.get custom/read-context)
+                              view    {:kv      kv
+                                       :schema  (db/-schema database)
+                                       :closed? closed?
+                                       :thread  (Thread/currentThread)
+                                       :rtx     (.-rtx context)}]
+                          (try
+                            (pin (next remaining) (assoc snapshots store view))
+                            (finally (reset! closed? true)))))))))
               (f snapshots)))]
-    (pin (distinct (map #(.-store ^DB %) databases)) {})))
+    (pin databases {})))
 
 (defn- logical-scalar
   [t]

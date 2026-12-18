@@ -140,8 +140,9 @@ Only usable for debug output.
 (def ^{:arglists '([db pattern id opts]
                    [db pattern id])
        :doc
-       "Fetches data from a Datalog database using recursive declarative
-  description. See
+       "Fetches data from a Datalog database using a recursive declarative
+  description. Lookup references and nested entities share one snapshot.
+  See
   [Datomic pull reference](https://docs.datomic.com/on-prem/pull.html).
 
   Unlike [[entity]], returns plain Clojure map (not lazy).
@@ -169,8 +170,8 @@ Only usable for debug output.
 
 (def ^{:arglists '([db pattern id opts]
                    [db pattern id])
-       :doc      "Same as [[pull]], but accepts sequence of ids and returns
-  sequence of maps.
+       :doc      "Same as [[pull]], but accepts a sequence of ids and returns
+  a sequence of maps. All ids are read from the same snapshot.
 
   Usage:
 
@@ -510,6 +511,33 @@ Only usable for debug output.
 
 (u/import-macro l/with-transaction-kv)
 (u/import-macro conn/with-transaction)
+
+(defn with-read-transaction-fn
+  "Call f with the view described by [[with-read-transaction]]."
+  [source f]
+  (conn/read-transaction source f))
+
+(defmacro with-read-transaction
+  "Read one consistent revision of an embedded database on the current
+  thread. A connection or DB binds a DB. A KV handle binds a KV handle.
+
+      (with-read-transaction [db conn]
+        [(pull db [:balance] 1)
+         (get-value (datalog-kv db) \"app-state\" :revision)])
+
+      (with-read-transaction [kv store]
+        [(get-value kv \"a\" 1) (get-value kv \"b\" 2)])
+
+  Queries, pulls and KV reads in the same environment share the reader.
+  Nested scopes reuse it. Passing a write transaction's view includes
+  staged changes. Writes to this environment are disallowed in the body.
+
+  Realize lazy results and access entity attributes inside the body. The
+  snapshot ends on return or exception. Handles do not retain it. Keep
+  scopes short so old pages can be reclaimed. Each environment has its own
+  snapshot. Remote handles are unsupported."
+  [[view source] & body]
+  `(with-read-transaction-fn ~source (fn [~view] ~@body)))
 (u/import-macro conn/with-conn)
 (u/import-macro conn/with-kv)
 
@@ -825,7 +853,7 @@ Only usable for debug output.
 
        ; find N entities with highest attr value (e.g. 10 latest posts)
        (->> (datoms db :ave attr) (reverse) (take N)) "}
-  datoms db/-datoms)
+  datoms db/datoms)
 
 (def ^{:arglists '([db e a v])
        :doc      "Datom lookup in Datalog db. Returns a sequence of datoms
@@ -895,7 +923,8 @@ Only usable for debug output.
   Transactions maintain this count alongside the index. For databases
   created before count tracking, reads count index keys until the first
   write to that attribute initializes the count."}
-  cardinality db/-cardinality)
+  cardinality
+  (fn [db attr] (db/with-read-view db #(db/-cardinality db attr))))
 
 (def ^{:arglists '([db])
        :doc      "Return the current maximal entity id of a Datalog db"}
@@ -986,7 +1015,9 @@ Only usable for debug output.
 
        ; find all entities with age in a specific range (inclusive)
        (->> (index-range db :age 18 60) (map :e))"}
-  index-range db/-index-range)
+  index-range
+  (fn [db attr start end]
+    (db/with-read-view db #(db/-index-range db attr start end))))
 
 
 ;; Conn

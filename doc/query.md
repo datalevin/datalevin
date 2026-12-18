@@ -70,7 +70,10 @@ database, use your own connection and skip the setup above.
 When you query one database, all data patterns in a single `d/q` call read
 the same snapshot. If another client transfers money between two accounts
 while the query runs, you see both balances before the transfer or both
-after it. Separate calls can see different commits.
+after it. A single `d/pull` or `d/pull-many` also keeps one snapshot across
+lookup references, nested entities and all requested IDs. Separate calls can
+see different commits. Use a [read transaction](transact.md#read-transactions)
+to share a snapshot across calls in an embedded database.
 
 ## Inputs and result shapes
 

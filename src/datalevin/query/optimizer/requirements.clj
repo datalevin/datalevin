@@ -125,3 +125,49 @@
                (and (= :existence %)
                     (contains? delivers :multiplicity)))
           needs))
+
+(defn contributions
+  "Index branch quantities by correlation key, attribute and witness.
+  Even two occurrences of one attribute can have different consumers."
+  [branches field]
+  (into {}
+        (map (fn [{:keys [per attr var] :as branch}]
+               [[per attr var] (field branch)]))
+        branches))
+
+(defn covers?
+  "Check semantic coverage within one logical subset. Raw bindings and
+  reductions are separate properties. A conversion must be explicit."
+  [provided required]
+  (let [bindings (or (:required-vars required) (:bindings required))
+        needs    (:contributions required)]
+    (and (or (empty? bindings)
+             (set/subset? bindings (or (:bindings provided) #{})))
+         (or (empty? needs)
+             (every? (fn [[scope quantities]]
+                       (supplies? quantities
+                                  (get (:contributions provided) scope)))
+                     needs)))))
+
+(defn access-boundary
+  "Bindings a source must export before joins are enumerated. A removed
+  clause can share a variable with a later clause even when the result
+  omits it. Inputs remain available to the residual query."
+  [{:keys [qwhere qorig-where qin]} expr outer-joins basis]
+  (let [covered   (into (set (:covers expr)) (map :clause) outer-joins)
+        originals (:covered-originals expr)
+        [inside outside]
+        (reduce-kv
+          (fn [[inside outside] i clause]
+            (let [form (nth qorig-where i)
+                  vars (shape/collect-vars form)]
+              (if (or (contains? covered clause)
+                      (contains? originals form))
+                [(into inside vars) outside]
+                [inside (into outside vars)])))
+          [#{} #{}] (vec qwhere))
+        inputs    (into #{} (map :symbol) (dp/collect-vars-distinct qin))]
+    {:required-vars (set/difference
+                      (set/intersection inside (set/union basis outside))
+                      inputs)
+     :remaining-vars (set/union outside inputs)}))

@@ -19,6 +19,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.aggregate :as aggregate]
+   [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
@@ -91,16 +92,17 @@
                  (or (not grouped?)
                      (and (instance? FindRel qfind)
                           (= [e] groups))))
-        (let [columns (mapv #(column e sources %) elements)
-              aggs    (filterv #(not= :entity (first %)) columns)]
+        (let [columns  (mapv #(column e sources %) elements)
+              aggs     (filterv #(not= :entity (first %)) columns)
+              consumer (req/result parsed)]
           (when (and (every? some? columns)
                      (seq aggs))
             (when-let [factors (req/independent-branches
-                                 (req/result parsed) (:symbol e)
+                                 consumer (:symbol e)
                                  (mapv (fn [v a] {:var (:symbol v) :attr a})
                                        values attrs))]
               {:attrs attrs :columns columns :aggregates aggs
-               :factors factors
+               :consumer consumer :factors factors
                :selector (when k {:attr (:value k) :value (:value v)})
                :grouped? grouped?})))))))
 
@@ -224,11 +226,7 @@
     (when (and (pos? n)
                (if selector
                  (<= (long size) cap)
-                 ;; If the sole retained branch is already a cheapest
-                 ;; scan, ordinary EAV checks need no further expansion.
-                 (and (or (< 1 (count weights))
-                          (< n (long (sizes (first weights)))))
-                      (<= (long (sizes (last order))) (* 32 n))
+                 (and (<= (long (sizes (last order))) (* 32 n))
                       (<= n cap))))
       (assoc spec
              :initial-size (min 65536 n)
@@ -243,6 +241,8 @@
                                      :numeric? (boolean (numeric %)))
                              order)
              :scan-size (reduce + (vals sizes))
+             :sizes sizes
+             :smallest n
              :filter-props props
              :summary
              (cond-> {:operator (if general?
@@ -275,7 +275,7 @@
                    :schema-revision (metadata/schema-revision lmdb)))))
       (finally (i/return-rtx lmdb rtx)))))
 
-(defn- choose [^DB database {:keys [factors] :as spec}]
+(defn- candidate [^DB database {:keys [factors] :as spec}]
   (let [weights (into [] (keep #(when (:multiplicity (:needs %)) (:attr %)))
                       factors)]
     ;; With no multiplicative inputs, ordinary existence checks suffice.
@@ -289,8 +289,9 @@
                    (assoc spec :numeric numeric :weights weights
                           :factors (mapv #(delivery numeric %) factors))))))))
 
-(defn plan
-  "Require a standalone reader with nested snapshot reuse for all scans."
+(defn plan-memo
+  "Offer a factored alternative only on a standalone reader with nested
+  snapshot reuse across all scans."
   [{:keys [parsed-q graph sources rules rels late-clauses access-plans]
     :as   context}]
   (when (and *enabled?*
@@ -307,14 +308,21 @@
     (when-let [spec (if (some #(instance? Predicate %) (:qwhere parsed-q))
                       (range-layout parsed-q graph)
                       (layout parsed-q))]
-      (let [choice (choose (sources '$) spec)]
+      (let [names   (::req/original-vars context)
+            spec    (if (and qplan/*explain*
+                             (seq names))
+                      (update spec :factors
+                              (fn [fs]
+                                (mapv #(update % :var (fn [v] (get names v v)))
+                                      fs)))
+                      spec)
+            product (candidate (sources '$) spec)
+            memo    (when product (props/aggregate-memo context product))]
         (when qplan/*explain*
-          (let [names   (::req/original-vars context)
-                factors (:factors (or choice spec))]
-            (vswap! qplan/*explain* assoc-in
-                    [:consumer-requirements :branches]
-                    (mapv #(update % :var (fn [v] (get names v v))) factors))))
-        choice))))
+          (vswap! qplan/*explain* assoc-in
+                  [:consumer-requirements :branches]
+                  (:factors (or (get-in memo [:selected :plan]) spec))))
+        memo))))
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 

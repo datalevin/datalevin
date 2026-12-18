@@ -37,6 +37,7 @@
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scans]
    [datalevin.prepare :as prepare]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.udf :as udf]
    [datalevin.validate :as vld]
    [datalevin.relation :as rel]
@@ -826,33 +827,64 @@
         (cache/refresh-remote-cache! store)))
     true))
 
-(defn search-datoms [db e a v] (-search db [e a v]))
+(defn with-read-view
+  "Run a logical Datalog read on one native revision, including schema and
+  cache eligibility. Nested reads inherit the reader. A writer already owns
+  its transaction and must see staged changes."
+  [^DB db f]
+  (let [store (.-store db)]
+    (if (instance? Store store)
+      (let [lmdb (.-lmdb ^Store store)]
+        (if (or (l/writing? lmdb) (snapshot/schema-view lmdb))
+          (f)
+          (do
+            (when-not (pending-tx-cache? db)
+              (s/maybe-ensure-current! store))
+            (snapshot/with-reader lmdb (cache/cache-for-store store)
+              #(s/capture-read-schema store %) f))))
+      (f))))
 
-(defn count-datoms [db e a v] (-count db [e a v] nil))
+(defn search-datoms [db e a v]
+  (with-read-view db #(-search db [e a v])))
+
+(defn count-datoms [db e a v]
+  (with-read-view db #(-count db [e a v] nil)))
+
+(defn datoms
+  ([db index]
+   (datoms db index nil nil nil))
+  ([db index c1]
+   (datoms db index c1 nil nil))
+  ([db index c1 c2]
+   (datoms db index c1 c2 nil))
+  ([db index c1 c2 c3]
+   (with-read-view db #(-datoms db index c1 c2 c3)))
+  ([db index c1 c2 c3 n]
+   (with-read-view db #(-datoms db index c1 c2 c3 n))))
 
 (defn seek-datoms
   ([db index]
-   (-seek-datoms db index nil nil nil))
+   (seek-datoms db index nil nil nil))
   ([db index c1]
-   (-seek-datoms db index c1 nil nil))
+   (seek-datoms db index c1 nil nil))
   ([db index c1 c2]
-   (-seek-datoms db index c1 c2 nil))
+   (seek-datoms db index c1 c2 nil))
   ([db index c1 c2 c3]
-   (-seek-datoms db index c1 c2 c3))
+   (with-read-view db #(-seek-datoms db index c1 c2 c3)))
   ([db index c1 c2 c3 n]
-   (-seek-datoms db index c1 c2 c3 n)))
+   (with-read-view db #(-seek-datoms db index c1 c2 c3 n))))
 
 (defn rseek-datoms
   ([db index]
-   (-rseek-datoms db index nil nil nil))
+   (rseek-datoms db index nil nil nil))
   ([db index c1]
-   (-rseek-datoms db index c1 nil nil))
+   (rseek-datoms db index c1 nil nil))
   ([db index c1 c2]
-   (-rseek-datoms db index c1 c2 nil))
+   (rseek-datoms db index c1 c2 nil))
   ([db index c1 c2 c3]
-   (-rseek-datoms db index c1 c2 c3))
+   (with-read-view db #(-rseek-datoms db index c1 c2 c3)))
   ([db index c1 c2 c3 n]
-   (-rseek-datoms db index c1 c2 c3 n)))
+   (with-read-view db #(-rseek-datoms db index c1 c2 c3 n))))
 
 (defn max-eid [db] (init-max-eid (:store db)))
 
@@ -1189,7 +1221,10 @@
 
 (defn tuple-source? ^Boolean [db attr] (txcommon/tuple-source? db attr))
 
-(defn entid [db eid] (txcommon/entid db eid))
+(defn entid [db eid]
+  (if (integer? eid)
+    (txcommon/entid db eid)
+    (with-read-view db #(txcommon/entid db eid))))
 
 (defn entid-strict [db eid] (txcommon/entid-strict db eid))
 

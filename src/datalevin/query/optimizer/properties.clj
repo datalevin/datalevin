@@ -8,21 +8,22 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.properties
-  "Physical properties and selection of conventional and access
-  alternatives in the property memo."
+  "Compare physical alternatives within one logical subset. Preserve
+  the bindings and scoped contributions needed by downstream consumers."
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.query-util :as qu]
    [datalevin.query.access :as qaccess]
-   [datalevin.query.optimizer.access-plan
-    :refer [access-join-from-bound]]
+   [datalevin.query.optimizer.access-plan :as access
+    :refer [access-join-from-bound check-access-bindings]]
    [datalevin.query.optimizer.estimates
     :refer [conventional-access-cost estimate-hash-join-cost
             estimate-link-cost estimate-round estimated-fragment-join-cost
-            estimated-plan-size top-k-enforcer-cost]]
+            estimated-plan-size materialized-output-cost top-k-enforcer-cost]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]))
 
 (defn- logical-plan-key
@@ -42,9 +43,11 @@
         access-cost   (conventional-access-cost access-plans)
         effective-late-cost
         (max (double late-cost) (double access-cost))
-        properties    (qplan/->PhysicalProperties
-                        (:ordering demand) false true :exact
-                        #{:complete :top-k-enforced})
+        properties
+        (assoc (qplan/->PhysicalProperties
+                 (:ordering demand) false true :exact
+                 #{:complete :top-k-enforced})
+               :bindings (:required-vars demand))
         enforcer-cost (top-k-enforcer-cost size demand)
         cost          (+ (double base-cost)
                          effective-late-cost
@@ -63,17 +66,21 @@
                        :enforcer          enforcer-cost})))
 
 (defn- root-access-properties
-  [fragment-properties demand]
-  (let [ordered? (seq (:ordering demand))]
-    (qplan/->PhysicalProperties
-      (when ordered? (:ordering demand))
-      false
-      true
-      (:quality fragment-properties)
-      (cond-> (set/difference (:capabilities fragment-properties)
-                              qaccess/top-k-proof-capabilities)
-        true     (conj :complete)
-        ordered? (conj :top-k-enforced)))))
+  [fragment-properties demand boundary]
+  (let [ordered? (seq (:ordering demand))
+        bindings (into (:bindings fragment-properties)
+                       (:remaining-vars boundary))]
+    (assoc
+      (qplan/->PhysicalProperties
+        (when ordered? (:ordering demand))
+        false
+        true
+        (:quality fragment-properties)
+        (cond-> (set/difference (:capabilities fragment-properties)
+                                qaccess/top-k-proof-capabilities)
+          true     (conj :complete)
+          ordered? (conj :top-k-enforced)))
+      :bindings (set/intersection bindings (:required-vars demand)))))
 
 (defn- fragment-output-cols
   [step joins]
@@ -153,7 +160,9 @@
                  (double unmodeled-join-cost)
                  physical-adjustment)))
         rows                (long (* outer-rows per-open-rows))
-        properties          (root-access-properties fragment-properties demand)
+        properties
+        (root-access-properties fragment-properties demand
+                                (::access/boundary access-plan))
         estimated-size
         (estimate-round
           (* (double rows)
@@ -212,7 +221,8 @@
   "Return true when provided physical properties are a superset of required
    properties for one logical subset."
   [provided required]
-  (and (ordering-satisfies? (:ordering provided) (:ordering required))
+  (and (req/covers? provided required)
+       (ordering-satisfies? (:ordering provided) (:ordering required))
        (or (not (:resumable? required)) (:resumable? provided))
        (or (not (:complete? required)) (:complete? provided))
        (quality-satisfies? (:quality provided) (:quality required))
@@ -220,12 +230,17 @@
 
 (defn- alternative-dominates?
   [left right]
-  (and (<= (double (:cost left)) (double (:cost right)))
+  (and (= (:logical-key left) (:logical-key right))
+       (if (and (instance? Long (:cost left))
+                (instance? Long (:cost right)))
+         (<= (long (:cost left)) (long (:cost right)))
+         (<= (double (:cost left)) (double (:cost right))))
        (<= (long (:size left)) (long (:size right)))
-       (properties-satisfy? (:properties left) (:properties right))))
+       (or (identical? (:properties left) (:properties right))
+           (properties-satisfy? (:properties left) (:properties right)))))
 
 (defn retain-property-alternative
-  "Retain a bounded Pareto frontier for alternatives implementing one logical
+  "Retain a Pareto frontier for alternatives implementing one logical
    subset. Cheaper alternatives with a property superset dominate."
   [alternatives candidate]
   (if (some #(alternative-dominates? % candidate) alternatives)
@@ -236,8 +251,7 @@
             alternatives)
       candidate)))
 
-(defn propagate-physical-properties
-  "Transfer physical properties through an access-aware physical operator."
+(defn- transfer-order
   [properties {:keys [type preserves-outer-order? ordering]}]
   (case type
     :filter properties
@@ -271,9 +285,20 @@
 
     properties))
 
+(defn propagate-physical-properties
+  "Index and hash joins extend their input bindings. Only an ordered
+  implementation can keep the input's ordering and resumability."
+  [properties {:keys [type produces] :as operator}]
+  (cond-> (transfer-order properties operator)
+    (and (#{:index-join :hash-join} type)
+         (seq produces))
+    (update :bindings (fnil into #{}) produces)))
+
 (defn alternative-satisfies?
   [{:keys [properties]} demand]
-  (and (quality-satisfies? (:quality properties) (:quality demand))
+  (and (req/covers? properties demand)
+       (quality-satisfies? (:quality properties) (:quality demand))
+       (ordering-satisfies? (:ordering properties) (:ordering demand))
        (or (:complete? properties)
            (and (= (:ordering properties) (:ordering demand))
                 (set/subset? qaccess/top-k-proof-capabilities
@@ -281,19 +306,91 @@
 
 (defn- choose-alternative
   [alternatives demand]
-  (first
-    (sort-by
-      (juxt :cost #(if (= :conventional (:kind %)) 0 1))
-      (filter #(alternative-satisfies? % demand) alternatives))))
+  ;; Both memos offer the conventional plan first. Keep it on a cost tie.
+  (reduce (fn [best candidate]
+            (if (and (or (nil? best)
+                         (< (double (:cost candidate)) (double (:cost best))))
+                     (alternative-satisfies? candidate demand))
+              candidate
+              best))
+          nil alternatives))
+
+(defn- aggregate-work
+  "Compare branch visits and materialization. Use the largest retained
+  posting population as a proxy for expansion, without multiplying global
+  counts. A selector can drive probes instead of scanning every index."
+  [{:keys [attrs weights scan-size summary sizes smallest]}]
+  (let [smallest  (long smallest)
+        selected  (:filter-size summary)
+        ;; Even an empty selector pays for an index seek. Its price is
+        ;; advisory and cannot prove that the group is empty.
+        inputs    (max 1 (long (or selected smallest)))
+        checks    (* (double inputs) (count attrs))
+        expands?  (or selected
+                      (< 1 (count weights))
+                      (< smallest (long (sizes (first weights)))))
+        expanded  (if selected
+                    inputs
+                    (reduce (fn [^long n attr] (max n (long (sizes attr))))
+                            smallest weights))
+        expansion (if expands?
+                    (+ (* (double inputs) ^double c/magic-cost-merge-scan-v)
+                       (materialized-output-cost
+                         (long expanded) (inc (count weights))))
+                    0.0)
+        visits    (if selected
+                    (min checks (double scan-size))
+                    (double scan-size))]
+    {:inputs inputs
+     :enumerate {:checks checks :expansion expansion}
+     :factored  {:visits visits :states (min smallest inputs)}}))
+
+(defn aggregate-memo
+  "Compare two complete implementations of the same independent branches.
+  Ordinary grouping converts the witness tuples to contributions. The
+  factored plan obtains those quantities directly while retaining the key."
+  [{:keys [graph]} {:keys [consumer factors summary grouped?] :as product}]
+  (let [key       (logical-plan-key graph)
+        terms     (req/contributions factors :needs)
+        retained  #{(:per (first factors))}
+        demand    (assoc consumer :required-vars retained
+                         :contributions terms :quality :exact)
+        props     (qplan/->PhysicalProperties
+                    (:ordering consumer) false true :exact #{:complete})
+        raw       (assoc props :bindings (:basis consumer)
+                         :contributions terms)
+        compact   (assoc props :bindings retained
+                         :contributions (req/contributions factors :delivers))
+        {:keys [inputs enumerate factored]}
+        (aggregate-work product)
+        rows      (if grouped? (long inputs) 1)
+        sort-cost (double (top-k-enforcer-cost rows demand))
+        variant
+        (fn [kind properties plan work]
+          (let [cost (reduce (fn [^double c x] (+ c (double x)))
+                             sort-cost (vals work))]
+            (assoc (qplan/->PlanAlternative
+                     kind key properties plan cost rows nil)
+                   :cost-breakdown (assoc work :enforcer sort-cost))))
+        ordinary  (variant :conventional raw nil enumerate)
+        variants  (cond-> [ordinary]
+                    (req/covers? compact demand)
+                    (conj (variant (:operator summary) compact product
+                                   factored)))
+        frontier  (reduce retain-property-alternative [] variants)]
+    (qplan/->PropertyMemo key demand variants
+                          (choose-alternative frontier demand)
+                          {key frontier})))
 
 (defn- access-fragment-properties
-  [path]
-  (qplan/->PhysicalProperties
-    (:ordering path)
-    (contains? (:capabilities path) :resumable)
-    (contains? (:capabilities path) :complete)
-    (:quality path)
-    (:capabilities path)))
+  [path step]
+  (assoc (qplan/->PhysicalProperties
+           (:ordering path)
+           (contains? (:capabilities path) :resumable)
+           (contains? (:capabilities path) :complete)
+           (:quality path)
+           (:capabilities path))
+         :bindings (set (:cols step))))
 
 (defn- add-subset-alternative
   [subsets alternative]
@@ -303,7 +400,7 @@
 (defn- access-subset-alternatives
   [{:keys [access-id expr path demand estimate step joins join-candidates]}]
   (let [joins       (vec (or join-candidates joins))
-        properties  (access-fragment-properties path)
+        properties  (access-fragment-properties path step)
         source-key  (set (:covers expr))
         adaptive?   (qaccess/adaptive-demand? path demand)
         estimated-source-size
@@ -374,7 +471,9 @@
                                     (qplan/->PlanAlternative
                                       :access-fragment logical-key
                                       (propagate-physical-properties
-                                        properties operator)
+                                        properties
+                                        (assoc operator
+                                               :produces (:produces-cols join)))
                                       (-> plan
                                           (update :joins conj join)
                                           (update :operators conj operator))
@@ -421,13 +520,15 @@
 
 (defn build-property-memo
   "For access queries, retain conventional and physical access alternatives
-   under one logical root until the query's ordering/quality demand is applied."
+   until the query's binding, ordering and quality demands are applied."
   [{:keys [access-plans access-demand graph] :as context}]
   (if (seq access-plans)
     (let [logical-key  (logical-plan-key graph)
           demand       (or access-demand (:demand (first access-plans)))
           executable   (into []
                              (comp
+                               (map #(check-access-bindings
+                                       (or (:query %) (:parsed-q context)) %))
                                (filter #(and (:step %)
                                              (not (:unavailable? %))))
                                (map-indexed #(assoc %2 :access-id %1)))

@@ -15,6 +15,7 @@
    datalevin.conn/with-compatibility-transaction hooks.datalevin/with-binding
    datalevin.core/with-conn hooks.datalevin/with-binding
    datalevin.core/with-kv hooks.datalevin/with-binding
+   datalevin.core/with-read-transaction hooks.datalevin/with-binding
    datalevin.core/with-transaction hooks.datalevin/with-binding
    datalevin.core/with-transaction-kv hooks.datalevin/with-binding
    datalevin.lmdb/with-transaction-kv hooks.datalevin/with-binding

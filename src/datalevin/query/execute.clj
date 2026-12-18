@@ -804,7 +804,14 @@
     (or (choose ::counts/plan (counts/plan context))
         (choose ::fused/plan (fused/plan context))
         (choose ::plan-grouped-reference/plan (grouped-reference/plan context))
-        (choose ::factored/plan (factored/plan context))
+        (when-let [memo (factored/plan-memo context)]
+          (let [planned (assoc context :property-memo memo)]
+            (if-let [product (:plan (qo/selected-alternative planned))]
+              (assoc planned ::factored/plan product
+                     :fused-aggregation-plan (:summary product))
+              (-> planned
+                  live-projection/plan
+                  aggregate-plan/plan-local-minima))))
         (choose ::shared-neighbor/plan (shared-neighbor/plan context)))))
 
 (defn- plan-triangle [context choose]
