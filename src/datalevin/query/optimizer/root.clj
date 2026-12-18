@@ -19,6 +19,7 @@
    [datalevin.query.execute.shared-neighbor :as neighbor]
    [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate]
+   [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.grouped-reference :as reference]
    [datalevin.query.optimizer.live-projection :as projection]
@@ -29,67 +30,13 @@
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.root-ir :as ir]))
 
-(defn- raw-properties [{:keys [basis ordering contributions reduction]}]
-  (cond-> {:complete? true :quality :exact :bindings basis :ordering ordering}
-    reduction (assoc :reduction reduction)
-    contributions (assoc :contributions contributions)))
-
-(defn- reduced-properties
-  "The matcher has proved the correspondence between variables and input
-  slots. Check the operations, grouping and hidden witnesses independently."
-  [{:keys [aggregates group-by] :as demand} operations hidden]
-  (let [outputs (mapv (fn [op agg] {:fn op :var (:var agg)})
-                      operations aggregates)]
-    (assoc (raw-properties demand)
-           :bindings group-by
-           :reduction {:group-by group-by :with hidden :aggregates outputs})))
-
-(defn- delivered
-  [{:keys [with required-vars] :as demand}
-   {:keys [symbols factors aggregates residual physical-ir summary] :as choice}]
-  (case (:operator summary)
-    :column-scan
-    (assoc (raw-properties demand) :bindings (set symbols))
-
-    (:triangle-join :generic-join)
-    (let [bindings (into (set symbols)
-                         (mapcat #(:provides (req/clause-deps {} %)))
-                         residual)]
-      (assoc (raw-properties demand) :bindings bindings))
-
-    (:triangle-count :generic-count)
-    (assoc (raw-properties demand)
-           :bindings #{}
-           :reduction {:group-by #{} :with (set (next symbols))
-                       :aggregates [{:fn 'count :var (first symbols)}]})
-
-    :counts
-    (let [op (first (peek (get-in physical-ir [:sink :outputs])))]
-      (reduced-properties demand [(symbol op)] #{}))
-
-    :fused-aggregate
-    (let [program (or physical-ir (ir/fused choice))
-          ops     (into [] (comp (map first) (remove #{:key}) (map symbol))
-                        (get-in program [:sink :outputs]))]
-      (reduced-properties demand ops with))
-
-    :grouped-reference
-    (reduced-properties demand '[count-distinct count] #{})
-
-    :shared-neighbor-count
-    (reduced-properties demand '[count] #{})
-
-    (when factors
-      (assoc (reduced-properties demand (mapv first aggregates) with)
-             :bindings required-vars
-             :contributions (req/contributions factors :delivers)))))
-
-(defn- candidates [demand {:keys [choices]}]
-  (into [(memo/->Candidate :conventional (raw-properties demand) nil)]
-        (map (fn [choice]
-               (memo/->Candidate (get-in choice [:summary :operator])
-                                 (delivered demand choice) choice)))
-        choices))
+(defn- candidates [_ {:keys [context choices]}]
+  (let [raw (delivery/rows (req/basis (:parsed-q context)))]
+    (into [(memo/->Candidate :conventional raw nil)]
+          (map (fn [choice]
+                 (memo/->Candidate (get-in choice [:summary :operator])
+                                   (delivery/properties choice) choice)))
+          choices)))
 
 (defn- input-rows [{:keys [input-rows estimated-input estimated-window
                            edge-count]}]
@@ -141,7 +88,7 @@
 
 (defn- lower [{:keys [kind choice context]}]
   (case kind
-    :conventional (ir/components (:plan context))
+    :conventional (ir/ordinary context)
     :column-scan (:physical-ir choice)
     :counts (:physical-ir choice)
     :fused-aggregate (or (:physical-ir choice) (ir/fused choice))
@@ -156,9 +103,14 @@
    {:keys [kernel components symbols columns layout] :as analysis}]
   (let [bound
         (case kernel
+          :empty context
+          :merged-datoms
+          (assoc context :late-clauses
+                 (mapv (vec (:late-clauses context)) (:positions analysis)))
           :conventional (assoc (ordinary context) :components components)
           :factored-aggregate
-          (props/bind-aggregate (assoc choice :physical-ir physical-ir) analysis)
+          (props/bind-aggregate
+            (assoc choice :physical-ir physical-ir) analysis)
           :graph (cond-> (assoc choice :symbols symbols)
                    columns (assoc :columns columns))
           :shared-neighbor-count (merge choice layout)
@@ -175,14 +127,16 @@
 
 (def ^:private family
   {:generate candidates :price price :lower lower :bind bind-root
+   :bound-properties delivery/bound-properties
    :lower-conventional? true})
 
 (defn- optimize [context demand product choices]
   (let [factors  (:factors product)
-        demand   (cond-> demand
+        needs    #(req/branch-needs demand (:per %) (:var %))
+        demand   (cond-> (req/with-result-processor demand (:parsed-q context))
                    product (assoc :required-vars #{(:per (first factors))}
                                   :contributions
-                                  (req/contributions factors :needs)))
+                                  (req/contributions factors needs)))
         evidence {:context context :product product :choices choices}]
     (memo/optimize (props/logical-plan-key (:graph context))
                    demand evidence family)))
@@ -193,9 +147,23 @@
               (get-in choice [:summary :operator])))
     choice))
 
-(defn early
-  "An indexed graph may avoid enumerating the binary join orders. If its
-  implementation declines, resume normal planning on the original input."
+(defn filtered-product
+  "Consider independent products before a selective lookup replaces the
+  original patterns with a relation and hides the witness structure."
+  [context demand]
+  (when (and agg/*unique-group-aggregation?*
+             (seq (:aggregates demand))
+             (some #(contains? (get-in % [:pattern 2]) :value)
+                   (get-in context [:parsed-q :qwhere])))
+    (when-let [choice (factored/plan context)]
+      (when (:selector choice)
+        (let [product (assoc choice :early? true)
+              memo    (optimize context demand product [product])]
+          (when (= :factored-aggregate (get-in memo [:selected :plan :kernel]))
+            memo))))))
+
+(defn indexed-graph
+  "An indexed graph may avoid enumerating the binary join orders."
   [context demand]
   (when-let [choice (graph-choice (triangle/indexed-plan context))]
     (let [memo (optimize context demand nil [choice])]

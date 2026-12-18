@@ -71,19 +71,6 @@
            :offset offset :limit limit :required (+ offset limit)
            :bound bound})))))
 
-(defn- price [shape n]
-  (let [{:keys [attrs required]} shape
-        cell        (double c/magic-cost-hash-join-output-cell)
-        lookup-row  (+ (double c/magic-cost-merge-scan-v)
-                       (* cell (count attrs)))
-        ;; Copy the relation and order one primitive key per candidate.
-        ordering    (estimates/materialized-output-cost n 1)
-        conventional (* (double n) lookup-row)
-        budget       (long (/ (- conventional ordering) lookup-row))]
-    (when (<= (long required) budget)
-      (assoc shape :budget budget :candidates n :ordering-cost ordering
-             :conventional-cost conventional))))
-
 (defn- native-order-keys?
   [^List tuples ^long entity-idx ^long order-idx ^long width]
   (loop [i 0]
@@ -178,7 +165,7 @@
     (let [[db rows] inputs]
       (when (and (instance? DB db) (instance? Collection rows))
         (let [n (.size ^Collection rows)]
-          (when-let [shape (some-> (shape parsed n) (price n))]
+          (when-let [shape (shape parsed n)]
             (when-let [kv (when-not (db/pending-tx-cache? db)
                             (db/standalone-local-kv db))]
               (let [rtx (i/get-rtx kv)]
@@ -196,16 +183,17 @@
                         (when (and (= (:bound shape)
                                       (set (keys (:attrs relation))))
                                    (= n (estimates/relation-size relation)))
-                          (when-let [memo (direct/choose
-                                            parsed :bound-top-k
-                                            (assoc shape :ordering
-                                                   (:qorder parsed)))]
-                            (when planned! (planned! memo))
-                            (if run?
-                              (binding [storage/*parallel-list-scan?* false]
-                                (execute-prefixes
-                                  parsed db schema relation
-                                  (merge shape (direct/layout memo)) finish!))
-                              (select-keys shape [:leading :direction :required
-                                                  :candidates :budget])))))))
+                          (let [choice (assoc shape :ordering (:qorder parsed)
+                                              :candidates n)]
+                            (when-let [memo (direct/choose
+                                              parsed :bound-top-k choice)]
+                              (when planned! (planned! memo))
+                              (let [plan (merge choice (direct/layout memo))]
+                                (if run?
+                                  (binding [storage/*parallel-list-scan?* false]
+                                    (execute-prefixes parsed db schema relation
+                                                      plan finish!))
+                                  (select-keys
+                                    plan [:leading :direction :required
+                                          :candidates :budget])))))))))
                   (finally (i/return-rtx kv rtx)))))))))))

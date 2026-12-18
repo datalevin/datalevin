@@ -83,7 +83,8 @@
                              (cons entity vars))))
       (let [tests (mapv #(scan/comparison slots types %) clauses)]
         (when (every? some? tests)
-          {:attrs attrs :groups (mapv slots groups) :distinct distinct
+          {:attrs attrs :entity entity :slot-vars vars
+           :groups (mapv slots groups) :distinct distinct
            :tests tests})))))
 
 (defn- access
@@ -124,6 +125,7 @@
         (let [snapshot (i/schema-snapshot store)
               base     {:database database :schema schema
                         :revision (:revision snapshot) :attrs (:attrs p)
+                        :entity (:entity p) :slot-vars (:slot-vars p)
                         :summary {:operator :counts :access path
                                   :attributes (:attrs p)
                                   :estimated-input estimate}}]

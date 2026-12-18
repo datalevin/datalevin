@@ -524,9 +524,9 @@
     (let [where   (get-in context [:parsed-q :qorig-where])
           clauses (into [(nth where clause-idx)]
                         (u/remove-idxs #{clause-idx} where))]
-      (= :indexed-range-first
-         (get-in (late/cheaper-late-producer context clauses #{:indexed-range})
-                 [:decision :strategy])))))
+      (= :indexed-range
+         (:kernel (late/cheaper-late-producer
+                    context clauses #{:indexed-range}))))))
 
 (defn materialize-input-bound-patterns
   "Materialize patterns constrained by small input-bound relations before

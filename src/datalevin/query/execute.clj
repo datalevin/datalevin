@@ -543,10 +543,13 @@
         planned                      (assoc context :property-memo memo)]
     (when (and qplan/*explain*
                (= :factored-aggregate kernel))
-      (vswap! qplan/*explain* assoc-in [:consumer-requirements :branches]
-              (:factors choice)))
+      (let [provided (get-in memo [:selected :properties :contributions])]
+        (vswap! qplan/*explain* assoc-in [:consumer-requirements :branches]
+                (mapv (fn [{:keys [per attr var] :as branch}]
+                        (assoc branch :delivers (get provided [per attr var])))
+                      (:factors choice)))))
     (case kernel
-      :conventional (assoc choice :property-memo memo)
+      (:empty :merged-datoms :conventional) (assoc choice :property-memo memo)
       :project (assoc planned ::column-scan/plan choice
                       :column-scan-plan summary)
       :graph (assoc planned ::triangle/plan choice
@@ -600,15 +603,22 @@
                  ready
                  (execute-materialized-plan ready))]
     (cond-> (assoc result :property-memo (:property-memo context)
+                   :executed-alternative (qo/selected-alternative ready)
                    :root-fallback (or reason :unavailable))
       reason (assoc :fused-aggregation-fallback reason))))
 
 (defn execute-plan [context]
   (let [{:keys [kernel choice]} (:plan (qo/selected-alternative context))]
     (case kernel
+      :empty context
+      :merged-datoms
+      (binding [qu/*implicit-source*              (get (:sources context) '$)
+                qresolve/*singleton-domain-scan?* false]
+        (reduce qresolve/resolve-clause context (:late-clauses context)))
       :conventional (execute-materialized-plan context)
       ;; An access fragment can delegate its residual to a native plan.
-      nil (execute-materialized-plan (conventional-root context))
+      nil (execute-materialized-plan
+            (if (:components context) context (conventional-root context)))
       (let [result
             (case kernel
               :graph (triangle/execute context choice)
@@ -750,11 +760,9 @@
             clause            (first pending)
             choice            (cheaper-late-producer context pending)
             selected-idxs     (or (:idxs choice) [0])
-            strategy          (get-in choice [:decision :strategy])
+            kernel            (:kernel choice)
             specialization
-            (when (and (= [0] selected-idxs)
-                       (or (nil? strategy)
-                           (= :bound-pattern-first strategy)))
+            (when (= [0] selected-idxs)
               (or
                 (resolve-recursive-pair context pending)
                 (scalar-run context pending)
@@ -763,28 +771,19 @@
                   (qresolve/resolve-singleton-domain-scan
                     context pending 0 candidate-values))))
             consumed-idxs     (or (:idxs specialization) selected-idxs)
-            selected-clauses  (cond
-                                specialization
-                                (mapv pending consumed-idxs)
-
-                                (and choice
-                                     (not= :bound-pattern-first strategy))
-                                (get-in choice [:producer :selected-clauses])
-
-                                :else
-                                [clause])]
+            selected-clauses  (mapv pending consumed-idxs)]
         (when-let [decision (:decision choice)]
           (when qplan/*explain*
             (vswap! qplan/*explain* update :late-clause-decisions
                     (fnil conj []) decision)))
         (recur (if specialization
                  (:context specialization)
-                 (case strategy
-                   :indexed-union-first
+                 (case kernel
+                   :indexed-union
                    (isolated-union-context
                      context (get-in choice [:producer :clause]))
 
-                   :indexed-range-first
+                   :indexed-range
                    (isolated-range-context context (:producer choice))
 
                    (resolve-late-clause context clause)))
@@ -816,15 +815,26 @@
                            (nil? (::result-policy context))
                            (= *access-methods* default-access-methods))
           demand      (req/terminal (:parsed-q context))
-          early       (when (and specialize?
+          filtered    (when (and specialize?
                                  (nil? (:result-set context)))
-                        (root/early context demand))
+                        (root/filtered-product context demand))
+          context     (if filtered
+                        context
+                        (-> context
+                            materialize-selective-value-lookups
+                            materialize-selective-rule-anchors))
+          early       (or filtered
+                          (when (and specialize?
+                                     (nil? (:result-set context)))
+                            (root/indexed-graph context demand)))
           planned     (if early
                         (do (build-explain) (select-root context early))
                         (planning context))
-          context     (if (or (:property-memo planned)
-                              (= #{} (:result-set planned)))
-                        planned
+          context     (cond
+                        (:property-memo planned) planned
+                        (= #{} (:result-set planned))
+                        (conventional-root planned)
+                        :else
                         (select-root planned
                                      (root/plan planned demand specialize?)))]
       (plan-explain)
@@ -1418,22 +1428,24 @@
                (post-process-results
                  find return-map context
                  (boolean (and select-before-projection?
-                               order))))]
-         (result-explain context result)
-         (cond
-           select-before-projection?
-           (if return-map
-             (result-window result (:qlimit parsed-q) (:qoffset parsed-q))
-             result)
+                               order))))
+             final
+             (cond
+               select-before-projection?
+               (if return-map
+                 (result-window result (:qlimit parsed-q) (:qoffset parsed-q))
+                 result)
 
-           (instance? FindRel find)
-           (if (and order
-                    (not (ordered-count/satisfies-order?
-                           reduced (:qorder parsed-q) find-vars)))
-             (order result (:qlimit parsed-q) (:qoffset parsed-q))
-             (result-window result (:qlimit parsed-q) (:qoffset parsed-q)))
+               (instance? FindRel find)
+               (if (and order
+                        (not (ordered-count/satisfies-order?
+                               reduced (:qorder parsed-q) find-vars)))
+                 (order result (:qlimit parsed-q) (:qoffset parsed-q))
+                 (result-window result (:qlimit parsed-q) (:qoffset parsed-q)))
 
-           :else result))))))
+               :else result)]
+         (result-explain context final)
+         final)))))
 
 (defn- finish-query
   [parsed-q context]
@@ -1498,13 +1510,11 @@
                       (qresolve/bound-vars context) (:rules context)
                       (get-in context [:parsed-q :qorig-where])
                       (:sources context))
-            context (assoc context :late-clauses clauses)]
+            context (conventional-root
+                      (assoc context :late-clauses clauses
+                             :merged-datoms? true))]
         (plan-explain)
-        (binding [qu/*implicit-source*              (get (:sources context) '$)
-                  qresolve/*singleton-domain-scan?* false]
-          (if execute?
-            (reduce qresolve/resolve-clause context clauses)
-            context)))
+        (if execute? (execute-plan context) context))
       (-> context
           (rewrite/share-independent-relations)
           (rewrite/materialize-independent-subqueries)
@@ -1516,8 +1526,6 @@
           (or-branches/rewrite)
           (rewrite-unused-vars)
           (existence/rewrite)
-          (materialize-selective-value-lookups)
-          (materialize-selective-rule-anchors)
           (-q execute?)))))
 
 (defn- execute-query
@@ -1670,82 +1678,58 @@
                :qoffset (resolve offset "offset" false)))
       parsed-q)))
 
-(defn- try-ordered-minimum [parsed inputs run?]
+(defn- finish-prefix [query db rows]
+  (binding [qplan/*explain* nil
+            *deferred-result-explain* nil]
+    (finish-query query
+                  (assoc (qplan/make-context query true)
+                         :sources {'$ db} :rels [rows]))))
+
+(defn- try-direct
+  "A bounded producer publishes only a proved result. Keep diagnostics
+  from a declined attempt while the general planner starts from scratch."
+  [parsed inputs run? kind]
   (when (= default-access-methods *access-methods*)
     (let [explain  qplan/*explain*
-          planned! (when explain #(do (vswap! explain assoc :building-time 0)
-                                   (plan-explain)))]
-      (when-let [{:keys [row] :as trial} (ordered-minimum/probe
-                                           parsed inputs run? planned!)]
-        (when explain (vswap! explain assoc :ordered-minimum
-                              (dissoc trial :row)))
-        (when (or row (not run?))
-          (let [result (when row (-post-process (:qfind parsed) nil [row]))]
-            (when explain
-              (result-explain {:run? run? :graph {}
-                               :explain-actual-result-size (if row 1 0)})
-              (let [selected {:kind :ordered-minimum}]
-                (vswap! explain assoc :selected-plan-alternative selected
-                        :recommended-plan-alternative selected)
-                (when run? (vswap! explain assoc :executed-plan-alternative
-                                   selected :result result))))
-            (if run? result trial)))))))
-
-(defn- try-bound-limit [parsed inputs run?]
-  (when (and (:qlimit parsed)
-             (= default-access-methods *access-methods*))
-    (let [explain  qplan/*explain*
-          planned! (when explain #(do (vswap! explain assoc :building-time 0)
-                                      (plan-explain)))]
-      (when-let [{:keys [result] :as trial}
-                 (bound-limit/attempt parsed inputs run? planned!)]
-        (when explain (vswap! explain assoc :bound-limit (dissoc trial :result)))
-        (when (or result (not run?))
-          (when explain
-            (let [selected {:kind :bound-limit :mode :adaptive-limit}]
-              (result-explain {:run? run? :graph {}
-                               :explain-actual-result-size (count result)})
-              (vswap! explain assoc :plan (dissoc trial :result)
-                      :selected-plan-alternative selected
-                      :recommended-plan-alternative selected)
-              (when run?
-                (vswap! explain assoc :executed-plan-alternative selected
-                        :result result))))
-          (if run? result trial))))))
-
-(defn- try-top-k [parsed inputs run?]
-  (when (and (:qlimit parsed)
-             (seq (:qorder parsed))
-             (= default-access-methods *access-methods*))
-    (let [explain  qplan/*explain*
-          planned! (when explain #(do (vswap! explain assoc :building-time 0)
-                                   (plan-explain)))
-          column?  (= 1 (count inputs))
-          kind     (if column? :column-top-k :bound-top-k)
-          finish!  (fn [query db rows]
-                     (binding [qplan/*explain* nil
-                               *deferred-result-explain* nil]
-                       (finish-query query
-                         (assoc (qplan/make-context query true)
-                                :sources {'$ db} :rels [rows]))))]
-      (when-let [{:keys [result] :as trial}
-                 (if column?
-                   (column-top-k/attempt parsed inputs run? planned!)
-                   (bound-top-k/attempt parsed inputs run? finish! planned!))]
-        (let [summary (dissoc trial :result)]
+          selected (when explain (volatile! nil))
+          planned! (when explain
+                     (fn [memo]
+                       (vreset! selected memo)
+                       (vswap! explain assoc :building-time 0)
+                       (plan-explain)))
+          trial    (case kind
+                     :ordered-minimum
+                     (ordered-minimum/probe parsed inputs run? planned!)
+                     :bound-limit
+                     (bound-limit/attempt parsed inputs run? planned!)
+                     :column-top-k
+                     (column-top-k/attempt parsed inputs run? planned!)
+                     :bound-top-k
+                     (bound-top-k/attempt parsed inputs run?
+                                          finish-prefix planned!))]
+      (when trial
+        (let [summary (dissoc trial :result :row)
+              row     (:row trial)
+              result  (if row
+                        (-post-process (:qfind parsed) nil [row])
+                        (:result trial))]
           (when explain (vswap! explain assoc kind summary))
-          (when (or result (not run?))
+          (when (or (not run?) (some? result))
             (when explain
-              (let [selected {:kind kind}]
-                (result-explain {:run? run? :graph {}
-                                 :explain-actual-result-size (count result)})
-                (vswap! explain assoc :plan summary
-                        :selected-plan-alternative selected
-                        :recommended-plan-alternative selected)
-                (when run?
-                  (vswap! explain assoc :executed-plan-alternative selected
-                          :result result))))
+              (result-explain {:run? run? :graph {} :property-memo @selected
+                               :explain-actual-result-size
+                               (if row 1 (count result))})
+              (vswap! explain assoc :plan summary)
+              (when run? (vswap! explain assoc :result result)))
             (if run? result trial)))))))
+
+(defn- try-window [parsed inputs run?]
+  (when (:qlimit parsed)
+    (try-direct parsed inputs run?
+                (cond
+                  (empty? (:qorder parsed)) :bound-limit
+                  (= 1 (count inputs))      :column-top-k
+                  :else                     :bound-top-k))))
 
 (defn- execute-with-access-plans
   [parsed-q inputs]
@@ -1788,7 +1772,7 @@
           (execute-alternative
             parsed-q inputs (:access-plans planned-context)
             alternative)))
-      (or (try-ordered-minimum parsed-q inputs true)
+      (or (try-direct parsed-q inputs true :ordered-minimum)
           (execute-query parsed-q inputs plans)))))
 
 (defn q*
@@ -1812,9 +1796,7 @@
          point-result
          (join-columns/execute
            inputs
-           #(or (when (:qlimit parsed-q)
-                  (or (try-top-k parsed-q inputs true)
-                      (try-bound-limit parsed-q inputs true)))
+           #(or (try-window parsed-q inputs true)
                 (execute-with-access-plans parsed-q inputs))))))))
 
 (defn query-runner
@@ -1860,13 +1842,12 @@
   (let [shape    (point-lookup-projection-shape parsed-q)
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
-      (explain-point-lookup-projection-plan! shape)
+      (explain-point-lookup-projection-plan! parsed-q shape)
       (binding [timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
         (let [parsed-q (resolve-window parsed-q inputs)]
-          (or (try-top-k parsed-q inputs false)
-              (try-bound-limit parsed-q inputs false)
-              (try-ordered-minimum parsed-q inputs false)
+          (or (try-window parsed-q inputs false)
+              (try-direct parsed-q inputs false :ordered-minimum)
               (result-explain (plan-context* parsed-q inputs))))))))
 
 (defn- relation-product-count

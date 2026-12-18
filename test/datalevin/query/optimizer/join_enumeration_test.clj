@@ -3,14 +3,20 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.parser :as dp]
    [datalevin.query :as q]
+   [datalevin.query.execute :as execute]
+   [datalevin.query.execute.late :as late]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.plan-build.join :as join]
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.rewrite :as rewrite]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.physical-ir :as ir]
+   [datalevin.query.resolve :as resolve]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [datalevin.utl LRUCache]
@@ -31,6 +37,28 @@
         base (plan/->Plan [init] 0 1000 0)
         rows (evidence/with-price-origin [1000 1000] :expansion)]
     (enumeration/alternatives '[?p ?order] previous link 0 base rows live)))
+
+(deftest keyed-extensions-read-the-proved-prefix-slot
+  (let [previous (prefix)
+        output   '[?p ?group]
+        group    '{:owner ?p :id ?group :selectivity 0.25
+                   :clauses [{:attr :sku :var ?sku}]}
+        choice   (enumeration/attribute-group previous output group)
+        plan     (enumeration/materialize nil previous '?p output choice)
+        program  (:join-ir plan)]
+    (is (enumeration/choice? choice))
+    (is (= 25 (:size plan)))
+    (is (= {:kernel :attribute-group :key 0} (ir/analyze program)))
+    (is (= '[?p #{:sku ?sku}] (:cols (peek (:steps plan)))))
+    (is (nil? (ir/analyze (assoc-in program [:operators 0 :key] 1))))
+    (is (nil? (enumeration/materialize
+                nil (assoc-in previous [:steps 0 :cols] '[?q])
+                '?p output choice)))
+    ;; Missing owners decline before selectivity or witness reads are needed.
+    (is (nil? (enumeration/attribute-group previous output '{:owner ?q})))
+    (is (nil? (enumeration/or-join
+                nil {} {} nil nil previous '?p output
+                '{:type :or-join :bound-var ?q} nil)))))
 
 (deftest retained-joins-preserve-their-cardinality-origins
   (binding [c/hash-join-min-input-size          0
@@ -96,9 +124,103 @@
           choice   (enumeration/select (extensions previous '[?order]))
           ;; Simulate lowering a projection that lost the requested slot.
           stale    (assoc-in choice [:link :tgt] '?other)]
-      (is (thrown-with-msg?
-            clojure.lang.ExceptionInfo #"Invalid native join extension"
-            (enumeration/materialize nil previous '?p '[?p ?order] stale))))))
+      (is (nil? (enumeration/materialize
+                  nil previous '?p '[?p ?order] stale))))))
+
+(deftest in-range-slots-must-name-the-driving-variable
+  (let [previous (assoc-in (prefix) [:steps 0 :cols] '[?p #{:owner ?other}])
+        output   '[?p ?order]
+        bind     #(enumeration/materialize nil previous '?p output %)]
+    (is (nil? (join/index-by-link '[?p #{:owner ?other}] '?p
+                                  '{:type :ref :tgt ?missing :attr :owner})))
+    (is (nil? (join/index-by-link
+                '[?p #{:owner ?other}] '?p
+                '{:type :val-eq :var ?missing :attrs {?p :owner}})))
+    (doseq [kind [:indexed :hash :semi]]
+      (let [choice (assoc (enumeration/select (extensions previous []))
+                          :kind kind)
+            valid  (bind choice)
+            wrong  (assoc-in (:join-ir valid) [:operators 0 :key] 1)]
+        (is (some? valid))
+        (is (= 1 (:key (ir/analyze wrong))))
+        (is (nil? (bind (assoc choice :index 1))))))
+    (let [choice  (enumeration/select (extensions previous '[?order]))
+          pending #(#'build/->PendingExtension
+                     (:cost %) (:size %) previous '?p output %)
+          finish  #(get (first (#'build/finish-layer
+                                 nil {output %} nil 1 false)) output)
+          control (finish (pending choice))]
+      (is (= '[?p #{:owner ?other} ?order]
+             (:cols (peek (:steps control)))))
+      (doseq [bad [(assoc choice :index 1) (assoc choice :kind :semi)]]
+        (let [retry (assoc (pending bad) ::memo/rival (pending choice))]
+          (is (nil? (finish (pending bad))))
+          (is (= control (finish retry))))))))
+
+(deftest intermediate-targets-keep-the-next-consumers-bindings
+  (let [nodes  '{?p {:links [{:type :_ref :tgt ?order :attr :owner}]}
+                 ?order {:mcount 3
+                         :links [{:type :ref :tgt ?p :attr :owner}
+                                 {:type :ref :tgt ?team :attr :team}]
+                         :free [{:var ?p} {:var ?team} {:var ?amount}
+                                {:var ?item} {:var ?unused}]}}
+        edge   (first (#'build/prepare-edges
+                        '[[?p ?order]] nil nodes {} {}
+                        '#{?item ?amount} {}))
+        prior  (prefix)
+        base   {:steps [{:cols '[?order #{:owner ?p} #{:team ?team}
+                                 #{:amount ?amount} #{:item ?item}]}]}
+        offer  #(enumeration/alternatives
+                  '[?p ?order] prior (first (:links edge)) 0 % [1000 1000]
+                  false (:live edge))
+        choice (assoc (enumeration/select (offer base)) :kind :indexed)]
+    (is (nil? (:semi-vars edge)))
+    (is (= '#{?order ?p ?team ?amount ?item} (:live edge)))
+    (is (seq (offer base)))
+    (is (empty? (offer (update-in base [:steps 0 :cols] pop))))
+    ;; A lowering that only emits the link loses the next join key, the
+    ;; filter input and the witness despite pricing all three.
+    (is (nil? (enumeration/materialize nil prior '?p '[?p ?order] choice)))))
+
+(deftest a-shared-key-must-survive-on-both-hash-inputs
+  (let [nodes    '{?a {:free [{:var ?k}]} ?b {:free [{:var ?k}]}}
+        live     (#'build/plan-materialized-vars nodes #{})
+        bindings (req/join-bindings nodes (keys nodes) live)
+        bases    '{[?a] {:steps [{:cols [?a #{:x ?k}]}]}
+                   [?b] {:steps [{:cols [?b #{:y ?k}]}]}}]
+    (is (#'build/bases-deliver? bases bindings))
+    (doseq [side '[?a ?b]]
+      (let [missing (update-in bases [[side] :steps 0 :cols] pop)]
+        (is (false? (#'build/bases-deliver? missing bindings)))))))
+
+(deftest a-declined-graph-replays-the-whole-query
+  (let [schema {:a {:db/valueType :db.type/long}
+                :b {:db/valueType :db.type/long}}
+        form   '[:find ?k (count ?a) :with ?b
+                 :where [?a :a ?k] [?b :b ?k] [(> ?k 3)] [(< ?a ?b)]
+                 :order-by [?k :asc]]
+        parsed (dp/parse-query form)]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :a 3} {:db/id 2 :b 3}
+                         {:db/id 3 :b 4} {:db/id 4 :a 4}
+                         {:db/id 5 :b 4} {:db/id 6 :b 4}])
+      (d/with-read-transaction [db conn]
+        (let [initial (-> (plan/make-context parsed true)
+                          (resolve/resolve-ins [db])
+                          rewrite/build-graph)
+              ;; Leave both attributes in place but take away the key.
+              stale   (reduce #(assoc-in %1 [:graph '$ %2 :links 0 :var]
+                                         '?missing)
+                              initial '[?a ?b])
+              retry   (-> stale build/build-plan build/plan-not-joins
+                          late/sort-planned-late-clauses)]
+          (is (seq (:graph initial)))
+          (is (nil? (:result-set retry)))
+          (is (nil? (:plan retry)))
+          (is (= (frequencies (:qorig-where parsed))
+                 (frequencies (:late-clauses retry))))
+          (is (= [[4 2]] (d/q form db)
+                 (#'execute/execute-planned-query retry [db]))))))))
 
 (deftest cached-join-preserves-with-witnesses
   (let [schema {:owner {:db/valueType :db.type/ref}

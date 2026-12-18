@@ -24,7 +24,8 @@
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
    [datalevin.query.plan :as qplan]
-   [datalevin.query.plan.alternative-ir :as alternative]))
+   [datalevin.query.plan.alternative-ir :as alternative]
+   [datalevin.query.plan.root-ir :as root]))
 
 (defn logical-plan-key
   [graph]
@@ -442,6 +443,25 @@
    :bind     (fn [plan program]
                (assoc-in plan [:access-plan :program] program))})
 
+(def ^:private fallback-family
+  {:lower (comp root/ordinary :context)
+   :bind  (fn [plan program]
+            (assoc-in plan [:context :components] (:components program)))})
+
+(defn- bind-access-root
+  "The incumbent is also the restart target of every adaptive access path.
+  Bind its component schedule once after selection and share that plan."
+  [{:keys [selected] :as memo}]
+  (let [plan     (:plan selected)
+        fallback (memo/bind-plan (or (:fallback plan) plan) fallback-family)
+        attach   (fn [alternative]
+                   (if (= :conventional (:kind alternative))
+                     (assoc alternative :plan fallback)
+                     (assoc-in alternative [:plan :fallback] fallback)))]
+    (assoc memo :selected (attach selected)
+           :alternatives (mapv attach (:alternatives memo))
+           :frontier (mapv attach (:frontier memo)))))
+
 (defn build-property-memo
   "For access queries, retain conventional and physical access alternatives
    until the query's binding, ordering and quality demands are applied."
@@ -471,7 +491,7 @@
           memo         (memo/optimize logical-key demand evidence
                                       access-family)]
       (assoc context :access-plans executable
-             :property-memo (assoc memo :subsets subsets)))
+             :property-memo (assoc (bind-access-root memo) :subsets subsets)))
     context))
 
 (defn selected-alternative

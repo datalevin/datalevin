@@ -259,7 +259,7 @@
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
             column-scan-plan triangle-join-plan fused-aggregation-plan
-            fused-aggregation-fallback root-fallback]
+            fused-aggregation-fallback root-fallback executed-alternative]
      :as   context}]
    (when qplan/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
@@ -297,7 +297,10 @@
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
-             root-fallback {:kind :conventional :fallback root-fallback}
+             root-fallback
+             (assoc (:selected (qo/property-memo-summary
+                                 {:selected executed-alternative}))
+                    :fallback root-fallback)
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)

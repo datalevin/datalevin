@@ -30,6 +30,7 @@
             selective-rule-anchor-max-output-size
             selective-rule-anchor-max-rule-size
             selective-rule-anchor-min-plan-size]]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build
     :refer [build-plan plan-not-joins]]
    [datalevin.query.optimizer.plan-cost
@@ -38,7 +39,9 @@
    [datalevin.query.optimizer.rewrite
     :refer [build-graph pattern-var-symbol
             rel-bound-var?]]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan]
+   [datalevin.query.plan.root-ir :as ir]
    [datalevin.query.resolve :as qresolve]
    [datalevin.rules :as rules]
    [datalevin.util :as u])
@@ -94,6 +97,7 @@
                                           (shape/pattern-form orig-clause))]
                             {:key         [source-sym pattern]
                              :clause-idx  clause-idx
+                             :clause      orig-clause
                              :source-sym  source-sym
                              :source      source
                              :pattern     pattern
@@ -375,6 +379,59 @@
       (when (every? #(contains? (:attrs rel) %) vars) rel))
     rels))
 
+(defn- residual-candidates
+  "A propagated seed must still expose all its keys in one relation.
+  Bounded domains add a predicate and retain all original clauses."
+  [_ {:keys [baseline trial kind variables]}]
+  (let [props {:quality :exact :complete? true :bindings variables}
+        base  (memo/->Candidate :conventional props baseline)]
+    (cond-> [base]
+      trial
+      (conj (memo/->Candidate
+              kind
+              (if (or (empty? variables)
+                      (= #{} (:result-set trial))
+                      (relation-covering-vars (:rels trial) variables))
+                props
+                nil)
+              trial)))))
+
+(defn- residual-price
+  [{:keys [kind payload]} _ {:keys [baseline-cost materialization-cost]}]
+  (let [base?    (= kind :conventional)
+        residual (if base? baseline-cost (estimated-context-work payload))
+        seed     (if base? 0.0 materialization-cost)]
+    {:cost (+ (double seed) (double residual))
+     :cost-breakdown {:materialize seed :residual residual}
+     :size (if (= #{} (:result-set payload))
+             0 (estimated-plan-size payload))
+     :plan {:context payload}}))
+
+(def ^:private residual-family
+  {:generate residual-candidates :price residual-price
+   :lower (comp ir/ordinary :context)
+   :bind (fn [plan {:keys [kernel components]}]
+           (case kernel
+             :empty plan
+             :conventional (assoc-in plan [:context :components] components)
+             nil))
+   :lower-conventional? true})
+
+(defn- choose-residual
+  [baseline baseline-cost kind variables trial materialization-cost]
+  (let [demand   {:required-vars variables :quality :exact :complete? true}
+        evidence {:kind kind :variables variables :baseline baseline
+                  :baseline-cost baseline-cost :trial trial
+                  :materialization-cost materialization-cost}
+        memo     (memo/optimize :residual demand evidence residual-family)
+        selected (:selected memo)
+        rival    (second (:alternatives memo))]
+    {:selected? (= kind (:kind selected))
+     :context (get-in selected [:plan :context])
+     :physical-ir (get-in selected [:plan :physical-ir])
+     :candidate-cost (:cost rival)
+     :residual-cost (get-in rival [:cost-breakdown :residual])}))
+
 (defn- try-selective-rule-anchor
   [{:keys [sources] :as planned} candidate ^double baseline-cost]
   (let [{:keys [^long clause-idx clause rule-vars]
@@ -410,8 +467,6 @@
                           (assoc :result-set #{}))
              :rule-rows 0
              :materialization-cost rule-plan-cost
-             :residual-cost 0.0
-             :candidate-cost rule-plan-cost
              :materialization-stages []
              :eligible? true)
 
@@ -426,24 +481,25 @@
             residual         (when (:eligible? propagated)
                                (-> (:context propagated)
                                    (reset-cost-planning)
-                                   (planned-context-for-cost)))
-            residual-cost    (when residual (estimated-context-work residual))
-            candidate-cost
-            (when residual-cost
-              (+ rule-cost propagation-cost (double residual-cost)))]
+                                   (planned-context-for-cost)))]
         (assoc candidate
-               :context (or residual planned)
+               :context residual
                :rule-rows rule-rows
-               :materialization-cost
-               (+ rule-cost propagation-cost)
+               :materialization-cost (+ rule-cost propagation-cost)
                :materialization-stages (:stages propagated)
-               :residual-cost residual-cost
-               :candidate-cost candidate-cost
-               :eligible? (and candidate-cost
-                               (< (double candidate-cost) baseline-cost))
+               :eligible? (some? residual)
                :guardrail (:guardrail propagated))))))
 
-;; Keep the executor's qualified context marker across the namespace split.
+(defn- next-trial [kind context candidates]
+  ;; A trial is an evidence request. Its projected saving ranks the
+  ;; requests. Only a complete trial can enter the residual comparison.
+  (let [pending (get-in context [:parsed-q :qorig-where])
+        choices (map #(assoc % :idx (:clause-idx %)) (reverse candidates))
+        price   (fn [{:keys [saving]}]
+                  {:cost (- (double saving)) :size 1})]
+    (when-let [trial (schedule/next-clause kind pending choices price)]
+      (assoc trial :clause-idx (:idx trial)))))
+
 (defn materialize-selective-rule-anchors
   "Materialize an exact non-recursive rule relation before planning when the
    late rule would otherwise permit a much larger physical intermediate. A
@@ -465,13 +521,15 @@
                       (keep #(cost-selective-rule-anchor
                                planned baseline-size baseline-cost %))
                       (selective-rule-anchor-candidates planned))]
-            (if (empty? candidates)
-              (assoc planned
-                     :datalevin.query-optimizer/selective-preplanned? true)
-              (let [candidate (apply max-key :saving candidates)
-                    trial     (try-selective-rule-anchor
+            (if-let [candidate (next-trial :rule-trial planned candidates)]
+              (let [trial     (try-selective-rule-anchor
                                 planned candidate baseline-cost)
-                    selected? (:eligible? trial)
+                    choice    (choose-residual
+                                planned baseline-cost :rule-anchor
+                                (set (:rule-vars candidate))
+                                (when (:eligible? trial) (:context trial))
+                                (:materialization-cost trial))
+                    selected? (:selected? choice)
                     decision
                     {:strategy               (if selected?
                                                :pre-materialized-rule-anchor
@@ -487,35 +545,33 @@
                      :rule-rows              (:rule-rows trial)
                      :materialization-cost   (:materialization-cost trial)
                      :materialization-stages (:materialization-stages trial)
-                     :residual-cost          (:residual-cost trial)
-                     :candidate-cost         (:candidate-cost trial)
+                     :residual-cost          (:residual-cost choice)
+                     :candidate-cost         (:candidate-cost choice)
+                     :trial-ir               (:physical-ir candidate)
+                     :physical-ir            (:physical-ir choice)
                      :guardrail              (:guardrail trial)}]
                 (record-selective-value-decision! decision)
-                (if selected?
-                  (assoc (:context trial)
-                         :datalevin.query-optimizer/selective-preplanned? true)
-                  (assoc planned
-                         :datalevin.query-optimizer/selective-preplanned?
-                         true))))))))))
+                (assoc (:context choice)
+                       :datalevin.query-optimizer/selective-preplanned?
+                       true))
+              (assoc planned
+                     :datalevin.query-optimizer/selective-preplanned?
+                     true))))))))
 
-(defn- select-value-trial [context candidates ^double base-cost]
+(defn- select-value-trial [context planned candidates ^double base-cost]
   (loop [candidates candidates]
-    (when (seq candidates)
-      (let [candidate     (apply max-key :saving candidates)
-            trial         (try-selective-value-candidate
+    (when-let [candidate (next-trial :value-trial context candidates)]
+      (let [trial         (try-selective-value-candidate
                             context candidate
                             (min (double base-cost)
                                  (double (:delayed-cost candidate))))
             trial-planned (when (:eligible? trial)
                             (planned-context-for-cost (:context trial)))
-            residual-cost (when trial-planned
-                            (estimated-context-work trial-planned))
-            trial-cost    (when residual-cost
-                            (+ (double (:materialization-cost trial))
-                               (double residual-cost)))
-            selected?     (and trial-cost
-                               (< (double trial-cost)
-                                  (double base-cost)))
+            choice        (choose-residual
+                            planned base-cost :value-anchor
+                            #{(:entity-sym candidate)} trial-planned
+                            (:materialization-cost trial))
+            selected?     (:selected? choice)
             decision      {:strategy
                            (if selected?
                              :pre-materialized-value-lookup
@@ -529,13 +585,15 @@
                            (:materialization-cost trial)
                            :materialization-stages
                            (:materialization-stages trial)
-                           :residual-cost  residual-cost
+                           :residual-cost  (:residual-cost choice)
                            :guardrail      (:guardrail trial)
                            :baseline-cost  base-cost
-                           :candidate-cost trial-cost}]
+                           :trial-ir       (:physical-ir candidate)
+                           :physical-ir    (:physical-ir choice)
+                           :candidate-cost (:candidate-cost choice)}]
         (record-selective-value-decision! decision)
         (if selected?
-          [(:context trial) trial-planned]
+          [(:context trial) (:context choice)]
           (recur (remove #(= (:key candidate) (:key %)) candidates)))))))
 
 (defn- materialize-selective-value-lookups*
@@ -555,7 +613,7 @@
                               raw)
             selected        (when (seq candidates)
                               (let [base-cost (estimated-context-work planned)]
-                                (select-value-trial context
+                                (select-value-trial context planned
                                   (costed-selective-value-candidates
                                     planned base-cost candidates) base-cost)))]
         (if selected
@@ -577,11 +635,10 @@
                               (domains/restrict-context domain)
                               reset-cost-planning
                               planned-context-for-cost))
-          trial-cost    (when trial
-                          (+ (double (:producer-cost domain))
-                             (estimated-context-work trial)))
-          selected?     (and trial-cost
-                             (< (double trial-cost) baseline-cost))]
+          choice        (choose-residual
+                          planned baseline-cost :bounded-domain #{}
+                          trial (:producer-cost domain))
+          selected?     (:selected? choice)]
       (when qplan/*explain*
         (vswap! qplan/*explain* update :bounded-domain-decisions (fnil conj [])
                 {:anchor (get-in candidate [:anchor :form])
@@ -593,14 +650,15 @@
                  :producer-cost (:producer-cost domain)
                  :stages (:stages domain)
                  :baseline-cost baseline-cost
-                 :candidate-cost trial-cost
+                 :candidate-cost (:candidate-cost choice)
+                 :physical-ir (:physical-ir choice)
                  :selected? (boolean selected?)
                  :reason (cond
                            (nil? domain) :producer-budget
                            (nil? trial) :insufficient-savings
                            selected? :lower-cost
                            :else :baseline-cheaper)}))
-      (assoc (if selected? trial planned)
+      (assoc (:context choice)
              :datalevin.query-optimizer/selective-preplanned? true))
     planned))
 

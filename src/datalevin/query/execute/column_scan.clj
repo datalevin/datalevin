@@ -151,7 +151,8 @@
           (let [sink {:op :project :outputs (mapv positions output)
                       :format (if (instance? FindRel qfind) :tuples :entities)}]
             (when-let [ir (ir/terminal-plan schema attrs true tests nil sink)]
-              {:attrs attrs :physical-ir ir :symbols output})))))))
+              {:attrs attrs :physical-ir ir :symbols output
+               :slot-vars vars})))))))
 
 (defn plan
   "Use the conventional anchor estimate to keep selective index plans.

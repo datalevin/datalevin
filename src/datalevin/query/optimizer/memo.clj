@@ -50,6 +50,7 @@
   [provided required]
   (and (req/covers? provided required)
        (or (nil? (:window provided))
+           (= (:window provided) (:window required))
            (and (pos-int? (:limit required))
                 (= (:window provided)
                    [(or (:offset required) 0) (:limit required)])))
@@ -117,7 +118,7 @@
   [candidate demand]
   (let [props (:properties candidate)]
     (boolean
-      (and (properties-satisfy? props demand)
+      (and (properties-satisfy? props (req/producer-demand props demand))
            (or (:complete? props)
                (:window props)
                (qaccess/adaptive-top-k-properties?
@@ -217,12 +218,17 @@
 (defn- implement
   "A family may supply an already executable incumbent. Families that
   lower the incumbent use the same validation and retry as every rival."
-  [{:keys [kind plan] :as best} family]
+  [{:keys [kind plan properties] :as best}
+   {:keys [bound-properties] :as family}]
   (if (and (= :conventional kind)
            (not (:lower-conventional? family)))
     best
     (when-let [bound (bind-plan plan family)]
-      (assoc best :plan bound))))
+      ;; A structurally valid program can still read the wrong slot.
+      (when (or (nil? bound-properties)
+                (when-let [actual (bound-properties bound)]
+                  (properties-satisfy? actual properties)))
+        (assoc best :plan bound)))))
 
 (defn optimize
   "Generate candidates from demand and scoped evidence. Price only legal

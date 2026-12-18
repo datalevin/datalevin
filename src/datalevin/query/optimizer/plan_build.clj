@@ -136,25 +136,23 @@
 (def ^:private hash-join-work enumeration/hash-join-work)
 
 (defn- binary-plan*
-  [db sources rules base-plans ratios build-cache prev-plan link-e new-e link
-   new-key leaf-vars]
-  (let [last-step (peek (:steps prev-plan))
-        index     (join/index-by-link (:cols last-step) link-e link)
-        link-type (:type link)]
-    (if (identical? :or-join link-type)
-      (join/or-join-plan
-        base-plans new-e db sources rules ratios build-cache
-        prev-plan link last-step new-key link-e)
-      (let [base      (base-plans [new-e])
-            estimates (join/estimate-join-size
-                        db sources rules link-e link ratios build-cache
-                        prev-plan index base)
-            frontier  (enumeration/alternatives
-                        new-key prev-plan link index base estimates
-                        (if (boolean? leaf-vars)
-                          (when leaf-vars [])
-                          leaf-vars))]
-        (enumeration/select frontier)))))
+  ([db sources rules bases ratios cache prev source target link output leaf?]
+   (binary-plan* db sources rules bases ratios cache prev source target link
+                 output leaf? #{}))
+  ([db sources rules bases ratios cache prev source target link output
+    leaf? live]
+   (let [base (bases [target])]
+     (if (= :or-join (:type link))
+       (enumeration/or-join db sources rules ratios cache prev
+                            source output link base live)
+       (when-some [index (join/index-by-link (:cols (peek (:steps prev)))
+                                             source link)]
+         (let [estimates (join/estimate-join-size
+                           db sources rules source link ratios cache
+                           prev index base)]
+           (enumeration/select
+             (enumeration/alternatives output prev link index base estimates
+                                       leaf? live))))))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
@@ -165,30 +163,46 @@
 (defrecord ^:private SearchEdge [source target source-id target-id links
                                  semi-vars])
 
+(defn- bases-deliver?
+  [bases bindings]
+  (every? (fn [[[e] base]]
+            (join/prefix-supplies-vars? (:cols (peek (:steps base)))
+                                        (bindings e)))
+          bases))
+
 (defn- prepare-edges
-  "Retain pair and link traversal order. Only the target side of semi-join
-  eligibility is known here. Its required variables must still be bound by
-  the actual prefix."
-  [pairs node-ids nodes targets incoming-counts required-vars groups]
-  (into []
-        (keep (fn [[source target]]
-                (when (or (get groups target)
-                          (not (zero? (long (:mcount (nodes target))))))
-                  (->SearchEdge
-                    source target (get node-ids source) (get node-ids target)
-                    (filterv #(= target (:tgt %)) (:links (nodes source)))
-                    (join/semi-join-required-vars nodes incoming-counts
-                                                  required-vars
-                                                  source target
-                                                  (targets [target]))))))
-        pairs))
+  "Compute demand once per edge from the logical clauses. Non-leaves
+  also need the variables used by later links. Leaf eligibility still
+  depends on the actual prefix."
+  ([pairs node-ids nodes targets incoming required groups]
+   (prepare-edges pairs node-ids nodes targets incoming required groups
+                  (req/join-bindings nodes (keys nodes)
+                                     (plan-materialized-vars nodes required))))
+  ([pairs node-ids nodes targets incoming required groups bindings]
+   (into []
+         (keep
+           (fn [[source target]]
+             (when (or (get groups target)
+                       (not (zero? (long (:mcount (nodes target))))))
+               (let [semi (join/semi-join-required-vars
+                            nodes incoming required source target
+                            (targets [target]))
+                     live (if semi (set semi) (bindings target))]
+                 (assoc (->SearchEdge
+                          source target (get node-ids source)
+                          (get node-ids target)
+                          (filterv #(= target (:tgt %)) (:links (nodes source)))
+                          semi)
+                        :live live)))))
+         pairs)))
 
 (defn- binary-plan
   [db sources rules base-plans ratios build-cache prev-plan ^SearchEdge edge
    new-key]
   (let [last-step (peek (:steps prev-plan))
         seen      (:seen-or-joins last-step)
-        semi-vars (.-semi-vars edge)]
+        semi-vars (.-semi-vars edge)
+        live      (or (:live edge) (set semi-vars))]
     (reduce
       (fn [best link]
         (if (and (= :or-join (:type link))
@@ -197,7 +211,7 @@
           (let [choice (binary-plan* db sources rules base-plans ratios
                                      build-cache
                                      prev-plan (.-source edge) (.-target edge)
-                                     link new-key semi-vars)]
+                                     link new-key (some? semi-vars) live)]
             ;; Parallel links have the same recency. Prefer the later
             ;; link on a full tie, and skip links with no legal candidate.
             (cond
@@ -311,7 +325,7 @@
                                              new-e)
                                        plan-key)
                               choice (if-let [group (get groups new-e)]
-                                       (scan/attribute-group-plan
+                                       (enumeration/attribute-group
                                          prev-plan output group)
                                        (binary-plan
                                          db sources rules base-plans ratios
@@ -397,26 +411,30 @@
 (defn- build-extension
   [db ^PendingExtension entry shrink?]
   (let [choice (.-choice entry)
-        prev   (.-previous entry)
-        plan   (join/inherit-key-sources
-                 prev (materialize-join-choice
-                        db prev (.-source entry) (.-output entry) choice))
-        plan   (evidence/inherit-price
-                 plan (if (enumeration/choice? choice) choice prev))
-        plan   (if-let [ctx (::population/context prev)]
-                 (join/extend-population ctx choice plan)
-                 plan)]
-    (cond-> plan
-      (:prefix-opportunity entry)
-      (assoc :prefix-opportunity (:prefix-opportunity entry))
-      ;; A subset key identifies the cheapest predecessor. Extensions of
-      ;; its rival need an explicit backpointer to the other order.
-      (::secondary? prev) (assoc ::parent prev)
-      shrink? (update :steps
-                      (fn [ss]
-                        (if (= 1 (count ss))
-                          [(update (first ss) :out set)]
-                          [(first ss) (update (peek ss) :out set)]))))))
+        prev   (.-previous entry)]
+    (when-let [bound (materialize-join-choice
+                       db prev (.-source entry) (.-output entry) choice)]
+      (let [plan (evidence/inherit-price
+                   (join/inherit-key-sources prev bound)
+                   (if (enumeration/choice? choice) choice prev))
+            ctx  (::population/context prev)]
+        (cond-> (if ctx (join/extend-population ctx choice plan) plan)
+          (:prefix-opportunity entry)
+          (assoc :prefix-opportunity (:prefix-opportunity entry))
+          ;; Extensions of the rival need a backpointer to the other order.
+          (::secondary? prev) (assoc ::parent prev)
+          shrink? (update :steps
+                          (fn [ss]
+                            (update-in ss [(dec (count ss)) :out] set))))))))
+
+(defn- bind-prefixes [db entry shrink?]
+  (let [best  (build-extension db entry shrink?)
+        rival (when-let [other (::memo/rival entry)]
+                (build-extension db other shrink?))]
+    (cond
+      (nil? best) rival
+      rival (assoc best ::memo/rival (assoc rival ::secondary? true))
+      :else best)))
 
 (defn- finish-layer
   "Apply the order and width budgets before building steps. For a surviving
@@ -425,16 +443,13 @@
   (let [shrink? (< (long order-limit) (count layer))
         reduced (if shrink? (shrink-space layer node-ids) layer)
         kept    (if budget? (limit-wide-layer reduced) reduced)
-        plans
-        (update-vals
-          kept
-          (fn [^PendingExtension entry]
-            (let [plan (build-extension db entry shrink?)]
-              (if-let [rival (::memo/rival entry)]
-                (assoc plan ::memo/rival
-                       (assoc (build-extension db rival shrink?)
-                              ::secondary? true))
-                plan))))]
+        plans   (persistent!
+                  (reduce-kv
+                    (fn [plans key entry]
+                      (if-let [plan (bind-prefixes db entry shrink?)]
+                        (assoc! plans key plan)
+                        plans))
+                    (transient (empty kept)) kept))]
     [plans (not (identical? kept reduced))]))
 
 (defn- plan-tables
@@ -544,7 +559,8 @@
          materialized-vars (plan-materialized-vars nodes required-vars)]
      (if (= n 1)
        [(scan/base-plan db nodes (first component) true true materialized-vars)]
-       (let [base-plans  (scan/build-base-plans
+       (let [bindings    (req/join-bindings nodes component materialized-vars)
+             base-plans  (scan/build-base-plans
                            db nodes component deferred materialized-vars)
              base-plans  (fanout/guard-bases db nodes base-plans)
              ;; Strip population descriptions along with the other search
@@ -558,7 +574,8 @@
                                                  populations))
                            base-plans)
              node-ids    (dp-node-ids dp-component)]
-         (if (empty? base-plans)
+         (if (or (empty? base-plans)
+                 (not (bases-deliver? base-plans bindings)))
            [nil]
            (let [raw-pairs     (into (vec (connected-pairs nodes component))
                                      (map (fn [[id {:keys [owner]}]]
@@ -567,7 +584,7 @@
                  targets       (join/prepare-join-targets base-plans nodes)
                  pairs         (prepare-edges raw-pairs node-ids nodes targets
                                               incoming-link-counts required-vars
-                                              groups)
+                                              groups bindings)
                  visit-edges   (frontier-reducer pairs node-ids)
                  predecessors  (when (seq entity-order)
                                  (into {}
@@ -867,6 +884,15 @@
         (cond-> (dissoc context :attribute-group-planning)
           remaining (assoc :attribute-group-planning remaining))))))
 
+(defn- resolve-original-clauses
+  "Exhausting the legal prefixes says nothing about the answer. Restore
+  every clause, including predicates absorbed into the graph, on the
+  original inputs. Discard partial plans for all sources."
+  [context]
+  (assoc context :plan nil :graph nil :opt-clauses []
+         :optimizable-or-joins [] :optimizable-not-joins []
+         :late-clauses (get-in context [:parsed-q :qorig-where])))
+
 (defn build-plan
   "Generate a query plan that looks like this:
 
@@ -941,7 +967,7 @@
                              :deferred                 #{}
                              :attribute-group-planning nil})]
                       (if (some #(some nil? %) plans)
-                        (reduced (assoc c :result-set #{}))
+                        (reduced (resolve-original-clauses context))
                         (do (when cacheable?
                               (pc/put!
                                 cache k

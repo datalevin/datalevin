@@ -251,6 +251,8 @@
                (every? some? plans))
       {:aggregate-columns    (int-array (map first plans))
        :aggregate-operations (int-array (map second plans))
+       :witness-slots        (into #{} (map (comp columns :symbol))
+                                   (:qwith parsed))
        ;; Counting rows and proving their identity do not read the entity value.
        :entity-value?
        (or (some #(and (zero? (long (first %)))
@@ -505,6 +507,9 @@
             (when-let [physical (ir/physical-plan row plan)]
               (when-let [{:keys [loads build-slots]} (ir/analyze physical)]
                 {:database database :schema schema :physical-ir physical
+                 :columns (:columns program)
+                 :aggregate-columns (:aggregate-columns aggregate)
+                 :witness-slots (:witness-slots aggregate)
                  ;; :with preserves pair identity without reading its value.
                  :build-entity? (boolean
                                   (some #(= 0 (build-slots (:slot %))) loads))

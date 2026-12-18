@@ -59,7 +59,8 @@
                      (:db/unique (schema (by-var tie)))))
         (let [tests (mapv #(scan/comparison slots types %) clauses)]
           (when (every? some? tests)
-            {:attrs attrs :entity? entity? :filters tests :output output
+            {:attrs attrs :entity? entity? :filters tests
+             :slot-vars (vec fields)
              :join (when join (assoc join :slot (slots (:key join))))
              :sink {:op :top-k :outputs (mapv slots output)
                     :order (cond-> [[(slots primary) (or dir :asc)]]
@@ -133,6 +134,20 @@
                    :workers (if join 1 (min n cap)))
       join (assoc :access :column-join :build-path (:path join)))))
 
+(defn- run-page
+  [database version parts slots schema plan memo run? planned! rows]
+  (let [program (get-in memo [:selected :plan :physical-ir])]
+    (when-let [kernel (pipeline/prepare program slots parts)]
+      (let [summary (page-summary (:attrs plan) rows kernel)]
+        (when planned! (planned! memo))
+        (cond
+          (not run?)   summary
+          (:join plan) (execute-join database version schema parts
+                                     kernel summary)
+          :else
+          (execute (.-lmdb ^Store (:store database)) version parts
+                   kernel summary))))))
+
 (defn- attempt-local
   [database parsed window run? planned!]
   (let [store  ^Store (:store database)
@@ -158,16 +173,8 @@
                                     :offset (:qoffset parsed)
                                     :ordering (:qorder parsed))]
                   (when-let [memo (direct/choose parsed :column-top-k choice)]
-                    (let [program (get-in memo [:selected :plan :physical-ir])]
-                      (when-let [kernel (pipeline/prepare program slots parts)]
-                        (let [summary (page-summary attrs rows kernel)]
-                          (when planned! (planned! memo))
-                          (cond
-                            (not run?) summary
-                            join (execute-join database version schema parts
-                                               kernel summary)
-                            :else
-                            (execute lmdb version parts kernel summary)))))))))))))))
+                    (run-page database version parts slots schema plan memo
+                              run? planned! rows)))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."

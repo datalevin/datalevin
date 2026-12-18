@@ -314,19 +314,6 @@
       [0.0 (max 0 (long initial-size))]
       (map vector joins operators))))
 
-(defn recount-node
-  [{:keys [bound free] :as node}]
-  (let [clauses (concat (map-indexed (fn [i clause] [:bound i clause]) bound)
-                        (map-indexed (fn [i clause] [:free i clause]) free))]
-    (if-let [[k i clause]
-             (when (seq clauses)
-               (apply min-key (fn [[_ _ clause]]
-                                (long (or (:count clause) Long/MAX_VALUE)))
-                      clauses))]
-      (assoc node :mpath [k i]
-                  :mcount (long (or (:count clause) Long/MAX_VALUE)))
-      (assoc node :mpath nil :mcount Long/MAX_VALUE))))
-
 (defn count-init-follows [db tuples attr index]
   (degree/total db tuples attr index nil))
 

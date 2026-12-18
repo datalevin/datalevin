@@ -25,6 +25,7 @@
             point-scan-value]]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.sampling :refer [-sample]]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.predicate :as qpred]
@@ -62,28 +63,47 @@
   ^long [^long measured-min]
   (if (= measured-min Long/MAX_VALUE) measured-min (inc measured-min)))
 
-(defn- better-init?
-  "Whether a clause counting `c` should replace the current initial scan.
-  Lower counts win. Between equal counts, a clause that filters during the
-  scan wins. Nodes list clauses in canonical content order, so any further
-  tie never depends on where the query wrote a clause."
-  [node ^long c ^long mcount clause]
-  (or (< c mcount)
-      (and (= c mcount)
-           (filtering-clause? clause)
-           (not (filtering-clause? (get-in node (:mpath node)))))))
-
 (defn- scan-clauses [{:keys [bound free]}]
   (let [flat (fn [k clauses]
                (map-indexed (fn [i clause] [k i clause]) clauses))]
     (concat (flat :bound bound) (flat :free free))))
+
+(defn- scan-choice [e clauses i]
+  {:kind :init-scan :entity e
+   :selected-idxs [i] :selected-clauses [(nth clauses i)]})
+
+(defn- span-price [{:keys [selected-clauses]}]
+  (let [[_ _ clause] (first selected-clauses)
+        n            (long (or (:count clause) Long/MAX_VALUE))]
+    {:cost n :size n}))
+
+(defn- choose-span [e node deferred?]
+  (let [clauses (vec (scan-clauses node))
+        choices (mapv #(scan-choice e clauses %) (range (count clauses)))
+        ;; Preserve the original tie breaks. A filtered initial scan wins
+        ;; ties in canonical order. Deferred plans prefer the last tie.
+        ordered (if deferred?
+                  (rseq choices)
+                  (sort-by #(not (filtering-clause?
+                                   (last (first (:selected-clauses %)))))
+                           choices))
+        memo    (schedule/choose e clauses ordered span-price)
+        winner  (:selected memo)]
+    (if winner
+      (let [i (first (get-in winner [:plan :idxs]))
+            [k j] (nth clauses i)]
+        (assoc node :mpath [k j] :mcount (:size winner)))
+      (assoc node :mpath nil :mcount Long/MAX_VALUE))))
+
+(defn recount-node [node e]
+  (choose-span e node true))
 
 (defn- count-datoms [db e node]
   ;; Prices compete for the initial scan. Only complete live counts can
   ;; cap subsequent measurements, even when a probe supplies the price.
   (loop [clauses      (scan-clauses node)
          measured-min Long/MAX_VALUE
-         node         (assoc node :mcount Long/MAX_VALUE)]
+         node         node]
     (if-let [[k i clause] (first clauses)]
       (let [cap  (count-cap measured-min)
             fact (evidence/planner-count db e clause cap)
@@ -106,13 +126,11 @@
                            (assoc ::prediction
                                   (select-keys fact [:quantity :entity :source
                                                      :attr :value :price])))
-                node     (cond-> (assoc-in node [k i] priced)
-                           (better-init? node size (:mcount node) clause)
-                           (assoc :mcount size :mpath [k i]))]
+                node     (assoc-in node [k i] priced)]
             (recur (next clauses)
                    (if measured (min measured-min (long measured)) measured-min)
                    node))))
-      node)))
+      (choose-span e node false))))
 
 (defn- count-node [db e node]
   (let [{:keys [mpath mcount] :as priced} (count-datoms db e node)
@@ -597,33 +615,46 @@
     (evidence/with-price-origin
       (qplan/->Plan steps (estimate-base-cost node steps) size 0) origin)))
 
+(defn- string-scan [db e node clauses i]
+  (let [[k _ {:keys [attr] :as clause}] (nth clauses i)]
+    (when (and (= k :free)
+               (literal-string-filter? clause))
+      (let [n      (db/-count db [nil attr nil])
+            clause (-> clause
+                       (assoc :count n)
+                       (dissoc ::count-kind ::population ::prediction))
+            keys   (value-scan-keys db clause)]
+        (when (and keys
+                   (< (long keys) (long (:mcount node))))
+          (assoc (scan-choice e clauses i)
+                 :kind :value-scan
+                 :clause (assoc clause :value-scan-keys keys)))))))
+
 (defn- cheaper-string-scan
-  "A range filter can visit more rows than testing another attribute's
-  distinct strings. Compare the complete base scans, including EAV checks."
+  "Compare complete base scans, including the remaining EAV checks."
   [db e node materialized-vars base]
-  (reduce-kv
-    (fn [best i {:keys [attr] :as clause}]
-      (or (when (literal-string-filter? clause)
-            (let [n      (db/-count db [nil attr nil])
-                  clause (-> clause
-                             (assoc :count n)
-                             (dissoc ::count-kind ::population ::prediction))
-                  keys   (value-scan-keys db clause)]
-              (when (and keys
-                         (< (long keys) (long (:mcount node))))
-                (let [path [:free i]
-                      alt  (-> node (assoc :mpath path :mcount n)
-                               (assoc-in path
-                                         (assoc clause :value-scan-keys keys)))
-                      plan
-                      (priced-base
-                        db e alt
-                        (init-steps db e alt false true materialized-vars)
-                        true)]
-                  (when (< (long (:cost plan)) (long (:cost best)))
-                    plan)))))
-          best))
-    base (:free node)))
+  (let [clauses (vec (scan-clauses node))
+        indices (range (count clauses))
+        [k i]   (:mpath node)
+        start   (if (= k :free) (+ (count (:bound node)) (long i)) i)
+        choices (cons (scan-choice e clauses start)
+                      (keep #(string-scan db e node clauses %) indices))
+        price   (fn [{:keys [clause selected-clauses]}]
+                  (let [plan
+                        (if clause
+                          (let [[k i] (first selected-clauses)
+                                path  [k i]
+                                alt   (-> node (assoc-in path clause)
+                                          (assoc :mpath path
+                                                 :mcount (:count clause)))]
+                            (priced-base
+                              db e alt
+                              (init-steps db e alt false true materialized-vars)
+                              true))
+                          base)]
+                    {:plan plan :cost (:cost plan) :size (:size plan)}))
+        memo    (schedule/choose e clauses choices price)]
+    (get-in memo [:selected :plan :value])))
 
 (defn base-plan
   ([db nodes e]
@@ -884,44 +915,46 @@
 (defn merge-scan-cost [input-cols steps size]
   (prepared-merge-scan-cost input-cols (merge-cost-layout steps) size))
 
+(defn attribute-group-price
+  "Price the fields read from an already bound owner. Keep the field
+  layout so the winning extension binds exactly the work that was priced."
+  [{:keys [steps cost size]} {:keys [clauses selectivity]}]
+  (let [lcols (:cols (peek steps))
+        [attrs-v vars cols]
+        (reduce
+          (fn [[attrs-v vars cols] {:keys [attr var] :as clause}]
+            (let [options (merge-pred-options var clause)]
+              (if-let [fidx (find-index var lcols)]
+                [(conj attrs-v [attr (assoc options :skip? true :fidx fidx)])
+                 vars cols]
+                [(conj attrs-v [attr (assoc options :skip? false :fidx nil)])
+                 (conj vars var)
+                 (conj cols #{attr var})])))
+          [[] [] []] clauses)
+        fields {:attrs-v attrs-v :vars vars :cols cols}
+        rows   (cond
+                 (zero? (long size)) 0
+                 (zero? (double selectivity)) 0
+                 :else (max 1 (estimate-round
+                                (* (double size) (double selectivity)))))]
+    {:cost (add-plan-cost
+             cost (truncate-estimate (estimate-scan-v-cost fields size)))
+     :size rows :fields fields}))
+
 (defn attribute-group-plan
-  [{:keys [steps cost size recency]} new-key
-   {:keys [id owner role clauses selectivity]}]
-  (let [last-step (peek steps)
-        index     (find-index owner (:cols last-step))]
-    (when (some? index)
-      (let [in    (:out last-step)
-            out   (if (set? in) (set new-key) new-key)
-            lcols (:cols last-step)
-            [attrs-v vars cols]
-            (reduce
-              (fn [[attrs-v vars cols] {:keys [attr var] :as clause}]
-                (let [options (merge-pred-options var clause)]
-                  (if-let [fidx (find-index var lcols)]
-                    [(conj attrs-v
-                           [attr (assoc options :skip? true :fidx fidx)])
-                     vars cols]
-                    [(conj attrs-v
-                           [attr (assoc options :skip? false :fidx nil)])
-                     (conj vars var)
-                     (conj cols #{attr var})])))
-              [[] [] []] clauses)
-            step  (assoc
+  [{:keys [steps recency]} new-key index
+   {:keys [cost size fields link]}]
+  (let [{:keys [id owner role]}     link
+        {:keys [attrs-v vars cols]} fields
+        last-step (peek steps)
+        in        (:out last-step)
+        out       (if (set? in) (set new-key) new-key)
+        step      (assoc
                     (qplan/->MergeScanStep
-                      index attrs-v vars in out (into lcols cols)
+                      index attrs-v vars in out (into (:cols last-step) cols)
                       (conj (:strata last-step) (set vars))
                       (:seen-or-joins last-step) nil nil)
                     :attribute-group id
                     :attribute-group-owner owner
-                    :attribute-group-role role)
-            result-size
-            (cond
-              (zero? (long size)) 0
-              (zero? (double selectivity)) 0
-              :else (max 1 (estimate-round
-                             (* (double size) (double selectivity)))))]
-        (qplan/->Plan [step]
-                   (add-plan-cost cost
-                                  (truncate-estimate
-                                    (estimate-scan-v-cost step size)))
-                   result-size recency)))))
+                    :attribute-group-role role)]
+    (qplan/->Plan [step] cost size recency)))

@@ -24,6 +24,8 @@
      :operators [{:op   (case kind
                           :indexed :index-join
                           :hash :hash-join
+                          :or-join :or-join
+                          :attribute-group :attribute-group
                           :semi :semi-join)
                   :link (:type (:link choice))
                   :key  (:index choice)}]
@@ -42,6 +44,8 @@
                  (< (long key) (long width))
                  (case op
                    :hash-join (#{:_ref :val-eq} link)
+                   :or-join (= :or-join link)
+                   :attribute-group (= :attribute-group link)
                    (:index-join :semi-join) (#{:ref :_ref :val-eq} link)
                    false)
                  (= (:op sink)
@@ -152,8 +156,40 @@
              :offsets  (mapv slots weights)
              :columns  (mapv (fn [[op a]] [op (get slots a -1)]) outputs)}))))))
 
+(defn schedule
+  "Consume a prefix by position. The rest retain their original order,
+  including equal clauses at different positions."
+  [{:keys [kind idxs pending]}]
+  {:input     {:op :pending-clauses :width (count pending)}
+   :operators [{:op kind :clauses idxs}]
+   :sink      {:op :resolve-remaining}})
+
+(defn- schedule-program [{:keys [input operators sink]}]
+  (let [width (:width input)
+        {:keys [op clauses]} (first operators)]
+    (when (and (pos-int? width)
+               (vector? operators)
+               (= 1 (count operators))
+               (= {:op :resolve-remaining} sink)
+               (vector? clauses)
+               (every? #(and (nat-int? %)
+                             (< (long %) (long width))) clauses)
+               (case op
+                 (:init-scan :value-scan :resolve-clause :branch-pattern
+                  :value-trial :rule-trial)
+                 (= 1 (count clauses))
+                 :bound-pattern (= [0] clauses)
+                 :indexed-union (and (= 1 (count clauses))
+                                     (pos? (long (first clauses))))
+                 :indexed-range (and (= 3 (count clauses))
+                                     (every? pos-int? clauses)
+                                     (apply distinct? clauses))
+                 false))
+      {:kernel op :idxs clauses})))
+
 (defn analyze [{:keys [input] :as program}]
   (case (:op input)
+    :pending-clauses (schedule-program program)
     :join-prefix (join-program program)
     :access-rows (access-program program)
     :entity-branches (aggregate-program program)

@@ -32,17 +32,22 @@
    [java.util HashMap HashSet IdentityHashMap List]
    [java.util.concurrent ConcurrentHashMap]))
 
-(defn index-by-link
-  [cols link-e link]
+(defn key-variable
+  "Identify the driving variable independently of physical column aliases.
+  Different entities in a prefix can use the same attribute."
+  [source link]
   (case (:type link)
-    :ref     (or (find-index (:tgt link) cols)
-                 (find-index (:attr link) cols))
-    :_ref    (find-index link-e cols)
-    :val-eq  (or (find-index (:var link) cols)
-                 (find-index ((:attrs link) link-e) cols))
-    ;; For or-join, return index where tgt will be after step adds free-vars
-    ;; and tgt
-    :or-join (+ (count cols) (count (:free-vars link)))))
+    :ref (:tgt link)
+    :_ref source
+    :val-eq (:var link)
+    :or-join (:bound-var link)
+    :attribute-group (:owner link)))
+
+(defn index-by-link [cols source link]
+  (if (= :or-join (:type link))
+    ;; The union appends its free variables before the target entity.
+    (+ (count cols) (count (:free-vars link)))
+    (find-index (key-variable source link) cols)))
 
 (defn- enrich-cols
   [cols index attr]
@@ -264,13 +269,12 @@
 
 (defn- or-join-plan*
   [db sources rules last-step
-   {:keys [clause bound-var free-vars tgt tgt-attr]} new-key new-base]
+   {:keys [clause bound-var free-vars tgt tgt-attr]} new-key new-base bound-idx]
   (let [in        (:out last-step)
         out       (if (set? in) (set new-key) new-key)
         lcols     (:cols last-step)
         lstrata   (:strata last-step)
         lseen     (:seen-or-joins last-step)
-        bound-idx (find-index bound-var lcols)
         or-cols   (-> lcols (into free-vars) (conj tgt))
         or-seen   (conj lseen clause)
         or-step   (qplan/->OrJoinStep clause
@@ -765,22 +769,27 @@
                    in-size
                    (:recency join-plan))))))
 
+(defn or-join-price
+  "The union extends the prefix with its declared free variables and
+  target before the target's attributes are read."
+  [{:keys [steps size cost]} link base visits]
+  (let [columns (into (:cols (peek steps)) (:free-vars link))
+        lookup  (if base
+                  (truncate-estimate
+                    (prepared-merge-scan-cost
+                      (conj columns (:tgt link))
+                      (merge-cost-layout (:steps base)) visits))
+                  0)]
+    (add-plan-cost cost (estimate-link-cost size visits) lookup)))
+
 (defn or-join-plan
-  [base-plans new-e db sources rules ratios build-cache prev-plan link
-   last-step new-key link-e]
-  (let [new-base  (base-plans [new-e])
-        [visits rows :as prices]
-        (estimate-join-size db sources rules link-e link ratios build-cache
-                            prev-plan nil new-base)
-        cur-steps (or-join-plan* db sources rules last-step link new-key
-                                 new-base)
-        or-cost   (estimate-e-plan-cost (:size prev-plan) visits cur-steps)]
-    (evidence/inherit-price
-      (qplan/->Plan cur-steps
-                    (add-plan-cost (:cost prev-plan) or-cost)
-                    rows
-                    (- ^long (find-index link-e (:strata last-step))))
-      prices)))
+  [db previous source output index
+   {:keys [sources rules link target cost size]}]
+  (let [last-step (peek (:steps previous))
+        steps     (or-join-plan* db sources rules last-step link output
+                                 target index)]
+    (qplan/->Plan steps cost size
+                  (- ^long (find-index source (:strata last-step))))))
 
 (defn- target-plan-scans-attr?
   [steps attr]

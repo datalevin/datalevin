@@ -18,6 +18,7 @@
    [datalevin.query.access.ave :as ave]
    [datalevin.query.execute.point-lookup :refer [unsupported]]
    [datalevin.query.execute.result :as result]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.plan :as qplan]
    [datalevin.read-encode :as enc]
    [datalevin.storage :as storage]
@@ -140,7 +141,7 @@
                                                     (zipmap vars (range)))]
                   (merge bound output
                          {:attr      (:attr anchor)
-                          :direction direction
+                          :direction direction :vars vars
                           :fields    (mapv :attr fields)}))))))))))
 
 (defn- materialize
@@ -331,7 +332,7 @@
       (when (instance? Store (.-store database))
         database))))
 
-(defn- prepare-range-reader
+(defn- bind-range-reader
   [parsed-q {:keys [attr direction start strict? projection pulls fields]}
    encoded?]
   (let [get-db        (if encoded? encoded-range-db range-db)
@@ -386,6 +387,23 @@
                     (read-page database layout path demand start-value
                                inputs))))))
           unsupported))))
+
+(defn- prepare-range-reader [parsed shape encoded?]
+  (let [reader
+        (fn [resolved]
+          (let [choice (assoc shape :limit (:qlimit resolved)
+                              :offset (:qoffset resolved)
+                              :ordering (:qorder parsed))]
+            (when-let [memo (direct/choose resolved :ordered-range choice)]
+              (bind-range-reader parsed (merge shape (direct/layout memo))
+                                 encoded?))))]
+    (if (or (symbol? (:qlimit parsed))
+            (symbol? (:qoffset parsed)))
+      (fn [resolved inputs]
+        (if-let [run (reader resolved)]
+          (run resolved inputs)
+          unsupported))
+      (reader parsed))))
 
 (defn prepared-executor
   "Prepare an ordered AVE scan. A page may be projected after selection when

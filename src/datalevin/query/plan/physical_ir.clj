@@ -743,12 +743,14 @@
     (:unique-lookup :bound-keys :ranked-relation :ordered-witnesses
      :ordered-index)
     (direct/analyze plan)
-    (:native-components :entity-rows :edge-relations :neighbor-rows
+    (:empty :merged-datoms :native-components
+     :entity-rows :edge-relations :neighbor-rows
      :reference-domain)
     (when (or (nil? (:columns plan))
               (= :reference-counts (:kernel (analyze (:columns plan)))))
       (root/analyze plan))
-    (:access-rows :entity-branches :join-prefix) (alternative/analyze plan)
+    (:access-rows :entity-branches :join-prefix :pending-clauses)
+    (alternative/analyze plan)
     (:ave-scan :eav-point :entity-domain :tuple-input) (index/analyze plan)
     :rule-input (analyze-rule plan)
     :batch-input

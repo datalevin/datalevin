@@ -437,7 +437,9 @@ number and total. A different distribution of customers and orders can
 change that sequence.
 
 Use `:run? true` to execute the query and compare estimates with actual
-counts. This also returns the answer under `:result`.
+counts. The answer under `:result` includes ordering, offset and limit.
+`:actual-result-size` can count tuples before aggregation or pagination,
+so it may exceed the number of rows in the answer.
 
 ```clojure
 (def report (d/explain {:run? true} orders-by-customer @conn "Ava"))

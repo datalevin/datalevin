@@ -19,6 +19,7 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.plan :as qplan]
    [datalevin.query.plan.alternative-ir :as ir]))
 
 (deftype ^:private Extension [previous link index base estimates leaf])
@@ -35,8 +36,8 @@
 (def ^:private hashed (memo/->Candidate :hash complete nil))
 (def ^:private semi (memo/->Candidate :semi complete nil))
 
-;; Most edges have no live target variables to check. Their declarations
-;; are independent of the prefix, database and cardinality estimates.
+;; Without live target variables, declarations are independent of the
+;; prefix, database and cardinality estimates.
 (def ^:private index-only [indexed])
 (def ^:private expansions [indexed hashed])
 (def ^:private index-leaf [indexed semi])
@@ -157,6 +158,20 @@
                     (:opportunity (:properties candidate)))
       (if semi? previous estimates))))
 
+(defn- preserves-prefix?
+  "Later steps still address earlier variables by position. An extension
+  may add attribute aliases to those columns or append new columns."
+  [before after]
+  (let [n (count before)]
+    (and (<= n (count after))
+         (loop [i 0]
+           (or (= i n)
+               (let [a (nth before i)
+                     b (nth after i)]
+                 (and (or (identical? a b)
+                          (= (scan/col-var a) (scan/col-var b)))
+                      (recur (inc i)))))))))
+
 (defn- bind-join
   [^JoinBinding input {:keys [kernel key]}]
   (let [db          (.-db input)
@@ -168,35 +183,43 @@
         base        (.-base choice)
         visits      (.-e-size choice)
         rows        (.-result-size choice)
-        plan        (case kernel
-                      :hash-join
-                      (join/hash-join-plan
-                        db previous source link output base rows)
-                      :semi-join
-                      (join/index-semi-join-plan
-                        db previous source link output base visits rows)
-                      :index-join
-                      (join/e-plan
-                        db previous key source link output base visits rows))]
-    ;; Lowering can fuse scans and elide columns. Check the resulting
-    ;; layout independently of the declaration used for pricing.
-    (when (and plan
-               (join/prefix-supplies-vars? (:cols (peek (:steps plan)))
-                                           (.-required-vars choice)))
-      (assoc plan :join-ir (.-physical-ir input)))))
+        before      (:cols (peek (:steps previous)))
+        driver      (join/key-variable source link)]
+    (when (and (some? driver)
+               (= driver (scan/col-var (get before key))))
+      (let [plan  (case kernel
+                    :attribute-group
+                    (scan/attribute-group-plan previous output key choice)
+                    :or-join
+                    (join/or-join-plan db previous source output key choice)
+                    :hash-join
+                    (join/hash-join-plan
+                      db previous source link output base rows)
+                    :semi-join
+                    (join/index-semi-join-plan
+                      db previous source link output base visits rows)
+                    :index-join
+                    (join/e-plan
+                      db previous key source link output base visits rows))
+            after (:cols (peek (:steps plan)))]
+        (when (and plan
+                   (preserves-prefix? before after)
+                   (join/prefix-supplies-vars? after (.-required-vars choice)))
+          (assoc plan :join-ir (.-physical-ir input)))))))
 
 (def ^:private family
   {:generate generate :price price :lower ir/join :bind bind-join})
 
 (defn alternatives
-  "Share one cardinality observation across all implementations. Nil
-  leaf-vars requires expansion. An empty collection permits existence."
-  [output previous link index base estimates leaf-vars]
-  (let [demand (cond-> complete
-                 (seq leaf-vars) (assoc :required-vars (set leaf-vars)))
-        facts  (Extension. previous link index base estimates
-                           (some? leaf-vars))]
-    (memo/frontier (memo/enumerate output demand facts family))))
+  "Share one observation across implementations. A non-leaf target can
+  have live outputs even though it always requires expansion."
+  ([output previous link index base estimates leaf-vars]
+   (alternatives output previous link index base estimates
+                 (some? leaf-vars) (set leaf-vars)))
+  ([output previous link index base estimates leaf? live]
+   (let [demand (cond-> complete (seq live) (assoc :required-vars live))
+         facts  (Extension. previous link index base estimates leaf?)]
+     (memo/frontier (memo/enumerate output demand facts family)))))
 
 (defn select
   "Keep the cheapest implementation and a smaller or ordered competitor."
@@ -212,6 +235,61 @@
           (cond-> choice
             rival (assoc ::memo/rival (:plan rival))))))))
 
+(defn- keyed-candidates
+  [_ {:keys [kind previous input]}]
+  (let [cols     (:cols (peek (:steps previous)))
+        index    (qplan/find-index input cols)
+        bindings (if (some? index) #{input} #{})]
+    [(memo/->Candidate kind (assoc complete :bindings bindings) index)]))
+
+(defn- keyed-price
+  [{:keys [kind payload]} _
+   {:keys [previous link db sources rules source target ratios build-cache
+           live]}]
+  (case kind
+    :attribute-group
+    (let [{:keys [cost size fields]} (scan/attribute-group-price previous link)]
+      (assoc (->JoinChoice cost size kind link payload nil nil size
+                           (set (:vars fields)) nil)
+             :fields fields))
+    :or-join
+    (let [[visits rows :as estimates]
+          (join/estimate-join-size db sources rules source link ratios
+                                   build-cache previous nil target)
+          cost (join/or-join-price previous link target visits)]
+      (evidence/inherit-price
+        (assoc (->JoinChoice cost rows kind link payload nil visits rows
+                             (into (conj live (:tgt link)) (:free-vars link))
+                             nil)
+               :sources sources :rules rules :target target)
+        estimates))))
+
+(def ^:private keyed-family
+  (assoc family :generate keyed-candidates :price keyed-price))
+
+(defn- keyed-choice
+  "Only a prefix that supplies the actual owner can drive this extension.
+  Defer step construction until the prefix survives join-order pruning."
+  [output {:keys [input] :as facts}]
+  (let [demand (assoc complete :required-vars #{input})]
+    (select (memo/frontier (memo/enumerate output demand facts keyed-family)))))
+
+(defn attribute-group [previous output group]
+  (keyed-choice output {:kind :attribute-group :previous previous
+                        :input (:owner group)
+                        :link (assoc group :type :attribute-group)}))
+
+(defn or-join
+  ([db sources rules ratios cache previous source output link target]
+   (or-join db sources rules ratios cache previous source output link target
+            #{}))
+  ([db sources rules ratios cache previous source output link target live]
+   (keyed-choice output {:kind :or-join :previous previous
+                         :input (:bound-var link) :link link
+                         :db db :sources sources :rules rules
+                         :source source :target target :live live
+                         :ratios ratios :build-cache cache})))
+
 (defn prefer-grouping?
   "Charge the unordered consumer for retaining a group key per witness.
   Both plans still deduplicate witnesses. Use the lower row estimate so
@@ -222,11 +300,8 @@
     (<= (- (long (:cost grouped)) (long (:cost ordinary))) work)))
 
 (defn materialize
-  "Bind an implementation after order pruning. Native join instructions
-  are total for the admitted link types and a resolved prefix key."
+  "Bind after order pruning. A declined implementation leaves the search
+  free to continue with another prefix."
   [db previous source output choice]
-  (or (memo/bind-plan (->JoinBinding db previous source output choice nil)
-                      family)
-      (throw (ex-info "Invalid native join extension"
-                      {:kind (:kind choice) :link (:type (:link choice))
-                       :index (:index choice)}))))
+  (memo/bind-plan (->JoinBinding db previous source output choice nil)
+                  family))

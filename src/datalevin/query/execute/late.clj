@@ -18,7 +18,9 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan :as qplan]
@@ -46,28 +48,32 @@
       (shape/clause-args clause))))
 
 (defn- best-ready-late-clause
-  "Prefer filters, then bindings and constrained lookups. A bound rule can
-   seed a whole chain of lookups, so defer unbound attribute scans even
-   when they are several joins away. A free rule still follows a scan."
+  "Prefer filters, bindings and constrained lookups. Within a rule class,
+  prefer more bound arguments. Source order breaks any remaining tie."
   [bound rules todo ready]
-  (first
-    (sort-by
-      (fn [idx]
-        (let [{:keys [clause provides]} (nth todo idx)
-              form                      (shape/pattern-form clause)
-              rule?                     (late-rule-call? rules clause)
-              n                         (if rule?
-                                          (bound-rule-arg-count bound clause)
-                                          0)]
-          [(cond
-             (every? bound provides) (if (shape/predicate-clause? form) 0 1)
-             rule?                   (if (pos? n) 3 5)
-             (and (seq rules)
-                  (shape/variable-eav-pattern? form)
-                  (not-any? bound provides)) 4
-             :else 2)
-           (- n)]))
-      ready)))
+  (let [choices
+        (mapv (fn [idx]
+                (let [{:keys [clause provides]} (nth todo idx)
+                      form                      (shape/pattern-form clause)
+                      rule?                     (late-rule-call? rules clause)
+                      n     (if rule? (bound-rule-arg-count bound clause) 0)
+                      rank  (cond
+                              (every? bound provides)
+                              (if (shape/predicate-clause? form) 0 1)
+                              rule? (if (pos? n) 3 5)
+                              (and (seq rules)
+                                   (shape/variable-eav-pattern? form)
+                                   (not-any? bound provides)) 4
+                              :else 2)]
+                  {:idx idx :clause clause :rank rank :bound n}))
+              ready)
+        ;; Reserve enough room between classes for any rule arity.
+        stride (inc (long (reduce max 0 (map :bound choices))))
+        price  (fn [{:keys [rank bound]}]
+                 {:cost (- (* stride (long rank)) (long bound)) :size 1})]
+    (or (:idx (schedule/next-clause :resolve-clause (mapv :clause todo)
+                                    choices price))
+        (first ready))))
 
 (defn sort-late-clauses
   ([initial-bound rules clauses]
@@ -342,6 +348,7 @@
             {:or-join        or-clause
              :from-index     first-ready
              :selected-index (:idx selected)
+             :physical-ir    (:physical-ir selected)
              :from-clause    (nth pending first-ready)
              :selected-clause (:clause selected)
              :alternatives
@@ -362,11 +369,16 @@
                              comparable-estimates)]
         (if (and (seq estimates)
                  (= first-ready (:idx (first estimates))))
-          (let [selected (reduce cheaper-estimate estimates)]
-            (when (not= first-ready (:idx selected))
-              (explain-late-or-join-choice or-clause pending first-ready
-                                           selected estimates))
-            (:idx selected))
+          (if-let [selected (schedule/next-clause
+                              :branch-pattern pending estimates
+                              #(hash-map :cost (:rank-cost %)
+                                         :size (:fanout %)))]
+            (do
+              (when (not= first-ready (:idx selected))
+                (explain-late-or-join-choice or-clause pending first-ready
+                                             selected estimates))
+              (:idx selected))
+            first-ready)
           first-ready)))))
 
 (defn- isolated-union-switch-cost
@@ -539,10 +551,7 @@
                              output (indexed-fanout source-db attr values))}))
               {:probes 0 :output 0}
               producers)]
-        (assoc union
-               :probe-count probes
-               :fanout output
-               :cost (indexed-producer-cost probes output))))))
+        (assoc union :probe-count probes :fanout output)))))
 
 (defn- indexed-union-alternatives
   [context pending entity]
@@ -554,12 +563,7 @@
             (assoc estimate
                    :kind             :indexed-union
                    :selected-idxs    [idx]
-                   :selected-clauses [candidate]
-                   :producer-cost    (:cost estimate)
-                   :switch-cost
-                   (isolated-union-switch-cost
-                     context candidate (:fanout estimate)
-                     (double (:cost estimate))))))))
+                   :selected-clauses [candidate])))))
     pending))
 
 (defn- indexed-range-alternatives
@@ -570,47 +574,60 @@
         (when-let [{:keys [source-db attr range] :as producer}
                    (indexed-range-candidate
                      context pending entity idx candidate)]
-          (let [fanout (long (indexed-range-fanout source-db attr range))
-                cost   (* (double fanout)
-                          (double c/magic-cost-init-scan-e))]
-            (assoc producer
-                   :fanout       fanout
-                   :producer-cost cost
-                   :switch-cost  (isolated-range-switch-cost fanout cost))))))
+          (assoc producer :fanout
+                 (indexed-range-fanout source-db attr range)))))
     pending))
 
+(defn- producer-price [context {:keys [kind clause probe-count fanout]}]
+  (let [n      (long fanout)
+        cost   (if (= kind :indexed-range)
+                 (* (double n) (double c/magic-cost-init-scan-e))
+                 (indexed-producer-cost probe-count n))
+        total  (case kind
+                 :bound-pattern cost
+                 :indexed-union
+                 (isolated-union-switch-cost context clause n (double cost))
+                 :indexed-range (isolated-range-switch-cost n (double cost)))]
+    {:size n :cost total :cost-breakdown {:producer cost}}))
+
 (defn- late-producer-decision
-  [clause entity values pattern-fanout pattern-cost best]
-  (let [switch-cost (double (:switch-cost best))
-        switch?     (< switch-cost (double pattern-cost))
-        strategy    (if switch?
-                      (case (:kind best)
-                        :indexed-union :indexed-union-first
-                        :indexed-range :indexed-range-first)
-                      :bound-pattern-first)
-        common      {:strategy       strategy
-                     :entity         entity
-                     :bound-pattern  clause
-                     :pattern-probes (count values)
-                     :pattern-fanout (long pattern-fanout)
-                     :pattern-cost   (double pattern-cost)}]
-    (case (:kind best)
+  "Report the incumbent and its cheapest valid rival. Execution reads
+  the bound kernel directly, independently of the explanation."
+  [{:keys [selected alternatives]}]
+  (let [[pattern & rivals] alternatives
+        rival   (memo/winner rivals)
+        base    (get-in pattern [:plan :producer])
+        other   (get-in rival [:plan :producer])
+        program (get-in selected [:plan :physical-ir])
+        common  {:strategy
+                 (case (:kind selected)
+                   :indexed-union :indexed-union-first
+                   :indexed-range :indexed-range-first
+                   :bound-pattern :bound-pattern-first)
+                 :physical-ir    program
+                 :entity         (:entity base)
+                 :bound-pattern  (:clause base)
+                 :pattern-probes (:probe-count base)
+                 :pattern-fanout (:size pattern)
+                 :pattern-cost   (:cost pattern)}]
+    (case (:kind rival)
       :indexed-union
-      (merge common
-             {:indexed-union     (:clause best)
-              :union-probes      (:probe-count best)
-              :union-fanout      (:fanout best)
-              :union-cost        (:producer-cost best)
-              :union-switch-cost switch-cost})
+      (assoc common
+             :indexed-union     (:clause other)
+             :union-probes      (:probe-count other)
+             :union-fanout      (:size rival)
+             :union-cost        (get-in rival [:cost-breakdown :producer])
+             :union-switch-cost (:cost rival))
 
       :indexed-range
-      (merge common
-             {:range-pattern     (:pattern-clause best)
-              :range-predicates  (:predicate-clauses best)
-              :indexed-range     (:range best)
-              :range-fanout      (:fanout best)
-              :range-cost        (:producer-cost best)
-              :range-switch-cost switch-cost}))))
+      (assoc common
+             :range-pattern     (:pattern-clause other)
+             :range-predicates  (:predicate-clauses other)
+             :indexed-range     (:range other)
+             :range-fanout      (:size rival)
+             :range-cost        (get-in rival [:cost-breakdown :producer])
+             :range-switch-cost (:cost rival))
+      common)))
 
 (defn cheaper-late-producer
   ([context pending]
@@ -625,23 +642,18 @@
                  (indexed-union-alternatives context pending entity))
                (when (contains? kinds :indexed-range)
                  (indexed-range-alternatives context pending entity)))]
-         ;; Do no index counting on the common path where no compatible
-         ;; producer is waiting. Ordinary JOB late clauses therefore pay no
-         ;; scheduling overhead merely because their value is already bound.
+         ;; Count the incumbent only if a compatible producer is waiting.
          (when (seq alternatives)
            (when-some [values (context-bound-values context value)]
-             (let [pattern-fanout (indexed-fanout source-db attr values)
-                   pattern-cost   (indexed-producer-cost (count values)
-                                                         pattern-fanout)
-                   best           (apply min-key :switch-cost alternatives)
-                   decision       (late-producer-decision
-                                    clause entity values pattern-fanout
-                                    pattern-cost best)
-                   switch?        (not= :bound-pattern-first
-                                        (:strategy decision))]
-               {:idxs     (if switch? (:selected-idxs best) [0])
-                :producer best
-                :decision decision}))))))))
+             (let [base    {:kind :bound-pattern :entity entity :clause clause
+                            :selected-idxs [0] :selected-clauses [clause]
+                            :probe-count (count values)
+                            :fanout (indexed-fanout source-db attr values)}
+                   choices (cons base (reverse alternatives))
+                   memo    (schedule/choose entity pending choices
+                                            #(producer-price context %))]
+               (when-let [plan (get-in memo [:selected :plan])]
+                 (assoc plan :decision (late-producer-decision memo)))))))))))
 
 (defn isolated-union-context
   [context clause]

@@ -300,6 +300,7 @@
                     (when-let [physical (ir/terminal-plan schema attrs false
                                                           tests build sink)]
                       {:database database :schema schema :physical-ir physical
+                       :entity entity :slot-vars (vec (rest vars))
                        :summary {:operator :counts :access :column-join
                                  :attributes attrs :build-path (:path join)
                                  :columnar {:physical-ir physical}

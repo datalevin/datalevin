@@ -17,8 +17,9 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-round final-plan-size recount-node]]
-   [datalevin.query.optimizer.plan-build.scan :refer [aid exact-root-count]]
+    :refer [add-plan-cost estimate-round final-plan-size]]
+   [datalevin.query.optimizer.plan-build.scan
+    :refer [aid exact-root-count recount-node]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost fast-clause-count final-plan-cost]]
    [datalevin.query.optimizer.reference-filters :as reference-filters]
@@ -126,7 +127,7 @@
                                              (filterv
                                                #(not (contains? deferred %))
                                                free)))
-                                   recount-node)))))
+                                   (recount-node e))))))
                  nodes candidates)]
            {:nodes     nodes'
             :groups    groups

@@ -69,6 +69,7 @@
                                            node-col right-node
                                            edge-col left-node))))
           {:width width :node-col node-col :id-col id-col :edge-col edge-col
+           :output-vars [left-id right-id neighbor]
            :partition-col (first extra)})))))
 
 (defn- query-shape

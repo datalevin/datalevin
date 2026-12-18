@@ -158,8 +158,10 @@
           (is (= '[?i :desc] (:ordering reqs)))
           (is (= 3 (:limit reqs)))
           (when run?
-            ;; Relation explain reports rows before ordering and windowing.
-            (is (= {[1] 1 [2] 2 [3] 1} (frequencies (:result plan))))))))))
+            (is (= 4 (:actual-result-size plan)))
+            (is (= [[3] [2] [2]] (:result plan)))
+            (is (= [[3] [2] [2] [1]]
+                   (:result (d/explain {:run? true} form @conn 4))))))))))
 
 (deftest clause-consumers-distinguish-inputs-from-outputs
   (let [context {:rules (rules/parse-rules

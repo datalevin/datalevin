@@ -102,6 +102,10 @@
                                  (mapv (fn [v a] {:var (:symbol v) :attr a})
                                        values attrs))]
               {:attrs attrs :columns columns :aggregates aggs
+               :output-vars (mapv #(if (= e %)
+                                     (:symbol e)
+                                     (get-in % [:args 0 :symbol]))
+                                  elements)
                :consumer consumer :factors factors
                :selector (when k {:attr (:value k) :value (:value v)})
                :grouped? grouped?})))))))
@@ -181,11 +185,6 @@
 (defn- numeric-input [{:keys [needs attr]}]
   (when (some needs [:sum :min :max]) attr))
 
-(defn- delivery [numeric {:keys [attr] :as factor}]
-  (assoc factor :delivers (if (numeric attr)
-                            #{:multiplicity :sum :min :max}
-                            #{:multiplicity})))
-
 (defn- branch-evidence
   "Start with the smallest index. Limit the size of the entity table
   and avoid full scans of disproportionately large branches."
@@ -249,18 +248,18 @@
       (finally (i/return-rtx lmdb rtx)))))
 
 (defn- candidate [^DB database {:keys [factors] :as spec}]
-  (let [weights (into [] (keep #(when (:multiplicity (:needs %)) (:attr %)))
-                      factors)]
+  (let [weighted (filterv #(contains? (:needs %) :multiplicity) factors)]
     ;; With no multiplicative inputs, ordinary existence checks suffice.
-    (when (seq weights)
+    (when (seq weighted)
       (let [lmdb    (db/standalone-local-kv database)
             numeric (into #{} (keep numeric-input) factors)]
         (when (and lmdb
                    (instance? CppLMDB (kv/raw-lmdb lmdb))
                    (not (db/pending-tx-cache? database)))
           (plan-at database lmdb
-                   (assoc spec :numeric numeric :weights weights
-                          :factors (mapv #(delivery numeric %) factors))))))))
+                   (assoc spec :numeric numeric
+                          :weight-vars (mapv :var weighted)
+                          :weights (mapv :attr weighted))))))))
 
 (defn plan
   "Offer a factored alternative only on a standalone reader with nested

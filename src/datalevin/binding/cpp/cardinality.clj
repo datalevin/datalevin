@@ -97,7 +97,10 @@
               hi (BufVal. c/+max-key-size+)
               total (LongPointer. 1)]
     (buffer/put-bufval lo aid :int (.-key-codec ave) (.-k-comp-bf ave))
-    (buffer/put-bufval hi (inc aid) :int (.-key-codec ave) (.-k-comp-bf ave))
+    ;; AVE compares unsigned bytes. The exclusive prefix after the last
+    ;; legal attribute ID is 0x80000000, encoded as Integer/MIN_VALUE.
+    (buffer/put-bufval hi (unchecked-inc-int aid) :int
+                       (.-key-codec ave) (.-k-comp-bf ave))
     (Util/checkRc
       (DTLV/mdb_range_count_keys (.get txn) (.get ^Dbi (.-db ave))
                                  (.ptr lo) (.ptr hi) DTLV/MDB_COUNT_LOWER_INCL

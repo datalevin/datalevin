@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is]]
    [datalevin.binding.cpp.cardinality :as card]
+   [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.db :as db]
@@ -96,6 +97,23 @@
           (d/abort-transact tx))
         (is (= 5 (stored-count conn :score)))
         (is (= 5 (d/cardinality @conn :score)))))))
+
+(deftest last-attribute-count-uses-an-unsigned-upper-prefix
+  (with-open [conn (d/create-conn nil nil {:wal? false})]
+    (let [kv      (d/datalog-kv conn)
+          key     (card/count-key c/amax)
+          read-n  #(i/get-value kv c/meta key :int-int :id)
+          avg     #(bits/indexable 1 %1 %2 :db.type/long c/g0)
+          value   (avg c/amax 10)
+          another (avg c/amax 20)]
+      (d/transact-kv kv [[:put-list c/ave (avg (dec c/amax) 10) [1] :avg :id]
+                         [:put-list c/ave value [1 2] :avg :id]
+                         [:put-list c/ave another [3] :avg :id]])
+      (is (= 2 (read-n)))
+      (d/transact-kv kv [[:del-list c/ave value [1] :avg :id]])
+      (is (= 2 (read-n)))
+      (d/transact-kv kv [[:del-list c/ave value [2] :avg :id]])
+      (is (= 1 (read-n))))))
 
 (deftest clearing-ave-discards-only-its-counters
   (with-open [conn (d/create-conn nil nil {:wal? false})]

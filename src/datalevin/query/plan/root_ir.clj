@@ -23,6 +23,28 @@
                        {:op :execute-component :source src :component i}))
      :sink      {:op :collapse-relations}}))
 
+(defn ordinary [{:keys [plan result-set merged-datoms? late-clauses]}]
+  (cond
+    (= #{} result-set)
+    {:input {:op :empty} :operators [] :sink {:op :empty-result}}
+
+    merged-datoms?
+    (let [n (count late-clauses)]
+      {:input     {:op :merged-datoms :clauses n}
+       :operators (mapv #(hash-map :op :resolve-clause :position %) (range n))
+       :sink      {:op :collapse-relations}})
+
+    :else (components plan)))
+
+(defn- merged-datoms [{:keys [input operators sink]}]
+  (let [n (:clauses input)]
+    (when (and (nat-int? n)
+               (= n (count operators))
+               (= {:op :collapse-relations} sink)
+               (every? #(= :resolve-clause (:op %)) operators)
+               (= (range n) (map :position operators)))
+      {:kernel :merged-datoms :positions (mapv :position operators)})))
+
 (defn- schedule [{:keys [input operators sink]}]
   (let [sources (:sources input)]
     (when (and (vector? sources)
@@ -62,10 +84,10 @@
   (when (pos-int? (:width input))
     (loop [todo  (seq operators)
            width (long (:width input))]
-      (if-let [step (first todo)]
-        (case (:op step)
+      (if todo
+        (case (:op (first todo))
           :filter (recur (next todo) width)
-          :assign (when (= width (:slot step))
+          :assign (when (= width (:slot (first todo)))
                     (recur (next todo) (inc width)))
           nil)
         (let [outputs (:outputs sink)]
@@ -157,9 +179,13 @@
                   sink))
       {:kernel :grouped-reference :domain source})))
 
-(defn analyze [{:keys [input operators] :as program}]
+(defn analyze [{:keys [input operators sink] :as program}]
   (when (vector? operators)
     (case (:op input)
+      :empty (when (and (empty? operators)
+                        (= {:op :empty-result} sink))
+               {:kernel :empty})
+      :merged-datoms (merged-datoms program)
       :native-components (schedule program)
       :entity-rows (entity-rows program)
       :edge-relations (edges program)

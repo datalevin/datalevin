@@ -98,6 +98,7 @@
                      (scalar-indexed? ref #{:db.type/ref})
                      (scalar-indexed? owner-props #{:db.type/ref}))
             {:date-attr date-attr :date date :window window
+             :output-vars [owner root fact]
              :ref-attr (:attr link) :reference ref
              :owner-attr (:attr field)}))))))
 

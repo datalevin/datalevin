@@ -281,6 +281,16 @@
     (assoc consumer :residual residual
            :required (set/union (:basis consumer) residual))))
 
+(defn join-bindings
+  "Bindings each entity must supply to the join search. A key shared
+  with another entity is required on both sides of a hash join."
+  [nodes component materialized]
+  (into {}
+        (map (fn [e]
+               [e (into #{e} (comp (keep :var) (filter materialized))
+                        (:free (nodes e)))]))
+        component))
+
 (defn- aggregates [element]
   (cond
     (dp/aggregate? element)
@@ -311,6 +321,30 @@
                                     (mapcat dp/-find-vars))
                               elements))))))
 
+(defn- reduction [aggregates with columns]
+  ;; The set determines group membership. Positions distinguish [k count]
+  ;; from [count k] and preserve repeated keys in the result.
+  (let [keys (into {} (keep-indexed (fn [i v] (when v [i v]))) columns)]
+    (cond-> {:aggregates aggregates :group-by (set (vals keys)) :with with}
+      (seq keys) (assoc :key-columns keys))))
+
+(defn reduced-output
+  "Describe the actual output of a reduction. Each column is a pair of
+  :key or an aggregate symbol and its input variable."
+  [outputs hidden]
+  (when (and (seq outputs)
+             (set? hidden)
+             (every? shape/binding-var? hidden)
+             (every? (fn [[op v :as column]]
+                       (and (= 2 (count column))
+                            (or (= :key op) (symbol? op))
+                            (shape/binding-var? v)))
+                     outputs))
+    (reduction (into [] (keep (fn [[op v]]
+                                (when (symbol? op) {:fn op :var v})))
+                     outputs)
+               hidden (map #(when (= :key (first %)) (second %)) outputs))))
+
 (defn terminal
   "The final consumer accepts bindings or an exact reduction. After
   reduction only group keys remain bound. Witnesses still distinguish
@@ -320,8 +354,12 @@
     (cond-> (assoc demand :quality :exact :complete? true
                    :required-vars (or group-by basis))
       (seq aggregates)
-      (assoc :reduction {:aggregates aggregates :group-by group-by
-                         :with with}))))
+      (assoc :reduction
+             (let [elements (dp/find-elements (:qfind parsed))]
+               (if (every? #(or (instance? Variable %) (dp/aggregate? %))
+                           elements)
+                 (reduction aggregates with (map :symbol elements))
+                 {:requires-bindings? true}))))))
 
 (defn grouped-count
   "A count needs the distinct find/with basis within each group. The group
@@ -404,6 +442,32 @@
                [[per attr var] (field branch)]))
         branches))
 
+(defn with-result-processor
+  "Ordinary bindings can be collected by name. Producers that already
+  collected tuples must match every position expected by the processor."
+  [demand {:keys [qfind qwith]}]
+  (assoc demand :result-processor? true
+         :tuple-columns (into (vec (dp/find-vars qfind)) (map :symbol) qwith)))
+
+(defn producer-demand
+  "Only the final result processor can sort a complete input and reduce
+  ordinary rows. In that case require every basis variable, including
+  hidden witnesses. A partial reduction cannot use this alternative."
+  [provided demand]
+  (if (and (:result-processor? demand)
+           (:complete? provided)
+           (nil? (:window provided)))
+    (cond-> (dissoc demand :ordering)
+      (nil? (:tuple-columns provided)) (dissoc :tuple-columns)
+
+      (and (:reduction demand)
+           (nil? (:reduction provided))
+           (set? (:basis demand)))
+      (-> (dissoc :reduction :contributions)
+          (assoc :required-vars (into (:basis demand)
+                                      (:required-vars demand)))))
+    demand))
+
 (defn covers?
   "Check semantic coverage within one logical subset. Raw bindings and
   reductions are separate properties. A conversion must be explicit."
@@ -413,8 +477,8 @@
                      (:bindings required)
                      (:basis required))
         needs    (:contributions required)]
-    (and (or (nil? (:reduction required))
-             (= (:reduction required) (:reduction provided)))
+    (and (= (:reduction required) (:reduction provided))
+         (= (:tuple-columns required) (:tuple-columns provided))
          (or (empty? bindings)
              (set/subset? bindings (or (:bindings provided) #{})))
          (or (empty? needs)
