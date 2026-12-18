@@ -534,13 +534,15 @@
 (defn lookup-pattern-db
   [context db pattern]
   (let [[e a v]           pattern
+        ;; Only the original pattern has syntax. A bound symbol is data.
         search-pattern    (delay
-                            (->> pattern
-                                 (substitute-constants context)
-                                 (resolve-pattern-lookup-refs db)
-                                 (mapv #(if (or (shape/free-var? %) (= % '_))
-                                          nil
-                                          %))))
+                            (resolve-pattern-lookup-refs
+                              db (mapv (fn [term]
+                                         (if (or (shape/free-var? term)
+                                                 (= term '_))
+                                           (substitute-constant context term)
+                                           term))
+                                       pattern)))
         bound-value       (when (shape/binding-var? v)
                             (substitute-constant context v))
         scan-count        (delay (long (db/-count db @search-pattern)))

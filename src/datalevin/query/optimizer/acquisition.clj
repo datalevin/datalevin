@@ -48,10 +48,11 @@
     default))
 
 (defn supply
-  "A nil answer delegates this observation to the live provider."
+  "Keep the cost of an invocation even when its answer delegates to native
+  acquisition. Only an absent provider returns no response."
   [database request]
-  (when-let [{:keys [invoke]} (provider database)]
-    (invoke request)))
+  (when-let [{:keys [id invoke]} (provider database)]
+    {:answer (invoke request) :source id :work {:provider-reads 1}}))
 
 (defn cardinality ^long [x]
   (when-not (and (int? x)
@@ -59,33 +60,33 @@
     (throw (ex-info "Expected a nonnegative long cardinality" {:value x})))
   (long x))
 
-(defn supplied-count [database request]
-  (when-some [answer (supply database request)]
+(defn supplied-count [{:keys [answer source work]}]
+  (when (some? answer)
     (let [{:keys [kind value]} answer]
       (when-not (#{:exact :lower-bound :upper-bound} kind)
         (throw (ex-info "Invalid count observation" {:kind kind})))
       {:kind kind :value (cardinality value)
-       :authority :advisory :source (:id (provider database))
-       :work {:provider-reads 1}})))
+       :authority :advisory :source source :work work})))
 
 (defn fanout [database request]
-  (if-some [v (supply database request)]
-    (do
-      (when-not (and (number? v)
-                     (Double/isFinite (double v))
-                     (not (neg? (compare v 0))))
-        (throw (ex-info "Invalid fanout ratio" {:value v})))
-      {:kind :estimate :source (:id (provider database))
-       :value (double v) :authority :advisory :work {:provider-reads 1}})
-    {:kind :estimate :source :native
-     :value (db/-default-ratio database (:attr request))
-     :work {:default-ratios 1}}))
+  (let [{:keys [answer source work]} (supply database request)]
+    (if (some? answer)
+      (do
+        (when-not (and (number? answer)
+                       (Double/isFinite (double answer))
+                       (not (neg? (compare answer 0))))
+          (throw (ex-info "Invalid fanout ratio" {:value answer})))
+        {:kind :estimate :source source
+         :value (double answer) :authority :advisory :work work})
+      {:kind :estimate :source :native
+       :value (db/-default-ratio database (:attr request))
+       :work (assoc work :default-ratios 1)})))
 
 (defn sample-ranks
   "Validate a provider's ordered, distinct ranks in the live AVE span.
   Only the engine reads the corresponding rows."
-  [database {:keys [population limit] :as request}]
-  (when-some [ranks (supply database request)]
+  [response {:keys [population limit]}]
+  (when-some [ranks (:answer response)]
     (when-not (and (vector? ranks)
                    (<= 1 (count ranks) (long limit))
                    (every? int? ranks)
@@ -124,21 +125,23 @@
     :batch {:degree-batches 1 :batch-keys n}
     :reuse {:summary-reuses 1}
     (:scalar :cursor) {:degree-lookups n}
-    :provider {:provider-reads 1 :degree-values n}
+    :provider {:degree-values n}
     {}))
 
-(defn- degree-values [database request keys]
-  (when-some [values (supply database (assoc request :keys keys))]
-    (when-not (and (vector? values)
-                   (= (count keys) (count values)))
-      (throw (ex-info "Expected one degree per key position"
-                      {:positions (count keys)})))
-    (mapv cardinality values)))
+(defn- degree-values [database request keys report!]
+  (when-let [{:keys [answer work]} (supply database (assoc request :keys keys))]
+    (report! work)
+    (when (some? answer)
+      (when-not (and (vector? answer)
+                     (= (count keys) (count answer)))
+        (throw (ex-info "Expected one degree per key position"
+                        {:positions (count keys)})))
+      (mapv cardinality answer))))
 
-(defn- supplied-degrees [database request rows index]
+(defn- supplied-degrees [database request rows index report!]
   (when (provider database)
     (let [keys (mapv #(pop/describe (aget ^objects % index)) rows)]
-      (when-some [values (degree-values database request keys)]
+      (when-some [values (degree-values database request keys report!)]
         (let [total (reduce +' 0 values)]
           {:n (count values) :hits (count (filter pos? values))
            :sum (when (int? total) total)})))))
@@ -164,9 +167,11 @@
       (do (observe! context (assoc base :kind :unknown :source :policy) {})
           nil)
       (let [measured (volatile! {})
-            report!  (fn [method n]
-                       (vswap! measured merge (read-work method n)
-                               {::method method}))
+            report!  (fn
+                       ([work] (vswap! measured merge work))
+                       ([method n]
+                        (vswap! measured merge (read-work method n)
+                                {::method method})))
             summary  (measure request decision report!)
             method   (::method @measured)
             supplied (= :provider method)
@@ -198,7 +203,8 @@
       context database attr
       {:side side :input input :positions n :purpose purpose}
       (fn [request decision report!]
-        (if-some [summary (supplied-degrees database request rows index)]
+        (if-some [summary
+                  (supplied-degrees database request rows index report!)]
           (do (report! :provider n) summary)
           (if (and (= input :result)
                    (= purpose :visits))
@@ -238,8 +244,8 @@
           (fn [request _ report!]
             (let [supply! (when (provider db)
                             (fn [keys]
-                              (degree-values db request
-                                             (mapv pop/describe keys))))]
+                              (degree-values db request (mapv pop/describe keys)
+                                             report!)))]
               {:n n :sum (degree/or-total db sources rules cache rows link
                                            index report! supply!)})))))
     (degree/or-total db sources rules cache rows link index nil)))

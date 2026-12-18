@@ -13,6 +13,41 @@
   (:require
    [clojure.set :as set]))
 
+(defn join
+  "Address the key by its slot in the actual prefix. An existence test
+  returns that prefix unchanged, even when the lookup itself expands."
+  [input]
+  (let [choice (:choice input)
+        kind   (:kind choice)
+        cols   (:cols (peek (:steps (:previous input))))]
+    {:input     {:op :join-prefix :width (count cols)}
+     :operators [{:op   (case kind
+                          :indexed :index-join
+                          :hash :hash-join
+                          :semi :semi-join)
+                  :link (:type (:link choice))
+                  :key  (:index choice)}]
+     :sink      (if (= kind :semi)
+                  {:op :keep-prefix}
+                  {:op :extend-prefix})}))
+
+(defn- join-program
+  [{:keys [input operators sink]}]
+  (when (and (vector? operators)
+             (= 1 (count operators)))
+    (let [{:keys [op link key]} (first operators)
+          width                 (:width input)]
+      (when (and (nat-int? width)
+                 (nat-int? key)
+                 (< (long key) (long width))
+                 (case op
+                   :hash-join (#{:_ref :val-eq} link)
+                   (:index-join :semi-join) (#{:ref :_ref :val-eq} link)
+                   false)
+                 (= (:op sink)
+                    (if (= op :semi-join) :keep-prefix :extend-prefix)))
+        {:kernel op :key key}))))
+
 (defn access
   "Clause indexes address patterns in the original query."
   [{:keys [source joins operators fragment-cols]}]
@@ -119,6 +154,7 @@
 
 (defn analyze [{:keys [input] :as program}]
   (case (:op input)
+    :join-prefix (join-program program)
     :access-rows (access-program program)
     :entity-branches (aggregate-program program)
     nil))

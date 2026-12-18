@@ -16,20 +16,21 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+    :refer [estimate-hash-join-cost estimate-link-cost
             incoming-link-counts]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
    [datalevin.query.optimizer.graph :as qog]
+   [datalevin.query.optimizer.join-enumeration :as enumeration]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-build.siblings :as siblings]
    [datalevin.query.optimizer.population :as population]
-   [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
@@ -131,52 +132,12 @@
             occurrences)
       nodes)))
 
-(defrecord ^:private JoinChoice
-    [cost size kind link index base e-size result-size])
-
-(defn- leaf-frontier
-  "The leaf's private bindings are dead. Compare the two extensions on
-  the surviving prefix. A cheaper hash join can still expand many more
-  tuples than an indexed existence check."
-  [key cols full semi]
-  (let [projected {:bindings (into #{} (keep scan/col-var) cols)
-                   :complete? true :quality :exact}
-        variant   #(assoc % :logical-key key :properties projected)
-        [best smaller]
-        (props/retain-property-alternative [(variant full)] (variant semi))]
-    (if smaller (assoc best ::smaller smaller) best)))
-
-(defn- compare-plans
-  "Compare two plans. Prefer lower cost, then lower size as tiebreaker."
-  [p1 p2]
-  (let [c1 ^long (:cost p1)
-        c2 ^long (:cost p2)]
-    (if (= c1 c2)
-      (if (< ^long (:size p2) ^long (:size p1)) p2 p1)
-      (if (< ^long c2 ^long c1) p2 p1))))
-
-(defn- hash-join-work
-  "Merged width lies between the input width and the sum of both widths.
-  The estimated cost is monotone in width, so equal endpoint costs are exact."
-  ^long [prev-plan base result-size]
-  (let [left        (long (or (:size prev-plan) 0))
-        right       (long (or (:size base) 0))
-        result      (long result-size)
-        input-cols  (:cols (peek (:steps prev-plan)))
-        target-cols (:cols (peek (:steps base)))
-        width       (count input-cols)
-        narrow      (estimate-hash-join-cost left right result width)
-        wide        (estimate-hash-join-cost left right result
-                                             (+ width (count target-cols)))]
-    (if (= narrow wide)
-      narrow
-      (estimate-hash-join-cost left right result
-                               (join/join-output-width input-cols
-                                                       target-cols)))))
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private hash-join-work enumeration/hash-join-work)
 
 (defn- binary-plan*
   [db sources rules base-plans ratios build-cache prev-plan link-e new-e link
-   new-key semi-join?]
+   new-key leaf-vars]
   (let [last-step (peek (:steps prev-plan))
         index     (join/index-by-link (:cols last-step) link-e link)
         link-type (:type link)]
@@ -184,53 +145,25 @@
       (join/or-join-plan
         base-plans new-e db sources rules ratios build-cache
         prev-plan link last-step new-key link-e)
-      (let [new-base     (base-plans [new-e])
-            [e-size result-size :as prices]
-            (join/estimate-join-size
-              db sources rules link-e link ratios build-cache prev-plan
-              index new-base)
-            indexed-cost (join/indexed-join-cost prev-plan link new-base e-size)
-            hash-cost    (when (and (#{:_ref :val-eq} link-type)
-                                    new-base
-                                    (<= ^long c/hash-join-min-input-size
-                                        ^long (:size prev-plan)))
-                           (add-plan-cost
-                             (:cost prev-plan) (or (:cost new-base) 0)
-                             (hash-join-work prev-plan new-base result-size)))
-            semi?        (and semi-join?
-                              (< (long (:size prev-plan)) (long result-size)))
-            hash?        (and hash-cost
-                              (< (long hash-cost) (long indexed-cost)))
-            full
-            (when (or hash? (not semi?))
-              (evidence/inherit-price
-                (->JoinChoice (if hash? hash-cost indexed-cost) result-size
-                              (if hash? :hash :indexed)
-                              link index new-base e-size result-size)
-                prices))]
-        (if semi?
-          (let [semi (evidence/inherit-price
-                       (->JoinChoice indexed-cost (:size prev-plan) :semi
-                                     link index new-base e-size result-size)
-                       prev-plan)]
-            ;; An indexed expansion ties on cost and loses on size.
-            (if full
-              (leaf-frontier new-key (:cols last-step) full semi)
-              semi))
-          full)))))
+      (let [base      (base-plans [new-e])
+            estimates (join/estimate-join-size
+                        db sources rules link-e link ratios build-cache
+                        prev-plan index base)
+            frontier  (enumeration/alternatives
+                        new-key prev-plan link index base estimates
+                        (if (boolean? leaf-vars) (when leaf-vars []) leaf-vars))
+            best      (memo/winner frontier)
+            choice    (:plan best)]
+        ;; Expansions deliver the same rows. Only a cheaper hash join and
+        ;; a smaller existence test can survive together.
+        (if-let [rival (memo/smaller-rival best frontier)]
+          (assoc choice ::smaller (:plan rival))
+          choice)))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
-  (if (instance? JoinChoice choice)
-    (let [{:keys [kind link index base e-size result-size]} choice]
-      (case kind
-        :hash    (join/hash-join-plan
-                   db prev-plan link-e link new-key base result-size)
-        :semi    (join/index-semi-join-plan
-                   db prev-plan link-e link new-key base e-size result-size)
-        :indexed (join/e-plan
-                   db prev-plan index link-e link new-key base e-size
-                   result-size)))
+  (if (enumeration/choice? choice)
+    (enumeration/materialize db prev-plan link-e new-key choice)
     choice))
 
 (defrecord ^:private SearchEdge [source target source-id target-id links
@@ -265,19 +198,15 @@
         (if (and (= :or-join (:type link))
                  (contains? seen (:clause link)))
           best
-          (let [semi?  (and semi-vars
-                            (#{:ref :_ref :val-eq} (:type link))
-                            (join/prefix-supplies-vars? (:cols last-step)
-                                                        semi-vars))
-                choice (binary-plan* db sources rules base-plans ratios
+          (let [choice (binary-plan* db sources rules base-plans ratios
                                      build-cache
                                      prev-plan (.-source edge) (.-target edge)
-                                     link new-key semi?)]
+                                     link new-key semi-vars)]
             (if best
               ;; All links on this edge have the same source in the same
               ;; prefix. Recency is identical. On a full tie keep the later
               ;; link.
-              (compare-plans choice best)
+              (memo/prefer-prefix choice best)
               choice))))
       nil (.-links edge))))
 
@@ -370,7 +299,7 @@
                                  (or (nil? cur-plan)
                                      (identical?
                                        choice
-                                       (compare-plans cur-plan choice))))
+                                       (memo/prefer-prefix cur-plan choice))))
                           (assoc! plans plan-key
                                   (->PendingExtension (:cost choice)
                                                       (:size choice)
@@ -427,11 +356,10 @@
                                            (set k))
                                   best   (get m subset)]
                               ;; min-key keeps the last entry on a cost tie.
-                              (if (or (nil? best)
-                                      (>= (long (:cost best))
-                                          (long (:cost candidate))))
-                                (assoc! m subset candidate)
-                                m)))
+                              (assoc! m subset
+                                      (if best
+                                        (memo/cheaper candidate best)
+                                        candidate))))
                           (transient {}) plans))]
     (persistent!
       (reduce-kv (fn [m subset best]
@@ -453,7 +381,7 @@
                prev (materialize-join-choice
                       db prev (.-source entry) (.-output entry) choice))
         plan (evidence/inherit-price
-               plan (if (instance? JoinChoice choice) choice prev))
+               plan (if (enumeration/choice? choice) choice prev))
         plan (if-let [ctx (::population/context prev)]
                (join/extend-population ctx choice plan)
                plan)]
@@ -526,8 +454,8 @@
 
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]
-  (trace-finish tables n-1 node-ids (apply min-key :cost
-                                           (vals (.get tables n-1)))))
+  (let [finish (reduce #(memo/cheaper %2 %1) (vals (.get tables n-1)))]
+    (trace-finish tables n-1 node-ids finish)))
 
 (defn- dominated-reverse-sample? [child-base parent-base forward-link]
   (when (and child-base

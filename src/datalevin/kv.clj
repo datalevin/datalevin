@@ -546,6 +546,7 @@
     (->KVLMDB (kvtx/open-transact-with-txlog! db) nil))
   (abort-transact-kv
     [_]
+    (l/assert-writable! db)
     (when (txlog-config-enabled? db)
       (txlog-reset-pending! (i/kv-info db)))
     (i/abort-transact-kv db))
@@ -594,6 +595,7 @@
           (when (i/closed-kv? db) (close-txlog-state! db))))))
   (close-transact-kv
     [_]
+    (l/assert-writable! db)
     (try
       (with-write-txn-lock-before-runtime-txlog-state
         db

@@ -43,6 +43,18 @@ thread commits between them. The snapshot starts on entry. A connection or
 DB binds a DB that you can pass directly to Datalog reads. Application KV
 tables in the same database share that snapshot.
 
+Full-text and vector searches use the snapshot with the default synchronous
+indexing mode. Domains configured with `:indexing-mode :async` remain
+eventually consistent. Their matches can lag behind the snapshot or reflect
+a later update. Reading an entity returned by a search still uses the pinned
+snapshot.
+
+Keep read transactions short on databases with synchronous search indexes.
+The first vector update that overlaps a reader preserves a copy of the
+previous graph until the last reader of that version finishes. Full-text
+search can rebuild its document and term tables from the snapshot when the
+live tables have changed or the search uses custom callbacks.
+
 ```clojure
 ;; Open the application table once, before reading.
 (d/open-dbi (d/datalog-kv conn) "app-state")

@@ -444,6 +444,10 @@
                ((juxt :kind :max-degree) reuse)))
         (is (nil? (:sum upper)))
         (is (= 1 (get-in reuse [:work :summary-reuses])))
+        (let [view (ev/with-provider db :trial (constantly nil))
+              fact (read! view)]
+          (is (= {:provider-reads 1 :summary-reuses 1} (:work fact)))
+          (is (= :reuse (:method fact))))
         (is (= [:sample 64 64.0] ((juxt :kind :n :sum) full)))
         (is (= (if (= :cursor (:method full)) 1 64)
                (get-in full [:work :degree-lookups])))
@@ -655,6 +659,11 @@
             fact  (first (:observations price))]
         (is (= 2 (get-in live [:work :degree-lookups])))
         (is (= 5 (get-in live [:observations 0 :sum])))
+        (let [view (ev/with-provider @conn :trial (constantly nil))
+              fact (first (:observations (read! view)))]
+          (is (= 1 (get-in fact [:work :provider-reads])))
+          (is (= 2 (get-in fact [:work :degree-lookups])))
+          (is (= :index (:source fact))))
         (is (= #{20 30} (set (:keys (first @calls)))))
         (is (= '{:var ?k :producer #{[:or-join ?o]}
                  :target #{[:value ?e :score]}}
@@ -767,11 +776,78 @@
       (is (= 2 (count @calls)))
       (is (= 2 (ev/normalization-rows db ctx :owner :coverage)))
       (is (= 1 (get-in @ctx [:work :counts])))
+      (testing "delegation charges both the callback and native work"
+        (let [view   (ev/with-provider db :trial (constantly nil))
+              ledger (acq/join-context {})]
+          (ev/fanout-prior view ledger :owner)
+          (ev/normalization-rows view ledger :owner :coverage)
+          (ev/distinct-values view ledger :owner '?o)
+          (is (= {:provider-reads 3 :degree-lookups 0 :default-ratios 1
+                  :counts 1 :cardinalities 1}
+                 (:work @ledger)))))
       (doseq [bad [-1 ##NaN ##Inf "large"]]
         (is (thrown? clojure.lang.ExceptionInfo
                      (ev/fanout-prior
                        (ev/with-provider db :bad (constantly bad))
                        ctx :owner)))))))
+
+(deftest acquisition-totals-include-omitted-observations
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:rank 8}])
+    (let [view (ev/with-provider @conn :trial (constantly nil))]
+      (binding [ev/*trace* (atom {:observations [] :omitted 0 :work {}})]
+        (dotimes [_ 257]
+          (ev/scan-evidence view '?e {:attr :rank} 10))
+        (is (= 256 (count (:observations @ev/*trace*))))
+        (is (= 1 (:omitted @ev/*trace*)))
+        (is (= {:provider-reads 257 :counts 257} (:work @ev/*trace*)))))))
+
+(deftest acquisition-work-includes-delegation-and-unused-roots
+  (with-open [^Closeable conn (database)]
+    (let [limit (long c/init-exec-size-threshold)
+          n     (+ 3 limit)
+          query '[:find ?o ?s ?e :where
+                  [?o :rank 8] [?o :score ?s] [?e :owner ?o]]
+          calls (atom [])
+          trace (fn [ranks]
+                  (reset! calls [])
+                  (let [view (ev/with-provider
+                               @conn :trial
+                               (fn [{:keys [quantity]}]
+                                 (swap! calls conj quantity)
+                                 (when (= :star-sample quantity) ranks)))
+                        plan (d/explain {:evidence? true} query view)]
+                    (:evidence plan)))
+          star  (fn [facts]
+                  (some #(when (and (= :star-rows (:quantity %))
+                                    (= '?o (:entity %))) %)
+                        facts))]
+      (d/transact! conn
+                   (conj (mapv #(hash-map :db/id % :rank 8 :score %)
+                               (range 1 (inc n)))
+                         {:db/id (inc n) :owner 1}))
+      (doseq [ranks [nil (vec (range limit))]]
+        (let [report (trace ranks)
+              facts  (:observations report)
+              root   (star facts)
+              work   (:work root)
+              fact   (first (:observations root))]
+          (is (some #{:star-sample} @calls))
+          (is (= (count @calls)
+                 (get-in report [:work :provider-reads])
+                 (reduce + (keep #(get-in % [:work :provider-reads]) facts))))
+          (is (= 1 (:provider-reads work)))
+          (is (= (if ranks :trial :native) (:source fact)))
+          (is (= (:root-rows work) (:consumed-rows work) (:sample-rows work)
+                 scan/*root-sample-target*))
+          (is (= (:consumed-rows work) (:consumed-rows fact)))
+          (is (= (if ranks limit scan/*root-sample-target*)
+                 (:acquired-rows work) (:acquired-rows fact)))))
+      (testing "a consumed root can fail the merge"
+        (d/transact! conn [[:db/retract 1 :score 1] {:score 7} {:score 8}])
+        (let [work (:work (star (:observations (trace [0 1 2]))))]
+          (is (= 3 (:acquired-rows work) (:consumed-rows work)))
+          (is (= 2 (:sample-rows work))))))))
 
 (deftest replaceable-sample-ranks
   (with-open [^Closeable conn (database)]
@@ -797,6 +873,7 @@
         (is (= 3 (get-in (star view) [:work :sample-rows])))
         (is (= :ranks (get-in (star view) [:observations 0 :source])))
         (is (= :skipped (:acquisition (star skip))))
+        (is (nil? (get-in (star skip) [:work :provider-reads])))
         (is (= #{[1 (inc n)]} (d/q query view) (d/q query skip)))
         (doseq [bad [[0 0] [-1] [n] [2 1]]]
           (is (thrown? Exception (star (ranked bad)))))))))

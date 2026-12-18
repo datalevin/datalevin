@@ -88,6 +88,19 @@
            (get-in (db/-schema source) [attr :db/noindex]))
       (assoc :requires #{entity}))))
 
+(defn- require-negation-inputs
+  "A plain not must wait for all its outer bindings. Variables supplied
+  only inside the negation remain local."
+  [entries]
+  (if (some :requires-any entries)
+    (let [outer (into #{} (mapcat :provides) entries)]
+      (mapv (fn [{:keys [requires-any] :as entry}]
+              (cond-> entry
+                requires-any
+                (assoc :requires (u/intersection outer requires-any))))
+            entries))
+    entries))
+
 (defn sort-late-clauses
   ([initial-bound rules clauses]
    (sort-late-clauses initial-bound rules clauses {}))
@@ -104,7 +117,7 @@
                  entries)
            entries)]
      (loop [bound initial-bound
-            todo  entries
+            todo  (require-negation-inputs entries)
             acc   []]
        (if (empty? todo)
          (mapv :clause acc)

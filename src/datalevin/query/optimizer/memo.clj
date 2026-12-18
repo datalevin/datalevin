@@ -39,11 +39,13 @@
    properties for one logical subset."
   [provided required]
   (and (req/covers? provided required)
-       (ordering-satisfies? (:ordering provided) (:ordering required))
+       (or (nil? (:ordering required))
+           (ordering-satisfies? (:ordering provided) (:ordering required)))
        (or (not (:resumable? required)) (:resumable? provided))
        (or (not (:complete? required)) (:complete? provided))
        (quality-satisfies? (:quality provided) (:quality required))
-       (set/subset? (:capabilities required) (:capabilities provided))))
+       (or (nil? (:capabilities required))
+           (set/subset? (:capabilities required) (:capabilities provided)))))
 
 (defn- alternative-dominates?
   [left right]
@@ -60,71 +62,120 @@
   "Retain a Pareto frontier for alternatives implementing one logical
    subset. Cheaper alternatives with a property superset dominate."
   [alternatives candidate]
-  (if (some #(alternative-dominates? % candidate) alternatives)
-    (vec alternatives)
-    (conj
-      (into []
-            (remove #(alternative-dominates? candidate %))
-            alternatives)
-      candidate)))
+  (case (count alternatives)
+    0 [candidate]
+    1 (let [best (first alternatives)]
+        (cond
+          (alternative-dominates? best candidate) [best]
+          (alternative-dominates? candidate best) [candidate]
+          :else [best candidate]))
+    (if (some #(alternative-dominates? % candidate) alternatives)
+      (vec alternatives)
+      (conj
+        (into [] (remove #(alternative-dominates? candidate %)) alternatives)
+        candidate))))
 
 (defn alternative-satisfies?
   "An incomplete stream needs a proof for the requested finite window."
-  [{:keys [properties]} demand]
-  (boolean
-    (and (properties-satisfy? properties demand)
-         (or (:complete? properties)
-             (qaccess/adaptive-top-k-properties?
-               (:ordering properties) (:capabilities properties) demand)))))
+  [candidate demand]
+  (let [props (:properties candidate)]
+    (boolean
+      (and (properties-satisfy? props demand)
+           (or (:complete? props)
+               (qaccess/adaptive-top-k-properties?
+                 (:ordering props) (:capabilities props) demand))))))
 
 (defrecord Candidate [kind properties payload])
 
 (defn- priced
-  [key {:keys [kind properties]} {:keys [plan cost size cost-breakdown]}]
+  [key candidate estimate]
   ;; A cost model cannot change a candidate's scope or delivered properties.
-  (assoc (qplan/->PlanAlternative kind key properties plan cost size nil)
-         :cost-breakdown cost-breakdown))
+  ;; Compact choices can carry their own price until a search layer closes.
+  (let [plan (get estimate :plan estimate)
+        work (:cost-breakdown estimate)]
+    (cond-> (qplan/->PlanAlternative
+              (:kind candidate) key (:properties candidate) plan
+              (:cost estimate) (:size estimate) nil)
+      work (assoc :cost-breakdown work))))
 
-(defn- winner [frontier]
-  ;; Keep generation order on ties. Families offer the baseline first.
-  (reduce (fn [best candidate]
-            (if (or (nil? best)
-                    (neg? (compare (:cost candidate) (:cost best))))
-              candidate
-              best))
-          nil frontier))
+(defn enumerate
+  "Return legal, priced alternatives without building executable plans.
+  A search may prune many orders before it needs to bind any of them."
+  ([key demand evidence family]
+   (enumerate key demand evidence family nil))
+  ([key demand evidence {:keys [generate price]} rejected]
+   (reduce
+     (fn [plans candidate]
+       (if (alternative-satisfies? candidate demand)
+         (conj plans (priced key candidate (price candidate demand evidence)))
+         (do
+           (when rejected
+             (vswap! rejected conj {:kind (:kind candidate)
+                                    :reason :unsatisfied-properties}))
+           plans)))
+     [] (generate demand evidence))))
+
+(defn frontier [plans]
+  (if (< (count plans) 2)
+    plans
+    (reduce retain-property-alternative [] plans)))
+
+(defn cheaper
+  "Prefer the first alternative on a cost tie."
+  [left right]
+  (if (neg? (compare (:cost right) (:cost left))) right left))
+
+(defn prefer-prefix
+  "Compare equivalent prefixes on cost, then rows, then traversal order."
+  [left right]
+  (if (= (:cost left) (:cost right))
+    (if (< (long (:size right)) (long (:size left))) right left)
+    (cheaper left right)))
+
+(defn winner [frontier]
+  (case (count frontier)
+    0 nil
+    1 (first frontier)
+    (reduce cheaper frontier)))
+
+(defn smaller-rival
+  "Keep one strictly smaller alternative when the next extension can
+  still recover its higher cost. Do not depend on generation order."
+  [best frontier]
+  (when (< 1 (count frontier))
+    (reduce (fn [rival candidate]
+              (if (< (long (:size candidate)) (long (:size best)))
+                (if rival (prefer-prefix rival candidate) candidate)
+                rival))
+            nil frontier)))
+
+(defn bind-plan
+  "Lower a retained choice and validate its IR before binding runtime data."
+  [plan {:keys [lower bind]}]
+  (when-let [program (lower plan)]
+    (when-let [analysis (ir/analyze program)]
+      (bind (assoc plan :physical-ir program) analysis))))
 
 (defn- implement
   "The conventional plan already has its native execution path. For a
   new implementation, validate its IR before binding invocation data."
-  [{:keys [kind plan] :as best} {:keys [lower bind]}]
+  [{:keys [kind plan] :as best} family]
   (if (= :conventional kind)
     best
-    (when-let [program (lower plan)]
-      (when-let [analysis (ir/analyze program)]
-        (when-let [bound (bind (assoc plan :physical-ir program) analysis)]
-          (assoc best :plan bound))))))
+    (when-let [bound (bind-plan plan family)]
+      (assoc best :plan bound))))
 
 (defn optimize
   "Generate candidates from demand and scoped evidence. Price only legal
   candidates, then lower the winner. A nil lowering declines that physical
   implementation before execution. Retry with all remaining alternatives,
   including any it dominated. Nil means this family has no implementation."
-  [key demand evidence {:keys [generate price] :as family}]
-  (let [candidates (generate demand evidence)
-        [priced-plans rejected]
-        (reduce
-          (fn [[plans rejected] candidate]
-            (if (alternative-satisfies? candidate demand)
-              [(conj plans (priced key candidate
-                                   (price candidate demand evidence)))
-               rejected]
-              [plans (conj rejected {:kind (:kind candidate)
-                                     :reason :unsatisfied-properties})]))
-          [[] []] candidates)]
+  [key demand evidence family]
+  (let [declined     (volatile! [])
+        priced-plans (enumerate key demand evidence family declined)]
     (loop [plans    priced-plans
-           rejected rejected]
-      (let [frontier (reduce retain-property-alternative [] plans)]
+           rejected @declined]
+      (let [frontier (frontier plans)]
         (when-let [best (winner frontier)]
           (if-let [selected (implement best family)]
             (assoc (qplan/->PropertyMemo key demand plans selected

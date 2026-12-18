@@ -297,8 +297,10 @@
             out         (FastList.)]
         (loop [i 0]
           (if (or (>= i n) (>= (.size out) (long target)))
-            [(assoc init :sample (FastList. (.subList rows 0 i)))
-             (assoc step :sample out)]
+            (cond-> [(assoc init :sample (FastList. (.subList rows 0 i)))
+                     (assoc step :sample out)]
+              (evidence/detailed? db)
+              (vary-meta assoc ::acq/sample-work {:acquired-rows n}))
             (let [j (min n (+ i (long root-sample-batch)))]
               (.addAll out
                        ^List (-sample step db (FastList. (.subList rows i j))))
@@ -349,23 +351,30 @@
 
 (defn- ranked-sample
   "Custom ranks are relative to one unfiltered point or attribute span."
-  [^DB db [init step] request]
-  (when (and (acq/provider db)
-             (instance? Store (.-store db))
-             (not (db/pending-tx-cache? db))
-             (not (:know-e? init))
-             (not (:range init))
-             (not (:pred init)))
-    (when-let [^longs ranks (acq/sample-ranks db request)]
-      (let [{:keys [attr val vars]} init
-            rows  (FastList. (alength ranks))
-            span  [[[:closed (if (some? val) val c/v0)]
-                    [:closed (if (some? val) val c/vmax)]]]
-            _     (i/ave-tuples (.-store db) rows attr span nil
-                                (< 1 (count vars)) ranks)
-            first (assoc init :sample (pipe/remove-end-scan rows)
-                         ::acq/sample-source (:id (acq/provider db)))]
-        (if step (merge-sample first step db) [first])))))
+  [^DB db [init step] ^longs ranks source]
+  (let [{:keys [attr val vars]} init
+        rows  (FastList. (alength ranks))
+        span  [[[:closed (if (some? val) val c/v0)]
+                [:closed (if (some? val) val c/vmax)]]]
+        _     (i/ave-tuples (.-store db) rows attr span nil
+                            (< 1 (count vars)) ranks)
+        first (assoc init :sample (pipe/remove-end-scan rows)
+                     ::acq/sample-source source)]
+    (if step (merge-sample first step db) [first])))
+
+(defn- acquire-sample [^DB db [init :as steps] node request]
+  (let [response (when (and (acq/provider db)
+                            (instance? Store (.-store db))
+                            (not (db/pending-tx-cache? db))
+                            (not (:know-e? init))
+                            (not (:range init))
+                            (not (:pred init)))
+                   (acq/supply db request))
+        sampled  (if-let [ranks (acq/sample-ranks response request)]
+                   (ranked-sample db steps ranks (:source response))
+                   (native-base-steps steps db node))]
+    (cond-> sampled
+      response (vary-meta update ::acq/sample-work merge (:work response)))))
 
 (defn- sample-base-steps [steps db node]
   (let [init (first steps)
@@ -377,8 +386,7 @@
                                       (evidence/revision db) n)]
         (case (acq/decide db request :sample #{:sample :skip})
           :skip   steps
-          :sample (or (ranked-sample db steps request)
-                      (native-base-steps steps db node))))
+          :sample (acquire-sample db steps node request)))
       (native-base-steps steps db node))))
 
 (defn- literal-like?

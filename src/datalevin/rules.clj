@@ -26,7 +26,7 @@
     :as clause
     :refer [clause-bound-vars clause-required-vars
             context-bound-vars ensure-src ensure-src-where external-rule-heads
-            recursive-branch? rename-rule rule-call? stable-head-idxs]]
+            rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
    [datalevin.rules.fixed-point :as fixed-point]
    [datalevin.rules.fusion :as fusion]
@@ -191,24 +191,10 @@
 
 (defn dependency-graph
   [rules]
-  (let [graph
-        (reduce-kv
-          (fn [g head branches]
-            (reduce
-              (fn [g branch]
-                (let [[_ & clauses] branch]
-                  (reduce
-                    (fn [g clause]
-                      (if (sequential? clause)
-                        (let [sym (first clause)]
-                          (if (rules sym)
-                            (update g head (fnil conj #{}) sym)
-                            g))
-                        g))
-                    g clauses)))
-              (update g head #(or % #{})) ;; Ensure node exists
-              branches))
-          {} rules)]
+  (let [graph (reduce-kv
+                (fn [g head branches]
+                  (assoc g head (clause/branch-dependencies rules branches)))
+                {} rules)]
     (with-meta graph {:sccs (delay (tarjans-scc graph))})))
 
 (defn dependency-sccs
@@ -305,31 +291,45 @@
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
+(defn- delta-sites
+  "Select one delta per top-level clause. Multiple recursive calls inside
+  one logical clause share a resolver context and need the full relation."
+  [stratum body]
+  (let [inputs (keep (fn [form]
+                       (when-let [calls (seq (clause/rule-calls stratum form))]
+                         [form calls]))
+                     body)]
+    (cond
+      (some (comp next second) inputs) :full
+      (next inputs)
+      (into {} (map (fn [[form calls]]
+                      [form (shape/clause-head (first calls))]))
+            inputs))))
+
 (defn- plan-recursive-branches
   [context branches-by-rule stratum]
   (reduce-kv
     (fn [plans rule-name branches]
-      (let [context    (assoc context :current-rule rule-name)
-            recursive? #(contains? stratum (shape/clause-head %))]
+      (let [context (assoc context :current-rule rule-name)]
         (assoc plans rule-name
                (mapv (fn [branch]
                        (let [body (rest branch)]
                          [branch (plan-recursive-body body context)
-                          (boolean (next (filter recursive? body)))]))
+                          (delta-sites stratum body)]))
                      branches))))
     {} branches-by-rule))
 
 (defn- eval-nonlinear-branch
   "Take the delta at each recursive call in turn. Other occurrences,
   including calls to the same rule, read all rows derived so far."
-  [context clauses args resolve-fn seen-set result]
+  [context sites clauses args resolve-fn seen-set result]
   (let [deltas (:rule-rels context)
         totals (:iteration-totals context)
         full   (merge deltas totals)]
     (reduce-kv
       (fn [result i clause]
-        (let [head (shape/clause-head clause)]
-          (if (and (contains? totals head)
+        (let [head (sites clause)]
+          (if (and head
                    (r/rel-not-empty (get deltas head)))
             (let [body (reduce-kv
                          (fn [ctx j form]
@@ -349,18 +349,23 @@
                        :current-rule rule-name
                        :single-recursive-branch? (= 1 (count rule-branches)))]
     (reduce
-      (fn [rel [branch order-body nonlinear?]]
+      (fn [rel [branch order-body sites]]
         (or
-          (when (and nonlinear?
+          (when (and (map? sites)
                      (:iteration-totals context))
             (eval-nonlinear-branch
-              context (order-body context) (rest (first branch))
+              context sites (order-body context) (rest (first branch))
               resolve-fn seen-set rel))
-          (when-let [fast-rel (when seen-set
+          (when-let [fast-rel (when (and seen-set
+                                         (nil? sites))
                                 (eval-linear-eav-branch-with-dedup
                                   context branch seen-set))]
             (r/sum-rel rel fast-rel))
-          (let [ordered-clauses  (order-body context)
+          (let [context          (if (= sites :full)
+                                   (update context :rule-rels merge
+                                           (:iteration-totals context))
+                                   context)
+                ordered-clauses  (order-body context)
                 delta-bounds     (extract-delta-bound-values
                                    context ordered-clauses)
                 branch-context   (cond-> context
@@ -813,11 +818,8 @@
 
 (defn- nested-call?
   [scc clause]
-  (and (seq? clause)
-       (#{'and 'or 'or-join 'not 'not-join} (shape/clause-head clause))
-       (some #(and (sequential? %)
-                   (scc (shape/clause-head %)))
-             (tree-seq sequential? seq clause))))
+  (and (not (contains? scc (shape/clause-head clause)))
+       (seq (clause/rule-calls scc clause))))
 
 (defn round-plan
   "Infer one round slot per predicate and an offset per recursive call.
@@ -996,50 +998,32 @@
 
 (defn- partition-stratum-branches
   [renamed-rules-map stratum stratum-set full-renamed-rules]
-  (let [base-branches-map
+  (let [empty-rels (into {} (map (fn [name]
+                                   [name (empty-rel-for-rule
+                                           name full-renamed-rules)]))
+                         stratum)]
+    (reduce-kv
+      (fn [plan name branches]
         (reduce
-          (fn [m rname]
-            (let [branches (renamed-rules-map rname)
-                  base     (filterv
-                             #(not (recursive-branch? % stratum-set))
-                             branches)]
-              (if (seq base) (assoc m rname base) m)))
-          {} stratum)
-        rec-branches-map
-        (reduce
-          (fn [m rname]
-            (let [branches (renamed-rules-map rname)
-                  rec      (filterv
-                             #(recursive-branch? % stratum-set)
-                             branches)]
-              (if (seq rec) (assoc m rname rec) m)))
-          {} stratum)
-        ;; Track recursive dependencies so we can skip work when no
-        ;; relevant deltas arrived in an iteration.
-        stratum-deps
-        (reduce
-          (fn [m rname]
-            (assoc m rname (reduce
-                             (fn [acc branch]
-                               (reduce
-                                 (fn [acc clause]
-                                   (if (sequential? clause)
-                                     (let [head (shape/clause-head clause)]
-                                       (if (stratum-set head)
-                                         (conj acc head)
-                                         acc))
-                                     acc))
-                                 acc (rest branch)))
-                             #{} (renamed-rules-map rname))))
-          {} stratum)
-        empty-stratum-rels
-        (zipmap stratum
-                (mapv #(empty-rel-for-rule % full-renamed-rules)
-                      stratum))]
-    {:base-branches-map  base-branches-map
-     :rec-branches-map   rec-branches-map
-     :stratum-deps       stratum-deps
-     :empty-stratum-rels empty-stratum-rels}))
+          (fn [plan branch]
+            (let [body    (rest branch)
+                  direct? (some #(stratum-set (shape/clause-head %)) body)
+                  deps    (clause/branch-dependencies stratum-set [branch])]
+              ;; An or arm can seed the recursion even if another arm
+              ;; depends on this stratum. Evaluate it against empty inputs.
+              (cond-> plan
+                (not direct?)
+                (update-in [:base-branches-map name] (fnil conj []) branch)
+                (seq deps)
+                (update-in [:rec-branches-map name] (fnil conj []) branch)
+                (seq deps)
+                (update-in [:stratum-deps name] into deps))))
+          plan branches))
+      {:base-branches-map  {}
+       :rec-branches-map   {}
+       :stratum-deps       (zipmap stratum (repeat #{}))
+       :empty-stratum-rels empty-rels}
+      renamed-rules-map)))
 
 (defn- eval-stratum-base-cases
   [_context rule-name stratum base-branches-map clean-context
@@ -1280,7 +1264,9 @@
                 magic-seeds        (:magic-seeds context)
                 start-totals       (eval-stratum-base-cases
                                      context rule-name stratum base-branches-map
-                                     clean-context full-renamed-rules seed-rels
+                                     (update clean-context :rule-rels merge
+                                             empty-stratum-rels)
+                                     full-renamed-rules seed-rels
                                      base-rule-rels warm-start magic-seeds
                                      stratum-set resolve-clause-fn)
 

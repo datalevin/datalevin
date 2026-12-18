@@ -27,6 +27,43 @@
            (d/q '[:find ?e ?y :in $ ?x :where [?e :tag ?x] [?e :tag ?y]]
                 @conn "a")))))
 
+(deftest input-substitution-preserves-literals
+  (with-open [^Closeable conn
+              (database {:tag {:db/cardinality :db.cardinality/many}}
+                        [{:db/id 1 :name "a"} {:db/id 2 :name "a"}])]
+    (d/transact! conn [[:db/add 1 :tag '[?x]] [:db/add 2 :tag ["a"]]
+                       [:db/add 1 :tag '?y] [:db/add 2 :tag '_]])
+    (let [db @conn]
+      (is (= #{[1 '[?x]] [1 '?y]}
+             (d/q '[:find ?e ?y :in $ ?x :where [?e :name ?x]
+                    [?e :tag [?x]] [?e :tag ?y]]
+                  db "a")))
+      (is (= #{[1 '[?x]] [2 '[?x]]}
+             (d/q '[:find ?e ?v :in $ ?x :where [?e :name ?x]
+                    [(ground [?x]) ?v]]
+                  db "a")))
+      (doseq [[value id] [['?y 1] ['_ 2]]]
+        (is (= #{[id]}
+               (d/q '[:find ?e :in $ ?x :where [?e :tag ?x]] db value)))
+        (is (= #{[id]}
+               (d/q '[:find ?e :in $ [?x ...] :where [?e :tag ?x]]
+                    db [value])))
+        (is (= #{[id]}
+               (d/q '[:find ?e :in $ ?x :where [?e :tag ?x] [?e :tag ?y]]
+                    db value)))))))
+
+(deftest equality-checks-all-arguments
+  (with-open [^Closeable conn
+              (database {:flag {:db/valueType :db.type/boolean}}
+                        [{:db/id 1 :flag false} {:db/id 2 :flag true}])]
+    (let [db @conn]
+      (is (= #{} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false true)]]
+                      db)))
+      (is (= #{[1]} (d/q '[:find ?e :where [?e :flag ?v] [(= false ?v ?v)]]
+                         db)))
+      (is (= #{[1] [2]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v ?v)]]
+                             db))))))
+
 (deftest nil-and-false-bindings
   (with-open [^Closeable conn
               (database {:name {:db/unique :db.unique/identity}}
@@ -174,3 +211,28 @@
                   '[[(path ?a ?b) [?a :child ?b]]
                     [(path ?a ?b) (path ?a ?x) (via ?x ?b)]
                     [(via ?a ?b) (path ?a ?b)]]))))))
+
+(deftest recursion-through-disjunctions
+  (with-open [^Closeable conn
+              (database {:child {:db/valueType :db.type/ref}}
+                        (mapv #(hash-map :db/id % :child (inc %)) (range 1 5)))]
+    (let [db    @conn
+          pairs (set (for [a (range 1 5)
+                           b (range (inc a) 6)]
+                       [a b]))]
+      (doseq [rules
+              '[[[(anc ?a ?b) [?a :child ?b]]
+                 [(anc ?a ?b) (anc ?a ?x) (or (anc ?x ?b) [?x :other ?b])]]
+                [[(anc ?a ?b) [?a :child ?b]]
+                 [(anc ?a ?b) (anc ?a ?x)
+                  (or-join [?x ?b] (anc ?x ?b) [?b :other ?x])]]
+                [[(anc ?a ?b)
+                  (or-join [?a ?b]
+                    [?a :child ?b]
+                    (and (anc ?a ?x) (anc ?x ?b)))]]]]
+        (is (= pairs (d/q '[:find ?a ?b :in $ % :where (anc ?a ?b)]
+                          db rules)))
+        (is (= #{[2] [3] [4] [5]}
+               (d/q '[:find ?b :in $ % :where (anc 1 ?b)] db rules)))
+        (is (= #{[1] [2] [3] [4]}
+               (d/q '[:find ?a :in $ % :where (anc ?a 5)] db rules)))))))

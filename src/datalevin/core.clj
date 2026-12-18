@@ -529,6 +529,8 @@ Only usable for debug output.
         [(get-value kv \"a\" 1) (get-value kv \"b\" 2)])
 
   Queries, pulls and KV reads in the same environment share the reader.
+  Synchronous full-text and vector searches share the snapshot. Indexes
+  configured with `:indexing-mode :async` remain eventually consistent.
   Nested scopes reuse it. Passing a write transaction's view includes
   staged changes. Writes to this environment are disallowed in the body.
 

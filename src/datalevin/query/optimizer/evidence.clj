@@ -38,7 +38,10 @@
 (defn with-provider
   "Supply a count or bound map for :scan-entries or :distinct-values,
   a nonnegative finite :fanout-ratio, AVE ranks for :star-sample or a
-  vector of degrees for :degrees. Return nil to use the live provider."
+  vector of degrees for :degrees. Return nil to use the live provider.
+  Explain counts each call in :provider-reads, including delegation.
+  Sample work separates :acquired-rows from :consumed-rows (roots used
+  for estimation) and :sample-rows (output after merging)."
   [database id observe]
   (acq/install database ::acq/provider id observe))
 
@@ -81,15 +84,18 @@
     priced))
 
 (defn- record!
-  "Keep explain bounded even during exhaustive join enumeration. Never
-  retain executable predicates, plans, database handles or the catalog."
+  "Bound the observation list but include omitted work in the totals.
+  A candidate already includes the work of its nested observations.
+  Never retain predicates, plans, database handles or the catalog."
   [observation]
   (when *trace*
     (swap! *trace*
            (fn [trace]
-             (if (< (count (:observations trace)) 256)
-               (update trace :observations conj observation)
-               (update trace :omitted inc)))))
+             (let [work  (merge-with + (:work trace) (:work observation))
+                   trace (assoc trace :work work)]
+               (if (< (count (:observations trace)) 256)
+                 (update trace :observations conj observation)
+                 (update trace :omitted inc))))))
   observation)
 
 (defn- prediction
@@ -245,6 +251,11 @@
                    counted? (assoc :counts 1)
                    (= source :existence-probe) (assoc :probes 1)))))
 
+(defn- counted-fact [db e clause cap request response]
+  (let [counted (live-count db e clause (long cap))]
+    (cond-> (describe-count request counted true)
+      response (update :work merge (:work response)))))
+
 (defn proven-empty? [{:keys [quantity kind value authority]}]
   (and (= :scan-entries quantity)
        (not= :advisory authority)
@@ -329,14 +340,14 @@
     (merge base (acq/fanout db request))
 
     :else
-    (if-some [given (acq/supplied-count db request)]
-      (merge base given)
-      (if (= quantity :scan-entries)
-        (describe-count base (live-count db nil {:attr attr} Long/MAX_VALUE)
-                        true)
-        (assoc base :source :index :kind :exact
-               :value (db/-cardinality db attr)
-               :work {:cardinalities 1})))))
+    (let [response (acq/supply db request)]
+      (if-some [given (acq/supplied-count response)]
+        (merge base given)
+        (if (= quantity :scan-entries)
+          (counted-fact db nil {:attr attr} Long/MAX_VALUE base response)
+          (assoc base :source :index :kind :exact
+                 :value (db/-cardinality db attr)
+                 :work (assoc (:work response) :cardinalities 1)))))))
 
 (defn- domain-price [model ledger request base fact]
   (let [answer ((:invoke model) (assoc request :observations [fact]))
@@ -406,15 +417,14 @@
         request   (if-let [policy (acq/policy db)]
                     (assoc request :policy (:id policy) :decision decision)
                     request)
-        supplied  (when (= decision :count)
-                    (when-let [fact (acq/supplied-count db query)]
-                      (merge query fact)))
-        count?    (and (= decision :count) (nil? supplied))
-        live      (describe-count request
-                                  (if count?
-                                    (live-count db e clause (long cap))
-                                    (probe db clause))
-                                  count?)
+        response  (when (= decision :count) (acq/supply db query))
+        supplied  (when-let [fact (acq/supplied-count response)]
+                    (merge query fact))
+        count?    (and (= decision :count)
+                       (nil? supplied))
+        live      (if count?
+                    (counted-fact db e clause cap request response)
+                    (describe-count request (probe db clause) false))
         facts     (cond-> [live] supplied (conj supplied))
         estimator (estimator db)
         predicted (when (and estimator
@@ -477,25 +487,29 @@
   "Record the work on this candidate even if another plan ultimately wins."
   [request steps]
   (let [{:keys [result sample deferred-projection?]} (peek steps)
-        init (first steps)]
+        init (first steps)
+        work (::acq/sample-work (meta steps) {})]
     (cond
       result (assoc request :acquisition :executed
-                    :work {:rows (.size ^List result)})
+                    :work (assoc work :rows (.size ^List result)))
       sample
-      (let [source (or (::acq/sample-source init) :native)
-            rows   (.size ^List sample)
-            input  (.size ^List (:sample init))
-            fact   {:quantity :star-sample :kind :sample :source source
-                    :revision (:revision request) :scope (:star request)
-                    :entity (:entity request) :attr (:attr init)
-                    :population (:mcount init) :output-rows rows
-                    :sample-input-size (:sample-input-size init)
-                    :sample-hit-count (:sample-hit-count init)
-                    :root-rows input}]
+      (let [source   (or (::acq/sample-source init) :native)
+            rows     (.size ^List sample)
+            consumed (.size ^List (:sample init))
+            acquired (:acquired-rows work consumed)
+            fact     {:quantity :star-sample :kind :sample :source source
+                      :revision (:revision request) :scope (:star request)
+                      :entity (:entity request) :attr (:attr init)
+                      :population (:mcount init) :output-rows rows
+                      :sample-input-size (:sample-input-size init)
+                      :sample-hit-count (:sample-hit-count init)
+                      :acquired-rows acquired :consumed-rows consumed
+                      :root-rows consumed}]
         (assoc request :acquisition :sampled :observations [fact]
-               :work {:sample-rows rows :root-rows input}))
-      deferred-projection? (assoc request :acquisition :deferred :work {})
-      :else (assoc request :acquisition :skipped :work {}))))
+               :work (assoc work :acquired-rows acquired :consumed-rows consumed
+                            :root-rows consumed :sample-rows rows)))
+      deferred-projection? (assoc request :acquisition :deferred :work work)
+      :else (assoc request :acquisition :skipped :work work))))
 
 (defn star-size
   "Ask for surviving rows when the star has not already executed."

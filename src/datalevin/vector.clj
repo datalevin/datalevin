@@ -12,6 +12,7 @@
   (:require
    [datalevin.inline :as inl]
    [datalevin.lmdb :as l]
+   [datalevin.secondary-index :as si]
    [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
    [datalevin.constants :as c]
@@ -31,7 +32,7 @@
     DataInputStream]
    [java.util ArrayList Arrays List Map]
    [java.util.concurrent.atomic AtomicLong]
-   [java.util.concurrent.locks ReentrantReadWriteLock]
+   [java.util.concurrent.locks Lock ReentrantReadWriteLock]
    [org.bytedeco.javacpp BytePointer]))
 
 (def ^:dynamic *mutation-observer*
@@ -678,7 +679,17 @@
   (combine [_] first)
   (callback [_] nil))
 
-(declare new-vector-index)
+(declare new-vector-index freeze-graph!)
+
+;; A reader shares the live graph until the first overlapping mutation.
+;; Readers of the same generation share one frozen graph. Their ID mappings
+;; come from their own LMDB readers, since checkpoints can lag a commit.
+(deftype GraphView [^AtomicLong readers frozen])
+
+(defn- frozen-graph [lmdb pending]
+  (when pending
+    (when-let [^GraphView view (l/pinned-index lmdb pending)]
+      @(.-frozen view))))
 
 (deftype VectorIndex [lmdb
                       closed?
@@ -696,9 +707,11 @@
                       ^AtomicLong max-vec
                       ^Map search-opts
                       checkpoint-stats
+                      pending
                       ^ReentrantReadWriteLock vec-lock]
   IVectorIndex
   (add-vec [this vec-ref vec-data]
+    (l/assert-writable! lmdb)
     (let [vec-arr (vec->arr dimensions quantization vec-data)
           wlock   (.writeLock vec-lock)
           tx-lock (l/write-txn lmdb)
@@ -709,6 +722,7 @@
         (observe-mutation! :vector-locked this)
         (when @closed?
           (raise "Vector index is closed." {:domain domain}))
+        (freeze-graph! this)
         (let [id (.incrementAndGet max-vec)]
           (vreset! vec-id id)
           ;; Apply LMDB mapping first; mutate in-memory index only after
@@ -755,13 +769,14 @@
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [ids (i/get-list lmdb vecs-dbi vec-ref :data :id)]
-          (for [^long id ids]
-            (get-vec* index id quantization dimensions)))
+        (let [ids   (i/get-list lmdb vecs-dbi vec-ref :data :id)
+              graph (or (frozen-graph lmdb pending) index)]
+          (mapv #(get-vec* graph % quantization dimensions) ids))
         (finally
           (.unlock rlock)))))
 
   (remove-vec [this vec-ref]
+    (l/assert-writable! lmdb)
     (let [wlock    (.writeLock vec-lock)
           tx-lock  (l/write-txn lmdb)
           removed? (volatile! false)]
@@ -772,6 +787,7 @@
         (when @closed?
           (raise "Vector index is closed." {:domain domain}))
         (let [[stored-ref ids] (stored-vec-entry lmdb vecs-dbi vec-ref)]
+          (freeze-graph! this)
           ;; Apply LMDB deletion first; mutate in-memory index only after
           ;; success.
           (let [commit-lsn (txn-log-next-lsn lmdb)
@@ -819,6 +835,7 @@
       nil))
 
   (persist-vecs [_]
+    (l/assert-writable! lmdb)
     (when-not @closed?
       (let [started-ms (System/currentTimeMillis)]
         (try
@@ -840,10 +857,12 @@
             (throw e))))))
 
   (close-vecs [this]
+    (l/assert-writable! lmdb)
     (let [wlock (.writeLock vec-lock)]
       (.lock wlock)
       (try
         (when-not (.vec-closed? this)
+          (freeze-graph! this)
           (.persist_vecs this)
           (vreset! closed? true)
           (swap! l/vector-indices dissoc fname)
@@ -865,7 +884,8 @@
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [^VecIdx$IndexInfo info (VecIdx/info index)
+        (let [graph                  (or (frozen-graph lmdb pending) index)
+              ^VecIdx$IndexInfo info (VecIdx/info graph)
               meta-val               (i/get-value lmdb c/vec-meta-dbi domain
                                                   :string :data)]
           {:size             (.getSize info)
@@ -895,15 +915,21 @@
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [query                    (vec->arr dimensions quantization
+        (let [frozen                   (frozen-graph lmdb pending)
+              refs                     (if frozen
+                                         (l/read-index (l/read-scope lmdb) vecs
+                                           #(second (init-vecs lmdb vecs-dbi))
+                                           #(.empty ^SpillableMap %))
+                                         vecs)
+              query                    (vec->arr dimensions quantization
                                                  query-vec)
-              ^VecIdx$SearchResult res (search index query quantization
-                                               (int top))
+              ^VecIdx$SearchResult res (search (or frozen index) query
+                                               quantization (int top))
               ^longs keys              (.getKeys res)]
           (case display
-            :refs       (search-refs vecs keys vec-filter)
-            :refs+dists (search-refs+dists vecs keys (.getDists res)
-                                           vec-filter)))
+            :refs       (search-refs refs keys vec-filter)
+            :refs+dists (search-refs+dists refs keys (.getDists res)
+                                          vec-filter)))
         (finally
           (.unlock rlock)))))
 
@@ -927,6 +953,91 @@
           new))
       (catch Exception e
         (raise "Unable to re-index vectors. " e {:dir (i/env-dir lmdb)})))))
+
+(defn- freeze-graph!
+  "Called under the vector write lock, before changing either index."
+  [^VectorIndex index]
+  (when-let [pending (.-pending index)]
+    (when-let [^GraphView view @pending]
+      (when (pos? (.get (.-readers view)))
+        (let [graph (.-index index)
+              size  (VecIdx/serializedLength graph)]
+          (with-open [buffer (BytePointer. size)]
+            (VecIdx/saveBuffer graph buffer size)
+            (let [copy (create-index
+                         (.-dimensions index) (.-metric-type index)
+                         (.-quantization index) (.-connectivity index)
+                         (.-expansion-add index) (.-expansion-search index))]
+              (try
+                (VecIdx/loadBuffer copy buffer size)
+                (vreset! (.-frozen view) copy)
+                (catch Throwable t
+                  (VecIdx/free copy)
+                  (throw t)))))))
+      (vreset! pending nil))))
+
+(defn- pin-graph! [scope ^VectorIndex index]
+  (let [pending (.-pending index)
+        rlock   (.readLock (.-vec-lock index))]
+    (l/read-index scope pending
+      (fn []
+        (let [^GraphView view (or @pending
+                                  (vreset! pending
+                                           (GraphView. (AtomicLong.)
+                                                       (volatile! nil))))]
+          (.incrementAndGet (.-readers view))
+          view))
+      (fn [^GraphView view]
+        (.lock rlock)
+        (try
+          (when (zero? (.decrementAndGet (.-readers view)))
+            (when-let [copy @(.-frozen view)]
+              (VecIdx/free copy)))
+          (finally (.unlock rlock)))))))
+
+(defn- try-pin-reader [lmdb scope indices remaining]
+  (if-let [^VectorIndex index (first remaining)]
+    (let [rlock (.readLock (.-vec-lock index))]
+      ;; A standalone vector mutation can already hold the vector lock
+      ;; while waiting for the LMDB writer. Drop the monitor and retry.
+      (if (.tryLock rlock)
+        (try
+          (try-pin-reader lmdb scope indices (next remaining))
+          (finally (.unlock rlock)))
+        rlock))
+    (do
+      (doseq [index indices] (pin-graph! scope index))
+      (i/get-rtx lmdb))))
+
+(defn- pin-reader [lmdb indices]
+  (let [scope (l/read-scope lmdb)]
+    (loop []
+      (let [result (locking (l/write-txn lmdb)
+                     (try-pin-reader lmdb scope indices indices))]
+        (if (instance? Lock result)
+          (do
+            ;; Wait for the conflicting mutation without the writer monitor.
+            (.lock ^Lock result)
+            (.unlock ^Lock result)
+            (recur))
+          result)))))
+
+(defn with-read-graphs
+  "Pin synchronous graphs together with the LMDB reader. Release all
+  locks before entering the user's body."
+  [lmdb f]
+  (let [env     (i/kv-info lmdb)
+        indices (when (seq @l/vector-indices)
+                  (for [[_ ^VectorIndex index]
+                        (l/vector-indices-in-dir (i/env-dir lmdb))
+                        :when (and (.-pending index)
+                                   (identical? env (i/kv-info (.-lmdb index))))]
+                    index))]
+    (if (seq indices)
+      (let [rtx (pin-reader lmdb indices)]
+        (try (f)
+             (finally (i/return-rtx lmdb rtx))))
+      (f))))
 
 (defn- rollback-add-vecs!
   [raw-index ^SpillableMap vecs lmdb vecs-dbi ^objects refs ^longs ids
@@ -1014,6 +1125,8 @@
             (try
               (when @(.-closed? index)
                 (raise "Vector index is closed." {:domain domain}))
+              (l/assert-writable! lmdb)
+              (freeze-graph! index)
               (dotimes [idx n]
                 (let [id (.incrementAndGet ^AtomicLong max-vec)]
                   (aset-long ids idx id)
@@ -1071,6 +1184,7 @@
    (new-vector-index* lmdb opts true))
   ([lmdb {:keys [domain metric-type quantization dimensions connectivity
                 expansion-add expansion-search search-opts]
+         :as   opts
          :or   {metric-type      (default-opts :metric-type)
                 quantization     (default-opts :quantization)
                 connectivity     (default-opts :connectivity)
@@ -1127,6 +1241,8 @@
                                        (AtomicLong. max-vec-id)
                                        search-opts
                                        checkpoint-stats
+                                       (when (si/sync-indexing? opts)
+                                         (volatile! nil))
                                        (ReentrantReadWriteLock.))]
            (swap! l/vector-indices assoc fname vi)
            vi))))))
@@ -1169,6 +1285,7 @@
                  (.-max-vec old)
                  (.-search-opts old)
                  (.-checkpoint-stats old)
+                 (.-pending old)
                  (.-vec-lock old)))
 
 (defn attr-domain [attr] (s/replace (u/keyword->string attr) "/" "_"))

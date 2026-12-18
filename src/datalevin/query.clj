@@ -129,7 +129,7 @@
   (if (:evidence? opts)
     ;; Trace fresh observations without evicting a cached application plan.
     (binding [*plan-cache*     (LRUCache. 16)
-              evidence/*trace* (atom {:observations [] :omitted 0})]
+              evidence/*trace* (atom {:observations [] :omitted 0 :work {}})]
       (assoc (apply explain-plan opts args) :evidence @evidence/*trace*))
     (apply explain-plan opts args)))
 

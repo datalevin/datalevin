@@ -31,6 +31,7 @@
    [datalevin.kv :as kv]
    [datalevin.tx-group.batch.datalog :as datalog]
    [datalevin.tx-group.compat :as group]
+   [datalevin.vector :as vector]
    [datalevin.validate :as vld])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -81,11 +82,14 @@
       (raise "A read transaction requires an embedded connection, DB or KV"
              {:error :transaction/unsupported-read-source}))
     (i/check-ready lmdb)
-    (let [run #(l/with-read-only lmdb (fn [] (f view)))]
-      (cond
-        db?               (db/with-read-view view run)
-        (l/writing? lmdb) (run)
-        :else             (snapshot/with-reader lmdb nil run)))))
+    (let [run  #(f view)
+          read #(cond
+                  db?               (db/with-read-view view run)
+                  (l/writing? lmdb) (run)
+                  :else             (snapshot/with-reader lmdb nil run))]
+      (if (or (l/read-scope lmdb) (l/writing? lmdb))
+        (l/with-read-only lmdb read)
+        (l/with-read-only lmdb #(vector/with-read-graphs lmdb read))))))
 
 (defn ^:no-doc assert-writable! [conn]
   (let [store (:store @conn)]

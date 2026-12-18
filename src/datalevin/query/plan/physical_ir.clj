@@ -738,7 +738,7 @@
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
   (case (:op input)
-    (:access-rows :entity-branches) (alternative/analyze plan)
+    (:access-rows :entity-branches :join-prefix) (alternative/analyze plan)
     (:ave-scan :eav-point :entity-domain :tuple-input) (index/analyze plan)
     :rule-input (analyze-rule plan)
     :batch-input

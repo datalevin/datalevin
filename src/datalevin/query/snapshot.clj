@@ -5,6 +5,7 @@
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
+   [datalevin.lmdb :as l]
    [datalevin.util :as u])
   (:import
    [datalevin.cpp Txn]
@@ -14,7 +15,7 @@
 ;; readers and compare transaction IDs before doing any work.
 (deftype SchemaView [^long revision schema attrs rschema])
 
-(deftype View [lmdb ^long version cache ^long generation schema-view])
+(deftype View [lmdb ^long version cache ^long generation schema-view scope])
 
 (def ^:private ^ThreadLocal views (ThreadLocal.))
 
@@ -80,7 +81,7 @@
          (try
            (let [schema (when read-schema (read-schema rtx))
                  view   (View. lmdb (snapshot-id rtx) eligible generation
-                               schema)
+                               schema (l/read-scope lmdb))
                  active (if inherited
                           (remove #(identical? inherited %) (current))
                           (current))]
@@ -93,7 +94,10 @@
           rtx  (i/get-rtx lmdb)]
       (try
         (if (== (snapshot-id rtx) (.-version view))
-          (borrow-matching (next remaining) active f mismatch)
+          (if-let [scope (.-scope view)]
+            (l/with-read-scope scope
+              #(borrow-matching (next remaining) active f mismatch))
+            (borrow-matching (next remaining) active f mismatch))
           (mismatch))
         (finally (i/return-rtx lmdb rtx))))
     (with-views active f)))

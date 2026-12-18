@@ -30,7 +30,7 @@
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.tx-group.failure :as failure]
    [datalevin.interface :as i
-    :refer [IList ILMDB IAdmin env-dir close-vecs stat key-compressor
+    :refer [IList ILMDB IAdmin env-dir close-vecs key-compressor
             val-compressor]]
    [datalevin.lmdb :as l
     :refer [open-kv IBuffer IRange IRtx IWriting ICompress]])
@@ -735,7 +735,11 @@
             :compat-open-lease :wal-writer-lock :manual-writer-lock
             :unpublished-reader-lsn :await-native-publication!))
 
-  (dbi-opts [_ dbi-name] (get-in @info [:dbis dbi-name]))
+  (dbi-opts [this dbi-name]
+    (if (l/read-scope this)
+      (scan/get-value this c/kv-info [:dbis dbi-name] [:keyword :string]
+                      :data true)
+      (get-in @info [:dbis dbi-name])))
 
   (key-compressor [_] k-comp)
 
@@ -764,9 +768,12 @@
               ;; DBI metadata is durable, while an opened native DBI handle is
               ;; process-local. Lazily restore a known handle after a server or
               ;; environment reopen without creating an unknown database.
-              (if (or create? (contains? (:dbis @info) dbi-name))
-                (.open-dbi this dbi-name)
-                (raise (str "DBI " dbi-name " is not open") {}))))))
+              (let [known? (contains? (:dbis @info) dbi-name)]
+                (when-not known?
+                  (when-not create?
+                    (raise (str "DBI " dbi-name " is not open") {}))
+                  (l/assert-writable! this))
+                (.open-dbi this dbi-name))))))
 
   (clear-dbi
     [this dbi-name]
@@ -800,7 +807,14 @@
     [this dbi-name]
     (catalog/drop-dbi! this env info dbis dbi-name))
 
-  (list-dbis [_] (keys (@info :dbis)))
+  (list-dbis [this]
+    (if (l/read-scope this)
+      ;; The process catalog can advance while this reader is pinned.
+      (mapv second
+            (scan/key-range this c/kv-info
+                            [:closed [:dbis c/v0] [:dbis c/vmax]]
+                            [:keyword :string]))
+      (keys (@info :dbis))))
 
   (copy
     [this dest]
@@ -823,34 +837,27 @@
     (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)
                     (.-depth ^Rtx rtx)))
 
-  (stat
-    [this]
-    (native-call info (try
-                        (let [stat ^Stat (Stat/create env)
-                              m    (buffer/stat-map stat)]
-                          (.close stat)
-                          m)
-                        (catch Exception e
-                          (scan/record-native-read-failure! this e)
-                          (raise "Fail to get statistics: " e {})))))
-
+  (stat [this] (.stat this nil))
   (stat
     [this dbi-name]
-    (if dbi-name
-      (let [^Rtx rtx (.get-rtx this)]
-        (try
-          (let [^DBI dbi   (.get-dbi this dbi-name false)
-                ^Dbi db    (.-db dbi)
-                ^Txn txn   (.-txn rtx)
-                ^Stat stat (Stat/create txn db)
-                m          (buffer/stat-map stat)]
-            (.close stat)
-            m)
-          (catch Exception e
-            (scan/record-native-read-failure! this e)
-            (raise "Fail to get statistics: " e {:dbi dbi-name}))
-          (finally (.return-rtx this rtx))))
-      (stat this)))
+    (.check-ready this)
+    (let [^Rtx rtx (if writing? @(l/write-txn this) (.get-rtx this))]
+      (try
+        ;; Environment statistics use the latest commit. Open the unnamed
+        ;; tree on this transaction to keep both arities on the same view.
+        (let [^Txn txn (.-txn rtx)
+              ^Dbi db  (if dbi-name
+                         (.-db ^DBI (.get-dbi this dbi-name false))
+                         (Dbi/open txn nil 0))]
+          (try
+            (let [^Stat stat (Stat/create txn db)]
+              (try (buffer/stat-map stat)
+                   (finally (.close stat))))
+            (finally (when-not dbi-name (.close db)))))
+        (catch Exception e
+          (scan/record-native-read-failure! this e)
+          (raise "Fail to get statistics: " e {:dbi dbi-name}))
+        (finally (when-not writing? (.return-rtx this rtx))))))
 
   (entries
     [this dbi-name]

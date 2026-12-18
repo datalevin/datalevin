@@ -11,6 +11,8 @@
   "Full-text search engine"
   (:require
    [datalevin.inline :as inl]
+   [datalevin.binding.cpp :as cpp]
+   [datalevin.kv :as kv]
    [datalevin.lmdb :as l]
    [datalevin.interface :as if
     :refer [clear-dbi env-dir get-value visit transact-kv closed-kv? open-dbi]]
@@ -19,6 +21,7 @@
    [datalevin.sparselist :as sl]
    [datalevin.analyzer :as a]
    [datalevin.search.query :as sq]
+   [datalevin.secondary-index :as si]
    [datalevin.udf :as udf]
    [datalevin.constants :as c]
    [datalevin.bits :as b]
@@ -301,7 +304,8 @@
     -0.1
     (nth (.top pq) 0)))
 
-(declare doc-ref->id stored-doc-entry remove-doc* add-doc* hydrate-query
+(declare search-view search* doc-ref->id stored-doc-entry remove-doc*
+         add-doc* hydrate-query
          display-xf
          cached-search-results score-docs get-rawtext new-search-engine*
          restore-search-state!
@@ -847,6 +851,7 @@
          documents# ~documents
          state#     ~state
          observer#  *document-write-observer*]
+     (l/assert-writable! lmdb#)
      (when observer# (observer# :before-lmdb-lock lmdb# documents#))
      ;; Secondary-job completion and snapshot capture already own this monitor.
      ;; Direct mutations must acquire it before the shared document state too.
@@ -883,6 +888,7 @@
                        ^AtomicInteger max-term
                        index-position?
                        include-text?
+                       sync?
                        search-opts]
   l/ITransactionState
   (restore-transaction-state! [this committed-db]
@@ -919,59 +925,19 @@
 
   (doc-indexed? [this doc-ref] (some-> (stored-doc-entry this doc-ref) first))
 
-  (doc-count [_] (count docs))
+  (doc-count [_]
+    (if (and sync?
+             (l/read-scope lmdb))
+      (if/entries lmdb docs-dbi)
+      (count docs)))
 
   (search [this query]
     (.search this query {}))
-  (search [this query {:keys [display proximity-expansion
-                              proximity-max-dist doc-filter]
-                       :or   {display (or (:display search-opts)
-                                          (:display default-search-opts))
-                              proximity-expansion
-                              (or (:proximity-expansion search-opts)
-                                  (:proximity-expansion default-search-opts))
-                              proximity-max-dist
-                              (or (:proximity-max-dist search-opts)
-                                  (:proximity-max-dist default-search-opts))
-                              doc-filter
-                              (or (:doc-filter search-opts)
-                                  (:doc-filter default-search-opts))}
-                       :as   opts}]
-    (let [fuzzy           (search-option opts search-opts :fuzzy nil)
-          prefix          (search-option opts search-opts :prefix nil)
-          max-term-visits (search-option opts search-opts :max-term-visits
-                                         1000000)]
-      (try
-        (when-let [context (some-> {:engine this :max-doc max-doc
-                                    :live-docs docs
-                                   :fuzzy fuzzy
-                                   :prefix prefix
-                                   :max-prefix-expansions
-                                   (search-option opts search-opts
-                                                  :max-prefix-expansions nil)
-                                   :max-term-visits max-term-visits}
-                                 (parse-query query-analyzer query)
-                                 required-terms
-                                 hydrate-query
-                                 setup-env)]
-          (let [{:keys [tms]}              context
-                {:keys [offset limit top]} (search-page opts search-opts)
-                offset                     (long offset)
-                limit                      (long limit)
-                top                        (long top)]
-            (sequence
-              (comp (drop offset)
-                    (take limit)
-                    (display-xf this doc-filter display tms))
-              (if (zero? limit)
-                []
-                (cached-search-results this context top proximity-expansion
-                                       proximity-max-dist)))))
-        (catch TermDictionary$WorkLimitException e
-          (throw (ex-info (.getMessage e)
-                          {:error :search/max-term-visits-exceeded
-                           :query query :max-term-visits max-term-visits}
-                          e))))))
+  (search [this query opts]
+    (if-let [scope (and sync?
+                        (l/read-scope lmdb))]
+      (search-view this scope query opts)
+      (search* this query opts)))
 
   IAdmin
   (re-index [this opts]
@@ -1125,12 +1091,14 @@
 
 (defmacro wrap-cache
   [engine k v]
+  ;; An enclosing reader can predate the shared cache generation.
   `(let [^LRUCache c# (.-cache ~engine)
+         local?#      (l/read-scope (.-lmdb ~engine))
          k#           ~k
          generation#  (.generation c#)]
-     (or (.get c# k#)
+     (or (when-not local?# (.get c# k#))
          (let [v# ~v]
-           (.putIfGeneration c# k# v# generation#)
+           (when-not local?# (.putIfGeneration c# k# v# generation#))
            v#))))
 
 (defn ^:no-doc invalidate-cache!
@@ -1810,6 +1778,99 @@
      (visit lmdb docs-dbi load [:all-back])
      [@max-id norms docs])))
 
+(defn- load-engine
+  [lmdb analyzer query-analyzer terms-dbi docs-dbi positions-dbi rawtext-dbi
+   index-position? include-text? sync? search-opts]
+  (let [[max-doc norms docs]        (init-docs lmdb docs-dbi)
+        [max-term terms dictionary] (init-terms lmdb terms-dbi)]
+    (->SearchEngine lmdb analyzer query-analyzer
+                    terms-dbi docs-dbi positions-dbi rawtext-dbi
+                    terms dictionary docs norms (LRUCache. 10000)
+                    (AtomicInteger. max-doc) (AtomicInteger. max-term)
+                    index-position? include-text? sync? search-opts)))
+
+(defn- search*
+  [^SearchEngine engine query opts]
+  (let [search-opts     (.-search-opts engine)
+        query-analyzer  (.-query-analyzer engine)
+        {:keys [display proximity-expansion proximity-max-dist doc-filter]
+         :or   {display (or (:display search-opts) c/default-display)
+                proximity-expansion
+                (or (:proximity-expansion search-opts)
+                    c/default-proximity-expansion)
+                proximity-max-dist
+                (or (:proximity-max-dist search-opts)
+                    c/default-proximity-max-dist)
+                doc-filter (or (:doc-filter search-opts) c/default-doc-filter)}}
+        opts
+        fuzzy           (search-option opts search-opts :fuzzy nil)
+        prefix          (search-option opts search-opts :prefix nil)
+        max-term-visits (search-option opts search-opts :max-term-visits
+                                       1000000)]
+    (try
+      (when-let [context (some-> {:engine engine
+                                 :max-doc (.-max-doc engine)
+                                 :live-docs (.-docs engine)
+                                 :fuzzy fuzzy
+                                 :prefix prefix
+                                 :max-prefix-expansions
+                                 (search-option opts search-opts
+                                                :max-prefix-expansions nil)
+                                 :max-term-visits max-term-visits}
+                               (parse-query query-analyzer query)
+                               required-terms
+                               hydrate-query
+                               setup-env)]
+        (let [{:keys [tms]}              context
+              {:keys [offset limit top]} (search-page opts search-opts)
+              offset                     (long offset)
+              limit                      (long limit)
+              top                        (long top)]
+          (sequence
+            (comp (drop offset)
+                  (take limit)
+                  (display-xf engine doc-filter display tms))
+            (if (zero? limit)
+              []
+              (cached-search-results engine context top proximity-expansion
+                                     proximity-max-dist)))))
+      (catch TermDictionary$WorkLimitException e
+        (throw (ex-info (.getMessage e)
+                        {:error :search/max-term-visits-exceeded
+                         :query query :max-term-visits max-term-visits}
+                        e))))))
+
+(defn- search-view
+  "Use the live metadata while it matches the reader. Otherwise rebuild
+  once from the pinned DBIs, outside the bulk writer's registry."
+  [^SearchEngine engine scope query opts]
+  (let [lmdb (.-lmdb engine)
+        docs (.-docs engine)
+        ;; Never run a user analyzer or filter under the document lock.
+        live (when (and (identical? a/en-analyzer (.-query-analyzer engine))
+                        (identical? c/default-doc-filter
+                                    (search-option opts (.-search-opts engine)
+                                                   :doc-filter
+                                                   c/default-doc-filter)))
+               (locking docs
+                 (when (and (nil? @(l/write-txn lmdb))
+                            (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
+                   ;; Finish decoding document IDs before releasing the lock.
+                   [(doall (search* engine query opts))])))]
+    (if live
+      (first live)
+      (let [view (l/read-index scope docs
+                   #(load-engine
+                      lmdb (.-analyzer engine) (.-query-analyzer engine)
+                      (.-terms-dbi engine) (.-docs-dbi engine)
+                      (.-positions-dbi engine) (.-rawtext-dbi engine)
+                      (.-index-position? engine) (.-include-text? engine)
+                      true (.-search-opts engine))
+                   (fn [^SearchEngine view]
+                     (.empty ^SpillableMap (.-docs view))
+                     (.empty ^SpillableMap (.-terms view))))]
+        (search* view query opts)))))
+
 (defn- restore-search-state!
   "Reload shared search metadata after rollback, without analyzing text or
   rewriting index rows. Successful transactions never scan the index."
@@ -1985,26 +2046,11 @@
          (open-dbis lmdb terms-dbi docs-dbi positions-dbi rawtext-dbi)
          (doseq [dbi [terms-dbi docs-dbi positions-dbi rawtext-dbi]]
            (if/get-dbi lmdb dbi false)))
-       (let [[max-doc norms docs]        (init-docs lmdb docs-dbi)
-             [max-term terms dictionary] (init-terms lmdb terms-dbi)]
-         (register-engine
-           (->SearchEngine lmdb
-                           analyzer
-                           (or query-analyzer analyzer)
-                           terms-dbi
-                           docs-dbi
-                           positions-dbi
-                           rawtext-dbi
-                           terms     ;; term-id -> term
-                           dictionary
-                           docs      ;; doc-id -> doc-ref
-                           norms     ;; doc-id -> norm
-                           (LRUCache. 10000)
-                           (AtomicInteger. max-doc)
-                           (AtomicInteger. max-term)
-                           index-position?
-                           include-text?
-                           search-opts)))))))
+       (register-engine
+         (load-engine lmdb analyzer (or query-analyzer analyzer)
+                      terms-dbi docs-dbi positions-dbi rawtext-dbi
+                      index-position? include-text? (si/sync-indexing? opts)
+                      search-opts))))))
 
 (defn ^:no-doc open-search-engine
   "Open existing search DBIs without creating them. Return nil when missing."
@@ -2042,6 +2088,7 @@
                     (.-max-term old)
                     (.-index-position? old)
                     (.-include-text? old)
+                    (.-sync? old)
                     (.-search-opts old))))
 
 (defprotocol IIndexWriter

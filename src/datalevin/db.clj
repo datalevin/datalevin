@@ -1093,6 +1093,8 @@
 
 (defn close-db [^DB db]
   (let [store ^IStore (.-store db)]
+    (when (instance? Store store)
+      (l/assert-writable! (.-lmdb ^Store store)))
     (remove-cache store)
     (swap! dbs dissoc (db-name store))
     (close store)

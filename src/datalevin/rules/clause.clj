@@ -56,11 +56,11 @@
   [form items]
   (with-meta (if (vector? form) (vec items) (apply list items)) (meta form)))
 
-(defn substitute-vars
+(defn substitute-parsed-vars
   "Apply f to variable positions in a raw clause. Descend into logical
   bodies, bindings and nested calls. Treat literal arguments and pattern
   constants as opaque, even when they contain variable-shaped symbols."
-  [f clause]
+  [f clause parsed]
   (letfn [(term [x] (if (shape/free-var? x) (f x) x))
           (binding-form [x]
             (if (sequential? x) (rebuild x (map binding-form x)) (term x)))
@@ -88,7 +88,11 @@
 
               ;; Patterns and rule calls bind only top-level terms.
               :else (rebuild form (map term form))))]
-    (rewrite clause (dp/parse-clause clause))))
+    (rewrite clause parsed)))
+
+(defn substitute-vars
+  [f clause]
+  (substitute-parsed-vars f clause (dp/parse-clause clause)))
 
 ;; stratification
 
@@ -133,29 +137,11 @@
          (rule-call? context clause))
     (required-rule-vars context clause)
 
-    ;; or-join: only the binding vector vars that appear in input positions
-    ;; are required, not all internal vars
+    ;; Entity positions inside a disjunction can produce values. Seeding
+    ;; them as inputs would restrict the rows available to recursive calls.
     (and (shape/list-clause? clause)
-         (= 'or-join (first clause)))
-    (let [[_ binding-vars & branches] clause]
-      ;; For or-join, we need the first binding var(s) that will be used
-      ;; to filter/seed the branches. Analyze which vars appear in E position
-      ;; (required) vs V position (produced) in the branches.
-      (into #{}
-            (filter
-              (fn [v]
-                (and (shape/free-var? v)
-                     ;; Check if this var appears in E position in any branch
-                     (some (fn [branch]
-                             (let [clauses (if (and (seq? branch)
-                                                    (= 'and (first branch)))
-                                             (rest branch)
-                                             [branch])]
-                               (some (fn [c] (and (vector? c)
-                                                  (= v (first c))))
-                                     clauses)))
-                           branches))))
-            binding-vars))
+         (#{'or 'or-join} (shape/clause-head clause)))
+    (:requires (shape/logical-clause-deps (shape/strip-clause-source clause)))
 
     ;; predicate style list, but not a rule call
     (and (shape/list-clause? clause)
@@ -172,11 +158,9 @@
   "Vars that become bound after a clause is evaluated."
   [clause context]
   (cond
-    ;; or-join: only the binding vector vars become bound, not internal vars
     (and (shape/list-clause? clause)
-         (= 'or-join (first clause)))
-    (let [[_ binding-vars & _] clause]
-      (into #{} (filter shape/free-var?) binding-vars))
+         (#{'or 'or-join} (shape/clause-head clause)))
+    (:provides (shape/logical-clause-deps (shape/strip-clause-source clause)))
 
     (shape/list-clause? clause)
     (if (rule-call? context clause)
@@ -221,31 +205,30 @@
   (mapv #(if (or (shape/free-var? %) (= % '_)) nil %)
         (shape/pattern-form clause)))
 
-(defn recursive-branch?
-  [branch scc]
-  (let [clauses (rest branch)]
-    (some
-      (fn [clause]
-        (when (sequential? clause)
-          (scc (shape/clause-head clause))))
-      clauses)))
+(defn rule-calls
+  "Return rule occurrences in clause positions, including logical bodies.
+  Skip join declarations, function calls and literal collections."
+  [names form]
+  (when (sequential? form)
+    (let [head (shape/clause-head form)]
+      (case head
+        (or and not) (mapcat #(rule-calls names %) (shape/clause-args form))
+        (or-join not-join)
+        (mapcat #(rule-calls names %) (next (shape/clause-args form)))
+        (when (contains? names head) [form])))))
 
-(defn- rule-call-heads
-  [form rules-context]
+(defn branch-dependencies
+  [names branches]
   (into #{}
-        (keep (fn [node]
-                (when (rule-call? rules-context node)
-                  (shape/clause-head node))))
-        (tree-seq sequential? seq form)))
+        (comp (mapcat rest)
+              (mapcat #(rule-calls names %))
+              (map shape/clause-head))
+        branches))
 
 (defn external-rule-heads
   [branches rules-context stratum-set]
-  (into #{}
-        (comp
-          (mapcat rest)
-          (mapcat #(rule-call-heads % rules-context))
-          (remove stratum-set))
-        branches))
+  (into #{} (remove stratum-set)
+        (branch-dependencies (:rules rules-context) branches)))
 
 (defn- vector-binds-var?
   "True if a binding clause produces the given var as an output."
@@ -261,25 +244,14 @@
   [branches stratum-set]
   (if (not= 1 (count stratum-set))
     #{}
-    (let [head-vars (rest (ffirst branches))]
+    (let [head-vars (rest (ffirst branches))
+          body      (mapcat rest branches)
+          calls     (mapcat #(rule-calls stratum-set %) body)]
       (into #{}
             (keep-indexed
               (fn [idx hv]
-                (when (every?
-                        (fn [branch]
-                          (let [clauses (rest branch)]
-                            (and
-                              (not-any? #(vector-binds-var? hv %) clauses)
-                              (every? (fn [clause]
-                                        (let [args (shape/clause-args clause)]
-                                          (= hv (nth args idx))))
-                                      ;; recursive calls
-                                      (filterv
-                                        (fn [clause]
-                                          (when (sequential? clause)
-                                            (stratum-set
-                                              (shape/clause-head clause))))
-                                        clauses)))))
-                        branches)
+                (when (and (not-any? #(vector-binds-var? hv %) body)
+                           (every? #(= hv (nth (shape/clause-args %) idx))
+                                   calls))
                   idx)))
             head-vars))))

@@ -416,10 +416,14 @@
       ;; A chained comparison can only represent matching endpoint kinds.
       :else [(list lower-op sc v) (list upper-op v ec)])))
 
-(defn- equality->range
-  [m args]
-  (let [c (first (remove shape/free-var? args))]
-    (add-range m [[:closed c] [:closed c]])))
+(defn- equality-constant
+  "A single point can replace only a binary variable/constant comparison."
+  [v args]
+  (when (= 2 (count args))
+    (let [[left right] args
+          value        (cond (= left v) right (= right v) left)]
+      (when-not (or (shape/free-var? value) (QueryKey/containsBytes value))
+        value))))
 
 (defn ^:no-doc constant-predicate-ranges
   "Lower one admitted variable/constant predicate without metadata, reads or
@@ -571,12 +575,9 @@
                          (activate-var-pred helpers v pred))
           (inequality->range m f args v))
         =
-        (if (some #(or (nil? %) (QueryKey/containsBytes %)) args)
-          ;; Serialized data bounds are not logical equality
-          ;; bounds. Keep content equality in the scan filter.
-          (push-residual m pred
-                         (activate-var-pred helpers v pred))
-          (equality->range m args))
+        (if-some [value (equality-constant v args)]
+          (add-range m [[:closed value] [:closed value]])
+          (push-residual m pred (activate-var-pred helpers v pred)))
         like     (optimize-like helpers m pred args v false)
         not-like (optimize-like helpers m pred args v true)
         in       (in-convert-range m args false)

@@ -101,6 +101,9 @@
                     (d/with-transaction [tx conn] @tx)))
               (is (thrown-with-msg? Exception #"read transaction"
                     (d/with-transaction-kv [tx kv] tx)))
+              (is (thrown-with-msg? Exception #"read transaction"
+                    (d/close-db db)))
+              (is (not (d/closed? conn)))
               (is (= 70 (d/q balance db)))
               (throw (ex-info "stop" {}))))))
     (commit! conn 55)
@@ -108,10 +111,17 @@
     (d/with-transaction [tx conn]
       (d/transact! tx [{:db/id 1 :balance 10}])
       (d/with-read-transaction [db tx]
+        (is (thrown-with-msg? Exception #"read transaction"
+              (d/abort-transact tx)))
         (is (= 10 (d/q balance db)))
-        (is (= {:balance 10} (d/pull db [:balance] 1))))
+        (is (= {:balance 10} (d/pull db [:balance] 1)))))
+    (is (= 10 (d/q balance @conn)))
+    (d/with-transaction [tx conn]
+      (d/transact! tx [{:db/id 1 :balance 20}])
+      (d/with-read-transaction [db tx]
+        (is (= 20 (d/q balance db))))
       (d/abort-transact tx))
-    (is (= 55 (d/q balance @conn)))))
+    (is (= 10 (d/q balance @conn)))))
 
 (deftest standalone-kv-read-transaction
   (d/with-kv [kv nil]
@@ -120,12 +130,19 @@
     (d/transact-kv kv [[:put "a" 1 10] [:put "b" 1 20]])
     (d/with-read-transaction [view kv]
       (is (= 10 (d/get-value view "a" 1)))
-      (let [writer (future
+      (is (thrown-with-msg? Exception #"read transaction"
+            (d/entries view "missing")))
+      (let [before (d/stat view)
+            writer (future
+                     (d/open-dbi kv "new")
                      (d/transact-kv kv [[:put "a" 1 11] [:put "b" 1 21]]))]
-        (is (= :transacted (deref writer 10000 ::timeout))))
+        (is (= :transacted (deref writer 10000 ::timeout)))
+        (is (= before (d/stat view)))
+        (is (= #{"a" "b"} (set (d/list-dbis view)))))
       (is (= 20 (d/get-value view "b" 1)))
       (is (thrown-with-msg? Exception #"read transaction"
             (d/update-kv view "a" 1 inc))))
+    (is (= #{"a" "b" "new"} (set (d/list-dbis kv))))
     (is (= 21 (d/get-value kv "b" 1)))))
 
 (deftest read-transaction-includes-the-schema

@@ -34,28 +34,62 @@
     DataInputStream IOException]
    [java.lang RuntimeException]
    [java.nio ByteBuffer]
+   [java.util IdentityHashMap]
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 ;; A public read transaction is thread-local, just like its native reader.
 ;; Use environment identity so aliases share the same write restriction.
-(def ^:private ^ThreadLocal read-only-envs (ThreadLocal.))
+(deftype ReadScope [env ^IdentityHashMap indexes])
 
-(defn with-read-only [kv f]
-  (let [previous (.get read-only-envs)]
-    (.set read-only-envs (conj previous (kv-info kv)))
+(def ^:private ^ThreadLocal read-scopes (ThreadLocal.))
+
+(defn read-scope
+  "Return the public read scope for this environment, if any."
+  ^ReadScope [kv]
+  (when-let [scopes (.get read-scopes)]
+    (let [env (kv-info kv)]
+      (some #(when (identical? env (.-env ^ReadScope %)) %) scopes))))
+
+(defn with-read-scope [scope f]
+  (let [previous (.get read-scopes)]
+    (.set read-scopes (conj previous scope))
     (try (f)
          (finally
            (if previous
-             (.set read-only-envs previous)
-             (.remove read-only-envs))))))
+             (.set read-scopes previous)
+             (.remove read-scopes))))))
+
+(defn read-index
+  "Share a private secondary index across nested reads and query workers."
+  [^ReadScope scope key open release]
+  (let [indexes (.-indexes scope)]
+    (locking indexes
+      (if-let [entry (.get indexes key)]
+        (first entry)
+        (let [index (open)]
+          (.put indexes key [index release])
+          index)))))
+
+(defn pinned-index [kv key]
+  (when-let [^ReadScope scope (read-scope kv)]
+    (let [indexes (.-indexes scope)]
+      (locking indexes (first (.get indexes key))))))
+
+(defn with-read-only [kv f]
+  (if (read-scope kv)
+    (f)
+    (let [indexes (IdentityHashMap.)]
+      (try
+        (with-read-scope (ReadScope. (kv-info kv) indexes) f)
+        (finally
+          (doseq [[index release] (.values indexes)]
+            (release index)))))))
 
 (defn assert-writable! [kv]
-  (when-let [envs (.get read-only-envs)]
-    (let [env (kv-info kv)]
-      (when (some #(identical? env %) envs)
-        (raise "Cannot write inside a read transaction"
-               {:error :transaction/read-only})))))
+  (when (read-scope kv)
+    (raise "Cannot write inside a read transaction"
+           {:error :transaction/read-only})))
 
 (defprotocol IWriterContext
   (^WriterContext writer-context [view]
