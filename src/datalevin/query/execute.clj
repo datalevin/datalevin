@@ -47,6 +47,7 @@
     :refer [execute-point-lookup-projection
             explain-point-lookup-projection-plan! point-lookup-projection-db
             point-lookup-projection-shape]]
+   [datalevin.query.execute.ordered-count :as ordered-count]
    [datalevin.query.execute.ordered-minimum :as ordered-minimum]
    [datalevin.query.execute.ordered-range :as ordered-range]
    [datalevin.query.execute.result :as result
@@ -63,7 +64,7 @@
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
-   [datalevin.query.optimizer.grouped-reference :as grouped-reference]
+   [datalevin.query.optimizer.root :as root]
    [datalevin.query.optimizer.join-columns :as join-columns]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.terminal-probe :as probe]
@@ -479,11 +480,11 @@
       (assoc context :rels [selected]))))
 
 (defn- execute-materialized-plan
-  [{:keys [plan sources] :as context}]
-  (if (= 1 (transduce (map (fn [[_ components]] (count components))) + plan))
-    (let [[src components] (first plan)
-          db               (sources src)
-          all-steps        (vec (mapcat :steps (first components)))
+  [{:keys [plan sources components] :as context}]
+  (if (= 1 (count components))
+    (let [{:keys [source component]} (first components)
+          db        (sources source)
+          all-steps (vec (mapcat :steps (nth (plan source) component)))
           execute-rel
           #(if-let [pair (recursive-input-plan context db all-steps)]
              (execute-recursive-input context db all-steps pair)
@@ -521,96 +522,107 @@
         (execute-rel)))
     (reduce
       (fn [c r] (update c :rels qresolve/collapse-rels r))
-      context (->> plan
-                   (mapcat (fn [[src components]]
-                             (let [db (sources src)]
-                               (for [plans components]
-                                 [db (mapcat :steps plans)]))))
-                   (map+ #(apply qplan/execute-steps context %))
-                   (sort-by #(count (:tuples %)))))))
+      context
+      (->> components
+           (map+ (fn [{:keys [source component]}]
+                   (qplan/execute-steps
+                     context (sources source)
+                     (mapcat :steps (nth (plan source) component)))))
+           (sort-by #(count (:tuples %)))))))
 
 (declare prepare-context)
 
-(defn execute-plan
-  [context]
-  (cond
-    (or (::shared-neighbor/plan context) (::triangle/plan context))
-    (or (if-let [choice (::triangle/plan context)]
-          (triangle/execute context choice)
-          (shared-neighbor/execute context (::shared-neighbor/plan context)))
-        (-> context
-            (dissoc ::shared-neighbor/plan ::triangle/plan :triangle-join-plan
-                    :fused-aggregation-plan)
-            (cond-> (:early? (::triangle/plan context)) planning)
-            live-projection/plan
-            aggregate-plan/plan-local-minima
-            execute-materialized-plan))
+(def ^:dynamic ^:private *specialize?* true)
 
-    (or (::plan-grouped-reference/plan context) (::factored/plan context))
-    (let [product (::factored/plan context)
-          plan    (or product (::plan-grouped-reference/plan context))
-          result  (if product
-                    (factored/execute context plan)
-                    (plan-grouped-reference/execute context plan))]
-      (cond
-        (:fallback result)
-        (-> context
-            (dissoc ::factored/plan :fused-aggregation-plan)
-            (assoc :fused-aggregation-fallback (:fallback result))
-            live-projection/plan
-            aggregate-plan/plan-local-minima
-            execute-materialized-plan)
+(defn- select-root
+  "Expose the chosen layout to plan inspection. Execution dispatches only
+  on the kernel bound by the optimizer."
+  [context memo]
+  (let [{:keys [kernel choice kind]} (get-in memo [:selected :plan])
+        summary                      (:summary choice)
+        planned                      (assoc context :property-memo memo)]
+    (when (and qplan/*explain*
+               (= :factored-aggregate kernel))
+      (vswap! qplan/*explain* assoc-in [:consumer-requirements :branches]
+              (:factors choice)))
+    (case kernel
+      :conventional (assoc choice :property-memo memo)
+      :project (assoc planned ::column-scan/plan choice
+                      :column-scan-plan summary)
+      :graph (assoc planned ::triangle/plan choice
+                    (if (#{:triangle-join :generic-join} kind)
+                      :triangle-join-plan :fused-aggregation-plan)
+                    summary)
+      (assoc planned
+             (case kernel
+               :factored-aggregate ::factored/plan
+               :grouped-reference ::plan-grouped-reference/plan
+               :shared-neighbor-count ::shared-neighbor/plan
+               (:aggregate :fused-aggregate) ::fused/plan
+               ::counts/plan)
+             choice :fused-aggregation-plan summary))))
 
-        result result
+(defn- conventional-root [context]
+  (let [demand (req/terminal (:parsed-q context))]
+    (select-root context (root/plan context demand false))))
 
-        ;; A schema change invalidates the proof. Rebuild the native plan.
-        :else
-        (binding [grouped-reference/*enabled?* false
-                  factored/*enabled?*          false]
-          (execute-plan
-            (assoc (prepare-context (:parsed-q context) [(:database plan)]
-                                    [] false)
-                   :run? true)))))
+(defn- execute-columns [context {:keys [physical-ir symbols] :as plan}]
+  (when-let [rows (column-scan/execute plan)]
+    (let [tuples? (= :tuples (get-in physical-ir [:sink :format]))]
+      (assoc context :rels [] :late-clauses []
+             :terminal-collected-symbols symbols
+             :column-values? (not tuples?)
+             :result-set (if tuples? (indexed-unique-result-set rows) rows)))))
 
-    (::column-scan/plan context)
-    (let [{:keys [physical-ir symbols] :as plan} (::column-scan/plan context)
-          tuples? (= :tuples (get-in physical-ir [:sink :format]))]
-      (if-let [rows (column-scan/execute plan)]
-        (assoc context :rels [] :late-clauses []
-               :terminal-collected-symbols symbols
-               :column-values? (not tuples?)
-               :result-set
-               (if tuples? (indexed-unique-result-set rows) rows))
-        (-> context
-            (dissoc ::column-scan/plan :column-scan-plan)
-            live-projection/plan
-            aggregate-plan/plan-local-minima
-            execute-materialized-plan)))
+(defn- retry-root
+  "Discard partial results. A stale schema proof also invalidates the
+  ordinary join plan. Rebuild it once without admitting another shortcut."
+  [context kernel choice reason]
+  (let [fresh? (and (:database choice)
+                    (not (#{:graph :project} kernel))
+                    (not (and (= :factored-aggregate kernel)
+                              reason)))
+        retry  (if fresh?
+                 (binding [*specialize?* false]
+                   (prepare-context (:parsed-q context)
+                                    (into [(:database choice)]
+                                          (:input-values choice))
+                                    [] false))
+                 (-> context
+                     (dissoc ::triangle/plan ::column-scan/plan ::factored/plan
+                             ::shared-neighbor/plan :triangle-join-plan
+                             :column-scan-plan :fused-aggregation-plan
+                             :property-memo)
+                     (cond-> (:early? choice) planning)
+                     conventional-root))
+        ready  (assoc retry :run? true)
+        result (if (= #{} (:result-set ready))
+                 ready
+                 (execute-materialized-plan ready))]
+    (cond-> (assoc result :property-memo (:property-memo context)
+                   :root-fallback (or reason :unavailable))
+      reason (assoc :fused-aggregation-fallback reason))))
 
-    (or (::counts/plan context) (::fused/plan context))
-    (let [count-plan (::counts/plan context)
-          plan       (or count-plan (::fused/plan context))
-          executed   (if count-plan
-                       (counts/execute context plan)
-                       (fused/execute context plan))]
-      (if (and executed
-               (nil? (:fallback executed))) executed
-          ;; A schema commit after admission invalidates both the fusion proof
-          ;; and the ordinary plan's uniqueness assumptions. Rebuild once using
-          ;; the current schema, with the conventional executor in control.
-          ;; Ordered reduction also reverts here if its runtime checks disprove
-          ;; the sampled order. No partially aggregated output is reused.
-          (binding [fused/*enabled?*  false
-                    counts/*enabled?* false]
-            (cond-> (execute-materialized-plan
-                      (assoc (prepare-context
-                               (:parsed-q context)
-                               (into [(:database plan)] (:input-values plan))
-                               [] false)
-                             :run? true))
-              (:fallback executed)
-              (assoc :fused-aggregation-fallback (:fallback executed))))))
-    :else (execute-materialized-plan context)))
+(defn execute-plan [context]
+  (let [{:keys [kernel choice]} (:plan (qo/selected-alternative context))]
+    (case kernel
+      :conventional (execute-materialized-plan context)
+      ;; An access fragment can delegate its residual to a native plan.
+      nil (execute-materialized-plan (conventional-root context))
+      (let [result
+            (case kernel
+              :graph (triangle/execute context choice)
+              :shared-neighbor-count (shared-neighbor/execute context choice)
+              :factored-aggregate (factored/execute context choice)
+              :grouped-reference (plan-grouped-reference/execute context choice)
+              :project (execute-columns context choice)
+              (:aggregate :fused-aggregate) (fused/execute context choice)
+              (:counts :joined-counts :distinct-keys :posting-counts)
+              (counts/execute context choice))]
+        (if (and result
+                 (nil? (:fallback result)))
+          result
+          (retry-root context kernel choice (:fallback result)))))))
 
 (defn- resolve-late-clause
   [context clause]
@@ -797,71 +809,29 @@
               (- ^long (System/nanoTime)
                  (+ ^long qplan/*start-time* parsing-time building-time))))))
 
-(defn- plan-aggregation [context]
-  (letfn [(choose [k plan]
-            (when plan
-              (assoc context k plan :fused-aggregation-plan (:summary plan))))]
-    (or (choose ::counts/plan (counts/plan context))
-        (choose ::fused/plan (fused/plan context))
-        (choose ::plan-grouped-reference/plan (grouped-reference/plan context))
-        (when-let [memo (factored/plan-memo context)]
-          (let [planned (assoc context :property-memo memo)]
-            (if-let [product (:plan (qo/selected-alternative planned))]
-              (assoc planned ::factored/plan product
-                     :fused-aggregation-plan (:summary product))
-              (-> planned
-                  live-projection/plan
-                  aggregate-plan/plan-local-minima))))
-        (choose ::shared-neighbor/plan (shared-neighbor/plan context)))))
-
-(defn- plan-triangle [context choose]
-  (when-let [{:keys [summary] :as choice} (choose context)]
-    (if (#{:triangle-join :generic-join} (:operator summary))
-      (assoc context ::triangle/plan choice :triangle-join-plan summary)
-      (when qagg/*unique-group-aggregation?*
-        (assoc context ::triangle/plan choice
-               :fused-aggregation-plan summary)))))
-
-(defn -q
-  [context run?]
+(defn -q [context run?]
   (binding [qu/*implicit-source* (get (:sources context) '$)
             witness/*explain*    qplan/*explain*]
-    (let [default?   (and (nil? (::result-policy context))
-                          (= *access-methods* default-access-methods))
-          direct     (when (and default?
-                                (nil? (:result-set context)))
-                       (plan-triangle context triangle/indexed-plan))
-          {:keys [result-set] :as context}
-          (if direct
-            (do (build-explain) direct)
-            (planning context))
-          ordinary?  (and default?
-                          (not direct)
-                          (not= result-set #{}))
-          context    (or (when (and ordinary?
-                                    qagg/*unique-group-aggregation?*)
-                           (plan-aggregation context))
-                         (when (and ordinary?
-                                    (nil? result-set))
-                           (when-let [choice (column-scan/plan context)]
-                             (assoc context ::column-scan/plan choice
-                                    :column-scan-plan (:summary choice))))
-                         (when ordinary?
-                           (plan-triangle context triangle/plan))
-                         (when (and ordinary?
-                                    (nil? result-set))
-                           (-> context
-                               live-projection/plan
-                               aggregate-plan/plan-local-minima))
-                         context)]
-      (if (= result-set #{})
-        (do (plan-explain) context)
-        (as-> context c
-          (do (plan-explain) c)
-          (if run? (execute-plan c) c)
-          (if run?
-            (resolve-pre-top-k-late-clauses c)
-            c))))))
+    (let [specialize? (and *specialize?*
+                           (nil? (::result-policy context))
+                           (= *access-methods* default-access-methods))
+          demand      (req/terminal (:parsed-q context))
+          early       (when (and specialize?
+                                 (nil? (:result-set context)))
+                        (root/early context demand))
+          planned     (if early
+                        (do (build-explain) (select-root context early))
+                        (planning context))
+          context     (if (or (:property-memo planned)
+                              (= #{} (:result-set planned)))
+                        planned
+                        (select-root planned
+                                     (root/plan planned demand specialize?)))]
+      (plan-explain)
+      (if (and run?
+               (not= #{} (:result-set context)))
+        (resolve-pre-top-k-late-clauses (execute-plan context))
+        context))))
 
 (defprotocol IPostProcess
   (-post-process [find return-map tuples]))
@@ -1402,9 +1372,12 @@
                             (nil? (::result-policy context))
                             (nil? (:result-set context))
                             (= 1 (count (:rels context))))
-                   (qagg/aggregate-relation aggregate-elements context
-                                            (first (:rels context)) all-vars
-                                            keep-group?)))
+                   (let [rel (first (:rels context))]
+                     (or (when qagg/*unique-group-aggregation?*
+                           (ordered-count/aggregate parsed-q context rel))
+                         (qagg/aggregate-relation
+                           aggregate-elements context rel all-vars
+                           keep-group?)))))
              context
              (if reduced
                (assoc context
@@ -1454,7 +1427,9 @@
              result)
 
            (instance? FindRel find)
-           (if order
+           (if (and order
+                    (not (ordered-count/satisfies-order?
+                           reduced (:qorder parsed-q) find-vars)))
              (order result (:qlimit parsed-q) (:qoffset parsed-q))
              (result-window result (:qlimit parsed-q) (:qoffset parsed-q)))
 
@@ -1512,7 +1487,8 @@
   [parsed-q inputs access-plans execute?]
   (let [context (-> (qplan/make-context parsed-q execute?)
                     (attach-access-plans access-plans)
-                    (qresolve/resolve-ins inputs))]
+                    (qresolve/resolve-ins inputs)
+                    (existence/key-negations))]
     (if (pending-inputs? inputs)
       ;; Native tuple plans and their statistics see only the store. Resolve
       ;; simulated changes through the DB's merged datoms instead.

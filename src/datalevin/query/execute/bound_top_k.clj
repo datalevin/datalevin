@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.parser :as dp]
    [datalevin.query.execute.result :as result]
    [datalevin.query.optimizer.estimates :as estimates]
@@ -195,11 +196,16 @@
                         (when (and (= (:bound shape)
                                       (set (keys (:attrs relation))))
                                    (= n (estimates/relation-size relation)))
-                          (when planned! (planned!))
-                          (if run?
-                            (binding [storage/*parallel-list-scan?* false]
-                              (execute-prefixes parsed db schema relation
-                                                shape finish!))
-                            (select-keys shape [:leading :direction :required
-                                                :candidates :budget]))))))
+                          (when-let [memo (direct/choose
+                                            parsed :bound-top-k
+                                            (assoc shape :ordering
+                                                   (:qorder parsed)))]
+                            (when planned! (planned! memo))
+                            (if run?
+                              (binding [storage/*parallel-list-scan?* false]
+                                (execute-prefixes
+                                  parsed db schema relation
+                                  (merge shape (direct/layout memo)) finish!))
+                              (select-keys shape [:leading :direction :required
+                                                  :candidates :budget])))))))
                   (finally (i/return-rtx kv rtx)))))))))))

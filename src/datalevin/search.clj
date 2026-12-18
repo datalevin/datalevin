@@ -1550,7 +1550,7 @@
           (invalidate-cache! engine))))))
 
 (defn- hydrate-query*
-  [^SearchEngine engine ^AtomicInteger max-doc tokens]
+  [^SearchEngine engine ^long corpus-size tokens]
   (into []
         (comp
           (map (fn [[term freq]]
@@ -1563,12 +1563,12 @@
                       :sl sl
                       :tm term
                       :wq (* ^double (tf* freq)
-                             ^double (idf df (.get max-doc)))}))))
+                             ^double (idf df corpus-size))}))))
           (filter map?))
         (frequencies tokens)))
 
 (defn- hydrate-matching-query
-  [{:keys [^SearchEngine engine ^AtomicInteger max-doc matching-groups tokens
+  [{:keys [^SearchEngine engine corpus-size matching-groups tokens
            phrases req max-term-visits max-prefix-expansions] :as context}]
   (when-not (pos-int? max-term-visits)
     (raise ":max-term-visits must be a positive integer"
@@ -1645,7 +1645,7 @@
                         {:id (inc (long idx)) :tm key :bm bm :sl nil :df df
                          :mw mw
                          :wq (* (double (tf* (long (get freq key 1))))
-                                (double (idf df (.get max-doc))))
+                                (double (idf df (long corpus-size))))
                          :alts alts :members members})))))
               matching-groups)
         phrase-terms
@@ -1666,10 +1666,10 @@
              :phrase-tmid (into {} (map (juxt :tm :id)) members)))))
 
 (defn- hydrate-query
-  [{:keys [engine max-doc tokens] :as context}]
+  [{:keys [engine corpus-size tokens] :as context}]
   (if (:matching-groups context)
     (hydrate-matching-query context)
-    (let [qterms (->> (hydrate-query* engine max-doc tokens)
+    (let [qterms (->> (hydrate-query* engine corpus-size tokens)
                       (sort-by :df)
                       vec)]
       (when (seq qterms)
@@ -1809,6 +1809,8 @@
                                        1000000)]
     (try
       (when-let [context (some-> {:engine engine
+                                 ;; Deletions leave gaps in document IDs.
+                                 :corpus-size (count (.-docs engine))
                                  :max-doc (.-max-doc engine)
                                  :live-docs (.-docs engine)
                                  :fuzzy fuzzy

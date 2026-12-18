@@ -15,6 +15,7 @@
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.lmdb :as l]
    [datalevin.query.optimizer.ordered-minimum :as planner]
    [datalevin.storage.scan :as scan]
@@ -176,6 +177,10 @@
                      attributes)]
     (planner/plan shape schema (constant-selectivity kv))))
 
+(defn- bind-walk [root steps]
+  (update root :steps
+          #(mapv (fn [pattern step] (assoc pattern :op (:op step))) % steps)))
+
 (defn probe
   "Inspect the referenced schema and run all witnesses on the same snapshot.
   Plan-only callers receive the eligible attributes without reading postings."
@@ -191,14 +196,18 @@
               (try
                 (when-let [roots (plan-at kv rtx shape attributes)]
                   (timeout/assert-time-left)
-                  (when planned! (planned!))
-                  (let [summary {:attributes    (mapv :attr roots)
-                                 :prefix-size   prefix-size
-                                 :posting-limit *work-limit*
-                                 :seek-limit    *work-limit*
-                                 :schema-seeks  schema-seeks}]
-                    (if run?
-                      (merge summary (attempt kv roots schema-seeks))
-                      summary)))
+                  (when-let [memo (direct/choose parsed :ordered-minimum
+                                                 {:roots roots})]
+                    (when planned! (planned! memo))
+                    (let [summary {:attributes    (mapv :attr roots)
+                                   :prefix-size   prefix-size
+                                   :posting-limit *work-limit*
+                                   :seek-limit    *work-limit*
+                                   :schema-seeks  schema-seeks}]
+                      (if run?
+                        (let [walks (:walks (direct/layout memo))
+                              paths (mapv bind-walk roots walks)]
+                          (merge summary (attempt kv paths schema-seeks)))
+                        summary))))
                 (finally
                   (i/return-rtx kv rtx))))))))))

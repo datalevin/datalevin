@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.execute.result
     :refer [query-result-size result-explain tuple->persistent-vector]]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.plan :as qplan]
    [datalevin.read-encode :as enc]
    [datalevin.spill :as sp]
@@ -164,46 +165,27 @@
    (assoc (point-lookup-projection-summary shape)
           :output-tuples output-tuples)))
 
-(defn- explain-point-lookup-projection!
-  [parsed-q shape result]
+(defn- explain-projection! [shape memo run? n]
   (when qplan/*explain*
-    (let [actual-size (query-result-size parsed-q result)]
-      (result-explain {:run? true
-                       :graph {}
-                       :plan nil
-                       :result-set nil
-                       :opt-clauses []
-                       :late-clauses []
-                       :access-plans []
-                       :explain-actual-result-size actual-size}
-                      result)
-      (vswap! qplan/*explain* assoc
-              :point-lookup-projection
-              (point-lookup-projection-summary shape actual-size)
-              :executed-plan-alternative {:kind :point-lookup-projection}))))
+    (result-explain {:run? run? :graph {} :property-memo memo
+                     :opt-clauses [] :late-clauses [] :access-plans []
+                     :explain-actual-result-size n})
+    (vswap! qplan/*explain* assoc :point-lookup-projection
+            (if run?
+              (point-lookup-projection-summary shape n)
+              (point-lookup-projection-summary shape)))))
 
-(defn explain-point-lookup-projection-plan!
-  [shape]
-  (begin-point-lookup-projection-explain!)
-  (result-explain {:run? false
-                   :graph {}
-                   :plan nil
-                   :result-set nil
-                   :opt-clauses []
-                   :late-clauses []
-                   :access-plans []})
-  (let [summary {:kind :point-lookup-projection}]
-    (vswap! qplan/*explain* assoc
-            :point-lookup-projection (point-lookup-projection-summary shape)
-            :selected-plan-alternative summary
-            :recommended-plan-alternative summary)))
+(defn explain-point-lookup-projection-plan! [parsed shape]
+  (when-let [memo (direct/choose parsed :point-lookup-projection shape)]
+    (begin-point-lookup-projection-explain!)
+    (explain-projection! shape memo false 0)))
 
 (deftype ^:no-doc ProjectionLayout
-  [schema attrs-v ^ints result-indexes scan encode])
+  [schema attrs-v ^ints result-indexes scan encode memo])
 
-(defn- projection-layout
-  [shape schema]
-  (let [scan-projections (vec
+(defn- bind-projection [schema original memo]
+  (let [shape            (merge original (direct/layout memo))
+        scan-projections (vec
                            (sort-by #(get-in schema [(:attr %) :db/aid])
                                     (:projections shape)))
         scan-indexes     (into {}
@@ -222,7 +204,12 @@
       (storage/prepare-eav-scan-v-list schema attrs-v)
       (when (= :tuple (:find-type shape))
         (storage/prepare-tuple-writer schema
-                                      (mapv :attr (:projections shape)))))))
+                                      (mapv :attr (:projections shape))))
+      memo)))
+
+(defn- projection-layout [parsed shape schema]
+  (when-let [memo (direct/choose parsed :point-lookup-projection shape)]
+    (bind-projection schema shape memo)))
 
 (defn- execute-projection
   [parsed-q shape database lookup-value ^ProjectionLayout layout]
@@ -238,16 +225,19 @@
         result
         (point-projection-result shape tuples (.-result-indexes layout))]
     (timeout/assert-time-left)
-    (explain-point-lookup-projection! parsed-q shape result)
+    (when qplan/*explain*
+      (explain-projection! shape (.-memo layout) true
+                           (query-result-size parsed-q result))
+      (vswap! qplan/*explain* assoc :result result))
     result))
+
+(def unsupported (Object.))
 
 (defn execute-point-lookup-projection
   [parsed-q shape database lookup-value]
-  (execute-projection
-    parsed-q shape database lookup-value
-    (projection-layout shape (db/-schema database))))
-
-(def unsupported (Object.))
+  (if-let [layout (projection-layout parsed-q shape (db/-schema database))]
+    (execute-projection parsed-q shape database lookup-value layout)
+    unsupported))
 
 (defn prepared-executor
   "Compile the projection layout by schema identity. General or transaction
@@ -282,9 +272,9 @@
                                   #(some? (get-in schema [(:attr %) :db/aid]))
                                   (:projections shape)))
                            layout
-                           (if usable?
-                             (projection-layout shape schema)
-                             (ProjectionLayout. schema nil nil nil nil))]
+                           (or (when usable?
+                                 (projection-layout parsed-q shape schema))
+                               (ProjectionLayout. schema nil nil nil nil nil))]
                        (.set state layout)
                        layout))]
                (cond

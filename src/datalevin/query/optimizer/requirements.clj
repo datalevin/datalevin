@@ -12,10 +12,239 @@
   requirements, independent of the estimates used to price a plan."
   (:require
    [clojure.set :as set]
+   [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.shape :as shape]
+   [datalevin.rules.clause :as rule])
   (:import
-   [datalevin.parser PlainSymbol]))
+   [datalevin.parser FindRel PlainSymbol Variable]))
+
+;; Clause consumers ----------------------------------------------------------
+
+(defn clause-ready?
+  "Check binding requirements before comparing candidate costs."
+  [bound {:keys [requires requires-any unavailable?]}]
+  (and (not unavailable?)
+       (every? bound requires)
+       (or (empty? requires-any)
+           (some bound requires-any))))
+
+(defn external-inputs
+  "Inputs a conjunction cannot produce on its own. Follow producers to a
+  fixed point so a forward reference does not become a required rule seed."
+  [entries]
+  (let [outputs (into #{} (mapcat :provides) entries)
+        inputs  (into #{} (comp (mapcat :requires) (remove outputs)) entries)]
+    (loop [bound     inputs
+           remaining entries]
+      (let [ready? #(clause-ready? bound %)
+            ready  (filter ready? remaining)]
+        (if (seq ready)
+          (recur (into bound (mapcat :provides) ready)
+                 (into [] (remove ready?) remaining))
+          (into inputs
+                (comp (mapcat #(concat (:requires %) (:requires-any %)))
+                      (remove bound))
+                remaining))))))
+
+(declare clause-deps)
+
+(defn- negation
+  [context clauses]
+  (let [body     (mapv #(clause-deps context %) clauses)
+        provided (into #{} (mapcat :provides) body)
+        required (into #{} (comp (mapcat :requires) (remove provided)) body)
+        vars     (into (into provided required) (mapcat :negated) body)]
+    {:requires required :requires-any vars :negated vars}))
+
+(defn- disjunction
+  "A branch can only export declared variables. Any visible output missing
+  from another branch must already be supplied by the caller."
+  [context declared branches]
+  (let [arms     (mapv #(mapv (partial clause-deps context)
+                              (shape/branch-clauses %))
+                       branches)
+        outputs  (mapv #(into #{} (mapcat :provides) %) arms)
+        common   (reduce set/intersection outputs)
+        visible  (if declared (shape/collect-vars declared) identity)
+        required (when (sequential? (first declared))
+                   (shape/collect-vars (first declared)))
+        inputs   (into (or required #{})
+                       (comp (mapcat external-inputs) (filter visible)) arms)
+        needed   (into inputs (remove common)
+                       (if declared visible (reduce set/union outputs)))
+        negated  (into #{} (comp cat (mapcat :negated) (filter visible))
+                       arms)]
+    (cond-> {:requires needed
+             :provides (into #{} (comp (filter visible) (remove needed))
+                             common)}
+      (seq negated) (assoc :negated negated))))
+
+(defn- pattern-deps
+  [{:keys [sources]} clause]
+  (let [[entity attr :as terms] (shape/strip-clause-source clause)
+        deps   {:provides (into #{} (filter shape/binding-var?) terms)}
+        source (get sources (shape/clause-source clause '$))]
+    (if (and (keyword? attr)
+             source
+             (db/-searchable? source)
+             (get-in (db/-schema source) [attr :db/noindex]))
+      (cond
+        (shape/binding-var? entity) (assoc deps :requires #{entity})
+        (shape/placeholder? entity) (assoc deps :unavailable? true)
+        :else deps)
+      deps)))
+
+(defn clause-deps
+  "Bindings read and guaranteed by one clause, including nested rule calls.
+  Only argument and binding positions count. Literal data is opaque."
+  [context clause]
+  (cond
+    (shape/call-clause? clause)
+    {:requires (shape/call-vars (first clause))
+     :provides (shape/collect-vars (second clause))}
+
+    (vector? clause) (pattern-deps context clause)
+
+    :else
+    (let [[head & args] (shape/strip-clause-source clause)
+          context       (if-let [src (shape/clause-source clause)]
+                          (assoc-in context [:sources '$]
+                                    (get-in context [:sources src]))
+                          context)]
+      (case head
+        not      (negation context args)
+        not-join {:requires (shape/collect-vars (first args))}
+        or       (disjunction context nil args)
+        or-join  (disjunction context (first args) (next args))
+        (let [required (rule/required-rule-vars context clause)]
+          {:requires required
+           :provides (into #{} (comp (filter shape/binding-var?)
+                                     (remove required)) args)})))))
+
+(defn needed-inputs
+  "Include the transitive inputs of every producer of a requested binding."
+  [requested entries]
+  (loop [needed requested]
+    (let [more (reduce (fn [vars {:keys [provides requires]}]
+                         (if (some vars provides) (into vars requires) vars))
+                       needed entries)]
+      (if (= needed more) needed (recur more)))))
+
+(defn- scope-negations
+  "Correlate a plain not with preceding bindings and the inputs needed to
+  compute them. A forward reference in an earlier call is already outer."
+  [bound entries]
+  (if (some :negated entries)
+    (loop [outer bound
+           todo  entries
+           out   []]
+      (if-let [{:keys [negated provides requires] :as entry} (first todo)]
+        (let [shared  (when negated (set/intersection outer negated))
+              inputs  (into (or requires #{}) shared)
+              missing (set/difference inputs outer)
+              outer   (if (seq missing)
+                        (into outer (needed-inputs missing (next todo)))
+                        outer)
+              entry   (cond-> entry
+                       (seq shared) (assoc :requires inputs)
+                       (and negated
+                            (nil? (:requires-any entry)))
+                       (assoc :correlated shared)
+                       (and negated
+                            (or (seq inputs) (nil? (:requires-any entry))))
+                       (assoc :locals (set/difference negated inputs)))]
+          (recur (into outer provides)
+                 (next todo) (conj out entry)))
+        out))
+    entries))
+
+(defn clause-entries
+  "Resolve scope in source order before moving any producers."
+  [bound context clauses]
+  (scope-negations
+    bound (mapv #(assoc (clause-deps context %) :clause %) clauses)))
+
+(defn- logical-filter? [clause]
+  (and (shape/list-clause? clause)
+       (#{'not 'not-join 'or 'or-join} (shape/clause-head clause))))
+
+(defn- partial-call? [clause]
+  (and (shape/call-clause? clause)
+       (not (shape/scalar-comparison-predicate? clause))))
+
+(defn- guards?
+  "Logical filters can eliminate a whole row, even when they test its entity
+  and the guarded call reads a different column of the same row."
+  [inputs clause]
+  (or (logical-filter? clause)
+      (and (shape/predicate-clause? clause)
+           (some inputs (shape/call-vars (first clause))))))
+
+(defn guarded-predicate?
+  "A scan may evaluate a partial predicate if earlier guards on the value
+  have already been pushed into the scan, where they run in order."
+  [{:keys [parsed-q opt-clauses]} i]
+  (let [forms  (:qorig-where parsed-q)
+        clause (nth forms i)]
+    (when (and (pos? (long i))
+               (partial-call? clause))
+      (let [inputs (shape/call-vars (first clause))
+            pushed (set opt-clauses)]
+        (some #(and (not (pushed %))
+                    (guards? inputs %))
+              (take i forms))))))
+
+(defn- guarded-call?
+  "A function supplying a missing guard input must run before that guard.
+  Other partial calls must wait, even while the guard awaits its inputs."
+  [bound todo guards {:keys [clause requires provides]}]
+  (and (seq guards)
+       (seq requires)
+       (partial-call? clause)
+       (some (fn [guard]
+               (and (guards? requires (:clause guard))
+                    (or (empty? provides)
+                        (clause-ready? bound guard)
+                        (let [inputs (into (or (:requires guard) #{})
+                                           (:requires-any guard))]
+                          (not-any? (needed-inputs inputs todo) provides)))))
+             guards)))
+
+(defn ready-clause-indices
+  "Eligible clauses in source order. Keep producers of private names behind
+  their negations and calls behind filters that guard their inputs."
+  [bound todo]
+  (loop [i      0
+         locals #{}
+         guards []
+         ready  []]
+    (if (< i (count todo))
+      (let [{:keys [clause provides] :as entry} (nth todo i)]
+        (recur (inc i)
+               (if-let [more (:locals entry)] (into locals more) locals)
+               (cond-> guards
+                 (or (shape/predicate-clause? clause)
+                     (logical-filter? clause))
+                 (conj entry))
+               (cond-> ready
+                 (and (clause-ready? bound entry)
+                      (not-any? locals provides)
+                      (not (guarded-call? bound todo guards entry)))
+                 (conj i))))
+      ready)))
+
+(defn clause-vars
+  "Variables visible outside a clause. Explicit joins hide their private
+  witnesses. A plain negation may still correlate with outer bindings."
+  [context clause]
+  (let [{:keys [requires provides negated]} (clause-deps context clause)]
+    (into (into (or requires #{}) provides) negated)))
+
+(defn branch-vars
+  "Names used for free-variable validation, respecting nested join scopes."
+  [branch]
+  (into #{} (mapcat (partial clause-vars {})) (shape/branch-clauses branch)))
 
 (defn- visible-vars [parsed]
   (set (dp/find-vars (:qfind parsed))))
@@ -36,13 +265,14 @@
 (defn for-source
   "Preserve bindings used outside this source until their consumers run.
   A residual predicate may still need a variable absent from the basis."
-  [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]} src]
+  [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]
+    :as context} src]
   (let [consumer (projection parsed-q)
         residual
         (set/union
           (into #{} (mapcat (comp keys :attrs)) rels)
-          (shape/collect-vars late-clauses)
-          (shape/collect-vars optimizable-not-joins)
+          (into #{} (mapcat (partial clause-vars context))
+                (concat late-clauses optimizable-not-joins))
           (reduce-kv (fn [vars other-src nodes]
                        (if (= src other-src)
                          vars
@@ -80,6 +310,45 @@
                                     (remove dp/find-expr?)
                                     (mapcat dp/-find-vars))
                               elements))))))
+
+(defn terminal
+  "The final consumer accepts bindings or an exact reduction. After
+  reduction only group keys remain bound. Witnesses still distinguish
+  contributions, including variables projected away by :with."
+  [parsed]
+  (let [{:keys [basis group-by aggregates with] :as demand} (result parsed)]
+    (cond-> (assoc demand :quality :exact :complete? true
+                   :required-vars (or group-by basis))
+      (seq aggregates)
+      (assoc :reduction {:aggregates aggregates :group-by group-by
+                         :with with}))))
+
+(defn grouped-count
+  "A count needs the distinct find/with basis within each group. The group
+  key itself is constant within a run, so only the other witnesses remain."
+  [{:keys [qfind qhaving qreturn-map] :as parsed}]
+  (when (and (instance? FindRel qfind)
+             (= 2 (count (:elements qfind)))
+             (empty? qhaving)
+             (nil? qreturn-map))
+    (let [[a b]     (:elements qfind)
+          key-first (instance? Variable a)
+          group     (if key-first a b)
+          aggregate (if key-first b a)]
+      (when (and (instance? Variable group)
+                 (dp/aggregate? aggregate)
+                 (instance? PlainSymbol (:fn aggregate))
+                 (= 'count (get-in aggregate [:fn :symbol]))
+                 (= 1 (count (:args aggregate)))
+                 (instance? Variable (first (:args aggregate))))
+        (let [key   (:symbol group)
+              basis (basis parsed)]
+          {:operator   :grouped-count
+           :key        key
+           :key-column (if key-first 0 1)
+           :basis      basis
+           :witnesses  (disj basis key)
+           :preference {:grouping #{key} :ordering [key :asc]}})))))
 
 (defn- contribution [per group-by aggregate]
   (case (when-not (:requires-bindings? aggregate) (:fn aggregate))
@@ -144,7 +413,9 @@
                      (:bindings required)
                      (:basis required))
         needs    (:contributions required)]
-    (and (or (empty? bindings)
+    (and (or (nil? (:reduction required))
+             (= (:reduction required) (:reduction provided)))
+         (or (empty? bindings)
              (set/subset? bindings (or (:bindings provided) #{})))
          (or (empty? needs)
              (every? (fn [[scope quantities]]
@@ -163,7 +434,7 @@
         (reduce-kv
           (fn [[inside outside] i clause]
             (let [form (nth qorig-where i)
-                  vars (shape/collect-vars form)]
+                  vars (clause-vars {} form)]
               (if (or (contains? covered clause)
                       (contains? originals form))
                 [(into inside vars) outside]

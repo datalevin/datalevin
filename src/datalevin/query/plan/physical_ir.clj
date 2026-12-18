@@ -12,7 +12,9 @@
   logical until the runtime borrows the input columns."
   (:require
    [datalevin.query.plan.alternative-ir :as alternative]
+   [datalevin.query.plan.direct-ir :as direct]
    [datalevin.query.plan.index-ir :as index]
+   [datalevin.query.plan.root-ir :as root]
    [datalevin.query.shape :as shape])
   (:import
    [datalevin.cpp ColumnInput]
@@ -738,6 +740,14 @@
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
   (case (:op input)
+    (:unique-lookup :bound-keys :ranked-relation :ordered-witnesses
+     :ordered-index)
+    (direct/analyze plan)
+    (:native-components :entity-rows :edge-relations :neighbor-rows
+     :reference-domain)
+    (when (or (nil? (:columns plan))
+              (= :reference-counts (:kernel (analyze (:columns plan)))))
+      (root/analyze plan))
     (:access-rows :entity-branches :join-prefix) (alternative/analyze plan)
     (:ave-scan :eav-point :entity-domain :tuple-input) (index/analyze plan)
     :rule-input (analyze-rule plan)

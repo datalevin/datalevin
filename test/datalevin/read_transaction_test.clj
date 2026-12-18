@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.protocol :as protocol]
    [datalevin.pull-api :as pull]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]
@@ -59,6 +60,34 @@
         (is (= 60 (query [])))
         (is (= {:balance 40} (lookup 2)))
         (is (= 60 (d/get-value (d/datalog-kv conn) "app" :balance)))))))
+
+(deftest read-transaction-pins-aggregate-planning-and-execution
+  (let [many  {:db/valueType   :db.type/long
+               :db/cardinality :db.cardinality/many}
+        query '[:find (count ?e) . :with ?b
+                :where [?e :a ?a] [?e :b ?b]]]
+    (with-open [^Closeable conn (d/create-conn nil {:a many :b many})]
+      (d/transact! conn [{:db/id 1 :a [1 2 3] :b [1 2 3 4]}
+                         {:db/id 2 :a [1 2]}
+                         {:db/id 3 :b [1 2]}])
+      (d/with-read-transaction [db conn]
+        (let [revision (evidence/revision db)
+              writer   (future
+                         (d/transact! conn [{:db/id 1 :b [5 6 7]}])
+                         (d/q query @conn))]
+          (is (= 7 (deref writer 10000 ::timeout)))
+          (let [plan   (d/explain {:run? true :evidence? true} query db)
+                facts  (get-in plan [:evidence :observations])
+                winner (:selected-plan-alternative plan)]
+            (is (int? revision))
+            (is (= #{revision} (set (map :revision facts))))
+            (is (= '#{?b} (get-in plan [:consumer-requirements :with])))
+            (is (= #{:conventional :factored-aggregate}
+                   (set (map :kind (:physical-plan-alternatives plan)))))
+            (is (= [:b] (get-in winner [:physical-ir :sink :weights])))
+            (is (= winner (:executed-plan-alternative plan)))
+            (is (= 4 (:result plan) (d/q query db))))))
+      (is (= 7 (d/q query @conn))))))
 
 (deftest pull-pins-the-whole-traversal
   (doseq [mode [:pull :prepared :many]]
@@ -132,6 +161,15 @@
       (is (= 10 (d/get-value view "a" 1)))
       (is (thrown-with-msg? Exception #"read transaction"
             (d/entries view "missing")))
+      (let [flags (d/get-env-flags view)]
+        (is (thrown-with-msg? Exception #"read transaction"
+              (d/set-env-flags view [:nosync] (not (contains? flags :nosync)))))
+        (is (= flags (d/get-env-flags kv))))
+      (let [dropper (future
+                      (try (d/drop-dbi kv "a")
+                           (catch Exception e (:error (ex-data e)))))]
+        (is (= :transaction/active-readers (deref dropper 10000 ::timeout)))
+        (is (= 10 (d/get-value view "a" 1))))
       (let [before (d/stat view)
             writer (future
                      (d/open-dbi kv "new")
@@ -143,7 +181,9 @@
       (is (thrown-with-msg? Exception #"read transaction"
             (d/update-kv view "a" 1 inc))))
     (is (= #{"a" "b" "new"} (set (d/list-dbis kv))))
-    (is (= 21 (d/get-value kv "b" 1)))))
+    (is (= 21 (d/get-value kv "b" 1)))
+    (d/drop-dbi kv "a")
+    (is (= #{"b" "new"} (set (d/list-dbis kv))))))
 
 (deftest read-transaction-includes-the-schema
   (with-open [^Closeable conn (d/create-conn nil schema)]

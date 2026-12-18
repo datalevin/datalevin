@@ -533,6 +533,7 @@ Only usable for debug output.
   configured with `:indexing-mode :async` remain eventually consistent.
   Nested scopes reuse it. Passing a write transaction's view includes
   staged changes. Writes to this environment are disallowed in the body.
+  Other threads may write but cannot drop DBIs while the scope is open.
 
   Realize lazy results and access entity attributes inside the body. The
   snapshot ends on return or exception. Handles do not retain it. Keep

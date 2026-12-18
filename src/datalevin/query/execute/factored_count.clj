@@ -20,7 +20,6 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.evidence :as evidence]
-   [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
@@ -263,7 +262,7 @@
                    (assoc spec :numeric numeric :weights weights
                           :factors (mapv #(delivery numeric %) factors))))))))
 
-(defn plan-memo
+(defn plan
   "Offer a factored alternative only on a standalone reader with nested
   snapshot reuse across all scans."
   [{:keys [parsed-q graph sources rules rels late-clauses access-plans]
@@ -290,13 +289,12 @@
                                 (mapv #(update % :var (fn [v] (get names v v)))
                                       fs)))
                       spec)
-            product (candidate (sources '$) spec)
-            memo    (when product (props/aggregate-memo context product))]
+            product (candidate (sources '$) spec)]
         (when qplan/*explain*
           (vswap! qplan/*explain* assoc-in
                   [:consumer-requirements :branches]
-                  (:factors (or (get-in memo [:selected :plan]) spec))))
-        memo))))
+                  (:factors spec)))
+        product))))
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 

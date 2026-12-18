@@ -129,49 +129,6 @@
         (take (required-count (get (:rules context) (shape/clause-head clause)))
               (shape/clause-args clause))))
 
-(defn clause-required-vars
-  "Vars that must be bound before evaluating a clause."
-  [clause context]
-  (cond
-    (and (::required-heads? (meta (:rules context)))
-         (rule-call? context clause))
-    (required-rule-vars context clause)
-
-    ;; Entity positions inside a disjunction can produce values. Seeding
-    ;; them as inputs would restrict the rows available to recursive calls.
-    (and (shape/list-clause? clause)
-         (#{'or 'or-join} (shape/clause-head clause)))
-    (:requires (shape/logical-clause-deps (shape/strip-clause-source clause)))
-
-    ;; predicate style list, but not a rule call
-    (and (shape/list-clause? clause)
-         (not (rule-call? context clause)))
-    (into #{} (filter shape/free-var?) (flatten clause))
-
-    ;; function binding clause: [(f ?in ...) ?out]
-    (shape/call-clause? clause)
-    (into #{} (filter shape/free-var?) (rest (first clause)))
-
-    :else #{}))
-
-(defn clause-bound-vars
-  "Vars that become bound after a clause is evaluated."
-  [clause context]
-  (cond
-    (and (shape/list-clause? clause)
-         (#{'or 'or-join} (shape/clause-head clause)))
-    (:provides (shape/logical-clause-deps (shape/strip-clause-source clause)))
-
-    (shape/list-clause? clause)
-    (if (rule-call? context clause)
-      (into #{} (filter shape/free-var?) (rest clause))
-      (into #{} (filter shape/free-var?) clause))
-
-    (vector? clause)
-    (into #{} (filter shape/free-var?) (flatten clause))
-
-    :else #{}))
-
 (defn clause-free-vars
   [clause]
   (if (and (shape/list-clause? clause)

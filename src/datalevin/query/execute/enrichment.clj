@@ -17,6 +17,7 @@
    [datalevin.inline
     :refer [assoc]]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.execute.result
@@ -230,8 +231,7 @@
                        (seq attrs)
                        (every? keyword? attrs)
                        (instance? BindTuple (dp/parse-binding output)))
-              ;; shape/clause-deps returns distinct sets of inputs and outputs.
-              (let [{:keys [requires provides]} (shape/clause-deps clause)]
+              (let [{:keys [requires provides]} (req/clause-deps {} clause)]
                 (when (and (every? #{entity} requires)
                            (seq provides))
                   {:clause clause :function f :source source :entity entity

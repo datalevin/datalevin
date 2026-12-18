@@ -43,17 +43,24 @@ thread commits between them. The snapshot starts on entry. A connection or
 DB binds a DB that you can pass directly to Datalog reads. Application KV
 tables in the same database share that snapshot.
 
+Query planning uses the same snapshot as execution. The optimizer can
+reuse a join plan for the same input revisions. If a worker cannot open
+a matching reader, the calling thread handles that work. To inspect the
+evidence and the selected physical plan, run
+`(d/explain {:evidence? true :run? true} query db)` inside the body.
+
 Full-text and vector searches use the snapshot with the default synchronous
 indexing mode. Domains configured with `:indexing-mode :async` remain
 eventually consistent. Their matches can lag behind the snapshot or reflect
 a later update. Reading an entity returned by a search still uses the pinned
 snapshot.
 
-Keep read transactions short on databases with synchronous search indexes.
-The first vector update that overlaps a reader preserves a copy of the
-previous graph until the last reader of that version finishes. Full-text
-search can rebuild its document and term tables from the snapshot when the
-live tables have changed or the search uses custom callbacks.
+If the live vector graph has changed, the first synchronous vector search
+rebuilds a private graph from the snapshot's checkpoint and later changes.
+Subsequent searches in the same transaction can reuse it. Full-text search
+can rebuild its document and term tables from the snapshot when the live
+tables have changed or the search uses custom callbacks. Keep transactions
+short to release these resources and let LMDB reclaim old pages.
 
 ```clojure
 ;; Open the application table once, before reading.
@@ -79,11 +86,14 @@ and access lazy entities inside the body, and finish consuming cursors there.
 Returning the DB or KV handle does not retain the snapshot. A future started
 from the body gets its own view.
 
-Other threads can continue writing. To read staged writes, pass the view
-from `d/with-transaction` or `d/with-transaction-kv`. Write outside the
-read-only body. Each embedded environment has its own snapshot. For remote
-databases, use an explicit server-side write transaction if several calls
-must see the same state.
+Other threads can continue writing. Dropping a DBI in the same environment
+would invalidate an open reader's handle, so `d/drop-dbi` fails with
+`:transaction/active-readers`. Retry after the readers have finished.
+
+To read staged writes, pass the view from `d/with-transaction` or
+`d/with-transaction-kv`. Write outside the read-only body. Each embedded
+environment has its own snapshot. For remote databases, use an explicit
+server-side write transaction if several calls must see the same state.
 
 ## Empty and unchanged Datalog transactions
 

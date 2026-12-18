@@ -18,21 +18,15 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
-   [datalevin.rules.clause :as rule-clause]
    [datalevin.util :as u])
   (:import
    [java.util List]))
-
-(defn- late-clause-ready?
-  [bound {:keys [requires requires-any]}]
-  (and (every? bound requires)
-       (or (empty? requires-any)
-           (some bound requires-any))))
 
 (defn- late-rule-call?
   [rules clause]
@@ -75,62 +69,23 @@
            (- n)]))
       ready)))
 
-(defn- bound-field-deps
-  [sources clause]
-  (let [source        (get sources (shape/clause-source clause '$))
-        [entity attr] (shape/strip-clause-source clause)]
-    (cond-> (shape/clause-deps clause)
-      (and (vector? clause)
-           source
-           (db/-searchable? source)
-           (keyword? attr)
-           (shape/binding-var? entity)
-           (get-in (db/-schema source) [attr :db/noindex]))
-      (assoc :requires #{entity}))))
-
-(defn- require-negation-inputs
-  "A plain not must wait for all its outer bindings. Variables supplied
-  only inside the negation remain local."
-  [entries]
-  (if (some :requires-any entries)
-    (let [outer (into #{} (mapcat :provides) entries)]
-      (mapv (fn [{:keys [requires-any] :as entry}]
-              (cond-> entry
-                requires-any
-                (assoc :requires (u/intersection outer requires-any))))
-            entries))
-    entries))
-
 (defn sort-late-clauses
   ([initial-bound rules clauses]
    (sort-late-clauses initial-bound rules clauses {}))
   ([initial-bound rules clauses sources]
-   (let [entries (mapv #(assoc (bound-field-deps sources %) :clause %) clauses)
-         entries
-         (if (::rule-clause/required-heads? (meta rules))
-           (mapv (fn [{:keys [clause] :as entry}]
-                   (cond-> entry
-                     (pos? (rule-clause/required-count
-                             (get rules (shape/clause-head clause))))
-                     (assoc :requires (rule-clause/required-rule-vars
-                                        {:rules rules} clause))))
-                 entries)
-           entries)]
-     (loop [bound initial-bound
-            todo  (require-negation-inputs entries)
-            acc   []]
-       (if (empty? todo)
-         (mapv :clause acc)
-         (if-let [ready (seq (keep-indexed
-                               (fn [i entry]
-                                 (when (late-clause-ready? bound entry) i))
-                               todo))]
-           (let [idx   (best-ready-late-clause bound rules todo ready)
-                 entry (nth todo idx)]
-             (recur (into bound (:provides entry))
-                    (u/vec-remove todo idx)
-                    (conj acc entry)))
-           (mapv :clause (into acc todo))))))))
+   (loop [bound initial-bound
+          todo  (req/clause-entries initial-bound
+                                    {:rules rules :sources sources} clauses)
+          acc   []]
+     (if (empty? todo)
+       (mapv :clause acc)
+       (if-let [ready (seq (req/ready-clause-indices bound todo))]
+         (let [idx   (best-ready-late-clause bound rules todo ready)
+               entry (nth todo idx)]
+           (recur (into bound (:provides entry))
+                  (u/vec-remove todo idx)
+                  (conj acc entry)))
+         (mapv :clause (into acc todo)))))))
 
 (defn- planned-step-vars
   [step]

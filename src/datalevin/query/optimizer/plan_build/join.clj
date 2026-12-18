@@ -238,15 +238,17 @@
 
 (defn semi-join-required-vars
   "For a single incoming link to a leaf, return the target variables that
-  must already be present. An empty vector admits every prefix."
+  must already be present. Include the logical variables even if an
+  earlier projection omitted one of them from the target's output."
   [nodes incoming-counts required-vars source target base]
-  (let [links (:links (nodes target))]
+  (let [{:keys [links free]} (nodes target)]
     (when (and base
                (= 1 (count links))
                (= source (:tgt (get links 0)))
                (= 1 (long (get incoming-counts target 0))))
-      (into [] (comp (map col-var) (filter required-vars))
-            (:cols (peek (:steps base)))))))
+      (into [] (comp (filter required-vars) (distinct))
+            (concat [target] (keep :var free)
+                    (map col-var (:cols (peek (:steps base)))))))))
 
 (defn prefix-supplies-vars? [input-cols variables]
   (every? (fn [v] (some #(= v (col-var %)) input-cols)) variables))

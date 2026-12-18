@@ -16,7 +16,7 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape])
   (:import
-   [datalevin.parser Constant Not Pattern Predicate]))
+   [datalevin.parser Constant Not Or Pattern Predicate]))
 
 (def simple-predicate? shape/scalar-comparison-predicate?)
 
@@ -90,22 +90,59 @@
 
 (defn- keyed-not [keys body] (list* 'not-join (vec (sort keys)) body))
 
-(defn- key-negations [{:keys [parsed-q rels] :as context}]
-  (let [forms      (:qorig-where parsed-q)
-        plain-not? #(and (seq? %) (= 'not (first %)))]
-    (if (some plain-not? forms)
-      (let [outer (into (into #{} (mapcat (comp keys :attrs)) rels)
-                        (comp (filter #(instance? Pattern %))
-                              (mapcat shape/collect-vars))
-                        (:qwhere parsed-q))
-            keyed (mapv (fn [form]
-                          (if (plain-not? form)
-                            (let [keys (set/intersection
-                                         outer
-                                         (shape/collect-vars (rest form)))]
-                              (if (seq keys) (keyed-not keys (rest form)) form))
-                            form))
-                        forms)]
+(defn- scoped-forms
+  "Fix a private name before an outer scan can bind it. Each disjunct adds
+  its own producers to the correlations visible at the disjunction."
+  [context bound forms patterns simple?]
+  (let [entries (req/clause-entries bound context forms)
+        outputs (into patterns (mapcat :provides) entries)]
+    (mapv
+      (fn [{:keys [clause requires requires-any locals negated correlated]}]
+        (let [source (shape/clause-source clause)
+              head   (shape/clause-head clause)
+              args   (shape/clause-args clause)]
+          (cond
+            (and (= head 'not)
+                 (or simple? (some patterns locals)))
+            (if-let [keys (or (seq requires)
+                              (seq (set/intersection patterns requires-any)))]
+              (cond->> (keyed-not keys args) source (cons source))
+              clause)
+
+            (and (#{'or 'or-join} head)
+                 (some outputs negated))
+            (let [rewrite (fn [arm]
+                            (let [body (scoped-forms context correlated
+                                                     (shape/branch-clauses arm)
+                                                     outputs false)]
+                              (if (shape/and-branch? arm)
+                                (cons 'and body)
+                                (first body))))
+                  [header arms] (split-at (if (= head 'or) 0 1) args)]
+              (cond->> (list* head (concat header (map rewrite arms)))
+                source (cons source)))
+
+            :else clause)))
+      entries)))
+
+(defn key-negations
+  "Freeze correlation before planning scans. For ordinary pattern queries
+  also expose the keys to existence planning."
+  [{:keys [parsed-q rels] :as context}]
+  (let [forms  (:qorig-where parsed-q)
+        parsed (:qwhere parsed-q)]
+    (if (some #(or (instance? Not %)
+                   (and (instance? Or %)
+                        (seq (dp/collect (fn [x] (instance? Not x)) %))))
+              parsed)
+      (let [simple?  (every? #(or (instance? Pattern %)
+                                  (instance? Predicate %)
+                                  (instance? Not %)) parsed)
+            patterns (into #{} (comp (filter #(instance? Pattern %))
+                                     (mapcat dp/collect-vars-distinct)
+                                     (map :symbol)) parsed)
+            bound    (into #{} (mapcat (comp keys :attrs)) rels)
+            keyed    (scoped-forms context bound forms patterns simple?)]
         (if (= forms keyed) context (replace-where context keyed)))
       context)))
 

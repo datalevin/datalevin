@@ -14,6 +14,7 @@
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.parser]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.shape :as shape]
    [datalevin.util :as u])
@@ -952,6 +953,7 @@
     (u/reduce-indexed
       (fn [c where i]
         (if (and (instance? Predicate where)
+                 (not (req/guarded-predicate? c i))
                  (not (source-form? (:args where))))
           (let [vars   (shape/collect-vars (:args where))
                 clause (nth (:qorig-where parsed-q) i)]

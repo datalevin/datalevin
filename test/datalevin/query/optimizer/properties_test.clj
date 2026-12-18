@@ -49,6 +49,22 @@
     (is (nil? (:ordering hash)))
     (is (not (:resumable? hash)))))
 
+(deftest reordering-invalidates-old-groups-and-order-proofs
+  (let [input '{:bindings #{?k ?v} :ordering [?k :asc] :grouping #{?k}
+                :opportunity {:expected {:ordering [?k :asc]}}
+                :capabilities #{:ordered :top-k-enforced :complete}}
+        pass  #(props/propagate-physical-properties input %)]
+    (is (= input (pass {:type :filter})))
+    (is (= input (pass {:type :index-join :preserves-outer-order? true})))
+    (doseq [op [{:type :index-join} {:type :hash-join} {:type :unknown}
+                '{:type :sort :ordering [?v :desc]}]]
+      (let [output (pass op)]
+        (is (nil? (:opportunity output)))
+        (is (not (props/properties-satisfy? output '{:grouping #{?k}})))
+        (if (= :sort (:type op))
+          (is (props/properties-satisfy? output '{:grouping #{?v}}))
+          (is (= #{:complete} (:capabilities output))))))))
+
 (deftest access-must-export-witnesses-and-residual-join-keys
   (doseq [form ['[:find ?p :with ?i :where [?p :i ?i] [?p :l ?l]]
                 '[:find ?p :where [?p :i ?i] [?i :l ?l]]]]

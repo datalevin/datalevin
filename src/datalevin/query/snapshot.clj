@@ -21,6 +21,11 @@
 
 (defn current [] (.get views))
 
+(defn scoped?
+  "True when a public read transaction participates in the current read."
+  []
+  (boolean (some #(.-scope ^View %) (current))))
+
 (defn- find-view [lmdb]
   (loop [remaining (current)]
     (when-let [^View view (first remaining)]
@@ -36,7 +41,8 @@
   "The pinned reader's transaction ID for this environment, if any."
   [lmdb]
   (when-let [^View view (find-view lmdb)]
-    (.-version view)))
+    (when-not (neg? (.-version view))
+      (.-version view))))
 
 (defn- reader-current? [lmdb]
   (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
@@ -61,6 +67,30 @@
     (try (f)
          (finally
            (if previous (.set views previous) (.remove views))))))
+
+(defn with-read-only
+  "Carry a public read scope into planning and execution, including when
+  an enclosing query or pull has already acquired the native reader."
+  [lmdb f]
+  (l/with-read-only lmdb
+    (fn []
+      (let [scope      (l/read-scope lmdb)
+            ^View view (find-view lmdb)]
+        (cond
+          (and view
+               (identical? scope (.-scope view))) (f)
+
+          ;; Staged rows have no committed revision a worker can borrow.
+          (l/writing? lmdb)
+          (with-views (cons (View. lmdb -1 nil 0 nil scope) (current)) f)
+
+          view
+          (let [scoped (View. lmdb (.-version view) (.-cache view)
+                              (.-generation view) (.-schema-view view) scope)]
+            (with-views (replace {view scoped} (current)) f))
+
+          ;; A fresh borrow in with-reader will capture the scope.
+          :else (f))))))
 
 (defn with-reader
   "An outer borrow keeps the thread's reader active across nested scans.
@@ -90,16 +120,18 @@
 
 (defn- borrow-matching [remaining active f mismatch]
   (if-let [^View view (first remaining)]
-    (let [lmdb (.-lmdb view)
-          rtx  (i/get-rtx lmdb)]
-      (try
-        (if (== (snapshot-id rtx) (.-version view))
-          (if-let [scope (.-scope view)]
-            (l/with-read-scope scope
-              #(borrow-matching (next remaining) active f mismatch))
-            (borrow-matching (next remaining) active f mismatch))
-          (mismatch))
-        (finally (i/return-rtx lmdb rtx))))
+    (if (neg? (.-version view))
+      (mismatch)
+      (let [lmdb (.-lmdb view)
+            rtx  (i/get-rtx lmdb)]
+        (try
+          (if (== (snapshot-id rtx) (.-version view))
+            (if-let [scope (.-scope view)]
+              (l/with-read-scope scope
+                #(borrow-matching (next remaining) active f mismatch))
+              (borrow-matching (next remaining) active f mismatch))
+            (mismatch))
+          (finally (i/return-rtx lmdb rtx)))))
     (with-views active f)))
 
 (defn on-worker

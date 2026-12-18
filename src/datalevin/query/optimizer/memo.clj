@@ -34,11 +34,27 @@
         (and (<= (count required) (count provided))
              (= required (subvec provided 0 (count required)))))))
 
+(defn- grouping-satisfies?
+  "Grouping means that all rows for a key are contiguous. Ordering by a
+  permutation of the group keys followed by more terms also supplies it."
+  [provided keys]
+  (or (empty? keys)
+      (= keys (:grouping provided))
+      (let [prefix (take (count keys)
+                         (qu/ordering-terms (:ordering provided)))]
+        (= keys (into #{} (map first) prefix)))))
+
 (defn properties-satisfy?
   "Return true when provided physical properties are a superset of required
    properties for one logical subset."
   [provided required]
   (and (req/covers? provided required)
+       (or (nil? (:window provided))
+           (and (pos-int? (:limit required))
+                (= (:window provided)
+                   [(or (:offset required) 0) (:limit required)])))
+       (or (nil? (:grouping required))
+           (grouping-satisfies? provided (:grouping required)))
        (or (nil? (:ordering required))
            (ordering-satisfies? (:ordering provided) (:ordering required)))
        (or (not (:resumable? required)) (:resumable? provided))
@@ -46,6 +62,23 @@
        (quality-satisfies? (:quality provided) (:quality required))
        (or (nil? (:capabilities required))
            (set/subset? (:capabilities required) (:capabilities provided)))))
+
+(defn- useful? [{:keys [preference]} expected]
+  (and (seq preference)
+       (properties-satisfy? expected preference)))
+
+(defn opportunity
+  "A prediction can justify keeping an alternative. It never supplies
+  a required property. The consumer must verify the realized input."
+  [consumer expected]
+  (when (useful? consumer expected)
+    {:consumer consumer :expected expected}))
+
+(defn prefix-opportunity
+  "Only a prediction matching the scoped consumer merits a rival slot."
+  [prefix]
+  (when-let [{:keys [consumer expected] :as hint} (:prefix-opportunity prefix)]
+    (when (useful? consumer expected) hint)))
 
 (defn- alternative-dominates?
   [left right]
@@ -56,7 +89,11 @@
          (<= (double (:cost left)) (double (:cost right))))
        (<= (long (:size left)) (long (:size right)))
        (or (identical? (:properties left) (:properties right))
-           (properties-satisfy? (:properties left) (:properties right)))))
+           (and (or (nil? (:opportunity (:properties right)))
+                    (= (:opportunity (:properties right))
+                       (:opportunity (:properties left))))
+                (properties-satisfy? (:properties left)
+                                     (:properties right))))))
 
 (defn retain-property-alternative
   "Retain a Pareto frontier for alternatives implementing one logical
@@ -82,6 +119,7 @@
     (boolean
       (and (properties-satisfy? props demand)
            (or (:complete? props)
+               (:window props)
                (qaccess/adaptive-top-k-properties?
                  (:ordering props) (:capabilities props) demand))))))
 
@@ -132,6 +170,26 @@
     (if (< (long (:size right)) (long (:size left))) right left)
     (cheaper left right)))
 
+(defn retain-rival
+  "The search has one interesting property per invocation. Reserve at most
+  one alternative per subset. Prefer a useful property missing from the
+  winner, otherwise keep its smaller rival. Each entry owns its predecessor."
+  [prefer best loser]
+  (let [other (if (prefix-opportunity loser) loser (::rival loser))]
+    (if (and (prefix-opportunity other)
+             (nil? (prefix-opportunity best)))
+      (let [saved (::rival best)]
+        (if (or (nil? (prefix-opportunity saved))
+                (identical? other (prefer saved other)))
+          (assoc best ::rival (dissoc other ::rival))
+          best))
+      best)))
+
+(defn merge-prefixes [prefer left right]
+  (if (identical? left (prefer left right))
+    (retain-rival prefer left right)
+    (retain-rival prefer right left)))
+
 (defn winner [frontier]
   (case (count frontier)
     0 nil
@@ -157,10 +215,11 @@
       (bind (assoc plan :physical-ir program) analysis))))
 
 (defn- implement
-  "The conventional plan already has its native execution path. For a
-  new implementation, validate its IR before binding invocation data."
+  "A family may supply an already executable incumbent. Families that
+  lower the incumbent use the same validation and retry as every rival."
   [{:keys [kind plan] :as best} family]
-  (if (= :conventional kind)
+  (if (and (= :conventional kind)
+           (not (:lower-conventional? family)))
     best
     (when-let [bound (bind-plan plan family)]
       (assoc best :plan bound))))

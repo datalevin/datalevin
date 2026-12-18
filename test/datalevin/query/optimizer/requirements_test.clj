@@ -7,6 +7,7 @@
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.rules :as rules]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -159,3 +160,29 @@
           (when run?
             ;; Relation explain reports rows before ordering and windowing.
             (is (= {[1] 1 [2] 2 [3] 1} (frequencies (:result plan))))))))))
+
+(deftest clause-consumers-distinguish-inputs-from-outputs
+  (let [context {:rules (rules/parse-rules
+                          '[[(label [?x] ?y) [(str ?x "!") ?y]]])}
+        deps    #(req/clause-deps context %)]
+    (testing "a required argument survives nested disjunctions"
+      (let [branch '(or (and (label ?x ?s) [(count ?s) ?n])
+                        (and (label ?x ?s) [(count ?s) ?n]))]
+        (is (= '{:requires #{?x} :provides #{?s ?n}} (deps branch)))
+        (is (= '{:requires #{?x} :provides #{?n}}
+               (deps (list 'or-join '[?x ?n] branch branch))))))
+    (testing "one arm cannot supply a binding for another arm"
+      (is (= '{:requires #{?x} :provides #{?e}}
+             (deps '(or [?e :name ?x] [?e :level 1])))))
+    (testing "literal arguments and private witnesses stay private"
+      (is (= '#{?x ?y}
+             (req/branch-vars
+               '(and (not-join [?x] [?x :tag ?private])
+                     [(ground [?literal]) ?y]))))
+      (is (= '#{?x ?y}
+             (:residual
+               (req/for-source
+                 {:parsed-q (dp/parse-query '[:find ?x :where [?x :a _]])
+                  :late-clauses '[[(identity ?x) ?y]]
+                  :optimizable-not-joins '[(not-join [?x] [?x :a ?private])]}
+                 '$)))))))

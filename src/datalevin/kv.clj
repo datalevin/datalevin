@@ -617,23 +617,25 @@
     [this dbi-name]
     (check-writable! db)
     (with-catalog-writer db dbi-name
-      (when-let [control (independent-control db)]
-        (when-let [check! (:check! control)] (check!))
-        (when (or (not (:embedded? control)) (l/writing? db))
-          ((:unsupported! control) :drop-dbi)))
-      (custom-kv/guard-internal! db dbi-name)
-      (when (and (custom-kv/custom-dbi? db dbi-name)
-                 (some? @(l/write-txn db)))
-        (raise "Drop a custom DBI outside an explicit transaction"
-               {:error :custom-type/drop-transaction :dbi dbi-name}))
-      (when (custom-kv/custom-dbi? db dbi-name)
-        (custom-kv/clear! this db dbi-name))
-      (let [before (try
-                     (i/dbi-opts db dbi-name)
-                     (catch Exception _ nil))
-            res    (i/drop-dbi db dbi-name)]
-        (txlog-log-dbi-drop! this db dbi-name before)
-        res)))
+      (l/with-dbi-drop db dbi-name
+        (fn []
+          (when-let [control (independent-control db)]
+            (when-let [check! (:check! control)] (check!))
+            (when (or (not (:embedded? control)) (l/writing? db))
+              ((:unsupported! control) :drop-dbi)))
+          (custom-kv/guard-internal! db dbi-name)
+          (when (and (custom-kv/custom-dbi? db dbi-name)
+                     (some? @(l/write-txn db)))
+            (raise "Drop a custom DBI outside an explicit transaction"
+                   {:error :custom-type/drop-transaction :dbi dbi-name}))
+          (when (custom-kv/custom-dbi? db dbi-name)
+            (custom-kv/clear! this db dbi-name))
+          (let [before (try
+                         (i/dbi-opts db dbi-name)
+                         (catch Exception _ nil))
+                res    (i/drop-dbi db dbi-name)]
+            (txlog-log-dbi-drop! this db dbi-name before)
+            res)))))
 
   (entries [_ dbi-name] (i/entries db dbi-name))
   (env-dir [_] (i/env-dir db))
@@ -698,7 +700,9 @@
           res))))
 
   (return-rtx [_ rtx] (i/return-rtx db rtx))
-  (set-env-flags [_ ks on-off] (i/set-env-flags db ks on-off))
+  (set-env-flags [_ ks on-off]
+    (l/assert-writable! db)
+    (i/set-env-flags db ks on-off))
   (set-key-compressor [_ c] (i/set-key-compressor db c))
   (set-max-val-size [_ size] (i/set-max-val-size db size))
   (set-val-compressor [_ c] (i/set-val-compressor db c))

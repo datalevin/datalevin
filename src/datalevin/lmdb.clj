@@ -35,6 +35,7 @@
    [java.lang RuntimeException]
    [java.nio ByteBuffer]
    [java.util IdentityHashMap]
+   [java.util.concurrent.locks ReentrantReadWriteLock]
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -71,20 +72,31 @@
           (.put indexes key [index release])
           index)))))
 
-(defn pinned-index [kv key]
-  (when-let [^ReadScope scope (read-scope kv)]
-    (let [indexes (.-indexes scope)]
-      (locking indexes (first (.get indexes key))))))
-
 (defn with-read-only [kv f]
   (if (read-scope kv)
     (f)
-    (let [indexes (IdentityHashMap.)]
+    (let [env     (kv-info kv)
+          guard   (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
+          indexes (IdentityHashMap.)]
+      ;; Register before borrowing the native reader. Only a destructive
+      ;; catalog change needs exclusive access.
+      (.lock guard)
       (try
-        (with-read-scope (ReadScope. (kv-info kv) indexes) f)
+        (with-read-scope (ReadScope. env indexes) f)
         (finally
+          (.unlock guard)
           (doseq [[index release] (.values indexes)]
             (release index)))))))
+
+(defn with-dbi-drop [kv dbi-name f]
+  (let [guard (.writeLock ^ReentrantReadWriteLock
+                          (:catalog-lock @(kv-info kv)))]
+    ;; A reader can be waiting for this writer. Never wait for it here.
+    (when-not (.tryLock guard)
+      (raise "Cannot drop a DBI during a read transaction"
+             {:error :transaction/active-readers :dbi dbi-name}))
+    (try (f)
+         (finally (.unlock guard)))))
 
 (defn assert-writable! [kv]
   (when (read-scope kv)

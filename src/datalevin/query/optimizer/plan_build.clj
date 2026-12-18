@@ -36,7 +36,7 @@
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.query.snapshot :refer [map+]]
+   [datalevin.query.snapshot :as snapshot :refer [map+]]
    [datalevin.udf :as udf])
   (:import
    [java.lang.ref WeakReference]
@@ -151,14 +151,10 @@
                         prev-plan index base)
             frontier  (enumeration/alternatives
                         new-key prev-plan link index base estimates
-                        (if (boolean? leaf-vars) (when leaf-vars []) leaf-vars))
-            best      (memo/winner frontier)
-            choice    (:plan best)]
-        ;; Expansions deliver the same rows. Only a cheaper hash join and
-        ;; a smaller existence test can survive together.
-        (if-let [rival (memo/smaller-rival best frontier)]
-          (assoc choice ::smaller (:plan rival))
-          choice)))))
+                        (if (boolean? leaf-vars)
+                          (when leaf-vars [])
+                          leaf-vars))]
+        (enumeration/select frontier)))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
@@ -202,12 +198,12 @@
                                      build-cache
                                      prev-plan (.-source edge) (.-target edge)
                                      link new-key semi-vars)]
-            (if best
-              ;; All links on this edge have the same source in the same
-              ;; prefix. Recency is identical. On a full tie keep the later
-              ;; link.
-              (memo/prefer-prefix choice best)
-              choice))))
+            ;; Parallel links have the same recency. Prefer the later
+            ;; link on a full tie, and skip links with no legal candidate.
+            (cond
+              (nil? choice) best
+              (nil? best) choice
+              :else (memo/merge-prefixes memo/prefer-prefix choice best)))))
       nil (.-links edge))))
 
 (defn- frontier-mask
@@ -257,65 +253,88 @@
 
 (defrecord ^:private PendingExtension [cost size previous source output choice])
 
+(defn- pending [previous source output choice]
+  (let [entry (->PendingExtension (:cost choice) (:size choice)
+                                  previous source output choice)]
+    (cond-> entry
+      (:prefix-opportunity choice)
+      (assoc :prefix-opportunity (:prefix-opportunity choice))
+      (::memo/rival choice)
+      (assoc ::memo/rival (pending previous source output
+                                   (::memo/rival choice))))))
+
+(defn- offer-extension
+  "Allocate a pending extension only if it wins or can carry a useful
+  property. The usual unordered loser needs no predecessor record."
+  [current prev source output choice]
+  (cond
+    (nil? current) (pending prev source output choice)
+    (identical? choice (memo/prefer-prefix current choice))
+    (memo/retain-rival memo/prefer-prefix
+                       (pending prev source output choice) current)
+    (:prefix-opportunity prev)
+    (memo/retain-rival memo/prefer-prefix
+                       current (pending prev source output choice))
+    :else current))
+
 (defn- plans
   [db sources rules node-ids visit-edges
    base-plans groups predecessors prev-plans ratios build-cache]
   (let [extend
         (fn [plans prev-key prev-key-set prev-plan]
-          (visit-edges
-            (fn [plans ^SearchEdge edge]
-              (let [link-e (.-source edge)
-                    new-e  (.-target edge)]
-                (if (every?
-                      (fn [required-e]
+          (let [useful? (:prefix-opportunity prev-plan)]
+            (visit-edges
+              (fn [plans ^SearchEdge edge]
+                (let [link-e (.-source edge)
+                      new-e  (.-target edge)]
+                  (if (every?
+                        (fn [required-e]
                           (if node-ids
                             (.contains ^DPKey prev-key
                                        (int (node-ids required-e)))
                             (prev-key-set required-e)))
-                      (get predecessors new-e))
-                  (let [plan-key  (if node-ids
-                                    (.append ^DPKey prev-key
-                                             (int (.-target-id edge)))
-                                    (conj prev-key new-e))
-                        cur-plan  (plans plan-key)
-                        ;; Extensions add nonnegative cost. Keep equal costs:
-                        ;; a zero-cost extension can still win on size.
-                        eligible? (or (nil? cur-plan)
-                                      (<= (long (:cost prev-plan))
-                                          (long (:cost cur-plan))))]
-                    (if eligible?
-                      (let [output (if node-ids
-                                     (conj (:out (peek (:steps prev-plan)))
-                                           new-e)
-                                     plan-key)
-                            choice (if-let [group (get groups new-e)]
-                                     (scan/attribute-group-plan
-                                       prev-plan output group)
-                                     (binary-plan
-                                       db sources rules base-plans ratios
-                                       build-cache
-                                       prev-plan edge output))]
-                        (if (and choice
-                                 (or (nil? cur-plan)
-                                     (identical?
-                                       choice
-                                       (memo/prefer-prefix cur-plan choice))))
-                          (assoc! plans plan-key
-                                  (->PendingExtension (:cost choice)
-                                                      (:size choice)
-                                                      prev-plan link-e output
-                                                      choice))
-                          plans))
-                      plans))
-                  plans)))
-            plans prev-key prev-key-set))]
+                        (get predecessors new-e))
+                    (let [plan-key  (if node-ids
+                                      (.append ^DPKey prev-key
+                                               (int (.-target-id edge)))
+                                      (conj prev-key new-e))
+                          cur-plan  (plans plan-key)
+                          ;; Keep ties and prefixes that might save grouping
+                          ;; work, even if the cheapest prefix costs less.
+                          eligible? (or (nil? cur-plan)
+                                        useful?
+                                        (<= (long (:cost prev-plan))
+                                            (long (:cost cur-plan))))]
+                      (if eligible?
+                        (let [output (if node-ids
+                                       (conj (:out (peek (:steps prev-plan)))
+                                             new-e)
+                                       plan-key)
+                              choice (if-let [group (get groups new-e)]
+                                       (scan/attribute-group-plan
+                                         prev-plan output group)
+                                       (binary-plan
+                                         db sources rules base-plans ratios
+                                         build-cache
+                                         prev-plan edge output))]
+                          (if choice
+                            (let [entry
+                                  (offer-extension
+                                    cur-plan prev-plan link-e output choice)]
+                              (if (identical? entry cur-plan)
+                                plans
+                                (assoc! plans plan-key entry)))
+                            plans))
+                        plans))
+                    plans)))
+              plans prev-key prev-key-set)))]
     (persistent!
       (reduce
         (fn [plans [key prefix]]
           (let [members (when-not node-ids (set key))
                 plans   (extend plans key members prefix)]
-            (if-let [smaller (::smaller prefix)]
-              (extend plans key members smaller)
+            (if-let [rival (::memo/rival prefix)]
+              (extend plans key members rival)
               plans)))
         (transient {}) prev-plans))))
 
@@ -358,7 +377,8 @@
                               ;; min-key keeps the last entry on a cost tie.
                               (assoc! m subset
                                       (if best
-                                        (memo/cheaper candidate best)
+                                        (memo/merge-prefixes
+                                          memo/cheaper candidate best)
                                         candidate))))
                           (transient {}) plans))]
     (persistent!
@@ -375,19 +395,22 @@
     plans))
 
 (defn- build-extension
-  [db ^PendingExtension entry choice shrink?]
-  (let [prev (.-previous entry)
-        plan (join/inherit-key-sources
-               prev (materialize-join-choice
-                      db prev (.-source entry) (.-output entry) choice))
-        plan (evidence/inherit-price
-               plan (if (enumeration/choice? choice) choice prev))
-        plan (if-let [ctx (::population/context prev)]
-               (join/extend-population ctx choice plan)
-               plan)]
+  [db ^PendingExtension entry shrink?]
+  (let [choice (.-choice entry)
+        prev   (.-previous entry)
+        plan   (join/inherit-key-sources
+                 prev (materialize-join-choice
+                        db prev (.-source entry) (.-output entry) choice))
+        plan   (evidence/inherit-price
+                 plan (if (enumeration/choice? choice) choice prev))
+        plan   (if-let [ctx (::population/context prev)]
+                 (join/extend-population ctx choice plan)
+                 plan)]
     (cond-> plan
-      ;; A subset key alone identifies the cheapest predecessor. Only
-      ;; extensions of its smaller rival need an explicit backpointer.
+      (:prefix-opportunity entry)
+      (assoc :prefix-opportunity (:prefix-opportunity entry))
+      ;; A subset key identifies the cheapest predecessor. Extensions of
+      ;; its rival need an explicit backpointer to the other order.
       (::secondary? prev) (assoc ::parent prev)
       shrink? (update :steps
                       (fn [ss]
@@ -397,7 +420,7 @@
 
 (defn- finish-layer
   "Apply the order and width budgets before building steps. For a surviving
-  order keep at most one smaller leaf alternative for the next extension."
+  subset keep at most one smaller or ordered rival for the next extension."
   [db layer node-ids order-limit budget?]
   (let [shrink? (< (long order-limit) (count layer))
         reduced (if shrink? (shrink-space layer node-ids) layer)
@@ -406,11 +429,10 @@
         (update-vals
           kept
           (fn [^PendingExtension entry]
-            (let [choice (.-choice entry)
-                  plan   (build-extension db entry choice shrink?)]
-              (if-let [smaller (::smaller choice)]
-                (assoc plan ::smaller
-                       (assoc (build-extension db entry smaller shrink?)
+            (let [plan (build-extension db entry shrink?)]
+              (if-let [rival (::memo/rival entry)]
+                (assoc plan ::memo/rival
+                       (assoc (build-extension db rival shrink?)
                               ::secondary? true))
                 plan))))]
     [plans (not (identical? kept reduced))]))
@@ -441,7 +463,7 @@
          plan  finish
          plans ()]
     (let [stage (dissoc plan ::join/key-sources ::population/context
-                        ::smaller ::secondary? ::parent)]
+                        ::memo/rival ::secondary? ::parent)]
       (if (zero? i)
         (cons (dissoc stage ::join/merge-layout ::join/value-columns
                       ::join/filtered-keys)
@@ -454,7 +476,13 @@
 
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]
-  (let [finish (reduce #(memo/cheaper %2 %1) (vals (.get tables n-1)))]
+  (let [finals (vals (.get tables n-1))
+        best   (reduce #(memo/merge-prefixes memo/cheaper %2 %1) finals)
+        rival  (::memo/rival best)
+        finish (if (and (memo/prefix-opportunity rival)
+                        (enumeration/prefer-grouping? best rival))
+                 rival
+                 best)]
     (trace-finish tables n-1 node-ids finish)))
 
 (defn- dominated-reverse-sample? [child-base parent-base forward-link]
@@ -503,13 +531,16 @@
       bases)))
 
 (defn- plan-component
-  ([witnesses db sources rules nodes incoming-link-counts required-vars
+  ([consumer witnesses db sources rules nodes incoming-link-counts required-vars
     component deferred]
-   (plan-component witnesses db sources rules nodes incoming-link-counts
-                   required-vars component deferred {} component nil))
-  ([witnesses db sources rules nodes incoming-link-counts required-vars
+   (plan-component consumer witnesses db sources rules nodes
+                   incoming-link-counts required-vars component deferred
+                   {} component nil))
+  ([consumer witnesses db sources rules nodes incoming-link-counts required-vars
     component deferred groups dp-component entity-order]
    (let [n                 (count dp-component)
+         ;; A deferred attribute scan still needs its owner after the join.
+         required-vars     (into required-vars (map :owner) (vals groups))
          materialized-vars (plan-materialized-vars nodes required-vars)]
      (if (= n 1)
        [(scan/base-plan db nodes (first component) true true materialized-vars)]
@@ -554,6 +585,10 @@
                                  (reference-pair-roots nodes component targets)
 
                                  :else targets)
+                 initial-bases (if consumer
+                                 (enumeration/ordered-bases
+                                   db initial-bases consumer)
+                                 initial-bases)
                  initial-plans (if node-ids
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
@@ -598,10 +633,11 @@
 
 (def ^:private connected-components qog/connected-components)
 
-(defn build-plan*
-  [db sources rules nodes required-vars projected-vars witnesses]
-  (let [plan-component  (partial plan-component witnesses)
-        cc              (connected-components nodes)
+(defn- plan-components
+  [db sources rules nodes required-vars projected-vars witnesses consumer]
+  (let [cc              (connected-components nodes)
+        consumer        (when (= 1 (count cc)) consumer)
+        plan-component  (partial plan-component consumer witnesses)
         incoming-counts (incoming-link-counts nodes)
         components      (mapv
                           (fn [component]
@@ -634,6 +670,11 @@
      :attribute-group-planning
      (not-empty (mapv :attribute-group-planning
                       (filter :attribute-group-planning alternatives)))}))
+
+(defn build-plan*
+  [db sources rules nodes required-vars projected-vars witnesses]
+  (plan-components db sources rules nodes required-vars projected-vars
+                   witnesses nil))
 
 (defn- strip-step-result
   "Plan entries survive writes. An executable result belongs to its read view,
@@ -743,11 +784,28 @@
                (reduced false))))
          true saved)))
 
-(defn- plan-runtime-key [parsed-q rules]
-  (let [qualified (:qwhere-qualified-fns parsed-q)]
-    (if (or rules (seq qualified))
-      [qresolve/*resolver-mode* rules qualified]
-      qresolve/*resolver-mode*)))
+(defn- source-revisions
+  "Keep prices for a pinned query on the same revisions as its evidence.
+  A writer or simulated overlay has no stable revision for plan reuse."
+  [sources]
+  (reduce-kv
+    (fn [revisions source database]
+      (if (instance? DB database)
+        (if-some [revision (evidence/revision database)]
+          (assoc revisions source revision)
+          (reduced nil))
+        revisions))
+    {} sources))
+
+(defn- plan-runtime-key [parsed-q rules sources]
+  (let [qualified (:qwhere-qualified-fns parsed-q)
+        runtime   (if (or rules (seq qualified))
+                    [qresolve/*resolver-mode* rules qualified]
+                    qresolve/*resolver-mode*)]
+    (if (snapshot/scoped?)
+      (when-let [revisions (source-revisions sources)]
+        [runtime revisions])
+      runtime)))
 
 (defn- function-bindings [parsed-q]
   (when-not (qresolve/server-safe-resolver?)
@@ -825,7 +883,7 @@
   :result-set will be #{} if there is any clause that matches nothing."
   [{:keys [graph sources rules parsed-q] :as context}]
   (if graph
-    (let [runtime-key (plan-runtime-key parsed-q rules)
+    (let [runtime-key (plan-runtime-key parsed-q rules sources)
           bindings    (function-bindings parsed-q)]
       (unreduced
         (reduce-kv
@@ -838,11 +896,19 @@
                   (when (and (< 1 (count nodes))
                              (evidence/detailed? db))
                     (population/witnesses (req/result parsed-q consumer)))
+                  group          (when (and (< 1 (count nodes))
+                                            (= 1 (count graph))
+                                            (empty? (:rels context))
+                                            (empty? (:late-clauses context))
+                                            (empty? (:optimizable-not-joins
+                                                      context)))
+                                   (req/grouped-count parsed-q))
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
-                                  projected-vars runtime-key witnesses]
+                                  projected-vars runtime-key witnesses group]
                   cache          (plan-cache)
-                  cacheable?     (cache-data? k)
+                  cacheable?     (and runtime-key
+                                      (cache-data? k))
                   cached         (when cacheable? (.get ^LRUCache cache k))]
               (if (and cached
                        (= (:bindings cached) bindings)
@@ -864,8 +930,9 @@
                     (reduced (assoc c :result-set #{}))
                     (let [{:keys [plans deferred attribute-group-planning]}
                           (if (< 1 (count nodes))
-                            (build-plan* db sources rules nodes required-vars
-                                         projected-vars witnesses)
+                            (plan-components
+                              db sources rules nodes required-vars
+                              projected-vars witnesses group)
                             {:plans
                              [[(scan/base-plan
                                  db nodes (ffirst nodes) true true
@@ -919,7 +986,9 @@
                  (not (db/pending-tx-cache? database)))
       fallback
       (let [store      (.-store ^DB database)
-            tx         (i/max-tx store)
+            ;; Scoped keys already identify every input's native reader.
+            tx         (when-not (snapshot/scoped?) (i/max-tx store))
+            runtime    (plan-runtime-key parsed-q rules sources)
             cache      (plan-cache)
             key
             [::existence-placement (pc/store-key store) tx
@@ -931,9 +1000,10 @@
                                  (:index s)
                                 (mapv first (:attrs-v s))]) (:steps p))])
                plans)
-             (plan-runtime-key parsed-q rules) (placement/settings)]
+             runtime (placement/settings)]
             bindings   (function-bindings parsed-q)
-            cacheable? (cache-data? key)
+            cacheable? (and runtime
+                            (cache-data? key))
             cached     (when cacheable? (.get ^LRUCache cache key))]
         (if (and cached
                  (= (:bindings cached) bindings)
@@ -948,7 +1018,7 @@
                  :sources    state
                  :store-keys (into [] (keep :store-key) (vals state))
                  :decision   decision}
-                #(and (= tx (i/max-tx store))
+                #(and (or (nil? tx) (= tx (i/max-tx store)))
                       (current-plan-sources? state sources))))
             (assoc decision :cache-hit? false)))))))
 

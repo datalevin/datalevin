@@ -259,7 +259,7 @@
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
             column-scan-plan triangle-join-plan fused-aggregation-plan
-            fused-aggregation-fallback]
+            fused-aggregation-fallback root-fallback]
      :as   context}]
    (when qplan/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
@@ -267,12 +267,7 @@
            memo-summary     (some-> property-memo qo/property-memo-summary)
            special-plan     (or column-scan-plan triangle-join-plan
                                 fused-aggregation-plan)
-           selected-summary
-           (if (and special-plan
-                    (not= (:operator special-plan)
-                          (get-in memo-summary [:selected :kind])))
-             {:kind (:operator special-plan)}
-             (:selected memo-summary))
+           selected-summary (:selected memo-summary)
            runtime-post-top-k
            (:post-top-k-enrichment @qplan/*explain*)
            conventional-cost
@@ -302,9 +297,7 @@
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
-             fused-aggregation-fallback
-             {:kind :conventional :fallback fused-aggregation-fallback}
-             special-plan           selected-summary
+             root-fallback {:kind :conventional :fallback root-fallback}
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)

@@ -20,6 +20,7 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.resolve.binding :as binding
@@ -647,18 +648,7 @@
               (r/project-distinct vars)))))))
 
 (defn- clause-vars [clause]
-  (into #{} (filter shape/binding-var?) (nfirst clause)))
-
-(defn- clause-bindings-ready?
-  [bound clause]
-  (let [clause (shape/strip-clause-source clause)
-        {:keys [requires requires-any]}
-        (if (shape/call-clause? clause)
-          {:requires (shape/call-vars (first clause))}
-          (shape/logical-clause-deps clause))]
-    (and (set/subset? requires bound)
-         (or (empty? requires-any)
-             (some bound requires-any)))))
+  (shape/call-vars (first clause)))
 
 (defn- resolve-singleton-domain-plan
   [context {:keys [domain consumer]}]
@@ -760,12 +750,14 @@
    (resolve-clauses context clauses nil))
   ([context clauses selector]
    (loop [context           context
-          pending           (vec clauses)
+          todo              (req/clause-entries (bound-vars context)
+                                                context clauses)
           candidate-values  nil
           candidates-ready? false]
-     (if (empty? pending)
+     (if (empty? todo)
        context
-       (let [plan-candidates?
+       (let [pending (mapv :clause todo)
+             plan-candidates?
              (and *singleton-domain-scan?*
                   (not candidates-ready?)
                   (< 1 (count pending))
@@ -776,23 +768,7 @@
                candidate-values)
              candidates-ready? (or candidates-ready? plan-candidates?)
              bound             (bound-vars context)
-             ready
-             (into
-               []
-               (keep-indexed
-                 (if (::rule-clause/required-heads? (meta (:rules context)))
-                   (fn [i clause]
-                     (when (and (clause-bindings-ready? bound clause)
-                                (or (not (rule-clause/rule-call?
-                                           context clause))
-                                    (set/subset?
-                                      (rule-clause/required-rule-vars
-                                        context clause)
-                                      bound)))
-                       i))
-                   (fn [i clause]
-                     (when (clause-bindings-ready? bound clause) i))))
-               pending)
+             ready             (req/ready-clause-indices bound todo)
              selected          (when (and selector
                                           (seq ready))
                                  (selector context pending ready))
@@ -807,10 +783,10 @@
                           (resolve-singleton-domain-scan
                             context pending idx candidate-values)))]
              (recur next-context
-                    (u/remove-idxs (set consumed) pending)
+                    (u/remove-idxs (set consumed) todo)
                     candidate-values candidates-ready?)
              (recur (resolve-clause context (nth pending idx))
-                    (u/vec-remove pending idx)
+                    (u/vec-remove todo idx)
                     candidate-values candidates-ready?))
            ;; Preserve the resolver's detailed insufficient-binding error
            ;; when the conjunction has no clause capable of making progress.
@@ -924,7 +900,7 @@
      '[not *]
      (let [[_ & clauses] clause
            bound         (bound-vars context)
-           negation-vars (shape/collect-vars clauses)
+           negation-vars (:requires-any (req/clause-deps context clause))
            _             (when (empty? (u/intersection bound negation-vars))
                            (raise "Insufficient bindings: none of "
                                   negation-vars " is bound in " orig-clause

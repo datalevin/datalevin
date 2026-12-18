@@ -530,6 +530,8 @@
         (when disabled?
           (vswap! info-ref assoc :wal-read-only-reason disabled?))
         (vswap! info-ref assoc :custom-type-cache (atom {})
+                :catalog-lock
+                (java.util.concurrent.locks.ReentrantReadWriteLock.)
                 :write-groups (ConcurrentHashMap.)
                 :runtime-opts runtime-opts)
         (when new-env?

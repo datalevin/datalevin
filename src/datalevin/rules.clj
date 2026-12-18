@@ -18,14 +18,14 @@
    [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause
     :as clause
-    :refer [clause-bound-vars clause-required-vars
-            context-bound-vars ensure-src ensure-src-where external-rule-heads
+    :refer [context-bound-vars ensure-src ensure-src-where external-rule-heads
             rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
    [datalevin.rules.fixed-point :as fixed-point]
@@ -390,39 +390,14 @@
               [clause]))
           clauses))
 
-(defn- branch-requires?
-  "True when `var` must come from outside the branch: no order of the
-   branch's clauses binds it before a clause that needs it. Decided on the
-   clause set by fixpoint, never on the written clause order."
-  [branch var context]
-  (let [clauses (flatten-and (rest branch))]
-    (loop [bound     #{}
-           remaining clauses]
-      (let [ready (filter #(and (set/subset?
-                                  (disj (set (clause-required-vars % context))
-                                        var)
-                                  bound)
-                                (not (some #{var}
-                                           (clause-required-vars % context))))
-                          remaining)]
-        (if (seq ready)
-          (let [bound' (into bound
-                             (mapcat #(clause-bound-vars % context))
-                             ready)]
-            (if (bound' var)
-              false
-              (recur bound' (remove (set ready) remaining))))
-          (boolean (some #(some #{var} (clause-required-vars % context))
-                         remaining)))))))
-
 (defn- required-seeds
   [branches head-vars context]
-  (into #{}
-        (keep-indexed
-          (fn [idx var]
-            (when (some #(branch-requires? % var context) branches)
-              idx)))
-        head-vars))
+  (let [needed (into #{}
+                     (mapcat #(req/external-inputs
+                                (mapv (partial req/clause-deps context)
+                                      (flatten-and (rest %)))))
+                     branches)]
+    (into #{} (keep-indexed (fn [i v] (when (needed v) i))) head-vars)))
 
 (def ^:dynamic *temporal-elimination* false)
 

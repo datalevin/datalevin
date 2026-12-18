@@ -15,6 +15,7 @@
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.lmdb :as l]
    [datalevin.query.execute.result :refer [result-window]]
    [datalevin.query.optimizer.bound-limit :as planner]
@@ -133,13 +134,19 @@
                                           [attr (custom/metadata-value-at
                                                   kv rtx c/schema attr :attr)]))
                                    (distinct (map :attr steps)))]
-                  (when-let [plan (planner/plan shape schema)]
-                    (when planned! (planned!))
-                    (let [summary (assoc (select-keys plan
-                                                     [:steps :target :max-rows])
-                                         :budget planner/max-work
-                                         :probe-work planner/probe-work)]
-                      (if run?
-                        (merge summary (run-plan kv rtx plan))
-                        summary))))
+                  (when-let [choice (planner/plan shape schema)]
+                    (when-let [memo (direct/choose parsed :bound-limit choice)]
+                      (let [{:keys [find indexes]} (direct/layout memo)
+                            steps   (mapv #(assoc %1 :index %2)
+                                          (:steps choice) indexes)
+                            plan    (assoc choice :find find :steps steps)
+                            summary (assoc (select-keys plan
+                                                       [:target :max-rows])
+                                           :steps (mapv #(dissoc % :aid) steps)
+                                           :budget planner/max-work
+                                           :probe-work planner/probe-work)]
+                        (when planned! (planned! memo))
+                        (if run?
+                          (merge summary (run-plan kv rtx plan))
+                          summary)))))
                 (finally (i/return-rtx kv rtx))))))))))

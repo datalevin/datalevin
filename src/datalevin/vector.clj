@@ -32,7 +32,7 @@
     DataInputStream]
    [java.util ArrayList Arrays List Map]
    [java.util.concurrent.atomic AtomicLong]
-   [java.util.concurrent.locks Lock ReentrantReadWriteLock]
+   [java.util.concurrent.locks ReentrantReadWriteLock]
    [org.bytedeco.javacpp BytePointer]))
 
 (def ^:dynamic *mutation-observer*
@@ -158,8 +158,8 @@
                                   :val-size c/+id-bytes+}))
 
 (defn- init-vecs
-  [lmdb vecs-dbi]
-  (let [vecs   (sp/new-spillable-map)
+  [lmdb vecs-dbi & [existing]]
+  (let [vecs   (or existing (sp/new-spillable-map))
         max-id (volatile! 0)
         load   (fn [kv]
                  (let [ref (b/read-buffer (l/k kv) :data)
@@ -227,8 +227,15 @@
       (vreset! fatal ex))
     true))
 
-(defn- vector-commit-unknown!
+(defn- wal-vector-apply-failed!
   [lmdb operation ex-data cause]
+  ;; An enclosing writer has only staged these rows. Abort it even if
+  ;; the caller catches the exception. Cleanup restores the shared graph.
+  (when (l/writing? lmdb)
+    (try
+      (i/abort-transact-kv lmdb)
+      (catch Throwable t (.addSuppressed ^Throwable cause t)))
+    (throw cause))
   (let [ex (ex-info "Txn-log vector apply failed after LMDB commit"
                     (merge {:type :txn/commit-unknown
                             :operation operation}
@@ -388,15 +395,22 @@
                      (min ^long old-replay ^long commit-lsn)
                      commit-lsn))))))
 
-(defn- replay-floor-put-tx
-  [lmdb domain commit-lsn]
-  (when (and (some? commit-lsn)
-             (>= ^long commit-lsn 0))
-    (let [old-meta (meta-map (i/get-value lmdb c/vec-meta-dbi domain
-                                          :string :data))
-          new-meta (replay-floor-meta old-meta commit-lsn)]
-      (when (not= old-meta new-meta)
-        (l/kv-tx :put c/vec-meta-dbi domain new-meta :string :data)))))
+(defn- graph-revision ^long [metadata]
+  (long (or (:vec-revision metadata) 0)))
+
+(defn- pending-revisions [metadata]
+  (range (inc (long (or (:vec-snapshot-revision metadata) 0)))
+         (inc (graph-revision metadata))))
+
+;; Nonnegative chunk numbers hold the checkpoint. A negative number holds
+;; one batch of changes made since that checkpoint, in application order.
+(defn- change-key [domain ^long revision]
+  [domain (- revision)])
+
+(defn- discard-changes! [^List txs domain metadata]
+  (doseq [revision (pending-revisions metadata)]
+    (.add txs (l/kv-tx :del c/vec-index-dbi (change-key domain revision)
+                       :data))))
 
 (defn- checkpoint-meta
   [old-meta chunk-count total-bytes target-lsn]
@@ -407,6 +421,7 @@
         old-current (current-snapshot-lsn meta0)
         old-replay  (replay-floor-lsn meta0)
         meta1       (assoc meta0
+                           :vec-snapshot-revision (graph-revision meta0)
                            :chunk-count chunk-count
                            :total-bytes total-bytes
                            :last-checkpoint-ms now-ms)
@@ -435,6 +450,7 @@
         txs         (java.util.ArrayList.)]
     ;; Remove prior chunks in the same LMDB write txn so stale chunks are not
     ;; kept.
+    (discard-changes! txs domain old-meta)
     (dotimes [i old-chunks]
       (.add txs (l/kv-tx :del c/vec-index-dbi [domain i] :data)))
     (if (<= total-bytes safe-buffer)
@@ -482,9 +498,9 @@
      :total-bytes (long total-bytes)
      :target-lsn target-lsn}))
 
-(defn- load-from-lmdb
-  [lmdb ^DTLV$usearch_index_t index ^String domain]
-  (when-let [meta-val (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
+(defn- load-checkpoint!
+  [lmdb ^DTLV$usearch_index_t index ^String domain meta-val]
+  (when (:total-bytes meta-val)
     (let [total-bytes (long (:total-bytes meta-val))
           chunk-count (long (:chunk-count meta-val))
           safe-buffer (long (min (long (vec-checkpoint-max-buffer-bytes lmdb))
@@ -527,11 +543,24 @@
               (.delete tmp-file)))))
       true)))
 
+(defn- replay-changes! [lmdb index domain quantization metadata]
+  (doseq [revision (pending-revisions metadata)]
+    (let [changes (i/get-value lmdb c/vec-index-dbi
+                               (change-key domain revision) :data :data)]
+      (when-not changes
+        (raise "Missing vector index changes"
+               {:domain domain :revision revision}))
+      (doseq [[id arr] changes]
+        (if arr
+          (add index quantization id arr)
+          (remove-id index id))))))
+
 (defn- clear-vec-blobs
   [lmdb ^String domain]
   (when-let [meta-val (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
-    (let [chunk-count (long (:chunk-count meta-val))
+    (let [chunk-count (long (or (:chunk-count meta-val) 0))
           txs         (java.util.ArrayList.)]
+      (discard-changes! txs domain meta-val)
       (dotimes [i chunk-count]
         (.add txs (l/kv-tx :del c/vec-index-dbi [domain i] :data)))
       (.add txs (l/kv-tx :del c/vec-meta-dbi domain :string))
@@ -670,7 +699,8 @@
       (let [rlock (.readLock vec-lock)]
         (when (.tryLock rlock)
           (try
-            (when (and (not (i/vec-closed? vec-index))
+            (when (and (nil? @lmdb-lock)
+                       (not (i/vec-closed? vec-index))
                        (auto-checkpoint? lmdb domain checkpoint-stats))
               (i/persist-vecs vec-index))
             (catch Throwable _)
@@ -679,17 +709,8 @@
   (combine [_] first)
   (callback [_] nil))
 
-(declare new-vector-index freeze-graph!)
-
-;; A reader shares the live graph until the first overlapping mutation.
-;; Readers of the same generation share one frozen graph. Their ID mappings
-;; come from their own LMDB readers, since checkpoints can lag a commit.
-(deftype GraphView [^AtomicLong readers frozen])
-
-(defn- frozen-graph [lmdb pending]
-  (when pending
-    (when-let [^GraphView view (l/pinned-index lmdb pending)]
-      @(.-frozen view))))
+(declare new-vector-index index-options restore-graph! read-graph write-changes!
+         undo-changes! schedule-checkpoint!)
 
 (deftype VectorIndex [lmdb
                       closed?
@@ -707,14 +728,18 @@
                       ^AtomicLong max-vec
                       ^Map search-opts
                       checkpoint-stats
-                      pending
+                      sync?
+                      ^AtomicLong revision
                       ^ReentrantReadWriteLock vec-lock]
+  l/ITransactionState
+  (restore-transaction-state! [this db]
+    (restore-graph! this db))
+
   IVectorIndex
   (add-vec [this vec-ref vec-data]
     (l/assert-writable! lmdb)
     (let [vec-arr (vec->arr dimensions quantization vec-data)
           wlock   (.writeLock vec-lock)
-          tx-lock (l/write-txn lmdb)
           vec-id  (volatile! nil)]
       (observe-mutation! :before-vector-lock this)
       (.lock wlock)
@@ -722,55 +747,47 @@
         (observe-mutation! :vector-locked this)
         (when @closed?
           (raise "Vector index is closed." {:domain domain}))
-        (freeze-graph! this)
         (let [id (.incrementAndGet max-vec)]
           (vreset! vec-id id)
-          ;; Apply LMDB mapping first; mutate in-memory index only after
-          ;; success.
-          (let [commit-lsn (txn-log-next-lsn lmdb)
-                meta-op    (replay-floor-put-tx lmdb domain commit-lsn)
-                txs        (cond-> [(l/kv-tx :put vecs-dbi vec-ref id
-                                              :data :id)]
-                             (some? meta-op) (conj meta-op))]
-            (i/transact-kv lmdb txs))
-          (try
-            (maybe-run-txn-log-vector-apply-failpoint!
-             lmdb :add-vec
-             {:domain domain :vec-ref vec-ref :vec-id id})
-            (add index quantization id vec-arr)
-            (.put vecs id vec-ref)
-            (catch Throwable e
-              (if (txn-log-enabled? lmdb)
-                (vector-commit-unknown!
-                 lmdb :add-vec
-                 {:domain domain
-                  :vec-ref vec-ref
-                  :vec-id id}
-                 e)
-                (do
-                  (try
-                    (i/transact-kv
-                     lmdb [(l/kv-tx :del-list vecs-dbi vec-ref [id] :data :id)])
-                    (catch Throwable rollback-e
-                      (throw (ex-info "Fail to rollback vector ref mapping"
-                                      {:vec-ref vec-ref :vec-id id}
-                                      rollback-e))))
-                  (throw (ex-info "Fail to add vector after LMDB apply"
-                                  {:vec-ref vec-ref :vec-id id}
-                                  e)))))))
+          (when (write-changes!
+                  this [(l/kv-tx :put vecs-dbi vec-ref id :data :id)]
+                  [[id vec-arr]])
+            (try
+              (maybe-run-txn-log-vector-apply-failpoint!
+               lmdb :add-vec
+               {:domain domain :vec-ref vec-ref :vec-id id})
+              (add index quantization id vec-arr)
+              (.put vecs id vec-ref)
+              (catch Throwable e
+                (if (txn-log-enabled? lmdb)
+                  (wal-vector-apply-failed!
+                   lmdb :add-vec
+                   {:domain domain
+                    :vec-ref vec-ref
+                    :vec-id id}
+                   e)
+                  (do
+                    (try
+                      (undo-changes! this
+                        [(l/kv-tx :del-list vecs-dbi vec-ref [id] :data :id)])
+                      (catch Throwable rollback-e
+                        (throw (ex-info "Fail to rollback vector ref mapping"
+                                        {:vec-ref vec-ref :vec-id id}
+                                        rollback-e))))
+                    (throw (ex-info "Fail to add vector after LMDB apply"
+                                    {:vec-ref vec-ref :vec-id id}
+                                    e))))))))
         (finally
           (.unlock wlock)))
-      (submit-async-vec-save!
-       (AsyncVecSave. tx-lock this lmdb domain checkpoint-stats
-                      fname vec-lock))
+      (schedule-checkpoint! this)
       @vec-id))
 
-  (get-vec [_ vec-ref]
+  (get-vec [this vec-ref]
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
         (let [ids   (i/get-list lmdb vecs-dbi vec-ref :data :id)
-              graph (or (frozen-graph lmdb pending) index)]
+              graph (or (first (read-graph this)) index)]
           (mapv #(get-vec* graph % quantization dimensions) ids))
         (finally
           (.unlock rlock)))))
@@ -778,7 +795,6 @@
   (remove-vec [this vec-ref]
     (l/assert-writable! lmdb)
     (let [wlock    (.writeLock vec-lock)
-          tx-lock  (l/write-txn lmdb)
           removed? (volatile! false)]
       (observe-mutation! :before-vector-lock this)
       (.lock wlock)
@@ -787,74 +803,71 @@
         (when @closed?
           (raise "Vector index is closed." {:domain domain}))
         (let [[stored-ref ids] (stored-vec-entry lmdb vecs-dbi vec-ref)]
-          (freeze-graph! this)
-          ;; Apply LMDB deletion first; mutate in-memory index only after
-          ;; success.
-          (let [commit-lsn (txn-log-next-lsn lmdb)
-                meta-op    (when (seq ids)
-                             (replay-floor-put-tx lmdb domain commit-lsn))
-                txs        (cond-> [(l/kv-tx :del vecs-dbi stored-ref)]
-                             (some? meta-op) (conj meta-op))]
-            (i/transact-kv lmdb txs))
-          (try
-            (maybe-run-txn-log-vector-apply-failpoint!
-             lmdb :remove-vec
-             {:domain domain :vec-ref stored-ref :ids ids})
-            (doseq [^long id ids]
-              (remove-id index id))
-            (doseq [^long id ids]
-              (.remove vecs id))
-            (vreset! removed? (boolean (seq ids)))
-            (catch Throwable e
-              (if (txn-log-enabled? lmdb)
-                (vector-commit-unknown!
-                 lmdb :remove-vec
-                 {:domain domain
-                  :vec-ref stored-ref
-                  :ids ids}
-                 e)
-                (do
-                  (when (seq ids)
-                    (try
-                      (i/transact-kv
-                       lmdb [(l/kv-tx :put-list vecs-dbi stored-ref ids
-                                              :data :id)])
-                      (catch Throwable rollback-e
-                        (throw (ex-info "Fail to rollback vector ref mapping"
-                                        {:vec-ref stored-ref :ids ids}
-                                        rollback-e)))))
-                  (throw (ex-info "Fail to remove vector after LMDB apply"
-                                  {:vec-ref stored-ref :ids ids}
-                                  e)))))))
+          (vreset! removed? (boolean (seq ids)))
+          (when (and @removed?
+                     (write-changes! this [(l/kv-tx :del vecs-dbi stored-ref)]
+                                     (mapv #(vector % nil) ids)))
+            (try
+              (maybe-run-txn-log-vector-apply-failpoint!
+               lmdb :remove-vec
+               {:domain domain :vec-ref stored-ref :ids ids})
+              (doseq [^long id ids]
+                (remove-id index id))
+              (doseq [^long id ids]
+                (.remove vecs id))
+              (catch Throwable e
+                (if (txn-log-enabled? lmdb)
+                  (wal-vector-apply-failed!
+                   lmdb :remove-vec
+                   {:domain domain
+                    :vec-ref stored-ref
+                    :ids ids}
+                   e)
+                  (do
+                    (when (seq ids)
+                      (try
+                        (undo-changes! this
+                          [(l/kv-tx :put-list vecs-dbi stored-ref ids
+                                    :data :id)])
+                        (catch Throwable rollback-e
+                          (throw (ex-info "Fail to rollback vector ref mapping"
+                                          {:vec-ref stored-ref :ids ids}
+                                          rollback-e)))))
+                    (throw (ex-info "Fail to remove vector after LMDB apply"
+                                    {:vec-ref stored-ref :ids ids}
+                                    e))))))))
         (finally
           (.unlock wlock)))
       (when @removed?
-        (submit-async-vec-save!
-         (AsyncVecSave. tx-lock this lmdb domain checkpoint-stats
-                        fname vec-lock)))
+        (schedule-checkpoint! this))
       nil))
 
-  (persist-vecs [_]
+  (persist-vecs [this]
     (l/assert-writable! lmdb)
-    (when-not @closed?
-      (let [started-ms (System/currentTimeMillis)]
-        (try
-          (let [{:keys [total-bytes]} (checkpoint-to-lmdb
-                                      lmdb index domain
-                                      {:domain domain :dimensions dimensions
-                                       :metric-type metric-type
-                                       :quantization quantization
-                                       :connectivity connectivity
-                                       :expansion-add expansion-add
-                                       :expansion-search expansion-search})
-                completed-ms          (System/currentTimeMillis)
-                duration-ms           (nonneg-long
-                                       (- completed-ms started-ms))]
-            (checkpoint-stats-success! checkpoint-stats total-bytes duration-ms
-                                       completed-ms))
-          (catch Throwable e
-            (checkpoint-stats-failure! checkpoint-stats)
-            (throw e))))))
+    (let [lock (.readLock vec-lock)]
+      (.lock lock)
+      (try
+        (when-not @closed?
+          ;; A transferred writer can see its own uncommitted metadata.
+          ;; Check the graph against the committed handle before saving.
+          (when (or (l/writing? lmdb)
+                    (not= (.get revision)
+                          (graph-revision
+                            (i/get-value lmdb c/vec-meta-dbi domain
+                                         :string :data))))
+            (raise "Cannot checkpoint an uncommitted vector index"
+                   {:domain domain :error :vector/uncommitted}))
+          (let [started-ms (System/currentTimeMillis)
+                opts       (index-options this)
+                result     (checkpoint-to-lmdb lmdb index domain opts)
+                completed  (System/currentTimeMillis)]
+            (checkpoint-stats-success!
+              checkpoint-stats (:total-bytes result)
+              (nonneg-long (- completed started-ms)) completed)))
+        (catch Throwable e
+          (checkpoint-stats-failure! checkpoint-stats)
+          (throw e))
+        (finally (.unlock lock)))))
 
   (close-vecs [this]
     (l/assert-writable! lmdb)
@@ -862,7 +875,6 @@
       (.lock wlock)
       (try
         (when-not (.vec-closed? this)
-          (freeze-graph! this)
           (.persist_vecs this)
           (vreset! closed? true)
           (swap! l/vector-indices dissoc fname)
@@ -880,11 +892,11 @@
     (when (u/file-exists fname)
       (u/delete-files fname)))
 
-  (vecs-info [_]
+  (vecs-info [this]
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [graph                  (or (frozen-graph lmdb pending) index)
+        (let [graph                  (or (first (read-graph this)) index)
               ^VecIdx$IndexInfo info (VecIdx/info graph)
               meta-val               (i/get-value lmdb c/vec-meta-dbi domain
                                                   :string :data)]
@@ -908,22 +920,18 @@
 
   (search-vec [this query-vec]
     (.search-vec this query-vec {}))
-  (search-vec [_ query-vec {:keys [display top vec-filter]
+  (search-vec [this query-vec {:keys [display top vec-filter]
                                :or   {display    (:display search-opts)
                                       top        (:top search-opts)
                                       vec-filter (:vec-filter search-opts)}}]
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [frozen                   (frozen-graph lmdb pending)
-              refs                     (if frozen
-                                         (l/read-index (l/read-scope lmdb) vecs
-                                           #(second (init-vecs lmdb vecs-dbi))
-                                           #(.empty ^SpillableMap %))
-                                         vecs)
+        (let [[graph refs]             (read-graph this)
+              refs                     (or refs vecs)
               query                    (vec->arr dimensions quantization
                                                  query-vec)
-              ^VecIdx$SearchResult res (search (or frozen index) query
+              ^VecIdx$SearchResult res (search (or graph index) query
                                                quantization (int top))
               ^longs keys              (.getKeys res)]
           (case display
@@ -954,93 +962,130 @@
       (catch Exception e
         (raise "Unable to re-index vectors. " e {:dir (i/env-dir lmdb)})))))
 
-(defn- freeze-graph!
-  "Called under the vector write lock, before changing either index."
-  [^VectorIndex index]
-  (when-let [pending (.-pending index)]
-    (when-let [^GraphView view @pending]
-      (when (pos? (.get (.-readers view)))
-        (let [graph (.-index index)
-              size  (VecIdx/serializedLength graph)]
-          (with-open [buffer (BytePointer. size)]
-            (VecIdx/saveBuffer graph buffer size)
-            (let [copy (create-index
-                         (.-dimensions index) (.-metric-type index)
-                         (.-quantization index) (.-connectivity index)
-                         (.-expansion-add index) (.-expansion-search index))]
-              (try
-                (VecIdx/loadBuffer copy buffer size)
-                (vreset! (.-frozen view) copy)
-                (catch Throwable t
-                  (VecIdx/free copy)
-                  (throw t)))))))
-      (vreset! pending nil))))
+(defn- schedule-checkpoint! [^VectorIndex vi]
+  ;; A transaction handle expires on commit. Run the asynchronous save
+  ;; through the registered handle for this same graph.
+  (when-let [^VectorIndex owner (get @l/vector-indices (.-fname vi))]
+    (when (identical? (.-index owner) (.-index vi))
+      (let [lmdb (.-lmdb owner)]
+        (submit-async-vec-save!
+          (AsyncVecSave. (l/write-txn lmdb) owner lmdb (.-domain owner)
+                         (.-checkpoint-stats owner) (.-fname owner)
+                         (.-vec-lock owner)))))))
 
-(defn- pin-graph! [scope ^VectorIndex index]
-  (let [pending (.-pending index)
-        rlock   (.readLock (.-vec-lock index))]
-    (l/read-index scope pending
-      (fn []
-        (let [^GraphView view (or @pending
-                                  (vreset! pending
-                                           (GraphView. (AtomicLong.)
-                                                       (volatile! nil))))]
-          (.incrementAndGet (.-readers view))
-          view))
-      (fn [^GraphView view]
-        (.lock rlock)
-        (try
-          (when (zero? (.decrementAndGet (.-readers view)))
-            (when-let [copy @(.-frozen view)]
-              (VecIdx/free copy)))
-          (finally (.unlock rlock)))))))
+(defn- index-options [^VectorIndex vi]
+  {:domain           (.-domain vi)
+   :dimensions       (.-dimensions vi)
+   :metric-type      (.-metric-type vi)
+   :quantization     (.-quantization vi)
+   :connectivity     (.-connectivity vi)
+   :expansion-add    (.-expansion-add vi)
+   :expansion-search (.-expansion-search vi)})
 
-(defn- try-pin-reader [lmdb scope indices remaining]
-  (if-let [^VectorIndex index (first remaining)]
-    (let [rlock (.readLock (.-vec-lock index))]
-      ;; A standalone vector mutation can already hold the vector lock
-      ;; while waiting for the LMDB writer. Drop the monitor and retry.
-      (if (.tryLock rlock)
-        (try
-          (try-pin-reader lmdb scope indices (next remaining))
-          (finally (.unlock rlock)))
-        rlock))
-    (do
-      (doseq [index indices] (pin-graph! scope index))
-      (i/get-rtx lmdb))))
+(defn- write-changes!
+  "Store the changes and the reference mappings in the same transaction.
+  Return true when the caller still needs to update the native graph."
+  [^VectorIndex vi rows changes]
+  (let [lmdb     (.-lmdb vi)
+        domain   (.-domain vi)
+        old      (i/get-value lmdb c/vec-meta-dbi domain :string :data)
+        revision (inc (graph-revision old))
+        lsn      (txn-log-next-lsn lmdb)
+        ;; A backup can reopen a domain before its first checkpoint.
+        metadata (cond-> (assoc old :vec-revision revision)
+                   (not (:index-opts old))
+                   (assoc :index-opts (index-options vi))
+                   lsn (replay-floor-meta lsn))
+        txs      (ArrayList. ^java.util.Collection rows)]
+    (when (l/writing? lmdb)
+      (l/enlist-transaction-state! @(l/write-txn lmdb) (.-vec-lock vi) vi))
+    (.add txs (l/kv-tx :put c/vec-index-dbi (change-key domain revision)
+                       changes :data :data))
+    (.add txs (l/kv-tx :put c/vec-meta-dbi domain metadata :string :data))
+    (i/transact-kv lmdb txs)
+    ;; Map growth can replay these very rows and restore the graph before
+    ;; transact-kv returns. Applying them again would duplicate native IDs.
+    (not (== revision (.getAndSet (.-revision vi) revision)))))
 
-(defn- pin-reader [lmdb indices]
-  (let [scope (l/read-scope lmdb)]
-    (loop []
-      (let [result (locking (l/write-txn lmdb)
-                     (try-pin-reader lmdb scope indices indices))]
-        (if (instance? Lock result)
-          (do
-            ;; Wait for the conflicting mutation without the writer monitor.
-            (.lock ^Lock result)
-            (.unlock ^Lock result)
-            (recur))
-          result)))))
+(defn- undo-changes!
+  "Compensate a non-WAL native apply failure along with its mapping rows."
+  [^VectorIndex vi rows]
+  (let [lmdb     (.-lmdb vi)
+        domain   (.-domain vi)
+        revision (.get (.-revision vi))
+        metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)
+        txs      (ArrayList. ^java.util.Collection rows)]
+    (.add txs (l/kv-tx :del c/vec-index-dbi (change-key domain revision)
+                       :data))
+    (.add txs (l/kv-tx :put c/vec-meta-dbi domain
+                       (assoc metadata :vec-revision (dec revision))
+                       :string :data))
+    (i/transact-kv lmdb txs)
+    (.decrementAndGet (.-revision vi))))
 
-(defn with-read-graphs
-  "Pin synchronous graphs together with the LMDB reader. Release all
-  locks before entering the user's body."
-  [lmdb f]
-  (let [env     (i/kv-info lmdb)
-        indices (when (seq @l/vector-indices)
-                  (for [[_ ^VectorIndex index]
-                        (l/vector-indices-in-dir (i/env-dir lmdb))
-                        :when (and (.-pending index)
-                                   (identical? env (i/kv-info (.-lmdb index))))]
-                    index))]
-    (if (seq indices)
-      (let [rtx (pin-reader lmdb indices)]
-        (try (f)
-             (finally (i/return-rtx lmdb rtx))))
-      (f))))
+(defn- empty-graph [^VectorIndex vi]
+  (create-index (.-dimensions vi) (.-metric-type vi) (.-quantization vi)
+                (.-connectivity vi) (.-expansion-add vi)
+                (.-expansion-search vi)))
+
+(defn- restore-graph!
+  "Rebuild shared state after rollback or replay of a resized writer."
+  [^VectorIndex vi db]
+  (let [lock (.writeLock (.-vec-lock vi))]
+    (.lock lock)
+    (try
+      (let [domain   (.-domain vi)
+            index    (.-index vi)
+            metadata (i/get-value db c/vec-meta-dbi domain :string :data)
+            vecs     (.-vecs vi)]
+        (when-not (load-checkpoint! db index domain metadata)
+          ;; Transfer views share this native handle. Reset it in place.
+          (let [empty (empty-graph vi)]
+            (try
+              (let [size (VecIdx/serializedLength empty)]
+                (with-open [buffer (BytePointer. size)]
+                  (VecIdx/saveBuffer empty buffer size)
+                  (VecIdx/loadBuffer index buffer size)))
+              (finally (VecIdx/free empty)))))
+        (replay-changes! db index domain (.-quantization vi) metadata)
+        (.empty vecs)
+        (init-vecs db (.-vecs-dbi vi) vecs)
+        (.set (.-revision vi) (graph-revision metadata)))
+      (finally (.unlock lock)))))
+
+(defn- read-graph
+  "Called under the graph read lock. An inherited reader may already
+  predate the live graph when the public read transaction begins."
+  [^VectorIndex vi]
+  (let [lmdb    (.-lmdb vi)
+        closed? @(.-closed? vi)
+        scope   (and (.-sync? vi)
+                     (l/read-scope lmdb))]
+    (when (and closed?
+               (not scope))
+      (raise "Vector index is closed." {:domain (.-domain vi)}))
+    (when scope
+      (let [domain   (.-domain vi)
+            metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
+        (when (or closed?
+                  (not= (.get (.-revision vi)) (graph-revision metadata)))
+          (l/read-index scope (.-vec-lock vi)
+            (fn []
+              (let [graph (empty-graph vi)]
+                (try
+                  (load-checkpoint! lmdb graph domain metadata)
+                  (replay-changes! lmdb graph domain
+                                   (.-quantization vi) metadata)
+                  [graph (second (init-vecs lmdb (.-vecs-dbi vi)))]
+                  (catch Throwable t
+                    (VecIdx/free graph)
+                    (throw t)))))
+            (fn [[graph refs]]
+              (VecIdx/free graph)
+              (.empty ^SpillableMap refs))))))))
 
 (defn- rollback-add-vecs!
-  [raw-index ^SpillableMap vecs lmdb vecs-dbi ^objects refs ^longs ids
+  [vi raw-index ^SpillableMap vecs vecs-dbi ^objects refs ^longs ids
    applied n domain]
   (let [applied        (long applied)
         n              (long n)
@@ -1051,7 +1096,7 @@
             (l/kv-tx :del-list vecs-dbi (aget refs idx)
                      [(aget ids idx)] :data :id)))
     (try
-      (i/transact-kv lmdb rollback)
+      (undo-changes! vi rollback)
       (catch Throwable e
         (vreset! rollback-error e)))
     (dotimes [idx applied]
@@ -1113,12 +1158,9 @@
                 vecs      (.-vecs index)
                 max-vec   (.-max-vec index)
                 domain    (.-domain index)
-                fname     (.-fname index)
                 ^ReentrantReadWriteLock vec-lock
                 (.-vec-lock index)
-                stats     (.-checkpoint-stats index)
                 wlock     (.writeLock vec-lock)
-                tx-lock   (l/write-txn lmdb)
                 ids       (long-array n)
                 txs       (ArrayList. (unchecked-inc-int n))]
             (.lock wlock)
@@ -1126,50 +1168,45 @@
               (when @(.-closed? index)
                 (raise "Vector index is closed." {:domain domain}))
               (l/assert-writable! lmdb)
-              (freeze-graph! index)
               (dotimes [idx n]
                 (let [id (.incrementAndGet ^AtomicLong max-vec)]
                   (aset-long ids idx id)
                   (.add txs (l/kv-tx :put vecs-dbi (aget refs idx) id
                                      :data :id))))
-              (let [commit-lsn (txn-log-next-lsn lmdb)
-                    meta-op    (replay-floor-put-tx lmdb domain commit-lsn)]
-                (when (some? meta-op)
-                  (.add txs meta-op)))
-              (i/transact-kv lmdb txs)
-              (let [applied (long-array 1)]
-                (try
-                  (dotimes [idx n]
-                    (let [vec-ref (aget refs idx)
-                          id      (aget ids idx)]
-                      (maybe-run-txn-log-vector-apply-failpoint!
-                       lmdb :add-vec
-                       {:domain domain :vec-ref vec-ref :vec-id id})
-                      (add raw-index quantization id (aget arrays idx))
-                      (.put ^SpillableMap vecs id vec-ref)
-                      (aset-long applied 0 (unchecked-inc-int idx))))
-                  (catch Throwable e
-                    (if (txn-log-enabled? lmdb)
-                      (let [idx     (min (aget applied 0) (dec n))
-                            vec-ref (aget refs idx)
+              (when (write-changes! index txs
+                      (mapv #(vector (aget ids %) (aget arrays %)) (range n)))
+                (let [applied (long-array 1)]
+                  (try
+                    (dotimes [idx n]
+                      (let [vec-ref (aget refs idx)
                             id      (aget ids idx)]
-                        (vector-commit-unknown!
+                        (maybe-run-txn-log-vector-apply-failpoint!
                          lmdb :add-vec
-                         {:domain domain :vec-ref vec-ref :vec-id id}
-                         e))
-                      (do
-                        (rollback-add-vecs!
-                         raw-index vecs lmdb vecs-dbi refs ids
-                         (aget applied 0) n domain)
-                        (throw
-                         (ex-info "Fail to add vector batch after LMDB apply"
-                                  {:domain domain :count n
-                                   :applied (aget applied 0)}
-                                  e)))))))
+                         {:domain domain :vec-ref vec-ref :vec-id id})
+                        (add raw-index quantization id (aget arrays idx))
+                        (.put ^SpillableMap vecs id vec-ref)
+                        (aset-long applied 0 (unchecked-inc-int idx))))
+                    (catch Throwable e
+                      (if (txn-log-enabled? lmdb)
+                        (let [idx     (min (aget applied 0) (dec n))
+                              vec-ref (aget refs idx)
+                              id      (aget ids idx)]
+                          (wal-vector-apply-failed!
+                           lmdb :add-vec
+                           {:domain domain :vec-ref vec-ref :vec-id id}
+                           e))
+                        (do
+                          (rollback-add-vecs!
+                           index raw-index vecs vecs-dbi refs ids
+                           (aget applied 0) n domain)
+                          (throw
+                           (ex-info "Fail to add vector batch after LMDB apply"
+                                    {:domain domain :count n
+                                     :applied (aget applied 0)}
+                                    e))))))))
               (finally
                 (.unlock wlock)))
-            (submit-async-vec-save!
-             (AsyncVecSave. tx-lock index lmdb domain stats fname vec-lock))
+            (schedule-checkpoint! index)
             nil))))))
 
 (def default-opts {:metric-type      c/default-metric-type
@@ -1212,13 +1249,15 @@
                                              quantization connectivity
                                              expansion-add expansion-search)]
          ;; Prefer LMDB blob. If absent, migrate from legacy .vid file.
-         (when-not (load-from-lmdb lmdb index domain)
+         (when-not (load-checkpoint! lmdb index domain
+                      (i/get-value lmdb c/vec-meta-dbi domain :string :data))
            (when (and create?
                       (u/file-exists fname))
              (VecIdx/load index fname)
              (checkpoint-to-lmdb lmdb index domain)
              (u/delete-files fname)))
          (let [meta-val (i/get-value lmdb c/vec-meta-dbi domain :string :data)
+               _ (replay-changes! lmdb index domain quantization meta-val)
                checkpoint-stats
                (atom {:vec-checkpoint-count 0
                       :vec-checkpoint-duration-ms 0
@@ -1241,8 +1280,8 @@
                                        (AtomicLong. max-vec-id)
                                        search-opts
                                        checkpoint-stats
-                                       (when (si/sync-indexing? opts)
-                                         (volatile! nil))
+                                       (si/sync-indexing? opts)
+                                       (AtomicLong. (graph-revision meta-val))
                                        (ReentrantReadWriteLock.))]
            (swap! l/vector-indices assoc fname vi)
            vi))))))
@@ -1285,7 +1324,8 @@
                  (.-max-vec old)
                  (.-search-opts old)
                  (.-checkpoint-stats old)
-                 (.-pending old)
+                 (.-sync? old)
+                 (.-revision old)
                  (.-vec-lock old)))
 
 (defn attr-domain [attr] (s/replace (u/keyword->string attr) "/" "_"))

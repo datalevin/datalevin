@@ -12,6 +12,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
@@ -58,7 +59,7 @@
                      (:db/unique (schema (by-var tie)))))
         (let [tests (mapv #(scan/comparison slots types %) clauses)]
           (when (every? some? tests)
-            {:attrs attrs :entity? entity? :filters tests
+            {:attrs attrs :entity? entity? :filters tests :output output
              :join (when join (assoc join :slot (slots (:key join))))
              :sink {:op :top-k :outputs (mapv slots output)
                     :order (cond-> [[(slots primary) (or dir :asc)]]
@@ -152,15 +153,21 @@
               (when-let [physical (ir/terminal-plan schema attrs entity?
                                                     (:filters plan) join
                                                     (:sink plan))]
-                (when-let [kernel (pipeline/prepare physical slots parts)]
-                  (let [summary (page-summary attrs rows kernel)]
-                    (when planned! (planned!))
-                    (cond
-                      (not run?) summary
-                      join (execute-join database version schema parts
-                                         kernel summary)
-                      :else
-                      (execute lmdb version parts kernel summary))))))))))))
+                (let [choice (assoc plan :physical-ir physical :rows rows
+                                    :limit (:qlimit parsed)
+                                    :offset (:qoffset parsed)
+                                    :ordering (:qorder parsed))]
+                  (when-let [memo (direct/choose parsed :column-top-k choice)]
+                    (let [program (get-in memo [:selected :plan :physical-ir])]
+                      (when-let [kernel (pipeline/prepare program slots parts)]
+                        (let [summary (page-summary attrs rows kernel)]
+                          (when planned! (planned! memo))
+                          (cond
+                            (not run?) summary
+                            join (execute-join database version schema parts
+                                               kernel summary)
+                            :else
+                            (execute lmdb version parts kernel summary)))))))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."

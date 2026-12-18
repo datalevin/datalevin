@@ -12,6 +12,7 @@
   traversal and budgets. Only surviving alternatives need executable steps."
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-hash-join-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -24,7 +25,8 @@
 (defrecord ^:private JoinBinding
     [db previous source output choice physical-ir])
 (defrecord ^:private JoinChoice
-    [cost size kind link index base e-size result-size])
+    [cost size kind link index base e-size result-size required-vars
+     prefix-opportunity])
 
 (defn choice? [choice] (instance? JoinChoice choice))
 
@@ -40,7 +42,52 @@
 (def ^:private index-leaf [indexed semi])
 (def ^:private all-leaf [indexed hashed semi])
 
-(defn- generate
+(defn ordered-bases
+  "Only seed order from one native AVE span. A point lookup orders entity
+  IDs. A numeric value scan orders its projected value. A subsequent EAV
+  merge can reorder a batch and therefore needs its own proof."
+  [database bases consumer]
+  (let [schema (db/-schema database)
+        group  (:key consumer)
+        hint   (memo/opportunity consumer {:ordering [group :asc]})]
+    (update-vals
+      bases
+      (fn [{:keys [steps] :as base}]
+        (let [{:keys [vars attr val range know-e?]} (first steps)
+              [entity value] vars]
+          (if (and hint
+                   (= 1 (count steps))
+                   (not know-e?)
+                   (or (and (= entity group)
+                            (some? val))
+                       (and (= value group)
+                            (<= (count range) 1)
+                            (#{:db.type/long :db.type/ref}
+                              (get-in schema [attr :db/valueType])))))
+            (assoc base :prefix-opportunity hint)
+            base))))))
+
+(defn- preserve-order
+  [^Extension facts hint candidates]
+  (let [key      (first (:ordering (:expected hint)))
+        previous (.-previous facts)
+        index    (.-index facts)
+        indexed? (and (some? index)
+                      (= key (scan/col-var
+                               (get (:cols (peek (:steps previous))) index)))
+                      ;; A second lookup after reverse expansion sorts on
+                      ;; the newly bound entity, not the original key.
+                      (or (= :ref (:type (.-link facts)))
+                          (= 1 (count (:steps (.-base facts))))))]
+    (mapv (fn [candidate]
+            (if (or (= :semi (:kind candidate))
+                    (and indexed?
+                         (= :indexed (:kind candidate))))
+              (update candidate :properties assoc :opportunity hint)
+              candidate))
+          candidates)))
+
+(defn- candidates
   [demand ^Extension facts]
   (let [previous (.-previous facts)
         size     (long (:size previous))
@@ -52,19 +99,23 @@
     ;; All extensions preserve the prefix. Compare only live target
     ;; bindings. An existence test can supply those from the prefix alone.
     (if-let [live (:required-vars demand)]
-      ;; The graph derives live from the target's output columns.
-      (let [props (assoc complete :bindings live)
-            full  (cond-> [(assoc indexed :properties props)]
-                    hash? (conj (assoc hashed :properties props)))]
-        (if semi?
-          (let [cols  (-> previous :steps peek :cols)
-                kept  (into #{} (comp (map scan/col-var) (filter live)) cols)
-                props (assoc complete :bindings kept)]
-            (conj full (assoc semi :properties props)))
-          full))
+      (let [visible (comp (map scan/col-var) (filter live))
+            kept    (into #{} visible (:cols (peek (:steps previous))))
+            target  (:cols (peek (:steps (.-base facts))))
+            props   (assoc complete :bindings (into kept visible target))]
+        (cond-> [(assoc indexed :properties props)]
+          hash? (conj (assoc hashed :properties props))
+          semi? (conj (assoc semi :properties
+                             (assoc complete :bindings kept)))))
       (if hash?
         (if semi? all-leaf expansions)
         (if semi? index-leaf index-only)))))
+
+(defn- generate [demand ^Extension facts]
+  (let [choices (candidates demand facts)]
+    (if-let [hint (memo/prefix-opportunity (.-previous facts))]
+      (preserve-order facts hint choices)
+      choices)))
 
 (defn hash-join-work
   "Merged width lies between the input width and the sum of both widths.
@@ -86,7 +137,7 @@
                                                        target-cols)))))
 
 (defn- price
-  [candidate _ ^Extension facts]
+  [candidate demand ^Extension facts]
   (let [kind      (:kind candidate)
         previous  (.-previous facts)
         link      (.-link facts)
@@ -101,7 +152,9 @@
         semi?     (= kind :semi)
         size      (if semi? (:size previous) rows)]
     (evidence/inherit-price
-      (->JoinChoice cost size kind link (.-index facts) base visits rows)
+      (->JoinChoice cost size kind link (.-index facts) base visits rows
+                    (:required-vars demand)
+                    (:opportunity (:properties candidate)))
       (if semi? previous estimates))))
 
 (defn- bind-join
@@ -125,7 +178,12 @@
                       :index-join
                       (join/e-plan
                         db previous key source link output base visits rows))]
-    (when plan (assoc plan :join-ir (.-physical-ir input)))))
+    ;; Lowering can fuse scans and elide columns. Check the resulting
+    ;; layout independently of the declaration used for pricing.
+    (when (and plan
+               (join/prefix-supplies-vars? (:cols (peek (:steps plan)))
+                                           (.-required-vars choice)))
+      (assoc plan :join-ir (.-physical-ir input)))))
 
 (def ^:private family
   {:generate generate :price price :lower ir/join :bind bind-join})
@@ -139,6 +197,29 @@
         facts  (Extension. previous link index base estimates
                            (some? leaf-vars))]
     (memo/frontier (memo/enumerate output demand facts family))))
+
+(defn select
+  "Keep the cheapest implementation and a smaller or ordered competitor."
+  [frontier]
+  (when-let [best (memo/winner frontier)]
+    (let [choice (:plan best)]
+      (if (= 1 (count frontier))
+        choice
+        (let [ordered (when-not (memo/prefix-opportunity choice)
+                        (some #(when (memo/prefix-opportunity (:plan %)) %)
+                              frontier))
+              rival   (or ordered (memo/smaller-rival best frontier))]
+          (cond-> choice
+            rival (assoc ::memo/rival (:plan rival))))))))
+
+(defn prefer-grouping?
+  "Charge the unordered consumer for retaining a group key per witness.
+  Both plans still deduplicate witnesses. Use the lower row estimate so
+  a disagreement on fanout cannot inflate the credit."
+  [ordinary grouped]
+  (let [rows (min (long (:size ordinary)) (long (:size grouped)))
+        work (* (double rows) (double c/magic-cost-hash-join-output-cell))]
+    (<= (- (long (:cost grouped)) (long (:cost ordinary))) work)))
 
 (defn materialize
   "Bind an implementation after order pruning. Native join instructions

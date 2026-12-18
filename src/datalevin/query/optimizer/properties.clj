@@ -23,11 +23,10 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
-   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.alternative-ir :as alternative]))
 
-(defn- logical-plan-key
+(defn logical-plan-key
   [graph]
   (into #{}
         (mapcat (fn [[src nodes]]
@@ -203,37 +202,22 @@
 
 (defn- transfer-order
   [properties {:keys [type preserves-outer-order? ordering]}]
-  (case type
-    :filter properties
-
-    :index-join
-    (if preserves-outer-order?
-      properties
-      (assoc properties
-             :ordering nil
-             :resumable? false
-             :capabilities
-             (set/difference (:capabilities properties)
-                             qaccess/top-k-proof-capabilities)))
-
-    :hash-join
-    (assoc properties
-           :ordering nil
-           :resumable? false
-           :capabilities
-           (set/difference (:capabilities properties)
-                           qaccess/top-k-proof-capabilities))
-
-    :sort
-    (assoc properties
-           :ordering ordering
-           :resumable? false
-           :capabilities
-           (-> (:capabilities properties)
-               (set/difference qaccess/top-k-proof-capabilities)
-               (conj :top-k-enforced)))
-
-    properties))
+  (if (or (= type :filter)
+          (and (= type :index-join)
+               preserves-outer-order?))
+    properties
+    ;; A new order can establish its own groups. Never inherit groups,
+    ;; predictions or continuation proofs across a reorder.
+    (let [sort? (= type :sort)
+          caps  (set/difference (or (:capabilities properties) #{})
+                                qaccess/top-k-proof-capabilities)]
+      (-> properties
+          (dissoc :grouping :opportunity)
+          (assoc :ordering (when sort? ordering)
+                 :resumable? false
+                 :capabilities (if sort?
+                                 (conj caps :top-k-enforced)
+                                 (disj caps :top-k-enforced)))))))
 
 (defn propagate-physical-properties
   "Index and hash joins extend their input bindings. Only an ordered
@@ -243,17 +227,6 @@
     (and (#{:index-join :hash-join} type)
          (seq produces))
     (update :bindings (fnil into #{}) produces)))
-
-(defn- aggregate-candidates
-  [{:keys [ordering basis contributions required-vars]} product]
-  (let [props   (qplan/->PhysicalProperties
-                  ordering false true :exact #{:complete})
-        raw     (assoc props :bindings basis :contributions contributions)
-        compact (assoc props :bindings required-vars
-                       :contributions (req/contributions
-                                        (:factors product) :delivers))]
-    [(memo/->Candidate :conventional raw nil)
-     (memo/->Candidate (get-in product [:summary :operator]) compact product)]))
 
 (defn- expansion-cost
   "Price the largest retained posting population without multiplying
@@ -271,7 +244,7 @@
            (materialized-output-cost (long rows) (inc (count weights)))))
       0.0)))
 
-(defn- aggregate-price
+(defn aggregate-price
   [{:keys [payload]} demand
    {:keys [smallest attrs scan-size grouped? summary] :as product}]
   (let [selected  (:filter-size summary)
@@ -291,7 +264,7 @@
      :cost (reduce (fn [^double c x] (+ c (double x))) sort-cost (vals work))
      :cost-breakdown (assoc work :enforcer sort-cost)}))
 
-(defn- bind-aggregate
+(defn bind-aggregate
   "Allocate only the winning layout. Schema IDs stay out of the program."
   [{:keys [schema] :as plan}
    {:keys [width slots order numeric offsets columns grouped?]}]
@@ -305,20 +278,6 @@
         (assoc :branches branches :columns columns :grouped? grouped?
                :checks (long-array (map slots order))
                :width width :offsets (long-array offsets)))))
-
-(def ^:private aggregate-family
-  {:generate aggregate-candidates
-   :price    aggregate-price
-   :lower    alternative/factored
-   :bind     bind-aggregate})
-
-(defn aggregate-memo
-  "Compare ordinary and factored grouping for one independent product."
-  [{:keys [graph]} {:keys [consumer factors] :as product}]
-  (let [demand (assoc consumer :required-vars #{(:per (first factors))}
-                      :contributions (req/contributions factors :needs)
-                      :quality :exact)]
-    (memo/optimize (logical-plan-key graph) demand product aggregate-family)))
 
 (defn- access-fragment-properties
   [path step]

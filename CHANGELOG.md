@@ -12,6 +12,9 @@
 [#400](https://github.com/datalevin/datalevin/issues/400).
 - [Datalog] a number of query correctness issues
 [#402](https://github.com/datalevin/datalevin/issues/402).
+- [Datalog] Preserve the scope of variables in `not` when reordering clauses,
+  including inside `or` and `or-join`
+  [#403](https://github.com/datalevin/datalevin/issues/403).
 
 ### Changed
 - [Datalog] remove background sampler, collecting during txn instead.

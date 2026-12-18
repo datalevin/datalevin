@@ -15,6 +15,7 @@
     :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.late
@@ -124,7 +125,7 @@
       (let [bound-before
             (reduce
               (fn [bound clause]
-                (into bound (:provides (shape/clause-deps clause))))
+                (into bound (:provides (req/clause-deps context clause))))
               (planned-bound-vars context)
               (butlast late-clauses))
             declared       (vec vars-form)

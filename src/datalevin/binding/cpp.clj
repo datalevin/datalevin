@@ -730,7 +730,7 @@
     (dissoc @info :compression :dbis :custom-dbis :types :custom-types-revision
             :custom-value-id
             :custom-type-cache :custom-payload-dbi-open? :runtime-opts
-            :write-groups :native-lifetime :close-independent!
+            :write-groups :catalog-lock :native-lifetime :close-independent!
             :independent-control
             :compat-open-lease :wal-writer-lock :manual-writer-lock
             :unpublished-reader-lsn :await-native-publication!))
