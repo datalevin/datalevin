@@ -567,19 +567,20 @@
       bases)))
 
 (defn- plan-component
-  ([consumer witnesses db sources rules nodes incoming-link-counts required-vars
-    component deferred]
-   (plan-component consumer witnesses db sources rules nodes
+  ([consumer witnesses checks db sources rules nodes incoming-link-counts
+    required-vars component deferred]
+   (plan-component consumer witnesses checks db sources rules nodes
                    incoming-link-counts required-vars component deferred
                    {} component nil))
-  ([consumer witnesses db sources rules nodes incoming-link-counts required-vars
-    component deferred groups dp-component entity-order]
+  ([consumer witnesses checks db sources rules nodes incoming-link-counts
+    required-vars component deferred groups dp-component entity-order]
    (let [n                 (count dp-component)
          ;; A deferred attribute scan still needs its owner after the join.
          required-vars     (into required-vars (map :owner) (vals groups))
          materialized-vars (plan-materialized-vars nodes required-vars)]
      (if (= n 1)
-       [(scan/base-plan db nodes (first component) true true materialized-vars)]
+       {:plan [(scan/base-plan db nodes (first component) true true
+                               materialized-vars)]}
        (let [bindings    (req/join-bindings nodes component materialized-vars)
              base-plans  (scan/build-base-plans
                            db nodes component deferred materialized-vars)
@@ -597,7 +598,7 @@
              node-ids    (dp-node-ids dp-component)]
          (if (or (empty? base-plans)
                  (not (bases-deliver? base-plans bindings)))
-           [nil]
+           {:plan [nil]}
            (let [raw-pairs     (into (vec (connected-pairs nodes component))
                                      (map (fn [[id {:keys [owner]}]]
                                             [owner id]))
@@ -617,7 +618,10 @@
                                  (seq entity-order)
                                  (select-keys targets [[(first entity-order)]])
 
+                                 ;; Reverse probes can be cheaper after
+                                 ;; an existence check removes outer rows.
                                  (and (= n 2)
+                                      (nil? checks)
                                       (empty? groups)
                                       (<= 2 (long c/plan-search-max)))
                                  (reference-pair-roots nodes component targets)
@@ -649,33 +653,45 @@
                    ;; without a legal completion. Retry with fresh search
                    ;; evidence.
                    (nil? tables) (recur false)
-                   (empty? (.getLast ^FastList tables)) [nil]
+                   (empty? (.getLast ^FastList tables)) {:plan [nil]}
                    :else
-                   (let [incumbent (trace-steps tables n-1 node-ids)]
-                     (if-let [rival (when (and (= n 3)
-                                               probe/*budget*
-                                               (= 3 (count nodes))
-                                               (= 1 (count sources))
-                                               (empty? groups)
-                                               (nil? entity-order))
-                                      (probe/rival-finish
-                                        db incumbent
-                                        (vals (.getLast ^FastList tables))))]
-                       (trace-finish tables n-1 node-ids rival)
-                       (or (when (and (empty? groups)
-                                      (nil? entity-order))
-                             (siblings/prefer-filtered-sibling
-                               db sources rules base-plans ratios build-cache
-                               incumbent))
-                           incumbent)))))))))))))
+                   (let [finals    (vals (.getLast ^FastList tables))
+                         ordinary  (trace-steps tables n-1 node-ids)
+                         free?     (and (empty? groups)
+                                        (nil? entity-order))
+                         rival     (when (and free?
+                                              (= n 3)
+                                              probe/*budget*
+                                              (= 3 (count nodes))
+                                              (= 1 (count sources)))
+                                     (probe/rival-finish db ordinary finals))
+                         trace     #(trace-finish tables n-1 node-ids %)
+                         incumbent (or (when rival (trace rival))
+                                       (when free?
+                                         (siblings/prefer-filtered-sibling
+                                           db sources rules base-plans ratios
+                                           build-cache ordinary))
+                                       ordinary)]
+                     (cond-> {:plan incumbent}
+                       ;; Avoid replaying small joins whose prefixes
+                       ;; fit the existing eager execution allowance.
+                       (and checks
+                            free?
+                            (next finals)
+                            (some #(> (long (:size %))
+                                      (long c/init-exec-size-threshold))
+                                  incumbent))
+                       (assoc :orders (mapv trace finals))))))))))))))
 
 (def ^:private connected-components qog/connected-components)
 
 (defn- plan-components
-  [db sources rules nodes required-vars projected-vars witnesses consumer]
+  [db sources rules nodes required-vars projected-vars witnesses consumer
+   checks]
   (let [cc              (connected-components nodes)
         consumer        (when (= 1 (count cc)) consumer)
-        plan-component  (partial plan-component consumer witnesses)
+        checks          (when (= 1 (count cc)) checks)
+        plan-component  (partial plan-component consumer witnesses checks)
         incoming-counts (incoming-link-counts nodes)
         components      (mapv
                           (fn [component]
@@ -697,13 +713,18 @@
                     db sources rules nodes incoming-counts required-vars
                     component deferred))
                 components))
-        alternatives
-        (mapv #(->> %
-                    (deferred/order-local-filter-alternative db)
-                    (deferred/order-reference-filter-alternative db))
-              alternatives)]
-    {:plans    (mapv #(join/annotate-sip-targets db (vec (:plan %)))
-                     alternatives)
+        prepare         #(->> %
+                              (deferred/order-local-filter-alternative db)
+                              (deferred/order-reference-filter-alternative db))
+        alternatives    (mapv prepare alternatives)
+        {:keys [plan orders]} (first alternatives)
+        choice          (when (seq orders)
+                          (placement/select-order
+                            db plan (map #(:plan (prepare {:plan %})) orders)
+                            checks))
+        selected        (if choice [choice] alternatives)]
+    {:plans    (mapv #(join/annotate-sip-targets db (vec (:plan %))) selected)
+     :decision (:decision choice)
      :deferred deferred
      :attribute-group-planning
      (not-empty (mapv :attribute-group-planning
@@ -712,7 +733,7 @@
 (defn build-plan*
   [db sources rules nodes required-vars projected-vars witnesses]
   (plan-components db sources rules nodes required-vars projected-vars
-                   witnesses nil))
+                   witnesses nil nil))
 
 (defn- strip-step-result
   "Plan entries survive writes. An executable result belongs to its read view,
@@ -887,8 +908,9 @@
     :else true))
 
 (defn- assoc-source-plan
-  [context src plans deferred attribute-group-planning]
-  (let [context (assoc-in context [:plan src] plans)
+  [context src plans deferred attribute-group-planning decision]
+  (let [context (cond-> (assoc-in context [:plan src] plans)
+                  decision (assoc ::decision decision))
         context
         (if (seq deferred)
           (assoc-in context [:deferred-base-samples src]
@@ -913,6 +935,32 @@
   (assoc context :plan nil :graph nil :opt-clauses []
          :optimizable-or-joins [] :optimizable-not-joins []
          :late-clauses (get-in context [:parsed-q :qorig-where])))
+
+(defn- placement-context? [{:keys [sources rels parsed-q]} src]
+  (let [database (sources src)]
+    (and (= '$ src)
+         (empty? rels)
+         (instance? DB database)
+         (not (writing? database))
+         (not (db/pending-tx-cache? database))
+         (every? #(or (instance? datalevin.parser.Pattern %)
+                      (instance? datalevin.parser.Not %)
+                      (and (instance? datalevin.parser.Predicate %)
+                           (shape/scalar-comparison-predicate? (dp/source %))))
+                 (:qwhere parsed-q)))))
+
+(defn- order-checks
+  "Up to six complete orders. Keep partial calls, other consumers and
+  disconnected components on their conventional schedule."
+  [{:keys [graph late-clauses optimizable-not-joins] :as context} src nodes]
+  (when (and (= 1 (count optimizable-not-joins))
+             (= placement/*strategy* :cost)
+             (< 1 (long placement/*max-orders*))
+             (<= 2 (count nodes) 3)
+             (= 1 (count graph))
+             (empty? late-clauses)
+             (placement-context? context src))
+    optimizable-not-joins))
 
 (defn build-plan
   "Generate a query plan that looks like this:
@@ -959,10 +1007,15 @@
                                    [group (evidence/revision db)
                                     c/hash-join-max-probe-keys]
                                    group)
+                  checks         (order-checks context src nodes)
+                  check-key      (when checks
+                                   [checks (placement/settings)
+                                    (or (evidence/revision db)
+                                        (i/max-tx (.-store db)))])
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses
-                                  group-key]
+                                  group-key check-key]
                   cache          (plan-cache)
                   cacheable?     (and runtime-key
                                       (cache-data? k))
@@ -976,7 +1029,8 @@
                     (bind-plan-sources (:plans cached) sources rules)
                     (:plans cached))
                   (:deferred cached)
-                  (:attribute-group-planning cached))
+                  (:attribute-group-planning cached)
+                  (some-> (:decision cached) (assoc :cache-hit? true)))
                 (let [source-state (plan-sources sources)
                       nodes        (scan/update-nodes db nodes src group)]
                   ;; A zero count has already been verified against the actual
@@ -985,11 +1039,12 @@
                   ;; this source component satisfiable.
                   (if (some #(zero? (long (:mcount %))) (vals nodes))
                     (reduced (assoc c :result-set #{}))
-                    (let [{:keys [plans deferred attribute-group-planning]}
+                    (let [{:keys [plans deferred decision
+                                  attribute-group-planning]}
                           (if (< 1 (count nodes))
                             (plan-components
                               db sources rules nodes required-vars
-                              projected-vars witnesses group)
+                              projected-vars witnesses group checks)
                             {:plans
                              [[(scan/base-plan
                                  db nodes (ffirst nodes) true true
@@ -1012,36 +1067,33 @@
                                          (mapcat :steps
                                                  (mapcat identity plans))))
                                  :plans      (strip-result plans)
+                                 :decision   decision
                                  :deferred   deferred
                                  :attribute-group-planning
                                  attribute-group-planning}
                                 #(current-plan-sources? source-state sources)))
                             (assoc-source-plan
                               c src plans deferred
-                              attribute-group-planning)))))))))
+                              attribute-group-planning
+                              (some-> decision
+                                      (assoc :cache-hit? false)))))))))))
           context graph)))
     context))
 
 (defn- existence-placement
-  [{:keys [parsed-q sources rules rels]} src plans clauses]
+  [{:keys [parsed-q sources rules] :as context} src plans clauses]
   (let [database (sources src)
         fallback {:site     (dec (count plans))
                   :strategy :late
                   :reason   :unsupported-context}
-        simple?  (every?
-                   #(or (instance? datalevin.parser.Pattern %)
-                        (instance? datalevin.parser.Not %)
-                        (and (instance? datalevin.parser.Predicate %)
-                             (shape/scalar-comparison-predicate?
-                               (dp/source %))))
-                   (:qwhere parsed-q))]
-    (if-not (and (= '$ src)
-                 (empty? rels)
-                 (instance? DB database)
-                 simple?
-                 (not (writing? database))
-                 (not (db/pending-tx-cache? database)))
-      fallback
+        decision (::decision context)]
+    (cond
+      (not (placement-context? context src)) fallback
+      (and decision
+           (= clauses (:optimizable-not-joins context))
+           (placement/valid-site? plans clauses decision))
+      decision
+      :else
       (let [store      (.-store ^DB database)
             ;; Scoped keys already identify every input's native reader.
             tx         (when-not (snapshot/scoped?) (i/max-tx store))
@@ -1083,4 +1135,4 @@
   "Schedule scalar comparisons at their first bound site, then place keyed
   existence checks by estimated total work. Unlinked clauses stay late."
   [context]
-  (filters/plan-not-joins context existence-placement))
+  (dissoc (filters/plan-not-joins context existence-placement) ::decision))

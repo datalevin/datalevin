@@ -303,13 +303,14 @@
 (defn component-plan-alternatives
   [plan-component db sources rules nodes incoming-counts required-vars
    component deferred]
-  (let [eager      (plan-component db sources rules nodes incoming-counts
-                                   required-vars component deferred)
+  (let [{eager :plan :as eager-choice}
+        (plan-component db sources rules nodes incoming-counts
+                        required-vars component deferred)
         classified (when (hash-join-plan-trace? eager)
                      (classify-attribute-groups
                        db nodes component (post-hash-merge-attrs eager)))]
     (if-not classified
-      {:plan eager}
+      eager-choice
       (let [eager-valid? (not (some nil? eager))
             eager-cost   (when eager-valid? (final-plan-cost eager))
             potential    (attribute-group-potential-savings
@@ -331,7 +332,7 @@
               :potential-savings potential}]
             :selected :eager
             :reason   :insufficient-potential-savings}}
-          (let [grouped
+          (let [{grouped :plan}
                 (plan-component
                   db sources rules (:nodes classified) incoming-counts
                   required-vars component deferred (:groups classified)

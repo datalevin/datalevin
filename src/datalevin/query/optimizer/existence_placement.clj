@@ -10,11 +10,12 @@
 (ns ^:no-doc datalevin.query.optimizer.existence-placement
   "Bounded work samples for placing keyed existence filters."
   (:require
-   [clojure.set :as set]
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.resolve :as resolve]
@@ -30,14 +31,16 @@
 
 (def ^:dynamic *strategy* :cost)
 (def ^:dynamic *sample-size* 128)
+(def ^:dynamic *max-orders* 2)
 (def ^:dynamic *max-rows* 32768)
 (def ^:dynamic *min-improvement* 1.15)
 
 (defn settings
   []
-  [*strategy* *sample-size* *max-rows* *min-improvement*
+  [*strategy* *sample-size* *max-rows* *min-improvement* *max-orders*
+   c/init-exec-size-threshold
    c/magic-cost-link-probe c/magic-cost-link-retrieval
-   c/magic-cost-merge-scan-v c/magic-cost-pred])
+   c/magic-cost-merge-scan-v c/magic-cost-pred c/magic-cost-init-scan-e])
 
 (defn- unsupported!
   ([] (unsupported! :unsupported-step))
@@ -48,8 +51,8 @@
   [budget ^long n]
   (timeout/assert-time-left)
   (let [used (+ (long @budget) n)]
-    (vreset! budget used)
-    (when (> used (long *max-rows*)) (unsupported! :sample-budget))))
+    (when (> used (long *max-rows*)) (unsupported! :sample-budget))
+    (vreset! budget used)))
 
 (defn- bounded
   [^List tuples]
@@ -130,7 +133,8 @@
                 (loop [n     0
                        total 0]
                   (if (< n (.size tuples))
-                    (let [cnt (long (i/av-size
+                    (let [_   (charge! budget 1)
+                          cnt (long (i/av-size
                                       (:store database) attr (nth keys n)))]
                       (if (> (+ total cnt)
                              (min 4096 (max 1 (quot (long *max-rows*) 4))))
@@ -161,7 +165,7 @@
         work        (+ (* n (double (if entity?
                                       c/magic-cost-merge-scan-v
                                       c/magic-cost-link-probe)))
-                       (* (.size found) (double c/magic-cost-link-retrieval)))]
+                       (* (long pairs) (double c/magic-cost-link-retrieval)))]
     {:rel result :input n :work work}))
 
 (defn- predicate
@@ -216,16 +220,19 @@
         sampled  (body database keys clauses budget)
         matched  (sample-keys (:rel sampled) vars)
         rejected (if semi? (join/subtract-rel keys matched) matched)]
-    {:rel  (join/subtract-rel outer rejected)
+    {:keys (.size ^List (:tuples keys))
+     :rel  (join/subtract-rel outer rejected)
      :work (+ (double (:work sampled)) (.size ^List (:tuples outer)))}))
 
 (defn- filters
   [database rel clauses budget]
   (reduce
-    (fn [{:keys [rel work]} clause]
+    (fn [{:keys [rel work probes]} clause]
       (let [result (filter-existence database rel clause budget)]
-        {:rel (:rel result) :work (+ (double work) (double (:work result)))}))
-    {:rel rel :work 0.0} clauses))
+        {:rel    (:rel result)
+         :probes (+ (long probes) (long (:keys result)))
+         :work   (+ (double work) (double (:work result)))}))
+    {:rel rel :work 0.0 :probes 0} clauses))
 
 (defn- sample-var
   [step index]
@@ -276,7 +283,7 @@
       (unsupported!
         (keyword (str "unsupported-" (name (plan/step-type physical))))))))
 
-(defn- initial
+(defn- read-initial
   [database physical budget]
   (let [entity (first (:vars physical))
         attr   (:attr physical)
@@ -288,8 +295,9 @@
             rows  (FastList.
                     ^Collection (mapv #(object-array [(aget ^objects % 1)])
                                       found))]
-        {:rel  (r/relation! {entity 0} (bounded rows))
-         :rows (.size rows)})
+        {:rel       (r/relation! {entity 0} (bounded rows))
+         :rows      (.size rows)
+         :all-rows? (<= (.size rows) (long *sample-size*))})
       (let [props  (get (db/-schema database) attr)
             _      (when-not (#{:db.type/long :db.type/ref :db.type/boolean
                                 :db.type/instant :db.type/double :db.type/float}
@@ -306,120 +314,217 @@
                  (plan/cols->attrs (:cols physical)) (bounded tuples))
          :rows (:mcount physical)}))))
 
+(defn- initial [database root budget]
+  ;; Reuse only tuples for this exact scan on this invocation. The cached
+  ;; plan strips both fields. A filtered sample needs its own yield estimate.
+  (sampled-props database (:attr root))
+  (let [done (:result root)
+        rows (or done (when-not (:pred root) (:sample root)))]
+    (if (and (instance? List rows)
+             (not (:know-e? root)))
+      (let [input (bounded rows)]
+        (charge! budget (.size ^List input))
+        {:rel       (r/relation! (plan/cols->attrs (:cols root)) input)
+         :rows      (if done (.size ^List rows) (:mcount root))
+         :all-rows? (and (some? done)
+                         (identical? rows input))})
+      (read-initial database root budget))))
+
+(defn- ready? [stage entries]
+  (let [cols  (:cols (peek (:steps stage)))
+        bound (set (keys (plan/cols->attrs cols)))]
+    (= (count entries) (count (req/ready-clause-indices bound entries)))))
+
+(defn- legal-sites [plans entries]
+  (into [] (keep-indexed #(when (ready? %2 entries) %1)) plans))
+
+(defn- advance
+  [database budget {:keys [rel rows work previous all-rows?]} physical]
+  (let [n (.size ^List (:tuples rel))]
+    (when (zero? n) (unsupported! :empty-prefix))
+    (let [result (step database rel previous physical budget)
+          input  (long (or (:input result) n))
+          output (:rel result)
+          tuples (bounded (:tuples output))
+          factor (/ (double rows) input)]
+      {:rel       (assoc output :tuples tuples)
+       :rows      (* factor (.size ^List (:tuples output)))
+       :work      (+ (double work) (* factor (double (:work result))))
+       :previous  physical
+       :all-rows? (and all-rows?
+                       (= input n)
+                       (identical? tuples (:tuples output)))})))
+
+(defn- snapshots
+  "Sample each prefix once per order. The root scan is common to all sites
+  within one order, but its price can differ between orders."
+  [database plans budget]
+  (let [root  (first (:steps (first plans)))
+        _     (when-not (= :init (plan/step-type root))
+                (unsupported! :unsupported-initialization))
+        start (initial database root budget)
+        scan  (* (double (:rows start)) (double c/magic-cost-init-scan-e))]
+    (loop [stages plans
+           state  (assoc start :work scan :previous root)
+           out    []]
+      (if-let [stage (first stages)]
+        (let [steps (:steps stage)
+              steps (if (empty? out) (next steps) steps)
+              state (reduce (partial advance database budget) state steps)]
+          (recur (next stages) state (conj out state)))
+        out))))
+
+(defn- price-site [database clauses budget states site]
+  (let [{:keys [rel rows work all-rows?]} (states site)
+        n                                 (.size ^List (:tuples rel))]
+    ;; A small untruncated input is useful even below the sample floor.
+    (when (or (zero? n)
+              (and (< n 24)
+                   (not all-rows?)))
+      (unsupported! :thin-sample))
+    (let [result     (filters database rel clauses budget)
+          survivors  (.size ^List (:tuples (:rel result)))
+          ;; Smooth rare outcomes. A sample zero cannot prove absence.
+          yield      (/ (double (inc survivors)) (+ n 2.0))
+          check-cost (* (/ (double rows) n) (double (:work result)))
+          suffix     (- (double (:work (peek states))) (double work))]
+      {:site           site
+       :input-rows     rows
+       :sample-input   n
+       :sample-keys    (:probes result)
+       :sample-output  survivors
+       :yield          yield
+       :prefix-cost    work
+       :existence-cost check-cost
+       :suffix-cost    suffix
+       :cost           (+ (double work) check-cost (* yield suffix))})))
+
 (defn choose-placement
-  "Require a material improvement over the last placement. Uncertain costs
-  retain the conventional order; sample zeros never establish emptiness."
-  [alternatives]
-  (let [late (last alternatives)
-        best (apply min-key :cost alternatives)]
-    (if (< (* (double *min-improvement*) (double (:cost best)))
-           (double (:cost late)))
-      best
-      late)))
+  "Apply the stability margin once, against the original late placement."
+  ([alternatives] (choose-placement alternatives (peek alternatives)))
+  ([alternatives incumbent]
+   (let [best (memo/winner alternatives)]
+     (if (and best
+              (< (* (double *min-improvement*) (double (:cost best)))
+                 (double (:cost incumbent))))
+       best incumbent))))
+
+(defn- price-order [database clauses budget plans sites]
+  (try
+    (let [states (snapshots database plans budget)]
+      {:alternatives (mapv #(price-site database clauses budget states %)
+                           sites)})
+    (catch clojure.lang.ExceptionInfo e
+      (if (::unavailable (ex-data e))
+        {:reason (:reason (ex-data e))}
+        (throw e)))))
+
+(defn- late [plans reason]
+  {:site (dec (count plans)) :strategy :late :reason reason})
 
 (defn select
+  "Place the checks on an already fixed join order."
   [database plans clauses]
-  (let [clauses   (mapv shape/strip-clause-source clauses)
-        last-site (dec (count plans))
-        vars      (shape/collect-vars (map second clauses))
-        sites
-        (vec (keep-indexed
-               #(when (set/subset?
-                        vars
-                        (set (keys
-                               (plan/cols->attrs (:cols (peek (:steps %2)))))))
-                  %1)
-               plans))
-        fallback
-        {:site last-site :strategy :late :reason :unsupported-or-thin-sample}]
+  (let [clauses (mapv shape/strip-clause-source clauses)
+        sites   (legal-sites plans (req/clause-entries #{} {} clauses))]
     (cond
-      (= *strategy* :late)  (assoc fallback :reason :forced)
-      (= *strategy* :early) {:site     (first sites)
-                             :strategy :early
-                             :reason   :forced}
-      (< (count sites) 2)   (assoc fallback :reason :single-legal-site)
+      (= *strategy* :late) (late plans :forced)
+      (empty? sites)       (late plans :no-legal-site)
+      (= *strategy* :early)
+      {:site (first sites) :strategy :early :reason :forced}
+      (< (count sites) 2)  (late plans :single-legal-site)
       :else
-      (try
-        (let [budget     (volatile! 0)
-              first-step (first (:steps (first plans)))
-              start      (initial database first-step budget)
-              snapshots
-              (loop [idx       0
-                     rel       (:rel start)
-                     rows      (double (:rows start))
-                     work      0.0
-                     previous  first-step
-                     snapshots []]
-                (if (= idx (count plans)) snapshots
-                    (let [physical (:steps (nth plans idx))
-                          physical (if (zero? idx) (next physical) physical)
-                          state
-                          (reduce
-                            (fn [{:keys [rel rows work previous]} s]
-                              (let [n      (.size ^List (:tuples rel))
+      (let [budget (volatile! 0)
+            priced (price-order database clauses budget plans sites)]
+        (assoc (if-let [reason (:reason priced)]
+                 (late plans reason)
+                 (let [site (choose-placement (:alternatives priced))]
+                   (assoc priced :strategy :cost :reason :estimated-total-work
+                          :site (:site site) :cost (:cost site))))
+               :sample-work @budget)))))
 
-                                    _      (when (zero? n)
-                                             (unsupported! :empty-prefix))
+(defn- order-key [plans]
+  (mapv (comp :out peek :steps) plans))
 
-                                    result (step database rel previous s budget)
-                                    input  (long (or (:input result) n))
-                                    output (:rel result)
-                                    factor (/ (double rows) input)]
-                                {:rel
-                                 (assoc output :tuples
-                                        (bounded (:tuples output)))
-                                 :rows
-                                 (* factor (.size ^List (:tuples output)))
-                                 :work
-                                 (+ (double work)
-                                    (* factor (double (:work result))))
-                                 :previous s}))
-                            {:rel      rel
-                             :rows     rows
-                             :work     work
-                             :previous previous}
-                            physical)]
-                      (recur (inc idx)
-                             (:rel state)
-                             (double (:rows state))
-                             (double (:work state))
-                             (:previous state)
-                             (conj snapshots state)))))
-              total-work (double (:work (peek snapshots)))
-              alternatives
-              (mapv
-                (fn [site]
-                  (let [{:keys [rel rows work]}
-                        (snapshots site)
-                        n          (.size ^List (:tuples rel))
+(defn- candidate [entries plans]
+  (let [sites (legal-sites plans entries)]
+    (when (= (peek sites) (dec (count plans)))
+      {:order (order-key plans) :plan plans :sites sites})))
 
-                        _          (when (< n 24)
-                                     (unsupported! :thin-sample))
+(defn- priority [{:keys [sites plan]}]
+  ;; Prefer a key available sooner, then a cheaper continuation. This is
+  ;; a budget decision and does not establish dominance.
+  [(first sites) (:cost (peek plan))])
 
-                        result     (filters database rel clauses budget)
-                        survivors  (.size ^List (:tuples (:rel result)))
-                        ;; Smooth rare outcomes and keep all estimates finite.
-                        yield      (/ (double (inc survivors)) (+ n 2.0))
-                        check-cost (* (/ (double rows) n)
-                                      (double (:work result)))
-                        suffix     (- total-work (double work))]
-                    {:site           site
-                     :input-rows     rows
-                     :sample-input   n
-                     :sample-output  survivors
-                     :yield          yield
-                     :existence-cost check-cost
-                     :suffix-cost    suffix
-                     :cost           (+ (double work)
-                                        check-cost
-                                        (* yield suffix))}))
-                sites)
-              chosen     (choose-placement alternatives)]
-          {:site         (:site chosen)
-           :strategy     :cost
-           :alternatives alternatives
-           :sample-work  @budget
-           :reason       :estimated-total-work})
-        (catch clojure.lang.ExceptionInfo e
-          (if (::unavailable (ex-data e))
-            (assoc fallback :reason (:reason (ex-data e))) (throw e)))))))
+(defn- trials [database clauses budget candidates]
+  (loop [todo candidates
+         done []]
+    (if-let [{:keys [plan sites] :as c} (first todo)]
+      (let [before (long @budget)
+            priced (price-order database clauses budget plan sites)
+            trial  (assoc (merge c priced) :sample-work (- (long @budget)
+                                                          before))
+            out    (conj done trial)]
+        (if (or (= :sample-budget (:reason trial))
+                (and (empty? done)
+                     (:reason trial)))
+          out
+          (recur (next todo) out)))
+      done)))
+
+(defn- with-site [trial site]
+  (if site
+    (assoc trial :site (:site site) :cost (:cost site))
+    trial))
+
+(defn- choose-order [orders]
+  (let [start (first orders)
+        late  (peek (:alternatives start))]
+    (if late
+      (choose-placement (filterv :cost orders) (with-site start late))
+      start)))
+
+(defn- compare-orders [database clauses candidates available]
+  (let [budget (volatile! 0)
+        trials (mapv #(with-site % (memo/winner (:alternatives %)))
+                     (trials database clauses budget candidates))
+        winner (choose-order trials)
+        choice (if-let [reason (:reason winner)]
+                 (late (:plan winner) reason)
+                 (assoc (select-keys winner [:site :cost :alternatives])
+                        :strategy :cost :reason :estimated-total-work))]
+    {:plan (:plan winner)
+     :decision
+     (assoc choice
+            :order (:order winner)
+            :orders (mapv #(dissoc % :plan :sites) trials)
+            :untried (- (long available) (count trials))
+            :sample-work @budget)}))
+
+(defn select-order
+  "Price the incumbent first. Share the existing sample allowance across
+  orders and keep the incumbent available if a rival exhausts the budget."
+  [database incumbent orders clauses]
+  (let [clauses (mapv shape/strip-clause-source clauses)
+        entries (req/clause-entries #{} {} clauses)]
+    (when-let [base (candidate entries incumbent)]
+      (let [rivals (into []
+                         (comp (remove #(= (:order base) (order-key %)))
+                               (keep #(candidate entries %)))
+                         orders)
+            limit  (dec (long *max-orders*))
+            plans  (into [base] (take limit) (sort-by priority rivals))]
+        (when (and (next plans)
+                   (some #(< 1 (count (:sites %))) plans))
+          (let [samples (long *sample-size*)
+                share   (min samples (max 24 (quot samples (count plans))))]
+            (binding [*sample-size* share]
+              (compare-orders database clauses plans
+                              (inc (count rivals))))))))))
+
+(defn valid-site?
+  "Recheck the actual columns after any later physical rewrites."
+  [plans clauses decision]
+  (when-let [stage (get plans (:site decision))]
+    (and (= (:order decision) (order-key plans))
+         (ready? stage (req/clause-entries #{} {} clauses)))))

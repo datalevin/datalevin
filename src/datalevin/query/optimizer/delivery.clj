@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan.alternative-ir :as alternative]
+   [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.root-ir :as ir]))
 
 (defn rows [bindings]
@@ -131,12 +132,31 @@
                         :order order :weights (mapv attrs offsets)
                         :numeric numeric))))))
 
+(defn ordinary-rows
+  "Read the final column layout of each scheduled component. Late clauses
+  can add bindings only after their inputs are available."
+  [{:keys [components plan rels late-clauses] :as context}]
+  (let [components (or components (:operators (ir/ordinary context)))
+        inputs (into #{} (mapcat (comp keys :attrs)) rels)
+        bound  (reduce
+                 (fn [bound {:keys [source component]}]
+                   (let [stages (get-in plan [source component])
+                         step   (peek (:steps (last stages)))]
+                     (into bound (map cols/column-var) (:cols step))))
+                 inputs components)]
+    (rows (reduce (fn [available clause]
+                    (let [deps (req/clause-deps context clause)]
+                      (if (req/clause-ready? available deps)
+                        (into available (:provides deps))
+                        available)))
+                  bound late-clauses))))
+
 (defn bound-properties
   "Check what the selected kernel will deliver after binding its slots."
   [{:keys [kernel choice]}]
   (case kernel
-    (:conventional :empty :merged-datoms)
-    (rows (req/basis (:parsed-q choice)))
+    :empty (rows (req/basis (:parsed-q choice)))
+    (:conventional :merged-datoms) (ordinary-rows choice)
     :factored-aggregate (bound-product choice)
     (:counts :joined-counts :distinct-keys :posting-counts) (counts choice)
     (:aggregate :fused-aggregate) (fused choice)

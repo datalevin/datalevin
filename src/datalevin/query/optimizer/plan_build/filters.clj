@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
@@ -104,7 +105,11 @@
     (when qplan/*explain*
       (vswap! qplan/*explain* update :existence-placement (fnil conj [])
               (assoc decision :clauses clauses)))
-    (assoc plans plan-idx (update selected :steps into steps))))
+    ;; Root comparison consumes the cost of the completed component.
+    (cond-> (assoc plans plan-idx (update selected :steps into steps))
+      (:cost decision)
+      (assoc-in [(dec (count plans)) :cost]
+                (estimate-round (:cost decision))))))
 
 (defn- attach-not-joins
   [{:keys [plan optimizable-not-joins] :as context} place-existence]

@@ -292,24 +292,17 @@
               :datalevin.query-optimizer/selective-preplanned?)))
 
 (defn conventional-access-cost
-  [access-plans]
-  (reduce
-    +
-    0.0
-    (vals
-      (reduce
-        (fn [costs {:keys [expr estimate]}]
-          (if-some [cost (:conventional-cost estimate)]
-            (let [logical-key (or (:covered-originals expr)
-                                  (:covers expr))]
-              (update costs logical-key
-                      (fn [previous]
-                        (if (some? previous)
-                          (min (double previous) (double cost))
-                          (double cost)))))
-            costs))
-        {}
-        access-plans))))
+  "Charge each logical function call once, independent of how many paths
+  implement it or how cheaply they can execute a prefix."
+  [expressions]
+  (reduce + 0.0
+          (vals (into {}
+                      (keep (fn [{:keys [covered-originals covers
+                                         conventional-cost]}]
+                              (when conventional-cost
+                                [(or covered-originals covers)
+                                 conventional-cost])))
+                      expressions))))
 
 (defn estimated-fragment-join-cost
   [joins operators initial-size]

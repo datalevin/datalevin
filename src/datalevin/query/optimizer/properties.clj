@@ -16,6 +16,7 @@
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.access-plan :as access
     :refer [access-join-from-bound check-access-bindings]]
+   [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates
     :refer [conventional-access-cost estimate-hash-join-cost
             estimate-link-cost estimate-round estimated-fragment-join-cost
@@ -35,13 +36,12 @@
         graph))
 
 (defn- conventional-price
-  [context properties demand access-plans]
+  [context properties demand samples access-cost]
   (let [plan-size     (estimated-plan-size context)
         base-cost     (estimated-plan-cost context)
-        late          (estimated-late-cost context plan-size access-plans)
+        late          (estimated-late-cost context plan-size samples)
         size          (:output-size late)
         late-cost     (:cost late)
-        access-cost   (conventional-access-cost access-plans)
         effective-late-cost
         (max (double late-cost) (double access-cost))
         enforcer-cost (top-k-enforcer-cost size demand)
@@ -456,21 +456,26 @@
                                              (not (:unavailable? %))))
                                (map-indexed #(assoc %2 :access-id %1)))
                              access-plans)
+          bindings     (if (= #{} (:result-set context))
+                         (:required-vars demand)
+                         (:bindings (delivery/ordinary-rows context)))
           baseline
           (assoc (qplan/->PhysicalProperties
                    (:ordering demand) false true :exact
                    #{:complete :top-k-enforced})
-                 :bindings (:required-vars demand))
+                 :bindings (set/intersection bindings (:required-vars demand)))
+          logical-cost (conventional-access-cost (map :expr executable))
           subsets      (access-subset-memo executable)
           evidence     {:key logical-key :executable executable
                         :baseline baseline :subsets subsets
                         :conventional
                         (delay (conventional-price context baseline demand
-                                                   access-plans))}
+                                                   executable logical-cost))}
           memo         (memo/optimize logical-key demand evidence
                                       access-family)]
-      (assoc context :access-plans executable
-             :property-memo (assoc (bind-access-root memo) :subsets subsets)))
+      (cond-> (assoc context :access-plans executable)
+        memo (assoc :property-memo
+                    (assoc (bind-access-root memo) :subsets subsets))))
     context))
 
 (defn selected-alternative
