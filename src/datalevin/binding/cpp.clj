@@ -13,6 +13,7 @@
   (:require
    [clojure.string :as s]
    [datalevin.binding.cpp.buffer :as buffer]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.binding.cpp.catalog :as catalog]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.binding.cpp.lifecycle :as lifecycle]
@@ -779,6 +780,7 @@
             (try
               (when rtx (close-resolution-cursor! rtx))
               (Util/checkRc (DTLV/mdb_drop (.get txn) (.get dbi) 0))
+              (when (= dbi-name c/ave) (card/clear-counts! this txn))
               (when-not rtx (.commit txn))
               (finally (when-not rtx (.close txn)))))
           (catch Util$MapFullException _
@@ -940,6 +942,7 @@
                         (if dbi
                           (write/transact1* txs dbi txn k-type v-type)
                           (write/transact* txs dbis txn)))
+                      (card/flush-counts! dbis txn)
                       (when (:max-val-size-changed? @info)
                         (write/transact* [[:put c/kv-info :max-val-size
                                            (:max-val-size @info)]]
@@ -959,6 +962,7 @@
                           (do (.reset-write this)
                               (raise "DB resized" {:resized true}))))
                       (catch Exception e
+                        (.takeDistinctChanges txn)
                         (when one-shot? (.close txn))
                         (if (or (= :ha/write-rejected (:error (ex-data e)))
                                 (l/blind-unique-collision? e))
@@ -1558,6 +1562,7 @@
     (fn [rows]
       (try
         (write/apply-frozen-rows* rows dbis txn)
+        (card/flush-counts! dbis txn)
         ;; Value buffers can grow while applying already-encoded bytes. Persist
         ;; their new size in this same transaction, as transact-kv does.
         (when (:max-val-size-changed? @info)
@@ -1573,6 +1578,7 @@
           (.reset-write wdb)
           (raise "DB resized" {:resized true}))
         (catch Exception e
+          (.takeDistinctChanges txn)
           (if (or (= :ha/write-rejected (:error (ex-data e)))
                   (l/blind-unique-collision? e))
             (throw e)

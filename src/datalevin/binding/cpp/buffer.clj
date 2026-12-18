@@ -49,6 +49,7 @@
   (^void putValId [^long id]))
 
 (definterface IEncodedInput
+  (^datalevin.cpp.BufVal valueBuffer [])
   (^java.nio.ByteBuffer encodedKeyInput [])
   (^java.nio.ByteBuffer encodedValueInput []))
 
@@ -257,6 +258,7 @@
   (dbi-value-codec [_] value-codec)
 
   IEncodedInput
+  (valueBuffer [_] vp)
   ;; Consume before native put/delete or the next serialization on this DBI.
   ;; Compression consumes scratch position but leaves raw bytes in [0, limit).
   (encodedKeyInput [_] (if key-codec k-comp-bf (.inBuf kp)))

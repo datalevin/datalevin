@@ -45,7 +45,9 @@
     (is (= #{:sum :multiplicity}
            (req/branch-needs (req/result parsed) '?p '?i)))
     (is (= #{:multiplicity} (req/branch-needs consumer '?p '?l)))
-    (is (= #{:existence} (req/branch-needs consumer '?p '?z)))))
+    (is (= #{:existence} (req/branch-needs consumer '?p '?z)))
+    (is (= #{:distinct-keys}
+           (req/branch-needs (req/result parsed) '?i '?p)))))
 
 (deftest counts-cannot-recover-identities
   (is (req/supplies? #{:existence} #{:multiplicity}))
@@ -55,40 +57,49 @@
   (let [form '[:find (count-distinct ?i) . :with ?p
                :where [?p :i ?i] [?p :l ?l]]
         reqs (req/result (dp/parse-query form))]
-    (is (contains? (req/branch-needs reqs '?p '?i) :distinct-keys))))
+    (is (contains? (req/branch-needs reqs '?p '?i) :distinct-keys)))
+  (testing "a scalar minimum cannot supply the two smallest values"
+    (let [form '[:find ?p (min 2 ?i) :where [?p :i ?i] [?p :l ?l]]
+          reqs (req/result (dp/parse-query form))]
+      (is (contains? (req/branch-needs reqs '?p '?i) :bindings)))))
 
 (deftest retained-witnesses-determine-the-product
   (with-open [^Closeable conn (database)]
     (d/transact! conn [{:db/id 1 :i [1 2 3] :l [2 3 4 5]}
                        {:db/id 2 :i [1 2]}
                        {:db/id 3 :l [3 4]}])
-    (let [match #{:existence}
-          count #{:multiplicity}]
+    (let [match  #{:existence}
+          weight #{:multiplicity}]
       (doseq [[with expected needs]
               [[[] 1 [match match]]
-               ['[:with ?i] 3 [count match]]
-               ['[:with ?l] 4 [match count]]
-               ['[:with ?i ?l] 12 [count count]]]]
+               ['[:with ?i] 3 [weight match]]
+               ['[:with ?l] 4 [match weight]]
+               ['[:with ?i ?l] 12 [weight weight]]]]
         (let [form     (into (into '[:find (count ?p) .] with)
                              '[:where [?p :i ?i] [?p :l ?l]])
               plan     (compare-plan @conn form)
               summary  (:fused-aggregation plan)
-              branches (:branches summary)]
-          (is (= expected (:result plan) (:input-tuples summary)))
-          (is (= 1 (:entities summary)))
+              branches (get-in plan [:consumer-requirements :branches])]
+          (is (= expected (:result plan)))
+          ;; :i is the cheaper scan. Retaining it alone needs no expansion.
+          (if (some #{'?l} with)
+            (do (is (= expected (:input-tuples summary)))
+                (is (= 1 (:entities summary)))
+                (is (every? #(req/supplies? (:needs %) (:delivers %))
+                            branches)))
+            (is (= :conventional
+                   (get-in plan [:executed-plan-alternative :kind]))))
           (is (= needs (mapv :needs branches)))
           (is (= '[?p ?p] (mapv :per branches)))
           (is (= '[?i ?l] (mapv :var branches)))
           (is (= (set (rest with))
-                 (get-in plan [:consumer-requirements :with])))
-          (is (every? #(req/supplies? (:needs %) (:delivers %))
-                      branches)))))))
+                 (get-in plan [:consumer-requirements :with]))))))))
 
 (deftest contributions-ignore-unretained-values
   (with-open [^Closeable conn (database)]
     (d/transact! conn [{:db/id 1 :i [-3 1] :l [1 2 3] :k [3 4]}
                        {:db/id 2 :i [1] :l [3 4] :k [4]}
-                       {:db/id 3 :i [8] :k [3]}])
+                       {:db/id 3 :i [8 9 10] :k [3]}])
     (let [db   @conn
           form '[:find ?p (sum ?i) (avg ?i) (count-distinct ?i)
                  (min ?i) (max ?i)
@@ -96,7 +107,7 @@
           plan (compare-plan db form)]
       (is (= [[1 -2 -1.0 2 -3 1] [2 1 1.0 1 1 1]] (:result plan)))
       (is (= [#{:multiplicity :min :max :sum} #{:existence}]
-             (mapv :needs (get-in plan [:fused-aggregation :branches]))))
+             (mapv :needs (get-in plan [:consumer-requirements :branches]))))
       (testing "one attribute can provide multiple independent witnesses"
         (let [self '[:find (sum ?i) . :with ?p ?j
                      :where [?p :i ?i] [?p :i ?j] [?p :i ?z] [?p :l ?l]]
@@ -121,10 +132,30 @@
                     :where [?p :i ?i] [?p :l ?l]]
                   '[:find (count-distinct ?i) . :with ?p
                     :where [?p :i ?i] [?p :l ?l]]
+                  '[:find [(count-distinct ?i) (count ?l)] :with ?p
+                    :where [?p :i ?i] [?p :l ?l]]
                   '[:find (count ?p) . :where [?p :i ?i] [?p :l ?i]]
                   '[:find (count ?p) . :with ?i
                     :where [?p :i ?i] [?p :l ?l] [(< ?i ?l)]]
                   '[:find (count ?p) . :with ?k
                     :where [?p :i ?i] [?p :l ?l] [?p :k ?k] [(> ?k 2)]]]]
       (let [plan (compare-plan @conn form)]
-        (is (nil? (get-in plan [:fused-aggregation :branches])))))))
+        (is (not-any? :delivers
+                      (get-in plan [:consumer-requirements :branches])))))))
+
+(deftest explain-keeps-the-outer-consumer
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :i [1 2]} {:db/id 2 :i [2 3]}])
+    (let [form '[:find ?i :with ?p :in $ ?limit
+                 :where [?p :i ?i] :order-by [?i :desc] :limit ?limit]]
+      (is (= [[3] [2] [2]] (d/q form @conn 3)))
+      (doseq [run? [false true]]
+        (let [plan (d/explain {:run? run? :evidence? true} form @conn 3)
+              reqs (:consumer-requirements plan)]
+          (is (= '#{?p ?i} (:basis reqs)))
+          (is (= '#{?p} (:with reqs)))
+          (is (= '[?i :desc] (:ordering reqs)))
+          (is (= 3 (:limit reqs)))
+          (when run?
+            ;; Relation explain reports rows before ordering and windowing.
+            (is (= {[1] 1 [2] 2 [3] 1} (frequencies (:result plan))))))))))

@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan :as qplan]
    [datalevin.scan :as cursor]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan])
@@ -206,7 +207,7 @@
   "Start with the smallest index. Limit the size of the entity table
   and avoid full scans of disproportionately large branches."
   [store lmdb schema
-   {:keys [attrs selector numeric aggregates factors] :as spec}]
+   {:keys [attrs selector numeric aggregates weights] :as spec}]
   (let [sizes  (into {} (map (fn [a] [a (i/a-size store a)]))
                      (distinct attrs))
         order  (sort-by sizes (keys sizes))
@@ -218,14 +219,16 @@
         bytes  (+ (if selector 256 192) (* 8 (long (:width layout))))
         cap    (quot heap (* 8 bytes))
         [op a] (first aggregates)
-        weights
-        (keep #(when (:multiplicity (:needs %)) (:attr %)) factors)
-        general? (or (< (count weights) (count factors))
-                     (< 1 (count aggregates)))]
+        general?
+        (or (< (count weights) (count attrs)) (< 1 (count aggregates)))]
     (when (and (pos? n)
                (if selector
                  (<= (long size) cap)
-                 (and (<= (long (sizes (last order))) (* 32 n))
+                 ;; If the sole retained branch is already a cheapest
+                 ;; scan, ordinary EAV checks need no further expansion.
+                 (and (or (< 1 (count weights))
+                          (< n (long (sizes (first weights)))))
+                      (<= (long (sizes (last order))) (* 32 n))
                       (<= n cap))))
       (assoc spec
              :initial-size (min 65536 n)
@@ -246,7 +249,6 @@
                                   :factored-aggregate
                                   (keyword (str "factored-" op)))
                       :attributes attrs
-                      :branches factors
                       :branch-sizes (mapv sizes attrs)}
                general? (assoc :aggregates aggregates)
                (and (not general?)
@@ -273,9 +275,24 @@
                    :schema-revision (metadata/schema-revision lmdb)))))
       (finally (i/return-rtx lmdb rtx)))))
 
+(defn- choose [^DB database {:keys [factors] :as spec}]
+  (let [weights (into [] (keep #(when (:multiplicity (:needs %)) (:attr %)))
+                      factors)]
+    ;; With no multiplicative inputs, ordinary existence checks suffice.
+    (when (seq weights)
+      (let [lmdb    (db/standalone-local-kv database)
+            numeric (into #{} (keep numeric-input) factors)]
+        (when (and lmdb
+                   (instance? CppLMDB (kv/raw-lmdb lmdb))
+                   (not (db/pending-tx-cache? database)))
+          (plan-at database lmdb
+                   (assoc spec :numeric numeric :weights weights
+                          :factors (mapv #(delivery numeric %) factors))))))))
+
 (defn plan
   "Require a standalone reader with nested snapshot reuse for all scans."
-  [{:keys [parsed-q graph sources rules rels late-clauses access-plans]}]
+  [{:keys [parsed-q graph sources rules rels late-clauses access-plans]
+    :as   context}]
   (when (and *enabled?*
              (<= 2 (count (:qwhere parsed-q)))
              (some dp/aggregate? (dp/find-elements (:qfind parsed-q)))
@@ -290,16 +307,14 @@
     (when-let [spec (if (some #(instance? Predicate %) (:qwhere parsed-q))
                       (range-layout parsed-q graph)
                       (layout parsed-q))]
-      (let [^DB database (sources '$)
-            lmdb         (db/standalone-local-kv database)
-            numeric      (into #{} (keep numeric-input) (:factors spec))]
-        (when (and lmdb
-                   (instance? CppLMDB (kv/raw-lmdb lmdb))
-                   (not (db/pending-tx-cache? database)))
-          (plan-at database lmdb
-                   (assoc spec :numeric numeric
-                          :factors (mapv #(delivery numeric %)
-                                         (:factors spec)))))))))
+      (let [choice (choose (sources '$) spec)]
+        (when qplan/*explain*
+          (let [names   (::req/original-vars context)
+                factors (:factors (or choice spec))]
+            (vswap! qplan/*explain* assoc-in
+                    [:consumer-requirements :branches]
+                    (mapv #(update % :var (fn [v] (get names v v))) factors))))
+        choice))))
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 
@@ -442,8 +457,7 @@
 
 (defn- multiplicity
   "Every attribute must be present. Multiply only retained witnesses,
-  including repeated occurrences of the same attribute. An empty product
-  contributes one per qualifying entity."
+  including repeated occurrences of the same attribute."
   ^long [^longs state ^longs checks ^longs offsets]
   (let [n (alength offsets)]
     (loop [i 0]

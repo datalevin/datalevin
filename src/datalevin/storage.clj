@@ -14,6 +14,7 @@
    [clojure.string :as str]
    [datalevin.async :as a]
    [datalevin.binding.cpp :as cpp]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.bits :as b]
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
@@ -972,17 +973,19 @@
              (datom->indexable lmdb schema (d/datom c/emax a nil) true)] :avg))
         0)))
 
-  ;; Each transaction updates AVE's entry and distinct key counts along
-  ;; with its datoms. Read the counts and sampled ranks on one revision.
+  ;; Read the native population and sampled ranks on one revision.
   (e-sample [this a]
     (cd/with-snapshot lmdb
       (.sample-ave-tuples-list this a (.a-size this a)
                                [[[:closed c/v0] [:closed c/vmax]]] nil false)))
 
   (default-ratio [this a]
-    (cd/with-snapshot lmdb
-      (let [card ^long (.cardinality this a)]
-        (if (zero? card) 1.0 (/ (double (.a-size this a)) card)))))
+    (with-read-schema [schema]
+      (if (:db/unique (schema a))
+        1.0
+        (cd/with-snapshot lmdb
+          (let [n ^long (.cardinality this a)]
+            (if (zero? n) 1.0 (/ (double (.a-size this a)) n)))))))
 
   (analyze [this a]
     (analyze-attributes this a i/e-sample i/default-ratio))
@@ -1020,14 +1023,19 @@
 
   (cardinality [_ a]
     (with-read-schema [schema]
-      (if (:db/aid (schema a))
-        (key-range-count
-          lmdb c/ave
-          [:closed
-           (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
-           (datom->indexable lmdb schema (d/datom c/emax a nil) true)]
-          :avg)
-        0)))
+      (let [props (schema a)
+            aid   (:db/aid props)]
+        (if (and aid
+                 (not (:db/noindex props)))
+          (or (get-value lmdb c/meta (card/count-key aid) :int-int :id)
+              ;; Existing databases acquire a counter on the first write.
+              (key-range-count
+                lmdb c/ave
+                [:closed
+                 (datom->indexable lmdb schema (d/datom c/e0 a nil) false)
+                 (datom->indexable lmdb schema (d/datom c/emax a nil) true)]
+                :avg))
+          0))))
 
   (head [this index low-datom high-datom]
     (with-read-schema [attrs]
@@ -3920,6 +3928,7 @@
 
 (defn- open-dbis
   [lmdb]
+  (open-dbi lmdb c/meta {:key-size c/+max-key-size+})
   ;; AVE duplicate values are fixed-width entity IDs. The binding keeps
   ;; DUPFIXED DBI values raw even when the environment compresses values.
   (open-list-dbi lmdb c/ave {:key-size c/+max-key-size+
@@ -3934,7 +3943,6 @@
                                :flags flags}))
   (open-dbi lmdb c/giants {:key-size c/+id-bytes+})
   (open-dbi lmdb c/ha-client-ops)
-  (open-dbi lmdb c/meta {:key-size c/+max-key-size+})
   (open-dbi lmdb c/opts {:key-size c/+max-key-size+})
   (open-dbi lmdb c/schema {:key-size c/+max-key-size+})
   (open-dbi lmdb c/secondary-index-jobs {:key-size c/+max-key-size+}))

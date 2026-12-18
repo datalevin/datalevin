@@ -11,6 +11,7 @@
   "Datom and KV write path for the native LMDB binding."
   (:require
    [datalevin.binding.cpp.buffer]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.kv.encoding :as encoding]
@@ -58,17 +59,26 @@
 (defn- put-tx
   [^DBI dbi txn ^KVTxData tx]
   (case (.-op tx)
-    :clear    (Util/checkRc (DTLV/mdb_drop (.get ^Txn txn)
-                                        (.get ^Dbi (.-db dbi)) 0))
+    :clear    (do (Util/checkRc (DTLV/mdb_drop (.get ^Txn txn)
+                                               (.get ^Dbi (.-db dbi)) 0))
+                  (when (= c/ave (.dbi-name dbi))
+                    (card/clear-counts! (.-lmdb dbi) txn)))
     :put      (do (.put-key dbi (.-k tx) (.-kt tx))
+                  (when (= c/ave (.dbi-name dbi))
+                    (card/before-add! dbi txn))
                   (.put-val dbi (.-v tx) (.-vt tx))
                   (if-let [f (.-flags tx)]
                     (.put dbi txn f)
                     (.put dbi txn)))
     :del      (do (.put-key dbi (.-k tx) (.-kt tx))
-                  (.del dbi txn))
+                  (if (= c/ave (.dbi-name dbi))
+                    (card/delete! dbi txn true)
+                    (.del dbi txn)))
     :put-list (let [vs (.-v tx)]
                 (.put-key dbi (.-k tx) (.-kt tx))
+                (when (and (= c/ave (.dbi-name dbi))
+                           (seq vs))
+                  (card/before-add! dbi txn))
                 (doseq [v vs]
                   (.put-val dbi v (.-vt tx))
                   (.put dbi txn)))
@@ -78,9 +88,12 @@
                 (.put-key dbi (.-k tx) (.-kt tx))
                 (doseq [v vs]
                   (.put-val dbi v vt)
-                  (.del dbi txn false)
-                  ;; mdb_del may mutate the native key if value is missing
-                  (.reset kp)))))
+                  (if (= c/ave (.dbi-name dbi))
+                    (card/delete! dbi txn false)
+                    (do
+                      (.del dbi txn false)
+                      ;; A missing value may replace the native key pointer.
+                      (.reset kp)))))))
 
 (declare transact-datom-list*)
 
@@ -254,6 +267,7 @@
     :put
     (do
       (.put-key dbi (.-k tx) (.-kt tx))
+      (when (= c/ave (.dbi-name dbi)) (card/before-add! dbi txn))
       (.put-val dbi (.-v tx) (.-vt tx))
       (let [row (encoding/capture batch tx
                                   (.encodedKeyInput ^IEncodedInput dbi)
@@ -265,7 +279,9 @@
       (.put-key dbi (.-k tx) (.-kt tx))
       (let [row (encoding/capture
                   batch tx (.encodedKeyInput ^IEncodedInput dbi) nil)]
-        (.del dbi txn)
+        (if (= c/ave (.dbi-name dbi))
+          (card/delete! dbi txn true)
+          (.del dbi txn))
         row))
     ;; List operations encode a collection in WAL and individual elements in
     ;; LMDB. Preserve that format and their existing per-element write behavior.
@@ -324,40 +340,14 @@
                  (== (.-e tx) (.-e following)))
         (.-avg following)))))
 
-(defn- put-datom-tx
-  [^DBI ave ^DBI eav txn ^DatomKVTxData tx following]
-  (let [e   (.-e tx)
-        avg (.-avg tx)]
-    (if (.-added? tx)
-      (do
-        (.put-key ave avg :raw)
-        (.putValId ave e)
-        (.put ave txn)
-        (.putKeyId eav e)
-        (.put-val eav avg :raw)
-        (.put eav txn))
-      (do
-        (let [^BufVal kp (.-kp ave)]
-          (.put-key ave avg :raw)
-          (.putValId ave e)
-          (.del ave txn false)
-          ;; mdb_del may mutate the native key if value is missing
-          (.reset kp))
-        (.putKeyId eav e)
-        (.put-val eav avg :raw)
-        (delete-eav! eav txn (datom-replacement tx following))))))
-
 (defn- put-ave-datom-tx
   [^DBI ave txn ^DatomKVTxData tx]
-  (let [e   (.-e tx)
-        avg (.-avg tx)]
-    (.put-key ave avg :raw)
-    (.putValId ave e)
-    (if (.-added? tx)
-      (.put ave txn)
-      (let [^BufVal kp (.-kp ave)]
-        (.del ave txn false)
-        (.reset kp)))))
+  (.put-key ave (.-avg tx) :raw)
+  (when (.-added? tx) (card/before-add! ave txn))
+  (.putValId ave (.-e tx))
+  (if (.-added? tx)
+    (.put ave txn)
+    (card/delete! ave txn false)))
 
 (defn- put-eav-datom-tx
   [^DBI eav txn ^DatomKVTxData tx following]
@@ -368,6 +358,11 @@
     (if (.-added? tx)
       (.put eav txn)
       (delete-eav! eav txn (datom-replacement tx following)))))
+
+(defn- put-datom-tx
+  [ave eav txn tx following]
+  (put-ave-datom-tx ave txn tx)
+  (put-eav-datom-tx eav txn tx following))
 
 (defn- put-eav-datom-append-tx
   [^DBI eav ^Cursor cur ^DatomKVTxData tx ^long flags]
@@ -426,14 +421,12 @@
             i))))))
 
 (defn- put-ave-multiple-chunk!
-  [^DBI ave ^Cursor cur ^objects datoms start item-count flags ^BufVal values]
-  (let [start                   (long start)
-        item-count              (long item-count)
-        flags                   (long flags)
-        end                     (+ start item-count)
-        ^DatomKVTxData first-tx (aget datoms (int start))
-        ^ByteBuffer bf          (.inBuf values)]
-    (.put-key ave (.-avg first-tx) :raw)
+  [^Cursor cur ^objects datoms start item-count flags ^BufVal values]
+  (let [start          (long start)
+        item-count     (long item-count)
+        flags          (long flags)
+        end            (+ start item-count)
+        ^ByteBuffer bf (.inBuf values)]
     (.clear bf)
     (loop [i start]
       (when (< i end)
@@ -448,7 +441,7 @@
                {:expected item-count :written written})))))
 
 (defn- put-ave-multiple-run!
-  [^DBI ave ^Cursor cur ^objects datoms start end flags ^BufVal values
+  [^Cursor cur ^objects datoms start end flags ^BufVal values
    observer flags-observer]
   (let [start (long start)
         end   (long end)
@@ -457,7 +450,7 @@
       (when (< i end)
         (let [item-count (long
                            (min (long ave-multiple-max-items) (- end i)))]
-          (put-ave-multiple-chunk! ave cur datoms i item-count flags values)
+          (put-ave-multiple-chunk! cur datoms i item-count flags values)
           (when observer (observer item-count))
           (when flags-observer (flags-observer item-count flags))
           (recur (+ i item-count)))))))
@@ -468,7 +461,6 @@
         flags (if (.-no-overwrite? tx)
                 (bit-or flags DTLV/MDB_NOOVERWRITE)
                 flags)]
-    (.put-key ave (.-avg tx) :raw)
     (.putValId ave (.-e tx))
     (if (.-no-overwrite? tx)
       (when-not (.tryPut cur (int flags))
@@ -492,40 +484,45 @@
           ;; AVE values are fixed-width entity IDs, so one sorted
           ;; (attribute, value) segment crosses JNI in one MDB_MULTIPLE call.
           (put-ave-multiple-run!
-            ave cur datoms start end flags values observer flags-observer))
+            cur datoms start end flags values observer flags-observer))
         (loop [i start]
           (when (< i end)
             (put-ave-added-datom!
               ave cur ^DatomKVTxData (aget datoms (int i)) flags)
             (recur (unchecked-inc i))))))))
 
-(defn- ave-last-existing-eid
-  [^DBI ave ^Cursor cur ^DatomKVTxData first-tx]
-  (.put-key ave (.-avg first-tx) :raw)
-  (when (.seek cur DTLV/MDB_SET)
-    (when-not (.seek cur DTLV/MDB_LAST_DUP)
-      (raise "Unable to read the last AVE duplicate" {}))
-    (.getLong ^ByteBuffer (.outBuf ^BufVal (.val cur)))))
-
-(defn- ave-appenddup-start
-  [^DBI ave ^Cursor cur ^objects datoms start end
-   ^Boolean all-new-entities?]
-  (let [start (long start)
-        end   (long end)]
-    (if all-new-entities?
-      start
-      (if-let [last-e (ave-last-existing-eid
-                        ave cur ^DatomKVTxData (aget datoms (int start)))]
-        (let [last-e (long last-e)]
-          (loop [i start]
-            (if (and (< i end)
-                     (<= (.-e ^DatomKVTxData (aget datoms (int i))) last-e))
-              (recur (unchecked-inc i))
-              i)))
-        start))))
+(defn- prepare-ave-run!
+  "Encode the shared key once. Reuse the duplicate boundary lookup for
+  counting when the run is eligible for an append-only tail."
+  [^DBI ave ^Cursor cur txn ^objects datoms start end all-new-entities?]
+  (let [start             (long start)
+        end               (long end)
+        ^DatomKVTxData tx (aget datoms (int start))]
+    (.put-key ave (.-avg tx) :raw)
+    (if (or all-new-entities?
+            (< (- end start) (long ave-multiple-min-items)))
+      (do
+        (card/before-add! ave txn)
+        (if all-new-entities? start end))
+      (if (.seek cur DTLV/MDB_SET)
+        (do
+          (card/record! ave txn 0)
+          (when-not (.seek cur DTLV/MDB_LAST_DUP)
+            (raise "Unable to read the last AVE duplicate" {}))
+          (let [last-e (.getLong ^ByteBuffer (.outBuf ^BufVal (.val cur)))]
+            (.reset ^BufVal (.key cur))
+            (.reset ^BufVal (.val cur))
+            (loop [i start]
+              (if (and (< i end)
+                       (<= (.-e ^DatomKVTxData (aget datoms (int i))) last-e))
+                (recur (unchecked-inc i))
+                i))))
+        (do
+          (card/record! ave txn 1)
+          start)))))
 
 (defn- put-ave-add-only-runs!
-  [^DBI ave ^Cursor cur ^objects datoms n
+  [^DBI ave ^Cursor cur txn ^objects datoms n
    ^Boolean all-new-entities? observer flags-observer]
   (let [n (long n)]
     (loop [i 0]
@@ -535,13 +532,8 @@
             ;; Unique keys were inserted before the EAV pass.
             (recur (unchecked-inc i))
             (let [end          (ave-multiple-run-end datoms i n)
-                  item-count   (- end i)
-                  append-start (if (or all-new-entities?
-                                       (>= item-count
-                                           (long ave-multiple-min-items)))
-                                 (ave-appenddup-start
-                                   ave cur datoms i end all-new-entities?)
-                                 end)]
+                  append-start (prepare-ave-run! ave cur txn datoms i end
+                                                 all-new-entities?)]
               (put-ave-added-segment!
                 ave cur datoms i append-start (int 0) observer flags-observer)
               (put-ave-added-segment!
@@ -641,7 +633,9 @@
           (let [^DatomKVTxData tx (aget datoms i)]
             (when (.-no-overwrite? tx)
               (try
+                (.put-key ave (.-avg tx) :raw)
                 (put-ave-added-datom! ave cur tx (int 0))
+                (card/record! ave txn 1)
                 (catch Exception e
                   (when (l/blind-unique-collision? e)
                     (dotimes [j i]
@@ -734,32 +728,31 @@
       (with-open [^Cursor cur (.multipleWriteCursor ^IMultipleBuffer ave txn)]
         (if add-only?
           (put-ave-add-only-runs!
-            ave cur datoms n all-new-entities? observer flags-observer)
+            ave cur txn datoms n all-new-entities? observer flags-observer)
           (loop [i 0]
             (when (< i n)
               (let [^DatomKVTxData tx (aget datoms i)]
                 (if (and (.-dupfixed? ave)
                          (.-added? tx)
                          (not (.-no-overwrite? tx)))
-                  (let [end (ave-added-run-end datoms i n)]
-                    (if (= end (inc i))
-                      (put-ave-added-datom! ave cur tx (int 0))
-                      (let [append-start (ave-appenddup-start
-                                           ave cur datoms i end false)]
-                        ;; Existing duplicates are idempotent scalar puts. The
-                        ;; strictly increasing tail contains only fresh IDs.
-                        (loop [j i]
-                          (when (< j (long append-start))
-                            (put-ave-added-datom! ave cur (aget datoms j)
-                                                  (int 0))
-                            (recur (unchecked-inc j))))
-                        (put-ave-added-segment!
-                          ave cur datoms append-start end DTLV/MDB_APPENDDUP
-                          observer flags-observer)))
+                  (let [end          (ave-added-run-end datoms i n)
+                        append-start (prepare-ave-run! ave cur txn datoms i
+                                                       end false)]
+                    ;; Existing duplicate IDs need idempotent scalar puts.
+                    (loop [j i]
+                      (when (< j (long append-start))
+                        (put-ave-added-datom! ave cur (aget datoms j) (int 0))
+                        (recur (unchecked-inc j))))
+                    (put-ave-added-segment!
+                      ave cur datoms append-start end DTLV/MDB_APPENDDUP
+                      observer flags-observer)
                     (recur end))
                   (do
                     (if (.-added? tx)
-                      (put-ave-added-datom! ave cur tx (int 0))
+                      (do
+                        (.put-key ave (.-avg tx) :raw)
+                        (card/before-add! ave txn)
+                        (put-ave-added-datom! ave cur tx (int 0)))
                       (put-ave-datom-tx ave txn tx))
                     (recur (unchecked-inc i))))))))))))
 

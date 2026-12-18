@@ -485,21 +485,21 @@
   ([parsed-q]
    (unused-var-replacements parsed-q nil))
   ([parsed-q bound-vars]
-  (let [in-vars (into #{} (map :symbol) (dp/collect-vars-distinct
-                                           (:qin parsed-q)))
-        used    (set/union (req/basis parsed-q) in-vars (set bound-vars))
-        {:keys [counts kinds protected]}
-        (collect-var-usage (:qwhere parsed-q))]
-    (into {}
-          (keep (fn [[sym n]]
-                  (when (and (= 1 n)
-                             (not (contains? used sym))
-                             (not (contains? protected sym)))
-                    (let [kind (get kinds sym)]
-                      [sym (if (contains? kind :binding)
-                             '_
-                             (qu/placeholder-sym sym))]))))
-          counts))))
+   (let [inputs (dp/collect-vars-distinct (:qin parsed-q))
+         used   (set/union (req/basis parsed-q) (set bound-vars)
+                           (into #{} (map :symbol) inputs))
+         {:keys [counts kinds protected]}
+         (collect-var-usage (:qwhere parsed-q))]
+     (into {}
+           (keep (fn [[sym n]]
+                   (when (and (= 1 n)
+                              (not (contains? used sym))
+                              (not (contains? protected sym)))
+                     (let [kind (get kinds sym)]
+                       [sym (if (contains? kind :binding)
+                              '_
+                              (qu/placeholder-sym sym))]))))
+           counts))))
 
 (defn- replace-unused-vars-form
   [form replacements]

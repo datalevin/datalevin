@@ -11,6 +11,7 @@
   "Native DBI catalog changes and retained catalog snapshots."
   (:require
    [datalevin.binding.cpp.buffer :as buffer]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.bits :as b]
    [datalevin.buffer :as bf]
@@ -46,6 +47,11 @@
   (assert (< ^long key-size 512) "Key size cannot be greater than 511 bytes")
   (locking dbis
     (let [{info-dbis :dbis max-dbis :max-dbs} @info]
+      ;; Physical replay may open just the index. Restore the destination
+      ;; for its derived counts before entering the native write transaction.
+      (when (and (= dbi-name c/ave)
+                 (contains? info-dbis c/meta))
+        (i/get-dbi lmdb c/meta false))
       ;; A known DBI can always be reopened: it does not consume another LMDB
       ;; named-database slot. This matters when an environment already has
       ;; max-dbs persisted DBIs and is opened by a fresh process.
@@ -174,6 +180,7 @@
           ;; del=1 closes the native handle immediately, even if the commit
           ;; or later metadata update fails. Its wrapper must be retired.
           (vreset! dropped? true)
+          (when (= dbi-name c/ave) (card/clear-counts! lmdb txn))
           (.commit txn)
           (vswap! info update :dbis dissoc dbi-name)
           (vswap! info update :custom-dbis disj dbi-name)

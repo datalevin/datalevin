@@ -19,6 +19,8 @@
    [datalevin.query.execute.ordered-range :as ordered-range]
    [datalevin.query.execute.point-lookup :as point]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-optimizer :as qo]
@@ -91,13 +93,6 @@
                     (and qcache/*cache?*
                          *cache?*) run-native-query)))
 
-(defn- plan-only
-  [q & inputs]
-  (with-query-runtime
-    (let [parsed-q (qcache/parsed-q q)]
-      (qexec/mark-parsing-finished!)
-      (qcache/run-query parsed-q inputs #(qexec/plan* parsed-q %)))))
-
 (defn count-plan
   "Count tuples produced by an optimizable where-clause plan without retaining
   its final output. Intended for offline cardinality experiments."
@@ -112,17 +107,22 @@
 
 (defn- explain-plan
   [{:keys [run? intermediate-counts?]
-    :or   {run? false intermediate-counts? true}} & args]
+    :or   {run? false intermediate-counts? true}} query & inputs]
   (binding [qplan/*explain*              (volatile! {})
             qplan/*intermediate-counts?* intermediate-counts?
             qcache/*cache?*              false
             qcache/*query-cache*         *query-cache*
             qo/*plan-cache*              *plan-cache*
             qplan/*start-time*           (System/nanoTime)]
-    (if run?
-      (do (apply perform args) @qplan/*explain*)
-      (do (apply plan-only args)
-          (dissoc @qplan/*explain* :actual-result-size :execution-time)))))
+    (let [parsed (qcache/parsed-q query)
+          root   (qexec/resolve-window parsed inputs)]
+      (qexec/mark-parsing-finished!)
+      (qcache/run-query root inputs (when-not run? #(qexec/plan* root %)))
+      ;; Rewrites and access subqueries may have a different projection.
+      ;; Describe the requested result even on a point lookup or fast path.
+      (cond-> (update @qplan/*explain* :consumer-requirements
+                      #(population/describe (merge (req/result root) %)))
+        (not run?) (dissoc :actual-result-size :execution-time)))))
 
 (defn- explain*
   [opts & args]

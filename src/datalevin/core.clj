@@ -891,7 +891,10 @@ Only usable for debug output.
 
 (def ^{:arglists '([db a])
        :doc
-       "Count the number of unique values of an attribute in a Datalog db."}
+       "Count the distinct values of an indexed attribute in a Datalog db.
+  Transactions maintain this count alongside the index. For databases
+  created before count tracking, reads count index keys until the first
+  write to that attribute initializes the count."}
   cardinality db/-cardinality)
 
 (def ^{:arglists '([db])
