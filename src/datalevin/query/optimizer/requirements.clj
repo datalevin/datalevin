@@ -361,10 +361,16 @@
                  (reduction aggregates with (map :symbol elements))
                  {:requires-bindings? true}))))))
 
+(defn result-order
+  "Resolve sort variables to result columns with the comparator's first
+  match. A count argument can have the same name as the grouping key."
+  [order ^java.util.List find-vars]
+  (mapv #(if (symbol? %) (.indexOf find-vars %) %) order))
+
 (defn grouped-count
   "A count needs the distinct find/with basis within each group. The group
   key itself is constant within a run, so only the other witnesses remain."
-  [{:keys [qfind qhaving qreturn-map] :as parsed}]
+  [{:keys [qfind qhaving qreturn-map qorder qlimit qoffset] :as parsed}]
   (when (and (instance? FindRel qfind)
              (= 2 (count (:elements qfind)))
              (empty? qhaving)
@@ -381,12 +387,18 @@
                  (instance? Variable (first (:args aggregate))))
         (let [key   (:symbol group)
               basis (basis parsed)]
-          {:operator   :grouped-count
-           :key        key
-           :key-column (if key-first 0 1)
-           :basis      basis
-           :witnesses  (disj basis key)
-           :preference {:grouping #{key} :ordering [key :asc]}})))))
+          (cond-> {:operator   :grouped-count
+                   :key        key
+                   :key-column (if key-first 0 1)
+                   :basis      basis
+                   :witnesses  (disj basis key)
+                   :preference {:grouping #{key} :ordering [key :asc]}}
+            (seq qorder)
+            (assoc :ordering (result-order qorder (dp/find-vars qfind)))
+            (and (seq qorder)
+                 (pos-int? qlimit))
+            (assoc :required-count (+ (long (or qoffset 0))
+                                      (long qlimit)))))))))
 
 (defn- contribution [per group-by aggregate]
   (case (when-not (:requires-bindings? aggregate) (:fn aggregate))

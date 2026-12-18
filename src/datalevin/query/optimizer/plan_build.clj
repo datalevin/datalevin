@@ -25,6 +25,7 @@
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.plan-build.join :as join]
@@ -286,15 +287,27 @@
     (identical? choice (memo/prefer-prefix current choice))
     (memo/retain-rival memo/prefer-prefix
                        (pending prev source output choice) current)
-    (:prefix-opportunity prev)
+    (or (:prefix-opportunity choice)
+        (::memo/rival choice)
+        (< (long (:size choice)) (long (:size current))))
     (memo/retain-rival memo/prefer-prefix
                        current (pending prev source output choice))
     :else current))
 
+(defn- within-rival-budget?
+  "Budget one more single-field EAV lookup per saved row. A smaller
+  estimate alone cannot justify an arbitrarily expensive prefix."
+  [best other ^long rows]
+  (let [saved (- (long (:size best)) rows)]
+    (and (pos? saved)
+         (<= (- (double (:cost other)) (double (:cost best)))
+             (double (cost/estimate-scan-v-cost saved 1 0 0))))))
+
 (defn- plans
   [db sources rules node-ids visit-edges
    base-plans groups predecessors prev-plans ratios build-cache]
-  (let [extend
+  (let [width (+ (count base-plans) (count groups))
+        extend
         (fn [plans prev-key prev-key-set prev-plan]
           (let [useful? (:prefix-opportunity prev-plan)]
             (visit-edges
@@ -313,12 +326,16 @@
                                                (int (.-target-id edge)))
                                       (conj prev-key new-e))
                           cur-plan  (plans plan-key)
-                          ;; Keep ties and prefixes that might save grouping
-                          ;; work, even if the cheapest prefix costs less.
+                          ;; Prefix cost alone cannot rule out a smaller
+                          ;; intermediate when more joins remain.
                           eligible? (or (nil? cur-plan)
                                         useful?
                                         (<= (long (:cost prev-plan))
-                                            (long (:cost cur-plan))))]
+                                            (long (:cost cur-plan)))
+                                        (and (< (count (:output cur-plan))
+                                                width)
+                                             (within-rival-budget?
+                                               cur-plan prev-plan 0)))]
                       (if eligible?
                         (let [output (if node-ids
                                        (conj (:out (peek (:steps prev-plan)))
@@ -348,7 +365,7 @@
           (let [members (when-not node-ids (set key))
                 plans   (extend plans key members prefix)]
             (if-let [rival (::memo/rival prefix)]
-              (extend plans key members rival)
+              (extend plans key members (assoc rival ::secondary? true))
               plans)))
         (transient {}) prev-plans))))
 
@@ -429,11 +446,15 @@
 
 (defn- bind-prefixes [db entry shrink?]
   (let [best  (build-extension db entry shrink?)
-        rival (when-let [other (::memo/rival entry)]
+        other (::memo/rival entry)
+        rival (when (and other
+                         (or (nil? best)
+                             (memo/prefix-opportunity other)
+                             (within-rival-budget? entry other (:size other))))
                 (build-extension db other shrink?))]
     (cond
       (nil? best) rival
-      rival (assoc best ::memo/rival (assoc rival ::secondary? true))
+      rival (assoc best ::memo/rival rival)
       :else best)))
 
 (defn- finish-layer
@@ -604,7 +625,7 @@
                                  :else targets)
                  initial-bases (if consumer
                                  (enumeration/ordered-bases
-                                   db initial-bases consumer)
+                                   db initial-bases consumer nodes)
                                  initial-bases)
                  initial-plans (if node-ids
                                  (dp-initial-plans initial-bases node-ids)
@@ -929,9 +950,17 @@
                                             (empty? (:optimizable-not-joins
                                                       context)))
                                    (req/grouped-count parsed-q))
+                  ;; A materialization bound is only valid on the reader
+                  ;; that established it. Unpinned plans cannot use it.
+                  group-key      (if (and group
+                                          (some (comp seq :bound val) nodes))
+                                   [group (evidence/revision db)
+                                    c/hash-join-max-probe-keys]
+                                   group)
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
-                                  projected-vars runtime-key witnesses group]
+                                  projected-vars runtime-key witnesses
+                                  group-key]
                   cache          (plan-cache)
                   cacheable?     (and runtime-key
                                       (cache-data? k))
@@ -947,7 +976,7 @@
                   (:deferred cached)
                   (:attribute-group-planning cached))
                 (let [source-state (plan-sources sources)
-                      nodes        (scan/update-nodes db nodes)]
+                      nodes        (scan/update-nodes db nodes src group)]
                   ;; A zero count has already been verified against the actual
                   ;; index by scan-evidence. Since every graph node is
                   ;; conjunctive, no base sampling or join enumeration can make

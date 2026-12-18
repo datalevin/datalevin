@@ -700,8 +700,9 @@ Only usable for debug output.
         when the query is run. Default is `true`. Set it to `false` when timing
         execution without per-tuple counting overhead.
       * `:evidence?` replans a native query with a private plan cache and
-        returns up to 256 optimizer observations under `:evidence`, along
-        with the number omitted. Default is `false`.
+        returns optimizer observations under `:evidence` and initial scan
+        and materialization decisions under `:producer-search`. Each
+        includes up to 256 entries and an omitted count. Default is `false`.
 
     `query` and `inputs` are the same as that of [[q]]
 

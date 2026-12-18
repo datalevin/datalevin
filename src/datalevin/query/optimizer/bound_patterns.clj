@@ -26,6 +26,7 @@
             materialized-output-cost projected-pattern-materialization-cost
             relation-size]]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite
     :refer [collection-input-plugin-threshold pattern-var-symbol]]
@@ -885,6 +886,8 @@
                              :projected-cost projected-cost
                              :output-cost output-cost
                              :charged-cost charged-cost)]
+            (when trace/*trial*
+              (trace/charge! (:input-tuples stage) (:output-tuples stage)))
             (if (<= budget new-cost)
               {:context   context
                :cost      new-cost

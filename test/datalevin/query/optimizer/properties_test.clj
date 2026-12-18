@@ -4,6 +4,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.parser :as dp]
+   [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.optimizer.access-plan :as access]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.properties :as props]
@@ -110,8 +111,12 @@
                            '[:where [?p :i ?i] [?p :l ?l]])
               plan   (d/explain {:run? true} form @conn)
               demand (:physical-plan-demand plan)
-              paths  (:physical-plan-alternatives plan)]
+              paths  (:physical-plan-alternatives plan)
+              plain  (binding [factored/*enabled?* false]
+                       (d/explain {} form @conn))]
           (is (= answer (:result plan)))
+          (is (= (:cost (first paths))
+                 (get-in plain [:physical-plan-alternatives 0 :cost])))
           (is (= '#{?p} (:required-vars demand)))
           (is (= #{:multiplicity}
                  (get (:contributions demand) ['?p attr witness])))

@@ -18,11 +18,13 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-round truncate-estimate]]
+    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+            estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
             point-scan-value]]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.sampling :refer [-sample]]
    [datalevin.query.optimizer.schedule :as schedule]
@@ -77,6 +79,27 @@
         n            (long (or (:count clause) Long/MAX_VALUE))]
     {:cost n :size n}))
 
+(defn- group-span
+  "Keep a legal alternative by clause position, before scan prices discard
+  its order. Only move point filters across one projected group key."
+  [node primary memo]
+  (when-let [group (::group-key (meta node))]
+    (when (and (= :bound (first primary))
+               (= 1 (count (:free node)))
+               (every? #(and (some? (:val %))
+                             (nil? (:pred %))
+                             (nil? (:range %)))
+                       (:bound node)))
+      (some (fn [alt]
+              (let [[k i clause] (get-in alt [:plan :producer
+                                              :selected-clauses 0])]
+                (when (and (= k :free)
+                           (= group (:var clause))
+                           (not (filtering-clause? clause)))
+                  {:kind :group-scan :path [k i] :attr (:attr clause)
+                   :key group :primary primary})))
+            (:alternatives memo)))))
+
 (defn- choose-span [e node deferred?]
   (let [clauses (vec (scan-clauses node))
         choices (mapv #(scan-choice e clauses %) (range (count clauses)))
@@ -88,15 +111,21 @@
                                    (last (first (:selected-clauses %)))))
                            choices))
         memo    (schedule/choose e clauses ordered span-price)
-        winner  (:selected memo)]
+        winner  (:selected memo)
+        path    (when winner
+                  (let [i     (first (get-in winner [:plan :idxs]))
+                        [k j] (nth clauses i)]
+                    [k j]))
+        other   (when-not deferred? (group-span node path memo))]
+    (when trace/*trace*
+      (trace/spans! (::source (meta node)) e deferred? ordered memo other))
     (if winner
-      (let [i (first (get-in winner [:plan :idxs]))
-            [k j] (nth clauses i)]
-        (assoc node :mpath [k j] :mcount (:size winner)))
+      (cond-> (assoc node :mpath path :mcount (:size winner))
+        other (assoc ::alternative other))
       (assoc node :mpath nil :mcount Long/MAX_VALUE))))
 
 (defn recount-node [node e]
-  (choose-span e node true))
+  (choose-span e (dissoc node ::alternative) true))
 
 (defn- count-datoms [db e node]
   ;; Prices compete for the initial scan. Only complete live counts can
@@ -561,6 +590,84 @@
       (and (not single?)
            sample?) (sample-base-steps db node))))
 
+(defn- point-filter?
+  "Moving a point lookup into EAV requires the same equality test."
+  [schema {:keys [attr val]}]
+  (let [props (schema attr)]
+    (and (not= :db.cardinality/many (:db/cardinality props))
+         (case (:db/valueType props)
+           (:db.type/ref :db.type/long) (int? val)
+           :db.type/keyword (keyword? val)
+           :db.type/string (string? val)
+           :db.type/boolean (boolean? val)
+           false))))
+
+(defn group-scan
+  "Bind a competing AVE scan without reading it. Both paths implement the
+  same filtered star, so share its row estimate but price their own steps.
+  Never borrow a sample or a materialized result in a different order."
+  [db schema e node base group]
+  (when-let [{:keys [primary path attr key]} (::alternative node)]
+    (let [clause (get-in node path)
+          props  (schema attr)
+          probe  (assoc node :mpath path)
+          n      (exact-root-count probe)
+          prev   (peek (:steps base))]
+      (when (and (= primary (:mpath node))
+                 (= key group (:var clause))
+                 (= attr (:attr clause))
+                 (not (int? e))
+                 (nil? (:result prev))
+                 (not (:deferred-projection? prev))
+                 (#{:db.type/long :db.type/ref} (:db/valueType props))
+                 (not= :db.cardinality/many (:db/cardinality props))
+                 (every? #(point-filter? schema %) (:bound node))
+                 n
+                 (pos? (long n)))
+        (let [priced (assoc probe :mcount (:count clause))
+              steps  (init-steps db e priced false false #{key})]
+          (when (= (:cols prev) (:cols (peek steps)))
+            (evidence/inherit-price
+              (qplan/->Plan steps (estimate-base-cost priced steps)
+                            (:size base) 0)
+              base)))))))
+
+(defn group-membership
+  "Replace a single point check on the group scan with a scan semijoin.
+  Bind the same entity on both sides. Only the executor builds the set."
+  [node base grouped]
+  (let [[point]       (:steps base)
+        [scan filter] (:steps grouped)
+        entity        (first (:vars scan))
+        clause        (get-in node (:mpath node))
+        n             (exact-root-count node)]
+    (when (and (= 1 (count (:bound node)))
+               (= [entity] (:cols point))
+               (= entity (first (:cols scan)))
+               (= (:cols scan) (:cols filter))
+               (= (:attr clause) (:attr point) (ffirst (:attrs-v filter)))
+               (= 1 (count (:attrs-v filter)))
+               (some? (:val point))
+               (= (:val clause) (:val point))
+               (nil? (:result point))
+               n
+               (<= 1 (long n) (long c/hash-join-max-probe-keys)))
+      (let [rows    (long (:mcount scan))
+            lookup  (estimate-link-cost 1 (long n))
+            build   (estimate-hash-join-cost rows (long n))
+            visit   (estimate-base-cost {:mcount rows} [scan])
+            keys    (assoc point :sample nil)
+            semi    (assoc (qplan/->SemiJoinStep
+                             (:out scan) (:out filter) (:cols scan)
+                             (:cols filter) (:strata filter)
+                             (:seen-or-joins filter) [keys])
+                           :key-indices [0] :scan-key-index 0)]
+        (assoc grouped
+               :steps [scan semi]
+               :cost (add-plan-cost visit lookup build)
+               :membership {:keys n :scan visit :lookup lookup
+                            :hash build})))))
+
 (defn ^:no-doc initialization-step
   "Emit the existing native initialization for one complete fixed attribute.
   This is pure: no metadata refresh, statistics, cache, sampling or read is
@@ -690,13 +797,22 @@
 (defn writing? [db] (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 
 (defn update-nodes
-  [db nodes]
-  (if (= (count nodes) 1)
-    (let [[e node] (first nodes)] {e (count-node db e node)})
-    (let [f (bound-fn [e] [e (count-node db e (get nodes e))])]
-      (into {} (if (writing? db)
-                 (map f (keys nodes))
-                 (map+ f (keys nodes)))))))
+  ([db nodes]
+   (if (= (count nodes) 1)
+     (let [[e node] (first nodes)] {e (count-node db e node)})
+     (let [f (bound-fn [e] [e (count-node db e (get nodes e))])]
+       (into {} (if (writing? db)
+                  (map f (keys nodes))
+                  (map+ f (keys nodes)))))))
+  ([db nodes src] (update-nodes db nodes src nil))
+  ([db nodes src consumer]
+   ;; Metadata survives deferred recounting without changing node equality.
+   (update-nodes db
+                 (if (or consumer trace/*trace*)
+                   (update-vals nodes #(vary-meta % assoc
+                                                  ::source src
+                                                  ::group-key (:key consumer)))
+                   nodes))))
 
 (defn within-scan-limit?
   "Check physical scan limits against the chosen index spans. An estimate

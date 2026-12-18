@@ -14,11 +14,13 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost]]
+    :refer [add-plan-cost estimate-hash-join-cost top-k-enforcer-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.alternative-ir :as ir]))
 
@@ -43,11 +45,39 @@
 (def ^:private index-leaf [indexed semi])
 (def ^:private all-leaf [indexed hashed semi])
 
+(defn- ordered-base [db plan hint]
+  (let [consumer (:consumer hint)
+        init     (first (:steps plan))
+        prior    (when (and (:ordering consumer)
+                            (= (:key consumer) (second (:vars init))))
+                   (evidence/distinct-values db (:attr init) :grouping))
+        groups   (min (long (:size plan)) (long (or prior Long/MAX_VALUE)))]
+    (assoc plan :prefix-opportunity (assoc hint :estimated-groups groups))))
+
+(defn- retain-group-scan [db schema entity node base hint]
+  (if-let [proposed (::scan/alternative node)]
+    (let [group   (get-in hint [:consumer :key])
+          scan    (scan/group-scan db schema entity node base group)
+          bounded (when (and scan
+                             (evidence/revision db))
+                    (scan/group-membership node base scan))
+          ;; Same bindings, witness population, order opportunity and
+          ;; row estimate. Every suffix charges these two starts equally.
+          other   (if bounded (memo/prefer-prefix scan bounded) scan)]
+      (when trace/*trace*
+        (trace/bases! entity group base proposed scan bounded other))
+      (if other
+        (let [ctx   (::population/context base)
+              rival (cond-> (ordered-base db other hint)
+                      ctx (assoc ::population/context ctx))]
+          (memo/retain-rival memo/prefer-prefix base rival))
+        base))
+    base))
+
 (defn ordered-bases
-  "Only seed order from one native AVE span. A point lookup orders entity
-  IDs. A numeric value scan orders its projected value. A subsequent EAV
-  merge can reorder a batch and therefore needs its own proof."
-  [database bases consumer]
+  "Retain one useful alternative as a starting prefix only. AVE order is
+  a prediction through an EAV filter. The consumer must verify actual order."
+  [database bases consumer nodes]
   (let [schema (db/-schema database)
         group  (:key consumer)
         hint   (memo/opportunity consumer {:ordering [group :asc]})]
@@ -56,17 +86,19 @@
       (fn [{:keys [steps] :as base}]
         (let [{:keys [vars attr val range know-e?]} (first steps)
               [entity value] vars]
-          (if (and hint
-                   (= 1 (count steps))
-                   (not know-e?)
-                   (or (and (= entity group)
-                            (some? val))
-                       (and (= value group)
-                            (<= (count range) 1)
-                            (#{:db.type/long :db.type/ref}
-                              (get-in schema [attr :db/valueType])))))
-            (assoc base :prefix-opportunity hint)
-            base))))))
+          (cond
+            (or (nil? hint) know-e?) base
+            (and (= 1 (count steps))
+                 (or (and (= entity group)
+                          (some? val))
+                     (and (= value group)
+                          (<= (count range) 1)
+                          (#{:db.type/long :db.type/ref}
+                            (get-in schema [attr :db/valueType])))))
+            (ordered-base database base hint)
+            :else
+            (retain-group-scan database schema entity (nodes entity)
+                               base hint)))))))
 
 (defn- preserve-order
   [^Extension facts hint candidates]
@@ -295,9 +327,19 @@
   Both plans still deduplicate witnesses. Use the lower row estimate so
   a disagreement on fanout cannot inflate the credit."
   [ordinary grouped]
-  (let [rows (min (long (:size ordinary)) (long (:size grouped)))
-        work (* (double rows) (double c/magic-cost-hash-join-output-cell))]
-    (<= (- (long (:cost grouped)) (long (:cost ordinary))) work)))
+  (let [hint     (:prefix-opportunity grouped)
+        consumer (:consumer hint)
+        rows     (min (long (:size ordinary)) (long (:size grouped)))
+        groups   (min rows (long (or (:estimated-groups hint) rows)))
+        work     (* (double rows) (double c/magic-cost-hash-join-output-cell))
+        sort     (double (top-k-enforcer-cost groups consumer))
+        saved    (if (= [(:key-column consumer) :asc] (:ordering consumer))
+                   sort 0.0)
+        wins?    (<= (- (long (:cost grouped)) (long (:cost ordinary)))
+                     (+ work saved))]
+    (when trace/*trace*
+      (trace/grouping! ordinary grouped work sort saved wins?))
+    wins?))
 
 (defn materialize
   "Bind after order pruning. A declined implementation leaves the search

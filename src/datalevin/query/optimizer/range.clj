@@ -380,6 +380,21 @@
       (like-convert-range m' pattern escape)
       m')))
 
+(defn- exact-inequality-shape?
+  "Endpoints encode the whole comparison only for one bound or a pair of
+  bounds with the variable between them."
+  [v args]
+  (let [[a b c] args]
+    (case (count args)
+      2 (or (and (= a v)
+                 (not (shape/free-var? b)))
+            (and (= b v)
+                 (not (shape/free-var? a))))
+      3 (and (= b v)
+             (not (shape/free-var? a))
+             (not (shape/free-var? c)))
+      false)))
+
 (defn- inequality->range
   [m f args v]
   (let [args (vec args)
@@ -570,11 +585,11 @@
               m)))
       (case f
         (< <= > >=)
-        (if (inexact-inequality-range-attr?
-              helpers source (:attr m))
-          (push-residual m pred
-                         (activate-var-pred helpers v pred))
-          (inequality->range m f args v))
+        (if (and (exact-inequality-shape? v args)
+                 (not (inexact-inequality-range-attr?
+                        helpers source (:attr m))))
+          (inequality->range m f args v)
+          (push-residual m pred (activate-var-pred helpers v pred)))
         =
         (if-some [value (equality-constant v args)]
           (add-range m [[:closed value] [:closed value]])

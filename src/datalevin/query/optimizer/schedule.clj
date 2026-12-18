@@ -44,16 +44,21 @@
                  {:pending (vec pending) :choices choices :estimate estimate}
                  family))
 
-(defn next-clause
+(defn clause-memo
   "Rank eligible positions without imposing a common output variable.
   The caller supplies the clauses admitted by its scope and binding checks."
   [kind pending candidates estimate]
   (let [choices (map (fn [{:keys [idx clause] :as candidate}]
                        {:kind kind :selected-idxs [idx]
                         :selected-clauses [clause] :candidate candidate})
-                     candidates)
-        memo    (choose nil pending choices (comp estimate :candidate))
-        plan    (get-in memo [:selected :plan])]
-    (when-let [{:keys [idxs producer physical-ir]} plan]
-      (assoc (:candidate producer) :idx (first idxs)
-             :physical-ir physical-ir))))
+                     candidates)]
+    (choose nil pending choices (comp estimate :candidate))))
+
+(defn selected-clause [memo]
+  (when-let [{:keys [idxs producer physical-ir]}
+             (get-in memo [:selected :plan])]
+    (assoc (:candidate producer) :idx (first idxs)
+           :physical-ir physical-ir)))
+
+(defn next-clause [kind pending candidates estimate]
+  (selected-clause (clause-memo kind pending candidates estimate)))

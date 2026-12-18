@@ -531,6 +531,25 @@
                        pattern)
                  rows)))
 
+(defn- lookup-same-entity-value
+  "A repeated variable is an equality check, even when a previous producer
+  supplied several possible entities. Keep the original binding for joins."
+  [db e attr entity-values]
+  (if entity-values
+    (let [input (FastList.)
+          fidx  (if (db/ref? db attr) 1 0)]
+      (doseq [[original eid] (resolve-entity-pairs db entity-values)]
+        (.add input (object-array [original eid])))
+      (r/relation! {e 0}
+                   (db/-eav-scan-v-list
+                     db input 1 [[attr {:skip? true :fidx fidx}]])))
+    (let [tuples (db/-search-tuples db [nil attr nil])]
+      (r/relation! {e 0}
+                   (when tuples
+                     (r/select-tuples
+                       (fn [^objects t] (QueryKey/equiv (aget t 0) (aget t 1)))
+                       tuples))))))
+
 (defn lookup-pattern-db
   [context db pattern]
   (let [[e a v]           pattern
@@ -580,6 +599,7 @@
                                    (.size ^Set entity-values)))
         use-entity-multi? (and (not use-bounded-both?)
                                entity-values
+                               (not= e v)
                                (or unindexed?
                                    (multi-lookup-cheaper?
                                      (long (.size ^Set entity-values))
@@ -598,6 +618,12 @@
       (db/pending-tx-cache? db)
       (lookup-overlay context db pattern entity-values)
 
+      (and (= e v)
+           (shape/binding-var? e))
+      (if (keyword? a)
+        (lookup-same-entity-value db e a entity-values)
+        (lookup-overlay context db pattern entity-values))
+
       use-bounded-both?
       (r/relation! {e 0, v 1}
                    ((if (or unindexed? range-domain?)
@@ -613,8 +639,7 @@
                                       (shape/free-var? v-resolved)
                                       (= v-resolved '_))
                                   (not (shape/placeholder? v-resolved)))
-            attrs            (if (and (shape/binding-var? v)
-                                      (not= v e))
+            attrs            (if (shape/binding-var? v)
                                {e 0, v 1}
                                {e 0})]
         (r/relation! attrs

@@ -16,12 +16,37 @@
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.root :as root]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest conventional-price-is-independent-of-other-candidates
+  (let [parsed  (dp/parse-query '[:find ?u :where [?u :x ?v]])
+        demand  (req/with-result-processor (req/terminal parsed) parsed)
+        context {:parsed-q parsed :plan {'$ [[{:cost 10 :size 2}]]}}
+        legal   '{:summary {:operator :column-scan :cost 40}
+                  :slot-vars [?u ?v] :symbols [?u]
+                  :physical-ir {:sink {:outputs [0]}}}
+        costly  (update legal :summary assoc :cost 99 :input-rows 1000
+                        :conventional-cost 3000)
+        invalid (assoc-in costly [:physical-ir :sink :outputs] [1])
+        price   (fn [choices]
+                  (memo/enumerate :root demand
+                                  {:context context :choices choices}
+                                  @#'root/family))
+        base    (first (price []))]
+    (is (= [:conventional] (mapv :kind (price [invalid]))))
+    (is (= 20.0 (:cost base)))
+    (doseq [extra [costly invalid]
+            choices [[legal extra] [extra legal]]]
+      (let [plans (price choices)]
+        (is (= base (first plans)))
+        (is (= base (memo/winner (memo/frontier plans))))))))
 
 (defn- verify-program [plan kernel]
   (let [selected (:selected-plan-alternative plan)

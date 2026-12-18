@@ -293,6 +293,35 @@
       (let [other (assoc-in previous [:steps 0 :cols] '[?other ?p])]
         (is (= [:hash] (mapv :kind (extensions other '[?order]))))))))
 
+(deftest smaller-prefix-survives-merging-and-order-pruning
+  (let [cheap   {:cost 10 :size 1000}
+        small   {:cost 11 :size 1}
+        wide    {:cost 11 :size 2000}
+        ordered (assoc wide :prefix-opportunity
+                       (memo/opportunity '{:preference {:grouping #{?k}}}
+                                         '{:ordering [?k :asc]}))
+        merge   #(memo/merge-prefixes memo/cheaper %1 %2)
+        pending #(#'build/offer-extension %1 (prefix) '?p '[?p ?q] %2)]
+    (doseq [[a b] [[cheap small] [small cheap]]]
+      (let [layer (array-map '[?p ?q] a '[?q ?p] b)
+            kept  (first (vals (#'build/shrink-space layer nil)))
+            entry (reduce pending nil [a b])]
+        (is (= (assoc cheap ::memo/rival small) kept))
+        (is (= cheap (:choice entry)))
+        (is (= small (:choice (::memo/rival entry))))))
+    (is (= cheap (merge cheap wide)))
+    (is (= small (::memo/rival (merge cheap (assoc wide ::memo/rival small)))))
+    (doseq [order [[cheap small ordered] [ordered small cheap]]]
+      (is (= ordered (::memo/rival (reduce merge order)))))
+    (let [bound-rival
+          (fn [other]
+            (let [entry (reduce pending nil [cheap other])]
+              (::memo/rival (#'build/bind-prefixes nil entry false))))]
+      (is (= small (select-keys (bound-rival small) [:cost :size])))
+      (is (nil? (bound-rival (assoc small :cost 1000000))))
+      (is (= (:prefix-opportunity ordered)
+             (:prefix-opportunity (bound-rival ordered)))))))
+
 (deftest order-pruning-retains-the-right-predecessor
   (let [props (memo/opportunity '{:preference {:grouping #{?k}}}
                                 '{:ordering [?k :asc]})

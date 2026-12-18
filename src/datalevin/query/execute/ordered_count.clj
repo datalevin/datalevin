@@ -106,6 +106,5 @@
   (and (= :ordered-count (:aggregation reduced))
        (true? (:order-verified reduced))
        (= 2 (count order))
-       (let [[term direction] order
-             column (if (integer? term) term (.indexOf ^List find-vars term))]
-         (memo/properties-satisfy? reduced {:ordering [column direction]}))))
+       (memo/properties-satisfy?
+         reduced {:ordering (req/result-order order find-vars)})))

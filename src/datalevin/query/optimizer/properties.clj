@@ -19,7 +19,7 @@
    [datalevin.query.optimizer.estimates
     :refer [conventional-access-cost estimate-hash-join-cost
             estimate-link-cost estimate-round estimated-fragment-join-cost
-            estimated-plan-size materialized-output-cost top-k-enforcer-cost]]
+            estimated-plan-size top-k-enforcer-cost]]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
@@ -229,39 +229,18 @@
          (seq produces))
     (update :bindings (fnil into #{}) produces)))
 
-(defn- expansion-cost
-  "Price the largest retained posting population without multiplying
-  global counts. A sole cheapest branch needs no further expansion."
-  ^double [inputs selected {:keys [weights sizes smallest]}]
-  (let [smallest (long smallest)]
-    (if (or selected
-            (< 1 (count weights))
-            (< smallest (long (sizes (first weights)))))
-      (let [rows (if selected
-                   inputs
-                   (reduce (fn [^long n attr] (max n (long (sizes attr))))
-                           smallest weights))]
-        (+ (* (double inputs) ^double c/magic-cost-merge-scan-v)
-           (materialized-output-cost (long rows) (inc (count weights)))))
-      0.0)))
-
 (defn aggregate-price
-  [{:keys [payload]} demand
-   {:keys [smallest attrs scan-size grouped? summary] :as product}]
-  (let [selected  (:filter-size summary)
-        ;; Even an empty selector pays for the seek.
-        inputs    (max 1 (long (or selected smallest)))
+  [demand {:keys [smallest attrs scan-size grouped? selector-rows]}]
+  (let [;; Even an empty selector pays for the seek.
+        inputs    (max 1 (long (or selector-rows smallest)))
         checks    (* (double inputs) (count attrs))
         rows      (if grouped? inputs 1)
         sort-cost (double (top-k-enforcer-cost rows demand))
-        work      (if payload
-                    {:visits (if selected
-                               (min checks (double scan-size))
-                               (double scan-size))
-                     :states (min (long smallest) inputs)}
-                    {:checks checks
-                     :expansion (expansion-cost inputs selected product)})]
-    {:plan payload :size rows
+        work      {:visits (if selector-rows
+                             (min checks (double scan-size))
+                             (double scan-size))
+                   :states (min (long smallest) inputs)}]
+    {:size rows
      :cost (reduce (fn [^double c x] (+ c (double x))) sort-cost (vals work))
      :cost-breakdown (assoc work :enforcer sort-cost)}))
 

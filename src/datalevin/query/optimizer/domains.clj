@@ -18,6 +18,7 @@
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost materialized-output-cost]]
    [datalevin.query.optimizer.plan-cost :refer [final-plan-cost]]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.plan :as qplan])
   (:import
    [datalevin.db DB]
@@ -206,12 +207,14 @@
                            (db/-datoms source :ave attr input nil limit)
                            (db/-datoms source :eav input attr nil limit))
                   n      (count datoms)
-                  values
+                  result
                   (into values (map (if (= direction :ave) :e :v)) datoms)]
+              (when trace/*trial*
+                (trace/charge! n (- (count result) (count values))))
               (when (and (< n limit)
-                         (<= (count values) max-domain-size)
-                         (every? index-value? values))
-                (recur (next inputs) values (+ rows n) (inc probes))))))
+                         (<= (count result) max-domain-size)
+                         (every? index-value? result))
+                (recur (next inputs) result (+ rows n) (inc probes))))))
         {:values (vec (sort values)) :rows rows :probes probes}))))
 
 (defn materialize

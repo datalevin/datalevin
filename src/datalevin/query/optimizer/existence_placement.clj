@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.query.plan :as plan]
+   [datalevin.query.plan.columns :as cols]
    [datalevin.query.resolve :as resolve]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
@@ -118,6 +119,8 @@
         key         (if entity? entity value)
         _           (when-not (contains? attrs key)
                       (unsupported! :unbound-sample-key))
+        _           (when (= entity value)
+                      (unsupported! :repeated-sample-key))
         keys        (mapv #(aget ^objects % (int (attrs key))) tuples)
         ;; Limit the input cohort before a wide indexed expansion. Actual row
         ;; admission still enforces the bound if counted metadata is stale.
@@ -193,6 +196,12 @@
          :work (+ (double work) (double (:work result)))}))
     {:rel rel :work 0.0} clauses))
 
+(defn- sample-keys
+  [rel vars]
+  (when-not (every? #(contains? (:attrs rel) %) vars)
+    (unsupported! :unbound-sample-key))
+  (r/project-distinct rel vars))
+
 (defn- filter-existence
   [database outer clause budget]
   (let [[head vars & clauses]
@@ -203,9 +212,9 @@
                       (= 'not-join (ffirst clauses))
                       (= vars (second (first clauses))))
         clauses  (if semi? (nnext (first clauses)) clauses)
-        keys     (r/project-distinct outer vars)
+        keys     (sample-keys outer vars)
         sampled  (body database keys clauses budget)
-        matched  (r/project-distinct (:rel sampled) vars)
+        matched  (sample-keys (:rel sampled) vars)
         rejected (if semi? (join/subtract-rel keys matched) matched)]
     {:rel  (join/subtract-rel outer rejected)
      :work (+ (double (:work sampled)) (.size ^List (:tuples outer)))}))
@@ -218,53 +227,49 @@
         {:rel (:rel result) :work (+ (double work) (double (:work result)))}))
     {:rel rel :work 0.0} clauses))
 
+(defn- sample-var
+  [step index]
+  (or (cols/column-var (get (:cols step) index))
+      (unsupported! :missing-sample-column)))
+
 (defn- step
   [database rel previous physical budget]
-  (let [names (fn [cols]
-                (mapv
-                  (fn [col]
-                    (if (set? col)
-                      (some #(when (symbol? %) %) col)
-                      col))
-                  cols))]
+  (let [input-var #(sample-var previous %)]
     (case (plan/step-type physical)
       :tuple-predicate (predicate rel (:clause physical) budget)
       :identity        {:rel rel :work 0.0}
       :link
-      (let [input-var  (nth (names (:cols previous)) (:index physical))
-            output-var (or (when (:fidx physical)
-                             (nth (names (:cols previous)) (:fidx physical)))
+      (let [output-var (or (when (:fidx physical)
+                             (input-var (:fidx physical)))
                            (when (int? (:var physical))
-                             (nth (names (:cols previous)) (:var physical)))
+                             (input-var (:var physical)))
                            (:var physical))]
-        (lookup database rel output-var (:attr physical) input-var budget))
+        (lookup database rel output-var (:attr physical)
+                (input-var (:index physical)) budget))
       :merge
+      ;; EAV appends one column per emitted field in stable aid order.
+      ;; Two occurrences of the same attribute can bind different variables.
       (reduce
-        (fn [{:keys [rel work input]} [attr opts]]
-          (let [entity     (nth (names (:cols previous)) (:index physical))
-                v          (some
-                             #(when (and (set? %)
-                                         (contains? % attr))
-                                (some
-                                  (fn [x] (when (symbol? x) x))
-                                  %))
-                             (:cols physical))
-                ;; Predicate-only checks use a local column that is discarded.
-                v          (or v (gensym "?placement"))
+        (fn [{:keys [rel work slot]} [attr {:keys [skip? fidx pred]}]]
+          (let [entity     (input-var (:index physical))
+                v          (cond
+                             (some? fidx) (input-var fidx)
+                             skip?        (gensym "?placement")
+                             :else        (sample-var physical slot))
                 result     (lookup database rel entity attr v budget)
                 result-rel (:rel result)
                 value-idx  ((:attrs result-rel) v)
-                pred       (:pred opts)
                 selected
                 (if pred
                   (assoc result-rel :tuples
                          (r/select-tuples
                            #(pred (aget ^objects % (int value-idx)))
                            (:tuples result-rel))) result-rel)]
-            {:rel   selected
-             :input input
-             :work  (+ (double work) (double (:work result)))}))
+            {:rel  selected
+             :slot (if skip? slot (inc (long slot)))
+             :work (+ (double work) (double (:work result)))}))
         {:rel  rel
+         :slot (count (:cols previous))
          :work 0.0}
         (sort-by #(get-in (db/-schema database) [(first %) :db/aid])
                  (:attrs-v physical)))

@@ -171,19 +171,31 @@
     (if (< (long (:size right)) (long (:size left))) right left)
     (cheaper left right)))
 
+(defn- offer-rival
+  [prefer best other]
+  (let [saved   (::rival best)
+        ordered (and (prefix-opportunity other)
+                     (not (prefix-opportunity best)))
+        keep?   (cond
+                  ordered
+                  (or (not (prefix-opportunity saved))
+                      (identical? other (prefer saved other)))
+
+                  (>= (long (:size other)) (long (:size best))) false
+                  (nil? saved) true
+                  (and (prefix-opportunity saved)
+                       (not (prefix-opportunity best))) false
+                  :else (identical? other (prefer-prefix saved other)))]
+    (if keep? (assoc best ::rival (dissoc other ::rival)) best)))
+
 (defn retain-rival
   "The search has one interesting property per invocation. Reserve at most
   one alternative per subset. Prefer a useful property missing from the
   winner, otherwise keep its smaller rival. Each entry owns its predecessor."
   [prefer best loser]
-  (let [other (if (prefix-opportunity loser) loser (::rival loser))]
-    (if (and (prefix-opportunity other)
-             (nil? (prefix-opportunity best)))
-      (let [saved (::rival best)]
-        (if (or (nil? (prefix-opportunity saved))
-                (identical? other (prefer saved other)))
-          (assoc best ::rival (dissoc other ::rival))
-          best))
+  (let [best (offer-rival prefer best loser)]
+    (if-let [other (::rival loser)]
+      (offer-rival prefer best other)
       best)))
 
 (defn merge-prefixes [prefer left right]

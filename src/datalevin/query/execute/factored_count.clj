@@ -217,6 +217,7 @@
              :scan-size (reduce + (vals sizes))
              :sizes sizes
              :smallest n
+             :selector-rows size
              :filter-props props
              :summary
              (cond-> {:operator (if general?

@@ -2,6 +2,8 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -105,3 +107,59 @@
                     [?b :page ?x] [?b :refs ?x]]
                   db)))
       (is (= #{[3]} (d/q '[:find ?b :where [?b :refs ?b]] db))))))
+
+(defn- check-rows [db query expected]
+  (is (= expected (set (d/q query db))))
+  (is (= expected (set ((d/prepare-q db query) []))))
+  (is (= expected (set (:result (d/explain {:run? true} query db))))))
+
+(deftest repeated-variable-after-materialization
+  (let [schema {:k {:db/valueType :db.type/keyword}
+                :c {:db/valueType :db.type/ref}}
+        query  '[:find ?v :where [?v :k :bar] [?v :c ?v]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv (fn [^long i]
+                                {:db/id i :k :bar :c (inc (rem i 4))})
+                              (range 1 5)))
+      (d/with-read-transaction [db conn]
+        (check-rows db query #{}))
+      (d/transact! conn [[:db/add 2 :c 2]])
+      (let [high (evidence/with-estimator
+                   @conn :high
+                   (fn [{:keys [quantity]}]
+                     (case quantity :scan-entries 3000 :star-rows 2000 nil)))]
+        (doseq [db [@conn high]]
+          (check-rows db query #{[2]})
+          (is (= #{[2]} (set (d/q '[:find ?v :in $ [?v ...]
+                                     :where [?v :c ?v]]
+                                   db [1 2 3 4])))))))))
+
+(deftest chained-comparisons-preserve-every-operand
+  (let [schema {:x {:db/valueType :db.type/long}}
+        all    #{[1] [2] [3] [4]}]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv #(hash-map :x %) (range 1 5)))
+      (doseq [[pred rows] [['(< ?v 3 5) #{[1] [2]}]
+                           ['(> 5 3 ?v) #{[1] [2]}]
+                           ['(< 0 ?v ?v 5) #{}]
+                           ['(<= ?v ?v) all]
+                           ['(>= 4 ?v 2) #{[2] [3] [4]}]]]
+        (check-rows @conn (conj '[:find ?v :where [?u :x ?v]] [pred]) rows)))))
+
+(deftest sample-binds-each-occurrence-of-a-many-attribute
+  (let [schema {:a {:db/valueType :db.type/ref
+                    :db/cardinality :db.cardinality/many}
+                :c {:db/valueType :db.type/ref}}
+        query  '[:find ?u ?w ?v
+                 :where [?u :a ?w] [?w :c ?v] [?u :a ?v]
+                 (not-join [?v] [?v :c 999])]
+        rows   (set (map #(vector 1 % 3) (range 2 7)))]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (into [{:db/id 1 :a [2 3 4 5 6]}]
+                              (map #(hash-map :db/id % :c 3) (range 2 102))))
+      (d/with-read-transaction [db conn]
+        (check-rows db query rows)
+        (is (= :cost (get-in (d/explain {} query db)
+                             [:existence-placement 0 :strategy])))
+        (binding [placement/*strategy* :late]
+          (is (= rows (set (d/q query db)))))))))

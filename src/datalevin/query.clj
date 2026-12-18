@@ -20,6 +20,7 @@
    [datalevin.query.execute.point-lookup :as point]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.producer-trace :as producers]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -128,9 +129,12 @@
   [opts & args]
   (if (:evidence? opts)
     ;; Trace fresh observations without evicting a cached application plan.
-    (binding [*plan-cache*     (LRUCache. 16)
-              evidence/*trace* (atom {:observations [] :omitted 0 :work {}})]
-      (assoc (apply explain-plan opts args) :evidence @evidence/*trace*))
+    (binding [*plan-cache*      (LRUCache. 16)
+              producers/*trace* (producers/new-trace)
+              producers/*trial* nil
+              evidence/*trace*  (atom {:observations [] :omitted 0 :work {}})]
+      (assoc (apply explain-plan opts args)
+             :evidence @evidence/*trace* :producer-search @producers/*trace*))
     (apply explain-plan opts args)))
 
 (defn- only-remote-db

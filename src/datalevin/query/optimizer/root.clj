@@ -28,7 +28,9 @@
    [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan.alternative-ir :as alternative]
-   [datalevin.query.plan.root-ir :as ir]))
+   [datalevin.query.plan.root-ir :as ir])
+  (:import
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- candidates [_ {:keys [context choices]}]
   (let [raw (delivery/rows (req/basis (:parsed-q context)))]
@@ -44,20 +46,71 @@
     (reduce + 0.0 input-rows)
     (or input-rows estimated-input estimated-window edge-count 0)))
 
+(defn- relation-rows
+  "Use only already counted relation inputs. Never realize a lazy source."
+  ^long [context]
+  (if (or (seq (:plan context)) (= #{} (:result-set context)))
+    0
+    (reduce (fn [^long n rows]
+              (if (or (instance? FastList rows)
+                      (and (coll? rows)
+                           (counted? rows)
+                           (not (record? rows))))
+                (+ n (count rows))
+                n))
+            0 (vals (:sources context)))))
+
+(defn- existence-checks
+  "An aggregate retaining only the driver witness pays one scan and
+  existence checks. No later posting value has to be expanded."
+  [{:keys [plan late-clauses]} demand]
+  (when (and (:reduction demand)
+             (empty? late-clauses)
+             (= 1 (count plan))
+             (= 1 (count (get plan '$)))
+             (= 1 (count (get-in plan ['$ 0]))))
+    (let [[init merge :as steps] (get-in plan ['$ 0 0 :steps])
+          fields                 (:attrs-v merge)]
+      (when (and (= 2 (count steps))
+                 (= 2 (count (:vars init)))
+                 (:mcount init)
+                 (nil? (:pred init))
+                 (seq fields)
+                 (every? (fn [[_ {:keys [skip? pred fidx]}]]
+                           (and skip?
+                                (nil? pred)
+                                (nil? fidx)))
+                         fields))
+        (* (double (:mcount init)) (inc (count fields)))))))
+
+(defn- conventional-price
+  [context demand rows size scans]
+  (let [sort (double (estimates/top-k-enforcer-cost size demand))]
+    (if-some [checks (existence-checks context demand)]
+      {:size size :cost (+ (double checks) sort)
+       :cost-breakdown {:checks checks :enforcer sort}}
+      (let [base   (double (cost/estimated-plan-cost context))
+            late   (cost/estimated-late-cost context rows [])
+            access (+ base (double scans) (double (:cost late)))
+            output (estimates/materialized-output-cost
+                     (max (long (:output-size late)) (long scans))
+                     (count (:basis demand)))]
+        {:size size :cost (+ access output sort)
+         :cost-breakdown {:access access :materialize output
+                          :enforcer sort}}))))
+
 (defn- price
-  [{:keys [kind payload] :as candidate} demand
-   {:keys [context product choices]}]
+  [{:keys [kind payload]} demand {:keys [context scan-rows]}]
   (let [summary (:summary payload)
         plan    (cond-> {:kind kind :choice payload}
                   (nil? payload) (assoc :context context))
         rows    (long (estimates/estimated-plan-size context))
+        scans   (long (or scan-rows 0))
         size    (if (and (:reduction demand)
-                         (empty? (:group-by demand))) 1 rows)]
+                         (empty? (:group-by demand))) 1 (max rows scans))]
     (cond
-      (and product
-           (or (nil? payload)
-               (identical? product payload)))
-      (assoc (props/aggregate-price candidate demand product) :plan plan)
+      (:factors payload)
+      (assoc (props/aggregate-price demand payload) :plan plan)
 
       payload
       (let [visits (double (or (:cost summary) (input-rows summary)))
@@ -66,22 +119,7 @@
          :cost-breakdown {:access visits :enforcer sort}})
 
       :else
-      (let [base   (double (cost/estimated-plan-cost context))
-            late   (cost/estimated-late-cost context rows [])
-            ;; A relation source, or a graph before binary enumeration,
-            ;; has no component trace. Account for its input traversal.
-            scans  (reduce max 0.0 (map #(input-rows (:summary %)) choices))
-            access (max (double scans) (+ base (double (:cost late))))
-            output (estimates/materialized-output-cost
-                     (max rows (long scans)) (count (:basis demand)))
-            sort   (double (estimates/top-k-enforcer-cost size demand))
-            prior  (some #(get-in % [:summary :conventional-cost]) choices)]
-        {:plan plan
-         :size size :cost (+ (double (or prior (+ access output))) sort)
-         :cost-breakdown (if prior
-                           {:access prior :enforcer sort}
-                           {:access access :materialize output
-                            :enforcer sort})}))))
+      (assoc (conventional-price context demand rows size scans) :plan plan))))
 
 (defn- ordinary [context]
   (-> context projection/plan aggregate/plan-local-minima))
@@ -130,14 +168,15 @@
    :bound-properties delivery/bound-properties
    :lower-conventional? true})
 
-(defn- optimize [context demand product choices]
+(defn- optimize [context demand product choices scan-rows]
   (let [factors  (:factors product)
         needs    #(req/branch-needs demand (:per %) (:var %))
         demand   (cond-> (req/with-result-processor demand (:parsed-q context))
                    product (assoc :required-vars #{(:per (first factors))}
                                   :contributions
                                   (req/contributions factors needs)))
-        evidence {:context context :product product :choices choices}]
+        evidence {:context context :choices choices
+                  :scan-rows (or scan-rows (relation-rows context))}]
     (memo/optimize (props/logical-plan-key (:graph context))
                    demand evidence family)))
 
@@ -158,7 +197,8 @@
     (when-let [choice (factored/plan context)]
       (when (:selector choice)
         (let [product (assoc choice :early? true)
-              memo    (optimize context demand product [product])]
+              rows    (max 1 (long (:selector-rows choice)))
+              memo    (optimize context demand product [product] rows)]
           (when (= :factored-aggregate (get-in memo [:selected :plan :kernel]))
             memo))))))
 
@@ -166,7 +206,9 @@
   "An indexed graph may avoid enumerating the binary join orders."
   [context demand]
   (when-let [choice (graph-choice (triangle/indexed-plan context))]
-    (let [memo (optimize context demand nil [choice])]
+    (let [rows (when (empty? (:plan context))
+                 (reduce + 0 (vals (:sizes choice))))
+          memo (optimize context demand nil [choice] rows)]
       (when (= :graph (get-in memo [:selected :plan :kernel]))
         memo))))
 
@@ -185,4 +227,4 @@
                            (when (nil? (:result-set context))
                              (column/plan context))
                            (graph-choice (triangle/plan context))]))]
-    (optimize context demand product choices)))
+    (optimize context demand product choices nil)))

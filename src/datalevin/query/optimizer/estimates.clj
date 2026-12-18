@@ -16,6 +16,7 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.degree :as degree]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-util :as qu])
   (:import
@@ -76,6 +77,9 @@
                           (relation-size new-rel)
                           (relation-size joined)
                           (count (:attrs joined)))]
+          (when trace/*trial*
+            (trace/charge! (+ (relation-size rel) (relation-size new-rel))
+                           (relation-size joined)))
           (recur (next rels) joined (:attrs joined)
                  (+ cost (double join-cost)) acc))
         (recur (next rels) new-rel new-rel-attrs cost (conj! acc rel)))
@@ -91,6 +95,8 @@
         output-cost      (materialized-output-cost
                            tuple-count (count (:attrs rel)))
         [rels join-cost] (collapse-rels-with-cost (:rels context) rel)]
+    (when trace/*trial*
+      (trace/charge! tuple-count tuple-count))
     {:context (assoc context :rels rels)
      :cost    (+ (double lookup-cost) (double output-cost) (double join-cost))
      :stage   {:pattern      pattern
