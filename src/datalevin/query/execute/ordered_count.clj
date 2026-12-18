@@ -73,20 +73,13 @@
                          (emit rows key-first? group size)
                          rows))))))))))
 
-(defn- planned-consumer [plan]
-  (when (= 1 (count plan))
-    (let [components (val (first plan))]
-      (when (= 1 (count components))
-        (:consumer (memo/prefix-opportunity (last (first components))))))))
-
 (defn aggregate
   "A cached or rewritten plan must still implement the current query's
   full basis. Bind slots from the final layout, never from a prefix."
   [parsed {:keys [plan]} {:keys [attrs tuples]}]
-  (when-let [{:keys [key key-column witnesses basis] :as consumer}
-             (planned-consumer plan)]
-    (when (and (= consumer (req/grouped-count parsed))
-               (instance? List tuples)
+  (when-let [{:keys [key key-column witnesses basis]}
+             (:consumer (memo/grouped-opportunity parsed plan))]
+    (when (and (instance? List tuples)
                (memo/properties-satisfy? {:bindings (set (keys attrs))}
                                          {:required-vars basis})
                (every? #(nat-int? (get attrs %)) basis)

@@ -262,6 +262,16 @@
          (/ (Math/log (double retained)) (Math/log 2.0))))
     0.0))
 
+(defn group-sort-cost
+  "Estimate the final sort on groups. Only a single ascending term on the
+  group column can reuse verified group order."
+  ^double [^long rows {:keys [consumer estimated-groups]} ordered?]
+  (if (and ordered?
+           (= [(:key-column consumer) :asc] (:ordering consumer)))
+    0.0
+    (double (top-k-enforcer-cost (min rows (long (or estimated-groups rows)))
+                                 consumer))))
+
 (defn selective-anchor-cost
   ^double [^long fanout]
   (+ (double (estimate-link-cost 1 fanout))

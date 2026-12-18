@@ -85,7 +85,13 @@
 
 (defn- conventional-price
   [context demand rows size scans]
-  (let [sort (double (estimates/top-k-enforcer-cost size demand))]
+  (let [hint (when (and agg/*unique-group-aggregation?*
+                        (:ordering demand)
+                        (:reduction demand))
+               (memo/grouped-opportunity (:parsed-q context) (:plan context)))
+        sort (if hint
+               (estimates/group-sort-cost (long size) hint true)
+               (double (estimates/top-k-enforcer-cost size demand)))]
     (if-some [checks (existence-checks context demand)]
       {:size size :cost (+ (double checks) sort)
        :cost-breakdown {:checks checks :enforcer sort}}

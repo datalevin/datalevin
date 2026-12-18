@@ -79,6 +79,15 @@
         n            (long (or (:count clause) Long/MAX_VALUE))]
     {:cost n :size n}))
 
+(defn membership-shape?
+  "A single point posting can filter the one projected grouping key."
+  [group {:keys [bound free]}]
+  (and (= 1 (count bound))
+       (= 1 (count free))
+       (= group (:var (first free)))
+       (some? (:val (first bound)))
+       (not (filtering-clause? (first free)))))
+
 (defn- group-span
   "Keep a legal alternative by clause position, before scan prices discard
   its order. Only move point filters across one projected group key."
@@ -617,6 +626,7 @@
                  (= key group (:var clause))
                  (= attr (:attr clause))
                  (not (int? e))
+                 (not= e key)
                  (nil? (:result prev))
                  (not (:deferred-projection? prev))
                  (#{:db.type/long :db.type/ref} (:db/valueType props))
@@ -641,7 +651,8 @@
         entity        (first (:vars scan))
         clause        (get-in node (:mpath node))
         n             (exact-root-count node)]
-    (when (and (= 1 (count (:bound node)))
+    (when (and (membership-shape? (second (:vars scan)) node)
+               (= [:bound 0] (:mpath node))
                (= [entity] (:cols point))
                (= entity (first (:cols scan)))
                (= (:cols scan) (:cols filter))
@@ -662,11 +673,10 @@
                              (:cols filter) (:strata filter)
                              (:seen-or-joins filter) [keys])
                            :key-indices [0] :scan-key-index 0)]
-        (assoc grouped
-               :steps [scan semi]
-               :cost (add-plan-cost visit lookup build)
-               :membership {:keys n :scan visit :lookup lookup
-                            :hash build})))))
+        (cond-> (assoc grouped :steps [scan semi]
+                       :cost (add-plan-cost visit lookup build))
+          trace/*trace* (assoc :membership {:keys n :scan visit
+                                            :lookup lookup :hash build}))))))
 
 (defn ^:no-doc initialization-step
   "Emit the existing native initialization for one complete fixed attribute.

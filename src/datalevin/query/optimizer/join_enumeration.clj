@@ -14,7 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost top-k-enforcer-cost]]
+    :refer [add-plan-cost estimate-hash-join-cost group-sort-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.join :as join]
@@ -328,13 +328,10 @@
   a disagreement on fanout cannot inflate the credit."
   [ordinary grouped]
   (let [hint     (:prefix-opportunity grouped)
-        consumer (:consumer hint)
         rows     (min (long (:size ordinary)) (long (:size grouped)))
-        groups   (min rows (long (or (:estimated-groups hint) rows)))
         work     (* (double rows) (double c/magic-cost-hash-join-output-cell))
-        sort     (double (top-k-enforcer-cost groups consumer))
-        saved    (if (= [(:key-column consumer) :asc] (:ordering consumer))
-                   sort 0.0)
+        sort     (group-sort-cost rows hint false)
+        saved    (- sort (group-sort-cost rows hint true))
         wins?    (<= (- (long (:cost grouped)) (long (:cost ordinary)))
                      (+ work saved))]
     (when trace/*trace*

@@ -81,6 +81,17 @@
   (when-let [{:keys [consumer expected] :as hint} (:prefix-opportunity prefix)]
     (when (useful? consumer expected) hint)))
 
+(defn grouped-opportunity
+  "Only the final prefix of a single component can deliver groups to this
+  consumer. Recheck the complete basis and window on a cached plan."
+  [parsed plan]
+  (when (= 1 (count plan))
+    (let [components (val (first plan))]
+      (when (= 1 (count components))
+        (when-let [hint (prefix-opportunity (last (first components)))]
+          (when (= (:consumer hint) (req/grouped-count parsed))
+            hint))))))
+
 (defn- alternative-dominates?
   [left right]
   (and (= (:logical-key left) (:logical-key right))

@@ -999,7 +999,8 @@ must be capable of saving before the planner expands their placement states."}
   hash-join-batched-probes? true)
 
 (def ^{:dynamic true
-       :doc     "Maximum distinct keys considered for a batched hash target."}
+       :doc     "Maximum distinct keys for a batched hash target or a
+                 materialized point lookup filtering a grouped scan."}
   hash-join-max-probe-keys 32768)
 
 (def ^{:dynamic true

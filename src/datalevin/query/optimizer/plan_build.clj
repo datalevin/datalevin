@@ -953,7 +953,9 @@
                   ;; A materialization bound is only valid on the reader
                   ;; that established it. Unpinned plans cannot use it.
                   group-key      (if (and group
-                                          (some (comp seq :bound val) nodes))
+                                          (some #(scan/membership-shape?
+                                                   (:key group) %)
+                                                (vals nodes)))
                                    [group (evidence/revision db)
                                     c/hash-join-max-probe-keys]
                                    group)
