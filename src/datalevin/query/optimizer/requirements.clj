@@ -139,7 +139,10 @@
   "Check semantic coverage within one logical subset. Raw bindings and
   reductions are separate properties. A conversion must be explicit."
   [provided required]
-  (let [bindings (or (:required-vars required) (:bindings required))
+  (let [bindings (or (:required-vars required)
+                     (:required required)
+                     (:bindings required)
+                     (:basis required))
         needs    (:contributions required)]
     (and (or (empty? bindings)
              (set/subset? bindings (or (:bindings provided) #{})))

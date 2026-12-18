@@ -281,6 +281,36 @@
       (long estimates/verified-non-empty-size)
       :else n)))
 
+(defn- branch-observation
+  [db attr scope n]
+  (record! {:quantity :scan-entries :revision (revision db)
+            :purpose :factored-aggregate :attr attr :scope scope
+            :source :index :kind :exact :value n :work {:counts 1}}))
+
+(defn branch-count
+  "Count entries for a state budget using the pinned standalone reader.
+  A selector counts its actual AVE interval before entity deduplication."
+  (^long [^DB db attr]
+   (validate-scan db nil attr)
+   (let [n (long (i/a-size (.-store db) attr))]
+     (when *trace* (branch-observation db attr :attribute n))
+     n))
+  (^long [^DB db schema {:keys [attr value window]}]
+   (validate-scan db nil attr)
+   (let [n (long
+             (if window
+               (let [{:keys [db/aid db/valueType]} (schema attr)]
+                 (i/key-range-list-count
+                   (db/standalone-local-kv db) c/ave
+                   (scans/ave-key-range aid valueType window) :avg))
+               (i/av-size (.-store db) attr value)))]
+     (when *trace*
+       (branch-observation db attr (if window
+                                     {:ave-range (pop/describe window)}
+                                     {:value (pop/describe value)})
+                           n))
+     n)))
+
 (defn- report-stat! [ledger fact]
   (if ledger
     (acq/observe! ledger (dissoc fact :work) (:work fact))

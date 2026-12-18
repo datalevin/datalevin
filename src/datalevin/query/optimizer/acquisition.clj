@@ -139,8 +139,9 @@
   (when (provider database)
     (let [keys (mapv #(pop/describe (aget ^objects % index)) rows)]
       (when-some [values (degree-values database request keys)]
-        {:n (count values) :hits (count (filter pos? values))
-         :sum (reduce + 0 values)}))))
+        (let [total (reduce +' 0 values)]
+          {:n (count values) :hits (count (filter pos? values))
+           :sum (when (int? total) total)})))))
 
 (defn conditioning [context]
   (when context
@@ -150,7 +151,9 @@
 
 (defn- degree-observation
   "Decide before resolving any keys. Both direct and disjunctive lookups
-  preserve the multiplicity of the producer in their posting totals."
+  preserve the multiplicity of the producer in their posting totals.
+  A nil provider sum records overflow and leaves pricing to the usual
+  fallback."
   [context database attr scope measure]
   (let [request  (assoc (conditioning context)
                         :quantity :degrees :attr attr :scope scope)
@@ -167,9 +170,13 @@
             summary  (measure request decision report!)
             method   (::method @measured)
             supplied (= :provider method)
+            overflow (and supplied
+                          (nil? (:sum summary)))
             source   (if supplied (:id (provider database)) :index)
             fact     (assoc base :source source :method method)
             fact     (cond
+                       overflow
+                       (assoc fact :kind :unknown :reason :overflow)
                        (:max-degree (meta summary))
                        (merge fact (meta summary) {:kind :upper-bound})
                        (zero? (long (:n summary)))
@@ -181,7 +188,7 @@
         (observe! context
                   (cond-> fact supplied (assoc :authority :advisory))
                   (dissoc @measured ::method))
-        summary))))
+        (when-not overflow summary)))))
 
 (defn- acquire-degrees
   [context database cache tuples attr index floor side input purpose]

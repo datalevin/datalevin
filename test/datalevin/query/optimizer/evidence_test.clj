@@ -392,6 +392,38 @@
       (is (= [[:rank Long/MAX_VALUE 10] [:score 11 9]]
              (caps nil) (caps 0) (caps 100))))))
 
+(deftest existence-probes-do-not-cap-later-scans
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn (mapv (fn [^long i]
+                              (cond-> {:score i}
+                                (< i 3000) (assoc :owner 1)
+                                (< i 2000) (assoc :rank 8)))
+                            (range 4000)))
+    (let [db       @conn
+          nodes    '{?e {:bound [{:attr :rank :val 8}]
+                         :free  [{:attr :score :var ?s
+                                  :range [[[:closed 0] [:closed 3999]]]}]}}
+          provider (ev/with-provider
+                     db :accurate
+                     (fn [{:keys [attr]}]
+                       (when (= attr :rank) {:kind :exact :value 2000})))
+          probe    (ev/with-acquisition-policy
+                     db :cheap #(when (= :rank (:attr %)) :probe))
+          plan     (fn [view nodes]
+                     (binding [ev/*trace* (atom {:observations [] :omitted 0})]
+                       (let [node  (get (scan/update-nodes view nodes) '?e)
+                             facts (:observations @ev/*trace*)
+                             score (first (filter #(= :score (:attr %)) facts))]
+                         [(:cap score) (:attr (get-in node (:mpath node)))
+                          (scan/exact-root-count node)])))]
+      (is (= [2001 :rank 2000] (plan db nodes)))
+      (is (= [Long/MAX_VALUE :rank 2000] (plan provider nodes)))
+      (is (= [Long/MAX_VALUE :rank 2000] (plan probe nodes)))
+      (testing "a probe preserves the earlier live count"
+        (let [bound [{:attr :owner :val 1} {:attr :rank :val 8}]]
+          (is (= [3001 :rank 2000]
+                 (plan provider (assoc-in nodes ['?e :bound] bound)))))))))
+
 (deftest measured-degree-work
   (let [schema (assoc schema :key {:db/valueType :db.type/long
                                    :db/unique    :db.unique/value})]
@@ -526,6 +558,33 @@
       (is (= #{[3 12] [4 14]} (d/q query skip) (d/q query given)))
       (is (= @calls (edn/read-string (pr-str @calls)))))))
 
+(deftest supplied-degree-totals
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :rank 8}
+                       {:db/id 3 :owner 1 :score 12}
+                       {:db/id 4 :owner 2 :score 14}])
+    (let [query '[:find ?e ?s :where
+                  [?o :rank 8] [?e :owner ?o] [?e :score ?s]]
+          view  (fn [values]
+                  (ev/with-provider
+                    @conn :catalog
+                    #(when (= :degrees (:quantity %)) values)))
+          fact  (fn [db]
+                  (let [plan (d/explain {:evidence? true} query db)]
+                    (some #(when (= :degrees (:quantity %)) %)
+                          (mapcat :observations
+                                  (get-in plan [:evidence :observations])))))]
+      (testing "the largest representable total is still exact"
+        (is (= [:exact Long/MAX_VALUE]
+               ((juxt :kind :sum) (fact (view [(dec Long/MAX_VALUE) 1]))))))
+      (testing "an overflowing total leaves pricing to the fallback"
+        (doseq [values [[Long/MAX_VALUE 1] [Long/MAX_VALUE Long/MAX_VALUE]]]
+          (let [db (view values)]
+            (is (= #{[3 12] [4 14]} (d/q query db)))
+            (is (= [:catalog :unknown :overflow nil]
+                   ((juxt :source :kind :reason :sum) (fact db))))))))))
+
 (deftest degree-work-distinguishes-reuse
   (with-open [^Closeable conn (database)]
     (d/transact! conn [{:db/id 1 :rank 8}
@@ -606,6 +665,16 @@
         (is (= 0 (get-in price [:work :degree-lookups])))
         (is (= [:model 17 2] ((juxt :source :visits :value) price)))
         (is (= @calls (edn/read-string (pr-str @calls))))
+        (testing "a repeated key can overflow a representable vector sum"
+          (let [view (ev/with-provider
+                       @conn :large
+                       (fn [{:keys [keys scope]}]
+                         (when (= :or-join (:via scope))
+                           (mapv {20 Long/MAX_VALUE 30 0} keys))))
+                fact (first (:observations (read! view)))]
+            (is (= [:large :unknown :overflow nil]
+                   ((juxt :source :kind :reason :sum) fact)))
+            (is (= (d/q query @conn) (d/q query view)))))
         (reset! calls [])
         (let [skipped (read! skip)]
           (is (= :unknown (get-in skipped [:observations 0 :kind])))

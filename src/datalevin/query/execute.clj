@@ -970,9 +970,9 @@
         (r/relation! output-attrs projected)))))
 
 (defn- execute-index-fragment-join
-  [parsed-q source-db relation join output-cols]
+  [parsed-q source-db relation clause-idx output-cols]
   (let [pattern (shape/pattern-form
-                  (nth (:qorig-where parsed-q) (:clause-idx join)))
+                  (nth (:qorig-where parsed-q) clause-idx))
         ^java.util.List tuples
         (:tuples relation)
         joined  (FastList.)]
@@ -995,9 +995,9 @@
     (r/relation! (qplan/cols->attrs output-cols) joined)))
 
 (defn- execute-hash-fragment-join
-  [parsed-q source-db relation join output-cols]
+  [parsed-q source-db relation clause-idx output-cols]
   (let [pattern (shape/pattern-form
-                  (nth (:qorig-where parsed-q) (:clause-idx join)))
+                  (nth (:qorig-where parsed-q) clause-idx))
         context (assoc (qplan/make-context parsed-q false)
                        :rels [relation])
         lookup  (qresolve/lookup-pattern context source-db pattern)]
@@ -1008,30 +1008,22 @@
       (r/relation! (qplan/cols->attrs output-cols) (FastList.)))))
 
 (defn- execute-access-fragment
-  [parsed-q source-db {:keys [step joins operators]} tuples]
-  (if (seq joins)
-    (:tuples
-      (first
+  [parsed-q source-db {:keys [program]} tuples]
+  (let [{:keys [columns steps]} program]
+    (if (seq steps)
+      (:tuples
         (reduce
-          (fn [[relation cols] [join operator]]
-            (let [output-cols
-                  (into cols (remove (set cols)) (:produces-cols join))
-                  relation
-                  (case (:type operator)
-                    :index-join
-                    (execute-index-fragment-join
-                      parsed-q source-db relation join output-cols)
-
-                    :hash-join
-                    (execute-hash-fragment-join
-                      parsed-q source-db relation join output-cols)
-
-                    relation)]
-              [relation output-cols]))
-          [(r/relation! (qplan/cols->attrs (:cols step)) tuples)
-           (vec (:cols step))]
-          (map vector joins operators))))
-    tuples))
+          (fn [relation {:keys [op clause columns]}]
+            (case op
+              :index-join
+              (execute-index-fragment-join
+                parsed-q source-db relation clause columns)
+              :hash-join
+              (execute-hash-fragment-join
+                parsed-q source-db relation clause columns)))
+          (r/relation! (qplan/cols->attrs columns) tuples)
+          steps))
+      tuples)))
 
 (defn- past-top-k-boundary?
   [path demand find-vars order rows frontier window-end]
@@ -1645,6 +1637,7 @@
          :mode                  mode
          :steps                 [(qplan/step-explain source context)]
          :access-plan           (qaccess/plan-summary access-plan)
+         :physical-ir           (get-in alternative [:plan :physical-ir])
          :operators             operators
          :fragment-cols         fragment-cols
          :cost                  (:cost alternative)

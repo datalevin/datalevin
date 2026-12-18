@@ -27,8 +27,8 @@
             count-only-output-cap estimate-link-cost estimate-round
             estimate-row-evaluation-cost materialized-output-cost
             over-count-cap relation-size scaled-row-estimate]]
-   [datalevin.query.optimizer.plan-cost
-    :refer [adjusted-scan-ratio fast-clause-count]]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.plan-cost :refer [adjusted-scan-ratio]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.sampling
     :refer [access-sample-relation estimated-access-sample-stage-cost
@@ -66,8 +66,9 @@
                      (keyword? attr)
                      (not (get-in (db/-schema db) [attr :db/noindex])))
             (let [val  (when (instance? Constant v) (:value ^Constant v))
-                  rows (fast-clause-count db nil {:attr attr :val val}
-                                          Long/MAX_VALUE)]
+                  fact (evidence/planner-population
+                         db evar {:attr attr :val val})
+                  rows (evidence/scan-size fact)]
               {:clause-idx clause-idx
                :clause     clause
                :attr       attr

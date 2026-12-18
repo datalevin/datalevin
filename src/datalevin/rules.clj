@@ -24,7 +24,7 @@
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause
     :as clause
-    :refer [bound-arg-indices clause-bound-vars clause-required-vars
+    :refer [clause-bound-vars clause-required-vars
             context-bound-vars ensure-src ensure-src-where external-rule-heads
             recursive-branch? rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
@@ -306,15 +306,42 @@
       rule-branches)))
 
 (defn- plan-recursive-branches
-  [context branches-by-rule]
+  [context branches-by-rule stratum]
   (reduce-kv
     (fn [plans rule-name branches]
-      (let [context (assoc context :current-rule rule-name)]
+      (let [context    (assoc context :current-rule rule-name)
+            recursive? #(contains? stratum (shape/clause-head %))]
         (assoc plans rule-name
                (mapv (fn [branch]
-                       [branch (plan-recursive-body (rest branch) context)])
+                       (let [body (rest branch)]
+                         [branch (plan-recursive-body body context)
+                          (boolean (next (filter recursive? body)))]))
                      branches))))
     {} branches-by-rule))
+
+(defn- eval-nonlinear-branch
+  "Take the delta at each recursive call in turn. Other occurrences,
+  including calls to the same rule, read all rows derived so far."
+  [context clauses args resolve-fn seen-set result]
+  (let [deltas (:rule-rels context)
+        totals (:iteration-totals context)
+        full   (merge deltas totals)]
+    (reduce-kv
+      (fn [result i clause]
+        (let [head (shape/clause-head clause)]
+          (if (and (contains? totals head)
+                   (r/rel-not-empty (get deltas head)))
+            (let [body (reduce-kv
+                         (fn [ctx j form]
+                           (let [rels (if (= i j) deltas full)]
+                             (resolve-fn (assoc ctx :rule-rels rels) form)))
+                         context clauses)
+                  rows (reduce j/hash-join (:rels body))]
+              (r/sum-rel result
+                         (r/difference-with-seen!
+                           (project-rule-result rows args) seen-set)))
+            result)))
+      result clauses)))
 
 (defn- eval-rule-body-with-dedup
   [context rule-name rule-branches resolve-fn ^HashSet seen-set]
@@ -322,11 +349,17 @@
                        :current-rule rule-name
                        :single-recursive-branch? (= 1 (count rule-branches)))]
     (reduce
-      (fn [rel [branch order-body]]
-        (if-let [fast-rel (when seen-set
-                            (eval-linear-eav-branch-with-dedup
-                              context branch seen-set))]
-          (r/sum-rel rel fast-rel)
+      (fn [rel [branch order-body nonlinear?]]
+        (or
+          (when (and nonlinear?
+                     (:iteration-totals context))
+            (eval-nonlinear-branch
+              context (order-body context) (rest (first branch))
+              resolve-fn seen-set rel))
+          (when-let [fast-rel (when seen-set
+                                (eval-linear-eav-branch-with-dedup
+                                  context branch seen-set))]
+            (r/sum-rel rel fast-rel))
           (let [ordered-clauses  (order-body context)
                 delta-bounds     (extract-delta-bound-values
                                    context ordered-clauses)
@@ -336,8 +369,7 @@
                 args             (rest (first branch))
                 body-res-context (reduce resolve-fn branch-context
                                          ordered-clauses)
-                body-rel         (reduce j/hash-join
-                                     (:rels body-res-context))
+                body-rel         (reduce j/hash-join (:rels body-res-context))
                 projected-rel    (project-rule-result body-rel args)]
             (if seen-set
               (r/sum-rel rel (r/difference-with-seen! projected-rel seen-set))
@@ -906,33 +938,19 @@
 (defn- build-stratum-seeds
   [context args entry-renamed-branches entry-renamed-head stratum-set
    stratum-recursive?]
-  (let [required-indices     (required-seeds entry-renamed-branches
-                                             entry-renamed-head context)
-        bound-indices        (bound-arg-indices args context)
-        ;; When recursion preserves certain head vars unchanged, we can
-        ;; safely seed on those bound args (lightweight magic-set style)
-        stable-indices       (stable-head-idxs entry-renamed-branches
-                                               stratum-set)
-        magic-indices        (set/intersection bound-indices stable-indices)
-        constant-indices     (into #{}
-                                   (keep-indexed
-                                     (fn [idx arg]
-                                       (when (not (shape/free-var? arg))
-                                         idx)))
-                                   args)
-        stable-const-indices (set/intersection stable-indices
-                                               constant-indices)
-        ;; Seeding recursive strata with constant arguments can drop
-        ;; necessary intermediate bindings (e.g. recursive calls that
-        ;; introduce new head values), so only seed on required vars
-        ;; when recursion is involved. Constants are also safe if the
-        ;; corresponding head var is stable through recursion.
-        seed-indices         (sort
-                               (if stratum-recursive?
-                                 (set/union required-indices magic-indices
-                                            stable-const-indices)
-                                 (set/union required-indices constant-indices
-                                            bound-indices)))
+  (let [required     (required-seeds entry-renamed-branches
+                                     entry-renamed-head context)
+        ;; Use the same binding classification as magic rewriting. Wildcards
+        ;; must never seed an entity lookup with the literal symbol _.
+        pattern      (binding-pattern args (context-bound-vars context))
+        bound        (set (bound-indices pattern))
+        ;; Seeding changing recursive arguments can lose intermediate rows.
+        seedable     (if stratum-recursive?
+                       (set/intersection
+                         bound
+                         (stable-head-idxs entry-renamed-branches stratum-set))
+                       bound)
+        seed-indices (sort (set/union required seedable))
         ;; warm start: only when a single outer relation already covers
         ;; all head vars
         warm-start
@@ -1146,11 +1164,18 @@
                          :rules full-renamed-rules
                          :rels seed-rels
                          :rule-totals base-rule-rels)
-          prepare (fn [_ deltas]
-                    (assoc context :rule-rels
+          ;; The first delta already contains all rows. A selected temporal
+          ;; round reads only the immediately preceding round.
+          prepare (fn [totals deltas]
+                    (assoc context
+                           :iteration-totals
+                           (when-not (or round-selection
+                                         (identical? totals deltas))
+                             totals)
+                           :rule-rels
                            (merge base-rule-rels empty-stratum-rels deltas)))
           plans   (plan-recursive-branches (prepare nil start-totals)
-                                           rec-branches-map)]
+                                           rec-branches-map empty-stratum-rels)]
       (fixed-point/run! start-totals (vec stratum)
         {:dependencies stratum-deps
          :check! (when timeout/*deadline* timeout/assert-time-left)
@@ -1198,11 +1223,8 @@
                 ;; Check if any args are bound (either constants or vars with
                 ;; values). If so, skip precomputation - filtering will be more
                 ;; efficient.
-                has-bound-args?    (some (fn [arg]
-                                           (or (not (shape/free-var? arg))
-                                               (some #(contains? (:attrs %) arg)
-                                                     (:rels context))))
-                                         args)
+                has-bound-args?
+                (some #{:b} (binding-pattern args (context-bound-vars context)))
                 precompute?        (and stratum-recursive?
                                         (get context :precompute-rule-rels?
                                              true)

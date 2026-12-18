@@ -11,6 +11,7 @@
   "Typed query-local programs and physical pipelines. Slot numbers are
   logical until the runtime borrows the input columns."
   (:require
+   [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.shape :as shape])
   (:import
@@ -737,6 +738,7 @@
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
   (case (:op input)
+    (:access-rows :entity-branches) (alternative/analyze plan)
     (:ave-scan :eav-point :entity-domain :tuple-input) (index/analyze plan)
     :rule-input (analyze-rule plan)
     :batch-input

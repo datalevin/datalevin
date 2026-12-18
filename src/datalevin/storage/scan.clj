@@ -152,31 +152,47 @@
                                (= lv hv)) c/g0 c/gmax))
        (b/indexable nil aid hv vt c/gmax)])))
 
+(defn- ranked-visitor
+  "Apply sorted ranks to the entries that passed full-value equality."
+  [^longs ranks work]
+  (let [position (long-array 2)
+        n        (alength ranks)]
+    (fn [entry]
+      (let [rank (aget position 0)
+            i    (aget position 1)]
+        (aset-long position 0 (inc rank))
+        (when (== rank (aget ranks i))
+          (aset-long position 1 (inc i))
+          (let [result (work entry)]
+            (if (== (inc i) n) :datalevin/terminate-visit result)))))))
+
+(defn- visit-matching-point
+  "Giant prefixes and custom order keys can include other values. Count only
+  full matches toward a rank, before any additional query predicate."
+  [lmdb k-range value ^longs ranks work]
+  (when (or (nil? ranks) (pos? (alength ranks)))
+    (let [emit (if ranks (ranked-visitor ranks work) work)]
+      (visit-list-key-range
+        lmdb c/ave
+        (fn [entry]
+          (let [entry (cd/copy-kv entry)
+                v     (idx/avg-buffer->v lmdb (lmdb/k entry))]
+            (when (giant-value-equal? value v) (emit entry))))
+        k-range :avg :id))))
+
 (defn ave-tuples-scan*
   [lmdb aid vt val-ranges sample-indices work]
   (doseq [val-range val-ranges]
-    (let [[[cl lv] [ch hv]]
-          val-range
-          k-range (ave-key-range aid vt val-range)
-          ;; Query equality is represented as a closed singleton range. The
-          ;; order bucket alone cannot decide complete-value equality.
-          work    (if (or (map? vt)
-                          (and (= cl ch :closed)
-                               (= lv hv)
-                               (b/giant? (second k-range))))
-                    (fn [entry]
-                      (let [entry (cd/copy-kv entry)]
-                        (when (or (not (and (= cl ch :closed)
-                                            (= lv hv)))
-                                  (giant-value-equal?
-                                    lv (idx/avg-buffer->v lmdb (lmdb/k entry))))
-                          (work entry))))
-                    work)]
-      (if sample-indices
-        (visit-list-sample
-         lmdb c/ave sample-indices work k-range :avg :id)
-        (visit-list-key-range
-         lmdb c/ave work k-range :avg :id)))))
+    (let [[[cl lv] [ch hv]] val-range
+          k-range           (ave-key-range aid vt val-range)]
+      (if (and (= cl ch :closed)
+               (= lv hv)
+               (or (map? vt) (b/giant? (second k-range))))
+        (visit-matching-point lmdb k-range lv sample-indices work)
+        (let [visit (if (map? vt) (comp work cd/copy-kv) work)]
+          (if sample-indices
+            (visit-list-sample lmdb c/ave sample-indices visit k-range :avg :id)
+            (visit-list-key-range lmdb c/ave visit k-range :avg :id)))))))
 
 (defn ave-tuple-visitor
   "Return a visitor that adds one tuple per AVE entry to out. Read the entity

@@ -1,0 +1,176 @@
+(ns datalevin.query.optimizer.bindings-test
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.query :as query]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
+
+(use-fixtures :each db-fixture)
+
+(defn- database [schema data]
+  (let [conn (d/create-conn nil schema {:wal? false})]
+    (d/transact! conn data)
+    conn))
+
+(deftest repeated-pattern-inputs
+  (with-open [^Closeable conn
+              (database {:tag {:db/cardinality :db.cardinality/many}}
+                        [{:db/id 1 :tag ["a" "b"]}
+                         {:db/id 2 :tag ["b" "c"]}
+                         {:db/id 3 :tag ["a" "c"]}])]
+    (is (= #{[3]}
+           (d/q '[:find ?e :in $ ?x ?z :where [?e :tag ?x] [?e :tag ?z]]
+                @conn "a" "c")))
+    (is (= #{[1 "a"] [1 "b"] [3 "a"] [3 "c"]}
+           (d/q '[:find ?e ?y :in $ ?x :where [?e :tag ?x] [?e :tag ?y]]
+                @conn "a")))))
+
+(deftest nil-and-false-bindings
+  (with-open [^Closeable conn
+              (database {:name {:db/unique :db.unique/identity}}
+                        [{:db/id 1 :name "a" :open false}
+                         {:db/id 2 :name "b" :open true}])]
+    (let [db @conn]
+      (is (= #{} (d/q '[:find ?e :in $ ?x :where [?e :name ?x]] db nil)))
+      (is (= #{} (d/q '[:find ?e :in $ [?x ...] :where [?e :name ?x]]
+                      db [nil])))
+      (is (= #{} (d/q '[:find ?e :in $ ?x :where [?e :name ?n] [(= ?n ?x)]]
+                      db nil)))
+      (is (= #{[1]} (d/q '[:find ?e :where [?e :open ?v] [(= ?v false)]] db)))
+      (is (= #{[1]} (d/q '[:find ?e :where [?e :open ?v] [(= false ?v)]] db)))
+      (is (= #{[1]} (d/q '[:find ?e :in $ ?x :where [?e :open ?v] [(= ?v ?x)]]
+                         db false))))))
+
+(deftest contradictory-ranges-on-known-entities
+  (with-open [^Closeable conn
+              (database {:name {:db/unique :db.unique/identity}
+                         :age  {:db/valueType :db.type/long}}
+                        [{:db/id 1 :name "a" :age 10}])]
+    (is (= #{} (d/q '[:find ?a :where [1 :age ?a] [(> ?a 15)] [(< ?a 12)]]
+                    @conn)))
+    (is (= #{} (d/q '[:find ?a :where [[:name "a"] :age ?a]
+                      [(> ?a 15)] [(< ?a 12)]]
+                    @conn)))
+    (is (= #{} (d/q '[:find ?a :in $ ?e ?lo ?hi
+                      :where [?e :age ?a] [(> ?a ?lo)] [(< ?a ?hi)]]
+                    @conn 1 15 12)))))
+
+(deftest input-correlated-negation
+  (with-open [^Closeable conn
+              (database {:friend {:db/valueType :db.type/ref}}
+                        [{:db/id 1 :name "a" :friend 2 :banned true}
+                         {:db/id 2 :name "b" :friend 1}])]
+    (let [q '[:find ?f :in $ ?p :where [?p :friend ?f] (not [?p :banned _])]
+          n '[:find ?f :in $ ?n :where [?p :friend ?f]
+              (not [?x :name ?n] [?x :banned true])]]
+      (is (= #{} (d/q q @conn 1)))
+      (is (= #{[1]} (d/q q @conn 2)))
+      (is (= #{} (d/q n @conn "a")))
+      (is (= #{[1] [2]} (d/q n @conn "b"))))))
+
+(deftest equality-branches-preserve-scope-and-value-type
+  (with-open [^Closeable conn
+              (database {:friend {:db/valueType :db.type/ref}
+                         :name   {:db/unique :db.unique/identity}}
+                        [{:db/id 10 :name "Ann"}
+                         {:db/id 11 :name "Bob"}
+                         {:db/id 1 :friend 11}
+                         {:db/id 2 :friend 11 :admin true}
+                         {:db/id 3 :friend 10}])]
+    (testing "the second branch has its own local ?p"
+      (is (= #{[1] [2] [3]}
+             (d/q '[:find ?p :in $ ?a ?b :where [?p :friend ?f]
+                    (or-join [?f ?a ?b]
+                      [(= ?f ?a)]
+                      (and [(= ?f ?b)] [?p :admin true]))]
+                  @conn 10 11))))
+    (testing "equality compares an input lookup ref literally"
+      (let [q '[:find ?p :in $ ?a ?b :where [?p :friend ?f]
+                (or-join [?f ?a ?b] [(= ?f ?a)] [(= ?f ?b)])]]
+        (is (= #{[1] [2] [3]} (d/q q @conn 11 10)))
+        (is (= #{[3]} (d/q q @conn [:name "Bob"] 10)))))))
+
+(deftest sampled-merge-respects-inserted-filter
+  (with-open [^Closeable conn
+              (database {:rank   {:db/valueType :db.type/long}
+                         :age    {:db/valueType :db.type/long}
+                         :mentor {:db/valueType :db.type/ref}}
+                        (mapv (fn [i]
+                                (cond-> {:db/id i :age (mod i 7)}
+                                  (zero? (mod i 3)) (assoc :rank (mod i 5))
+                                  (< 1 i) (assoc :mentor (dec i))))
+                              (range 1 61)))]
+    (binding [query/*cache?* false]
+      (dotimes [_ 2]
+        (is (= #{[51 50] [54 53] [57 56] [60 59]}
+               (d/q '[:find ?e ?m :where [?e :rank ?r] [?e :age ?a]
+                      [?e :mentor ?m] [?m :age ?ma] [(> ?e 50)]]
+                    @conn)))))))
+
+(deftest filtered-merge-keeps-shared-value-equality
+  (with-open [^Closeable conn
+              (database {:friend {:db/valueType :db.type/ref}}
+                        (into [{:db/id 1 :kind "k" :age 40 :friend 2}
+                               {:db/id 2 :age 40}
+                               {:db/id 3 :kind "k" :age 20 :friend 4}
+                               {:db/id 4 :age 40}]
+                              ;; Favor the ref link over the common age.
+                              (for [i (range 100 700)] {:db/id i :age 40})))]
+    (is (= #{[1 2]}
+           (d/q '[:find ?f ?x :where [?f :kind "k"] [?f :age ?a]
+                  [?f :friend ?x] [?x :age ?a] [(> ?a 5)]]
+                @conn)))))
+
+(deftest reverse-links-preserve-entity-filters
+  (with-open [^Closeable conn
+              (database {:name  {:db/unique :db.unique/identity}
+                         :boss  {:db/valueType :db.type/ref}
+                         :likes {:db/valueType   :db.type/ref
+                                 :db/cardinality :db.cardinality/many}}
+                        [{:db/id 1 :name "ann"}
+                         {:db/id 500 :name "bob"}
+                         {:db/id 2 :boss 1}
+                         {:db/id 3 :boss 500}
+                         {:db/id 4 :likes [1 500] :age 30}])]
+    (is (= #{} (d/q '[:find ?e :where [?m :name "ann"] [?e :boss ?m]
+                      [(> ?m 100)]] @conn)))
+    (is (= #{} (d/q '[:find ?e :where [?m :name "ann"] [?e :boss ?m]
+                      [(not= ?m 1)]] @conn)))
+    (let [q '[:find ?m ?e :in $ ?n :where [?m :name ?n] [?e :likes ?m]
+              [?e :age ?a] [(> ?m 100)]]]
+      (is (= #{} (d/q q @conn "ann")))
+      (is (= #{[500 4]} (d/q q @conn "bob"))))))
+
+(deftest nested-rule-wildcards
+  (with-open [^Closeable conn
+              (database {:child {:db/valueType :db.type/ref}}
+                        [{:db/id 1 :child 2} {:db/id 2 :child 3}])]
+    (is (= #{[1] [2] [3]}
+           (d/q '[:find ?s :in $ % :where (linked ?s)]
+                @conn
+                '[[(kid ?u ?v) [?u :child ?v]]
+                  [(link ?a ?b) (kid ?a ?b)]
+                  [(link ?a ?b) (kid ?b ?a)]
+                  [(linked ?s) (link ?s _)]])))))
+
+(deftest nonlinear-recursion-combines-old-and-new-rows
+  (with-open [^Closeable conn
+              (database {:child {:db/valueType :db.type/ref}}
+                        (mapv #(hash-map :db/id % :child (inc %)) (range 1 6)))]
+    (let [rules '[[(anc ?a ?b) [?a :child ?b]]
+                  [(anc ?a ?b) (anc ?a ?x) (anc ?x ?b)]]]
+      (is (= #{[2] [3] [4] [5] [6]}
+             (d/q '[:find ?b :in $ % :where (anc 1 ?b)] @conn rules)))
+      (is (= (set (for [a (range 1 6)
+                        b (range (inc a) 7)]
+                    [a b]))
+             (d/q '[:find ?a ?b :in $ % :where (anc ?a ?b)] @conn rules))))
+    (testing "only one side of a mutually recursive join has new rows"
+      (is (= #{[2] [3] [4] [5] [6]}
+             (d/q '[:find ?b :in $ % :where (path 1 ?b)]
+                  @conn
+                  '[[(path ?a ?b) [?a :child ?b]]
+                    [(path ?a ?b) (path ?a ?x) (via ?x ?b)]
+                    [(via ?a ?b) (path ?a ?b)]]))))))

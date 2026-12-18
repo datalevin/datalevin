@@ -221,18 +221,6 @@
   (mapv #(if (or (shape/free-var? %) (= % '_)) nil %)
         (shape/pattern-form clause)))
 
-(defn bound-arg-indices
-  "Indices of args that are already bound (via outer context or constants)."
-  [args context]
-  (let [bound (context-bound-vars context)]
-    (into #{}
-          (keep-indexed (fn [idx arg]
-                          (cond
-                            (not (shape/free-var? arg)) idx
-                            (bound arg)              idx
-                            :else                    nil)))
-          args)))
-
 (defn recursive-branch?
   [branch scc]
   (let [clauses (rest branch)]

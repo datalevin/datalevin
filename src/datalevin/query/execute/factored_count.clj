@@ -19,6 +19,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.aggregate :as aggregate]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.parallel :as parallel]
@@ -178,25 +179,6 @@
                          (not= c/vmax value)
                          (bits/valid-data? value vt))))))))
 
-(defn- filter-size
-  [store lmdb {:keys [db/aid db/valueType]} {:keys [attr value window]}]
-  (if window
-    (i/key-range-list-count lmdb c/ave
-                            (scan/ave-key-range aid valueType window) :avg)
-    (i/av-size store attr value)))
-
-(defn- branch-layout
-  "Assign one count slot per physical attribute. Numeric inputs also
-  keep positive and negative sums and both extrema."
-  [attrs numeric]
-  (loop [offset 0
-         todo   (seq attrs)
-         slots  {}]
-    (if-let [a (first todo)]
-      (recur (+ offset (if (numeric a) 5 1))
-             (next todo) (assoc slots a offset))
-      {:width offset :slots slots})))
-
 (defn- numeric-input [{:keys [needs attr]}]
   (when (some needs [:sum :min :max]) attr))
 
@@ -205,20 +187,22 @@
                             #{:multiplicity :sum :min :max}
                             #{:multiplicity})))
 
-(defn- price-plan
+(defn- branch-evidence
   "Start with the smallest index. Limit the size of the entity table
   and avoid full scans of disproportionately large branches."
-  [store lmdb schema
+  [database schema
    {:keys [attrs selector numeric aggregates weights] :as spec}]
-  (let [sizes  (into {} (map (fn [a] [a (i/a-size store a)]))
+  (let [sizes  (into {}
+                     (map (fn [a] [a (evidence/branch-count database a)]))
                      (distinct attrs))
         order  (sort-by sizes (keys sizes))
         n      (long (sizes (first order)))
         props  (when selector (schema (:attr selector)))
-        size   (when selector (filter-size store lmdb props selector))
+        size   (when selector
+                 (evidence/branch-count database schema selector))
         heap   (.maxMemory (Runtime/getRuntime))
-        layout (branch-layout order numeric)
-        bytes  (+ (if selector 256 192) (* 8 (long (:width layout))))
+        width  (+ (count sizes) (* 4 (count numeric)))
+        bytes  (+ (if selector 256 192) (* 8 width))
         cap    (quot heap (* 8 bytes))
         [op a] (first aggregates)
         general?
@@ -230,16 +214,8 @@
                       (<= n cap))))
       (assoc spec
              :initial-size (min 65536 n)
-             :width (:width layout)
-             :checks (long-array (map (:slots layout) order))
-             :offsets (long-array (map (:slots layout) weights))
-             :columns (mapv (fn [[f attr]]
-                              [f (get (:slots layout) attr -1)])
-                            (:columns spec))
-             :branches (mapv #(assoc (schema %)
-                                     :offset ((:slots layout) %)
-                                     :numeric? (boolean (numeric %)))
-                             order)
+             :schema schema
+             :order order
              :scan-size (reduce + (vals sizes))
              :sizes sizes
              :smallest n
@@ -267,10 +243,8 @@
             schema (into {} (for [k keys]
                               [k (custom/metadata-value-at
                                    lmdb rtx c/schema k :attr)]))]
-        (when (and (supported? schema spec)
-                   (every? #(req/supplies? (:needs %) (:delivers %))
-                           (:factors spec)))
-          (when-let [choice (price-plan (.-store database) lmdb schema spec)]
+        (when (supported? schema spec)
+          (when-let [choice (branch-evidence database schema spec)]
             (assoc choice :database database :lmdb lmdb
                    :schema-revision (metadata/schema-revision lmdb)))))
       (finally (i/return-rtx lmdb rtx)))))

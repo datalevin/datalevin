@@ -355,6 +355,7 @@
                :physical-plan-alternatives (:alternatives memo-summary)
                :physical-plan-subsets (:subsets memo-summary)
                :physical-plan-demand (:demand memo-summary)
+               :physical-plan-rejections (:rejected memo-summary)
                :selected-plan-alternative selected-summary
                :recommended-plan-alternative selected-summary
                :executed-plan-alternative executed-summary)))))

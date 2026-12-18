@@ -52,11 +52,12 @@
                                 #(#{:tuple-predicate :not-join}
                                    (qplan/step-type %))
                                 (subvec steps (inc pos)))))]
-            (assoc (vec plans) idx
-                   (update (nth plans idx) :steps
-                           (fn [_] (into (conj (subvec steps 0 (inc pos))
-                                              (make-step (nth steps pos)))
-                                        (subvec steps (inc pos)))))))
+            ;; Later samples were computed before the filter was inserted.
+            (assoc-in (vec plans) [idx :steps]
+                      (into (conj (subvec steps 0 (inc pos))
+                                  (make-step (nth steps pos)))
+                            (map #(assoc % :result nil :sample nil))
+                            (subvec steps (inc pos)))))
           (recur (inc idx)))))))
 
 (defn- plan-tuple-predicates

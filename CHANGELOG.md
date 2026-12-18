@@ -10,6 +10,8 @@
 - [CLI] broken dtlv binary.
 - [Datalog] `or-join` missing constraints
 [#400](https://github.com/datalevin/datalevin/issues/400).
+- [Datalog] a number of query correctness issues
+[#402](https://github.com/datalevin/datalevin/issues/402).
 
 ### Changed
 - [Datalog] remove background sampler, collecting during txn instead.

@@ -72,10 +72,11 @@
 
 (defn- substitutable-input?
   "Keep key-sensitive inputs as bindings when a literal could broaden a match.
+  In particular, nil in a pattern would turn a binding into a wildcard.
   Predicate/function-only inputs still substitute. Native fixed-width integer
   entity IDs and typed long values retain their indexed constant access paths."
   [parsed-q inputs sym value]
-  (or (nil? value) (boolean? value) (string? value) (keyword? value)
+  (or (boolean? value) (string? value) (keyword? value)
       (symbol? value) (uuid? value) (bytes? value)
       (= java.util.Date (class value))
       (let [sources (into {} (map (fn [qin input]
@@ -98,6 +99,13 @@
                 (map-indexed vector pattern))))
           (dp/collect #(instance? Pattern %) (:qwhere parsed-q))))))
 
+(defn- join-input?
+  [parsed-q sym]
+  (or (some #(shape/or-join-var? % sym) (:qorig-where parsed-q))
+      ;; A substituted constant can erase the only correlation of a negation.
+      (some (fn [clause] (some #(= sym (:symbol %)) (:vars clause)))
+            (dp/collect #(instance? Not %) (:qwhere parsed-q)))))
+
 (defn- collection-input-candidate
   [parsed-q inputs input-idx qin]
   (when-let [v (scalar-coll-bind-var qin)]
@@ -106,8 +114,7 @@
         (when (and (= 1 (count values))
                    (substitutable-input? parsed-q inputs sym (first values))
                    (not (contains? (req/basis parsed-q) sym))
-                   (not (some #(shape/or-join-var? % sym)
-                              (:qorig-where parsed-q)))
+                   (not (join-input? parsed-q sym))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -145,11 +152,12 @@
                                  (not (sequential? val))
                                  (substitutable-input? parsed-q inputs s val)
                                  (not (some #(= s %) finds))
-                                 (not (some #(shape/or-join-var? % s) owheres)))
+                                 (not (join-input? parsed-q s)))
                         [i s])))
                   qins)
         rm-idxs (into #{} (map first) to-rm)
-        smap    (reduce (fn [m [i s]] (assoc m s (nth inputs i))) {} to-rm)]
+        smap    (reduce (fn [m [i s]] (assoc m s (nth inputs i))) {} to-rm)
+        forms   (if (seq smap) (w/postwalk-replace smap owheres) owheres)]
     ;; A scalar input cannot be rebound by a function output. Reject such a
     ;; query here, before execution order could decide whether the invalid
     ;; binding is ever reached.
@@ -159,17 +167,19 @@
             :when  (some smap (shape/collect-vars binding))]
       (dp/parse-binding (w/postwalk-replace smap binding)))
     [(assoc parsed-q
-            :qwhere (reduce-kv
-                      (fn [ws s v]
-                        (w/postwalk
-                          (fn [e]
-                            (if (and (instance? Variable e)
-                                     (= s (:symbol e)))
-                              (Constant. v)
-                              e))
-                          ws))
-                      (:qwhere parsed-q) smap)
-            :qorig-where (w/postwalk-replace smap owheres)
+            ;; Repeated patterns are resolved from their source forms.
+            :qwhere (if (empty? smap)
+                      (:qwhere parsed-q)
+                      (mapv dp/with-source
+                            (w/postwalk
+                              (fn [e]
+                                (if (and (instance? Variable e)
+                                         (contains? smap (:symbol e)))
+                                  (Constant. (smap (:symbol e)))
+                                  e))
+                              (:qwhere parsed-q))
+                            forms))
+            :qorig-where forms
             :qin (u/remove-idxs rm-idxs qins))
      (u/remove-idxs rm-idxs inputs)]))
 
@@ -292,6 +302,18 @@
                   (instance? Constant e) (pattern-var-symbol v))))))
         (:qwhere parsed-q)))
 
+(defn- entity-id-target?
+  "A ref pattern resolves lookup refs and idents. Equality compares them
+  literally, so only push targets known to hold entity IDs."
+  [{:keys [parsed-q rels]} sym]
+  (if-let [rel (some #(when (contains? (:attrs %) sym) %) rels)]
+    (let [idx (int (get (:attrs rel) sym))]
+      (every? #(int? (aget ^objects % idx)) (:tuples rel)))
+    (some (fn [clause]
+            (and (instance? Pattern clause)
+                 (= sym (pattern-var-symbol (first (:pattern clause))))))
+          (:qwhere parsed-q))))
+
 (defn- protected-query-vars
   [parsed-q]
   (set/union
@@ -310,17 +332,18 @@
     forms))
 
 (defn- rewrite-equality-or-join
-  [qorig-where anchored pattern-idx orig-pattern e-sym value-sym value-idx
+  [qorig-where target? pattern-idx orig-pattern e-sym value-sym value-idx
    {:keys [idx source vars branches var-set]}]
   (when (and (var-set value-sym)
-             (not (var-set e-sym)))
+             (not (var-set e-sym))
+             (not-any? #(contains? (shape/collect-vars %) e-sym) branches))
     (let [rewrites (mapv #(rewrite-equality-branch
                             orig-pattern value-idx value-sym %)
                          branches)]
       (when (every? some? rewrites)
         (let [targets (map :target rewrites)]
           (when (and (every? var-set targets)
-                     (every? anchored targets)
+                     (every? target? targets)
                      (not-any? #(contains? (shape/collect-vars %) value-sym)
                                (u/remove-idxs #{pattern-idx idx} qorig-where)))
             (let [new-vars     (mapv #(if (= value-sym %) e-sym %) vars)
@@ -330,7 +353,7 @@
                 (apply list 'or-join new-vars new-branches)))))))))
 
 (defn- equality-pushdown-candidate
-  [{:keys [parsed-q sources]} protected anchored joins pattern-idx
+  [{:keys [parsed-q sources] :as context} protected anchored joins pattern-idx
    parsed-pattern]
   (when (instance? Pattern parsed-pattern)
     (let [where                  (:qorig-where parsed-q)
@@ -341,21 +364,25 @@
                  (instance? Constant attr)
                  (keyword? (:value attr)))
         (let [e-sym     (pattern-var-symbol e)
-              value-sym (pattern-var-symbol v)]
+              value-sym (pattern-var-symbol v)
+              source    (get sources
+                             (dp/source-symbol (:source parsed-pattern)))]
           (when (and e-sym
                      value-sym
                      (not= e-sym value-sym)
                      (not (anchored e-sym))
                      (not (protected value-sym))
-                     (db/-searchable?
-                       (get sources
-                            (dp/source-symbol (:source parsed-pattern)))))
-            (let [value-idx (pattern-value-form-idx orig-pattern)]
+                     (db/-searchable? source))
+            (let [value-idx (pattern-value-form-idx orig-pattern)
+                  target?   (if (db/ref? source (:value attr))
+                              #(and (anchored %)
+                                    (entity-id-target? context %))
+                              anchored)]
               (some
                 (fn [{:keys [idx] :as join}]
                   (when-let [or-clause
                              (rewrite-equality-or-join
-                               where anchored pattern-idx orig-pattern e-sym
+                               where target? pattern-idx orig-pattern e-sym
                                value-sym value-idx join)]
                     {:pattern-idx pattern-idx
                      :or-idx      idx

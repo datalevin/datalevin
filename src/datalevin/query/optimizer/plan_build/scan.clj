@@ -58,9 +58,9 @@
   (boolean (or pred range (some? val))))
 
 (defn- count-cap
-  "Count one past the current best so a larger scan cannot win a tie."
-  ^long [^long mcount]
-  (if (= mcount Long/MAX_VALUE) mcount (inc mcount)))
+  "Count one past the smallest complete live count to distinguish ties."
+  ^long [^long measured-min]
+  (if (= measured-min Long/MAX_VALUE) measured-min (inc measured-min)))
 
 (defn- better-init?
   "Whether a clause counting `c` should replace the current initial scan.
@@ -73,46 +73,49 @@
            (filtering-clause? clause)
            (not (filtering-clause? (get-in node (:mpath node)))))))
 
-(defn- count-datoms
-  [db e {:keys [bound free] :as node}]
-  (reduce
-    (fn [{:keys [mcount] :as node} [k i clause]]
-      ;; A new price can win the scan without capping the next measurement.
-      (let [best (long (or (::measured-min node) mcount))
-            cap  (count-cap best)
+(defn- scan-clauses [{:keys [bound free]}]
+  (let [flat (fn [k clauses]
+               (map-indexed (fn [i clause] [k i clause]) clauses))]
+    (concat (flat :bound bound) (flat :free free))))
+
+(defn- count-datoms [db e node]
+  ;; Prices compete for the initial scan. Only complete live counts can
+  ;; cap subsequent measurements, even when a probe supplies the price.
+  (loop [clauses      (scan-clauses node)
+         measured-min Long/MAX_VALUE
+         node         (assoc node :mcount Long/MAX_VALUE)]
+    (if-let [[k i clause] (first clauses)]
+      (let [cap  (count-cap measured-min)
             fact (evidence/planner-count db e clause cap)
             kind (evidence/scan-kind fact)
             size (evidence/scan-size fact)]
         (if (and (= :exact kind)
                  (zero? size))
-          (reduced (assoc node :mcount 0))
+          (assoc node :mcount 0)
           ;; Deferring attributes can change the winning clause later.
-          (let [live   (when (= :estimate kind)
-                         (::evidence/live (meta fact)))
-                priced (cond-> (assoc clause :count size)
-                         (not= :exact kind) (assoc ::count-kind kind)
-                         (and live
-                              (evidence/exact-count live))
-                         (assoc ::population live)
-                         (and evidence/*trace*
-                              (= :estimate kind))
-                         (assoc ::prediction
-                                (select-keys fact [:quantity :entity :source
-                                                   :attr :value :price])))]
-            (cond-> (assoc-in node [k i] priced)
-              (or live (::measured-min node))
-              (assoc ::measured-min
-                     (min best (if live (evidence/scan-size live) size)))
-              (better-init? node size mcount clause)
-              (assoc :mcount size :mpath [k i]))))))
-    (assoc node :mcount Long/MAX_VALUE)
-    (let [flat (fn [k clauses]
-                 (map-indexed (fn [i clause] [k i clause]) clauses))]
-      (concat (flat :bound bound) (flat :free free)))))
+          (let [live     (when (= :estimate kind)
+                           (::evidence/live (meta fact)))
+                measured (evidence/exact-count (or live fact))
+                priced   (cond-> (assoc clause :count size)
+                           (not= :exact kind) (assoc ::count-kind kind)
+                           (and live
+                                measured)
+                           (assoc ::population live)
+                           (and evidence/*trace*
+                                (= :estimate kind))
+                           (assoc ::prediction
+                                  (select-keys fact [:quantity :entity :source
+                                                     :attr :value :price])))
+                node     (cond-> (assoc-in node [k i] priced)
+                           (better-init? node size (:mcount node) clause)
+                           (assoc :mcount size :mpath [k i]))]
+            (recur (next clauses)
+                   (if measured (min measured-min (long measured)) measured-min)
+                   node))))
+      node)))
 
 (defn- count-node [db e node]
   (let [{:keys [mpath mcount] :as priced} (count-datoms db e node)
-        priced                            (dissoc priced ::measured-min)
         clause                            (get-in priced mpath)]
     ;; Acquire the selected scan's live population before deciding whether
     ;; to sample. Keep its price separate for the cost model.
@@ -140,7 +143,10 @@
 
 (defn- add-back-range
   [v {:keys [pred range]}]
-  (if range
+  (cond
+    (nil? range) pred
+    (= range :empty-range) (qpred/shareable-predicate (constantly false))
+    :else
     (let [range-pred
           (reduce
             (fn [p r]
@@ -153,8 +159,7 @@
                   true)
                 p))
             nil range)]
-      (add-pred pred range-pred))
-    pred))
+      (add-pred pred range-pred))))
 
 (defn- simple-range-pred?
   "Whether add-back-range produces only one index-derived range predicate.
@@ -692,11 +697,14 @@
         [s1 s2]          new-steps
         val1             (:val s1)
         [_ v1]           (:vars s1)
+        bound-idx        (when v1 (find-index v1 lcols))
         logical-emit-v1? (and v1
                               (some? (find-index v1 ncols)))
         predicate-v1?    (and logical-emit-v1?
+                              (nil? bound-idx)
                               (:predicate-only? s1))
         emit-v1?         (and logical-emit-v1?
+                              (nil? bound-idx)
                               (not predicate-v1?))
         a1               (:attr s1)
         ip-options       (merge-pred-options v1 s1)
@@ -762,7 +770,7 @@
           (if (or ip (nil? v1))
             [[[a1 (assoc ip-options
                          :skip? (not emit-v1?)
-                         :fidx nil)]]
+                         :fidx bound-idx)]]
              (if emit-v1? [v1] [])
              (if emit-v1? [#{a1 v1}] [])
              []
@@ -815,7 +823,7 @@
   (when (set? col)
     (some #(when (keyword? %) %) col)))
 
-(defrecord ^:private MergeCostLayout [variables initial-vars predicates])
+(defrecord ^:private MergeCostLayout [variables predicates])
 
 (defn merge-cost-layout
   "Describe the target-side work shared by all prefixes that can join this
@@ -824,11 +832,8 @@
   (let [[init merge]  steps
         [_ first-var] (:vars init)
         columns       (:cols (peek steps))
-        initial-pred? (or (:pred init) (some identity (:range init))
+        initial-pred? (or (:pred init) (:range init)
                           (some? (:val init)))
-        initial-vars  (if (and initial-pred?
-                               first-var
-                               (some? (find-index first-var columns))) 1 0)
         costly?       (fn [opts] (and (:pred opts)
                                       (not (:range-pred? opts))))
         checks        (filter (comp :skip? second) (:attrs-v merge))
@@ -845,7 +850,7 @@
         (let [v (col-var col)]
           (if (and initial-pred?
                    (= v first-var))
-            (recur (next remaining) variables predicates)
+            (recur (next remaining) (conj variables v) predicates)
             (let [a       (col-attr col)
                   ;; The first predicate on this attribute supplies its cost.
                   options (some (fn [[attr opts]]
@@ -854,7 +859,7 @@
                                 attrs-v)]
               (recur (next remaining) (conj variables v)
                      (if (costly? options) (inc predicates) predicates)))))
-        (->MergeCostLayout variables initial-vars predicates)))))
+        (->MergeCostLayout variables predicates)))))
 
 (defn prepared-merge-scan-cost
   "Price a prepared scan using the columns already bound by this prefix."
@@ -865,8 +870,7 @@
                             (if (some? (find-index v input-cols)) (inc n) n))
                           0 variables))]
     (estimate-scan-v-cost (long size)
-                          (- (+ (long (.-initial-vars layout))
-                                (count variables)) bound)
+                          (- (count variables) bound)
                           (long (.-predicates layout)) bound)))
 
 (defn merge-scan-cost [input-cols steps size]

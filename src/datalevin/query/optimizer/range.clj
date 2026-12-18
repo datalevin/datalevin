@@ -418,7 +418,7 @@
 
 (defn- equality->range
   [m args]
-  (let [c (some #(when-not (shape/free-var? %) %) args)]
+  (let [c (first (remove shape/free-var? args))]
     (add-range m [[:closed c] [:closed c]])))
 
 (defn ^:no-doc constant-predicate-ranges
@@ -571,7 +571,7 @@
                          (activate-var-pred helpers v pred))
           (inequality->range m f args v))
         =
-        (if (some #(QueryKey/containsBytes %) args)
+        (if (some #(or (nil? %) (QueryKey/containsBytes %)) args)
           ;; Serialized data bounds are not logical equality
           ;; bounds. Keep content equality in the scan filter.
           (push-residual m pred
@@ -957,7 +957,10 @@
             (case (count vars)
               0 c
               1 (let [v (first vars)]
-                  (if-let [paths (get @sites v)]
+                  ;; Reverse links can bypass the value scan entirely.
+                  ;; Keep entity predicates on the bound tuple.
+                  (if-let [paths (when-not (some #(contains? % v) (vals graph))
+                                   (get @sites v))]
                     (-> c
                         (update :late-clauses #(remove #{clause} %))
                         (update :opt-clauses conj clause)

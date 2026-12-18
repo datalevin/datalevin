@@ -1100,7 +1100,8 @@
 
 (defn or-join-count-built
   "Count target tuples from an existing or-join build. A caller may
-  supply posting sizes in a private map for this count only."
+  supply posting sizes in a private map for this count only. Return nil
+  if repeated matches make the supplied posting total exceed a long."
   ([db tuples bound-idx tgt-attr built]
    (or-join-count-built db tuples bound-idx tgt-attr built nil))
   ([db ^List tuples bound-idx tgt-attr built report!]
@@ -1132,11 +1133,14 @@
                                                           Long/MAX_VALUE))]
                                                 (.put fanouts fv n)
                                                 n))]
-                         (recur (unchecked-inc j)
-                                (Math/addExact total fanout)))
+                         (when-not (and sizes
+                                        (> fanout (- Long/MAX_VALUE total)))
+                           (recur (unchecked-inc j)
+                                  (Math/addExact total fanout))))
                        total))
                    total)]
-             (recur (unchecked-inc i) (long total)))
+             (when total
+               (recur (unchecked-inc i) (long total))))
            (do (when report! (report! :scalar (- (.size fanouts) supplied)))
                total))))
      (do (when report! (report! :scalar 0)) 0))))
