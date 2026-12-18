@@ -52,6 +52,20 @@
                         (and [?t :uid "todo"] [?b :refs ?t]
                              [(clojure.string/includes? ?s "TODO")]))]
                     db))))
+      (testing "a rule can also filter two columns of the same entity"
+        (is (= #{["c"]}
+               (d/q '[:find ?u :in $ %
+                      :where [?b :uid ?u] [?b :page ?x] (links ?b ?x)]
+                    db
+                    '[[(links ?b ?x) [?b :refs ?x]]
+                      [(links ?b ?x) [?b :other ?x]]]))))
+      (testing "a later predicate can read a second output of the join"
+        (is (= #{["a" "TODO milk"]}
+               (d/q '[:find ?u ?s :where [?a :uid ?u] [?p :uid ?name]
+                      (or-join [?a ?name ?s]
+                        (and [?a :page ?x] [?x :uid ?name] [?a :text ?s]))
+                      [(clojure.string/includes? ?s "TODO")]]
+                    db))))
       (testing "two disjunctions can constrain the same target"
         (is (= #{["c" "page"]}
                (d/q '[:find ?u ?name :where [?b :uid ?u] [?p :uid ?name]
@@ -59,11 +73,21 @@
                         (and [?b :page ?x] [?x :uid ?name]))
                       (or-join [?b ?name]
                         (and [?b :refs ?y] [?y :uid ?name]))]
-                    db)))))))
+                    db))))
+      (testing "two independent starting entities can reach the same page"
+        (is (= 9 (count
+                   (d/q '[:find ?s ?t ?name
+                          :where
+                          [?a :text ?s] [?b :text ?t] [?p :uid ?name]
+                          (or-join [?a ?name]
+                            (and [?a :page ?x] [?x :uid ?name]))
+                          (or-join [?b ?name]
+                            (and [?b :page ?y] [?y :uid ?name]))]
+                        db))))))))
 
 (deftest repeated-value-on-one-entity
   (with-open [^Closeable conn (blocks)]
-    (d/transact! conn [[:db/add 3 :refs 11]])
+    (d/transact! conn [[:db/add 3 :refs 11] [:db/add 3 :refs 3]])
     (let [db @conn]
       (is (= #{["c" 10]}
              (d/q '[:find ?u ?x :where [?b :uid ?u]
@@ -75,4 +99,9 @@
                   db)))
       (is (= 1 (d/q '[:find (count ?b) . :where
                       [?b :page ?x] [?b :refs ?x]]
-                    db))))))
+                    db)))
+      (is (= #{["c"]}
+             (d/q '[:find ?__scan2_0 :where [?b :uid ?__scan2_0]
+                    [?b :page ?x] [?b :refs ?x]]
+                  db)))
+      (is (= #{[3]} (d/q '[:find ?b :where [?b :refs ?b]] db))))))

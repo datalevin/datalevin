@@ -222,7 +222,8 @@
 
         (or (instance? Predicate clause) (instance? Function clause))
         (when (every? #(bound (:symbol %))
-                      (dp/collect-vars-distinct (:args clause)))
+                      (dp/collect-vars-distinct
+                        (cons (:fn clause) (:args clause))))
           (recur (into bound (map :symbol)
                        (dp/collect-vars-distinct (:binding clause)))
                  (next clauses)))
@@ -247,7 +248,7 @@
                  (contains? pattern-entity-vars (first bound-vars))
                  (single-source-or-join? sources clause)
                  (every? #(or-join-branch-valid? (first bound-vars)
-                                                 (first free-vars) %)
+                                                (first free-vars) %)
                          (get-or-join-branches clause)))
         clause))))
 
@@ -382,28 +383,37 @@
       (and (shape/binding-var? e-var)
            (contains? rule-derived-vars e-var)))))
 
-(defn- pattern-indices
-  "A node scan introduces a column for each value. Leave repeated uses
-  of the same value variable on that entity to the ordinary join, which
-  checks both the entity and the value."
-  [sources resolved rule-derived clauses]
-  (loop [i    0
-         seen #{}
-         idxs #{}]
-    (if (= i (count clauses))
-      idxs
-      (let [clause (nth clauses i)]
-        (if (and (optimizable? sources resolved clause)
-                 (not (depends-on-rule-output? clause rule-derived)))
-          (let [[e _ v] (:pattern clause)
-                key     (when (and (instance? Variable v)
-                                   (or (instance? Variable e)
-                                       (instance? Constant e)))
-                          [(dp/source-symbol (:source clause)) e v])]
-            (if (and key (seen key))
-              (recur (inc i) seen idxs)
-              (recur (inc i) (cond-> seen key (conj key)) (conj idxs i))))
-          (recur (inc i) seen idxs))))))
+(defn- scan-alias
+  "Choose a stable column name for plan reuse without shadowing query vars."
+  [context i]
+  (let [taken (shape/collect-vars (:parsed-q context))]
+    (first (remove taken (map #(symbol (str "?__scan" i "_" %)) (range))))))
+
+(defn- distinct-scan-bindings
+  "A scan appends each attribute value to a separate column. Make the
+  equality explicit when a variable occurs twice on the same entity."
+  [{:keys [opt-clauses] :as context}]
+  (loop [i       0
+         seen    #{}
+         context context]
+    (if (= i (count opt-clauses))
+      context
+      (let [pattern (nth opt-clauses i)
+            src     (shape/clause-source pattern '$)
+            offset  (if (= src (first pattern)) 1 0)
+            e       (nth pattern offset)
+            v       (nth pattern (+ offset 2) nil)]
+        (if (and (shape/binding-var? v)
+                 (not= e '_))
+          (let [key [src e v]]
+            (if (or (= e v) (seen key))
+              (let [alias (scan-alias context i)]
+                (recur (inc i) seen
+                       (-> context
+                           (assoc-in [:opt-clauses i (+ offset 2)] alias)
+                           (update :late-clauses conj [(list '= v alias)]))))
+              (recur (inc i) (conj seen key) context)))
+          (recur (inc i) seen context))))))
 
 (defn- split-clauses
   [{:keys [sources parsed-q rels rules] :as context}]
@@ -437,15 +447,19 @@
         (:all-derived
          (find-rule-derived-vars qwhere rules input-bound opt-or-joins))
         opt-or-join-set (set opt-or-joins)
-        ptn-idxs (pattern-indices sources resolved rule-derived qwhere)
+        ptn-idxs
+        (set (u/idxs-of
+               (fn [clause]
+                 (and (optimizable? sources resolved clause)
+                      (not (depends-on-rule-output? clause rule-derived))))
+               qwhere))
         or-join-idxs
         (set (u/idxs-of (fn [clause] (opt-or-join-set clause)) qwhere))]
     (assoc context
            :opt-clauses (u/keep-idxs ptn-idxs clauses)
            :optimizable-or-joins (u/keep-idxs or-join-idxs clauses)
            :optimizable-not-joins (u/keep-idxs not-join-idxs clauses)
-           :late-clauses (u/remove-idxs (set/union ptn-idxs
-                                                   not-join-idxs)
+           :late-clauses (u/remove-idxs (set/union ptn-idxs not-join-idxs)
                                         clauses))))
 
 (defn- make-node
@@ -578,6 +592,14 @@
           (recur (remove component vertices)
                  (conj components component)))))))
 
+(defn- linkable-target?
+  "A directed join must enter a different component, and its target must
+  reach that whole component. Two incoming links can leave no legal plan."
+  [graph bound-var target]
+  (let [component (dfs (undirected-neighbors graph) target)]
+    (and (not (component bound-var))
+         (= component (dfs #(map :tgt (:links (graph %))) target)))))
+
 (defn- link-or-join
   [deps graph will-be-bound clause source]
   (let [{:keys [bound-var free-vars]}
@@ -588,7 +610,8 @@
     (when (and (contains? graph bound-var)
                (= 1 (count free-vars))
                (seq targets)
-               (not-any? (dfs (undirected-neighbors graph) bound-var) targets))
+               ;; All targets share the same key and have val-eq links.
+               (linkable-target? graph bound-var (first targets)))
       (reduce
         (fn [g target]
           (let [attr (some #(when (= (:var %) (first free-vars)) (:attr %))
@@ -645,7 +668,8 @@
           optimizable-or-joins)]
     (-> context
         (assoc :graph graph)
-        (cond-> (seq linked) (update :late-clauses #(into [] (remove linked) %)))
+        (cond-> (seq linked)
+          (update :late-clauses #(into [] (remove linked) %)))
         (assoc :optimizable-or-joins []))))
 
 (defn build-graph
@@ -662,5 +686,6 @@
                                idx/value-type))))}]
     (-> context
         split-clauses
+        distinct-scan-bindings
         ((fn [ctx] (init-graph deps ctx)))
         ((fn [ctx] (qor/pushdown-predicates ctx helpers))))))
