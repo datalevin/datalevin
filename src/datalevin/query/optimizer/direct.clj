@@ -16,7 +16,10 @@
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
-   [datalevin.query.plan.direct-ir :as ir]))
+   [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.direct-ir :as ir])
+  (:import
+   [datalevin.parser Pattern]))
 
 (defn- positional [props columns]
   (when (every? symbol? columns)
@@ -119,9 +122,60 @@
     :ordered-range (ir/ordered-range shape)
     :column-top-k (:physical-ir shape)))
 
+(defn- probe-payload
+  "Follow the physical build path from the variable at the probe key."
+  [nodes vars join {:keys [slot key build]}]
+  (let [start (get vars key)
+        path  (:path build)]
+    (when (and (= slot (count vars))
+               (= key (:slot join))
+               (= start (:key join))
+               (= path (:path join)))
+      (let [payload
+            (reduce (fn [v attr]
+                      (let [[field & others] (nodes v)]
+                        (if (and (nil? others)
+                                 (= attr (:attr field)))
+                          (:variable field)
+                          (reduced nil))))
+                    start path)]
+        (when (= payload (:payload join)) payload)))))
+
+(defn- bound-page
+  "The lease supplies columns by position. Resolve each physical field
+  against the query, including any payload reached through a unique probe."
+  [{:keys [scan-fields slot-vars join] :as shape} sink
+   {:keys [columns probe]}]
+  (let [nodes   (group-by :entity scan-fields)
+        values  (set (map :variable scan-fields))
+        [root & more] (remove values (keys nodes))
+        facts   (nodes root)
+        fields  (into {} (map (juxt :attr :variable)) facts)
+        attrs   (mapv :attribute columns)
+        entity? (nil? (first attrs))
+        scan    (if entity? (subvec attrs 1) attrs)
+        vars    (mapv (assoc fields nil root) attrs)
+        actual  (cond-> vars
+                  probe (conj (probe-payload nodes vars join probe)))]
+    (when (and root
+               (nil? more)
+               (every? some? scan-fields)
+               (= (count values) (count scan-fields)
+                  (+ (count scan) (count (:path join))))
+               (= (count facts) (count fields) (count scan))
+               (= (set scan) (set (keys fields)))
+               (= scan (:attrs shape scan))
+               (= entity? (:entity? shape entity?))
+               (= (range (count columns)) (map :slot columns))
+               (every? #(contains? % :attribute) columns)
+               (= (some? probe) (some? join))
+               (every? symbol? actual)
+               (= actual slot-vars))
+      (assoc shape :slot-vars actual :sink sink))))
+
 (defn- bound-shape [kind shape {:keys [input sink]} analysis]
   (case kind
-    :column-top-k (assoc shape :sink sink)
+    :column-top-k (bound-page shape sink analysis)
     :ordered-minimum
     (assoc shape :roots (mapv #(hash-map :v %) (:outputs sink)))
     :point-lookup-projection (assoc shape :projections (:projections analysis))
@@ -134,7 +188,7 @@
   (when (and (= (if (= kind :column-top-k) :top-k kind) (:kernel analysis))
              (or (nil? work)
                  (<= (long (:required shape)) (long (:budget work)))))
-    (let [actual (bound-shape kind shape physical-ir analysis)]
+    (when-let [actual (bound-shape kind shape physical-ir analysis)]
       (assoc (dissoc plan :shape :work) :layout (merge analysis work)
              :delivery (properties kind actual)))))
 
@@ -151,7 +205,12 @@
                   (not (#{:ordered-minimum :bound-top-k} kind))
                   (assoc :tuple-columns columns))
         shape   (cond-> shape
-                  (= kind :bound-top-k) (assoc :find columns))
+                  (= kind :bound-top-k) (assoc :find columns)
+                  (= kind :column-top-k)
+                  (assoc :scan-fields
+                         (mapv cols/scan-pattern
+                               (filter #(instance? Pattern %)
+                                       (:qwhere parsed)))))
         memo    (memo/optimize :query demand {:kind kind :shape shape} family)]
     (when (= kind (get-in memo [:selected :kind])) memo)))
 

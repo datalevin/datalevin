@@ -516,7 +516,8 @@
       (let [source   (or (::acq/sample-source init) :native)
             rows     (.size ^List sample)
             consumed (.size ^List (:sample init))
-            acquired (:acquired-rows work consumed)
+            acquired (or (:sample-input-size init)
+                         (:acquired-rows work) consumed)
             fact     {:quantity :star-sample :kind :sample :source source
                       :revision (:revision request) :scope (:star request)
                       :entity (:entity request) :attr (:attr init)
@@ -612,18 +613,33 @@
                       :entity entity :value rows :price (second sizes)})
              sizes)))))))
 
+(defn- offer-work
+  "Count every quote, including deferred or rejected ones. Screened
+  offers need no predictive price evaluations."
+  [work decisions offers-key evaluations-key]
+  (let [offers (mapcat :offers decisions)]
+    (assoc work offers-key (count offers)
+           evaluations-key (reduce + 0 (keep :evaluations offers)))))
+
 (defn trace-native-join! [request [visits rows] origin]
   (record!
     (cond-> (assoc request :kind :estimate :source :native
                    :value rows :visits visits)
+      (:decisions request)
+      (update :work offer-work (:decisions request)
+              :join-offers :join-evaluations)
       origin (assoc :derived-from origin))))
 
 (defn trace-prefix! [clause check prices result work]
-  (record! (assoc result :quantity :prefix-selection :source :native
-                  :predicate (pop/describe clause) :check (pop/describe check)
-                  :orders prices
-                  :work (assoc work :prefix-decisions 1
-                               :prefix-trials (count (:trials result))))))
+  (let [trials    (:trials result)
+        decisions (concat (mapcat :choices trials) (:choices result))
+        charges   (offer-work work decisions
+                              :prefix-offers :prefix-evaluations)]
+    (record! (assoc result :quantity :prefix-selection :source :native
+                    :predicate (pop/describe clause) :check (pop/describe check)
+                    :orders prices
+                    :work (assoc charges :prefix-decisions 1
+                                 :prefix-trials (count trials))))))
 
 (defn trace-join-retry! [declined fallback bound?]
   (record! {:quantity :join-binding :source :native

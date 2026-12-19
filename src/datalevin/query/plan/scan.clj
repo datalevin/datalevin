@@ -161,7 +161,12 @@
       (some? val)
       (db/-sample-init-tuples-list
         db attr mcount [[[:closed val] [:closed val]]] nil false)
-      range (db/-sample-init-tuples-list db attr mcount range pred get-v?)
+      ;; An AVE rank already names one datom. Looking up all values of
+      ;; its entity again would weight a degree-d entity d squared times.
+      (or range (db/multival? db attr))
+      (db/-sample-init-tuples-list
+        db attr mcount (or range [[[:closed c/v0] [:closed c/vmax]]])
+        pred get-v?)
       :else (cond-> (db/-e-sample db attr)
               get-v?
               (#(db/-eav-scan-v-list db % 0

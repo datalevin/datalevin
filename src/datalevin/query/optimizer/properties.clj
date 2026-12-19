@@ -13,6 +13,7 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
+   [datalevin.parser :as dp]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.access-plan :as access
     :refer [access-join-from-bound check-access-bindings]]
@@ -24,6 +25,7 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.root-ir :as root]))
@@ -59,29 +61,43 @@
                       :late-stages       (:stages late)
                       :enforcer          enforcer-cost}}))
 
+(defn- access-mode
+  [{:keys [ordering capabilities]} {:keys [demand correlated?]}]
+  (cond
+    correlated? :correlated-complete
+    (qaccess/adaptive-top-k-properties? ordering capabilities demand)
+    :adaptive-top-k
+    (qaccess/adaptive-limit-properties? capabilities demand)
+    :adaptive-limit
+    :else :complete))
+
+(defn- adaptive-mode? [mode]
+  (or (= mode :adaptive-top-k) (= mode :adaptive-limit)))
+
 (defn- root-access-properties
-  [fragment-properties demand access-plan]
-  (let [boundary (::access/boundary access-plan)
-        ordered? (seq (:ordering demand))
-        complete?
-        (or (:complete? fragment-properties)
-            (and (not (:correlated? access-plan))
-                 (qaccess/adaptive-top-k-properties?
-                   (:ordering fragment-properties)
-                   (:capabilities fragment-properties) demand)))
-        bindings (into (:bindings fragment-properties)
-                       (:remaining-vars boundary))]
-    (assoc
-      (qplan/->PhysicalProperties
-        (when ordered? (:ordering demand))
-        false
-        (boolean complete?)
-        (:quality fragment-properties)
-        (cond-> (set/difference (:capabilities fragment-properties)
-                                qaccess/top-k-proof-capabilities)
-          complete? (conj :complete)
-          ordered?  (conj :top-k-enforced)))
-      :bindings (set/intersection bindings (:required-vars demand)))))
+  "Cursor capabilities belong to the fragment. An adaptive root applies
+  its own window even when it exhausts the cursor or restarts."
+  [fragment mode {:keys [demand] :as path}]
+  (let [adaptive? (adaptive-mode? mode)
+        complete? (and (not adaptive?)
+                       (:complete? fragment))
+        order     (:ordering demand)
+        bindings  (into (:bindings fragment)
+                        (:remaining-vars (::access/boundary path)))
+        caps      (set/difference (:capabilities fragment)
+                                  qaccess/top-k-proof-capabilities)
+        props     (qplan/->PhysicalProperties
+                    (when (seq order) order) false (boolean complete?)
+                    (:quality fragment)
+                    (cond-> (disj caps :complete)
+                      complete?   (conj :complete)
+                      (seq order) (conj :top-k-enforced)))]
+    (cond-> (assoc props :bindings
+                   (set/intersection bindings (:required-vars demand)))
+      adaptive? (assoc :window [(or (:offset demand) 0) (:limit demand)])
+      (and adaptive?
+           (::output-columns path))
+      (assoc :tuple-columns (::output-columns path)))))
 
 (defn- fragment-output-cols
   [step joins]
@@ -92,7 +108,7 @@
     joins))
 
 (defn- access-price
-  [logical-key fallback properties access-plan fragment]
+  [logical-key fallback properties access-plan fragment mode]
   (let [{:keys [step demand work estimate
                 correlated? outer-query outer-estimate]}
         access-plan
@@ -109,17 +125,7 @@
                                    :fragment-properties fragment-properties
                                    :fragment-cost (:cost fragment)
                                    :fragment-size (:size fragment))
-        adaptive-top-k?
-        (and (not correlated?)
-             (qaccess/adaptive-top-k-properties?
-               (:ordering fragment-properties)
-               (:capabilities fragment-properties)
-               demand))
-        adaptive-limit?
-        (and (not correlated?)
-             (qaccess/adaptive-limit-properties?
-               (:capabilities fragment-properties) demand))
-        adaptive?           (or adaptive-top-k? adaptive-limit?)
+        adaptive?           (adaptive-mode? mode)
         per-open-cost
         (double
           (if adaptive?
@@ -167,15 +173,14 @@
              (double (or (:yield estimate) 1.0))))
         size                (max 0 (long estimated-size))
         enforcer-cost       (top-k-enforcer-cost size demand)
-        cost                (+ (double access-cost) (double enforcer-cost))
+        restart             (if (and (= mode :adaptive-top-k)
+                                     (access/forced-restart? access-plan))
+                              (double (:cost fallback)) 0.0)
+        cost                (+ (double access-cost) (double enforcer-cost)
+                               restart)
         plan                (assoc
                               (qplan/->AccessRootPlan
-                                (cond
-                                  correlated?     :correlated-complete
-                                  adaptive-top-k? :adaptive-top-k
-                                  adaptive-limit? :adaptive-limit
-                                  :else           :complete)
-                                step nil demand work properties
+                                mode step nil demand work properties
                                 cost size fallback)
                               :access-plan access-plan
                               :outer-query outer-query
@@ -194,6 +199,7 @@
       :fragment            (:cost fragment)
       :unmodeled-joins     unmodeled-join-cost
       :physical-adjustment physical-adjustment
+      :restart             restart
       :enforcer            enforcer-cost
       :selected            cost
       :stages              (:join-stages estimate)}}))
@@ -276,10 +282,11 @@
   [demand {:keys [expr estimate path step] :as source}]
   (and (or (:conventional-cost expr)
            (= :sampled (:confidence estimate)))
-       (memo/alternative-satisfies?
-         {:properties (root-access-properties
-                        (access-fragment-properties path step) demand source)}
-         demand)))
+       (let [props (access-fragment-properties path step)
+             mode  (access-mode props source)]
+         (memo/alternative-satisfies?
+           {:properties (root-access-properties props mode source)}
+           demand))))
 
 (defn- add-subset-alternative
   [subsets alternative]
@@ -408,23 +415,24 @@
          vec)))
 
 (defn- access-candidates
-  [demand {:keys [baseline executable subsets]}]
+  [_demand {:keys [baseline executable subsets]}]
   (into [(memo/->Candidate :conventional baseline nil)]
         (mapcat
           (fn [path]
-            (map (fn [fragment]
-                   (memo/->Candidate
-                     :access
-                     (root-access-properties (:properties fragment) demand path)
-                     [path fragment]))
+            (map (fn [{:keys [properties] :as fragment}]
+                   (let [mode (access-mode properties path)]
+                     (memo/->Candidate
+                       :access
+                       (root-access-properties properties mode path)
+                       [path fragment mode])))
                  (executable-access-fragments subsets path))))
         executable))
 
 (defn- price-root
   [{:keys [payload properties]} _ {:keys [key conventional]}]
   (if payload
-    (let [[path fragment] payload]
-      (access-price key (:plan @conventional) properties path fragment))
+    (let [[path fragment mode] payload]
+      (access-price key (:plan @conventional) properties path fragment mode))
     @conventional))
 
 (def ^:private access-family
@@ -453,17 +461,30 @@
            :alternatives (mapv attach (:alternatives memo))
            :frontier (mapv attach (:frontier memo)))))
 
+(defn- prepare-access [parsed path]
+  ;; The residual query projects in find order. Derive its layout once per
+  ;; path, independently of the consumer and of the cursor's column order.
+  (let [query (or (:query path) parsed)]
+    (cond-> (check-access-bindings query path)
+      (and query
+           (get-in path [:demand :required-count]))
+      (assoc ::output-columns (vec (dp/find-vars (:qfind query)))))))
+
 (defn build-property-memo
   "For access queries, retain conventional and physical access alternatives
    until the query's binding, ordering and quality demands are applied."
   [{:keys [access-plans access-demand graph] :as context}]
   (if (seq access-plans)
     (let [logical-key  (logical-plan-key graph)
-          demand       (or access-demand (:demand (first access-plans)))
+          parsed       (or (:parsed-q context) (:query (first access-plans)))
+          request      (or access-demand (:demand (first access-plans)))
+          demand       (if (and (:required-count request)
+                                parsed)
+                         (req/with-result-processor request parsed)
+                         request)
           executable   (into []
                              (comp
-                               (map #(check-access-bindings
-                                       (or (:query %) (:parsed-q context)) %))
+                               (map #(prepare-access parsed %))
                                (filter #(and (:step %)
                                              (not (:unavailable? %))))
                                (map-indexed #(assoc %2 :access-id %1)))

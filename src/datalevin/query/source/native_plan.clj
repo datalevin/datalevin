@@ -216,8 +216,7 @@
                          (not (symbol? bound))
                          (some? physical)
                          (or (= '= operator)
-                             (#{:db.type/long :db.type/ref :db.type/float
-                                :db.type/double :db.type/instant}
+                             (query-range/exact-inequality-range?
                                (:db/valueType props))))
                 {:variables (cond-> [v]
                               (instance? Variable term) (conj (:symbol term)))

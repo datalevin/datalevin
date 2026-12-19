@@ -31,6 +31,7 @@
    [datalevin.util :as u])
   (:import
    [java.util Collection List]
+   [java.util.concurrent.atomic AtomicLong]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *strategy* :cost)
@@ -38,12 +39,28 @@
 (def ^:dynamic *max-orders* 2)
 (def ^:dynamic *max-rows* 32768)
 (def ^:dynamic *min-improvement* 1.15)
+(def ^:dynamic *budget* nil)
+
+(defn query-budget
+  "Nested planners and bound workers share the invocation's remaining
+  placement work. Individual trials still report their own charges."
+  []
+  (or *budget* (AtomicLong. (long *max-rows*))))
+
+(defn cacheable-decision?
+  "An exhausted invocation must not suppress a later trial with fresh work."
+  [decision]
+  (let [exhausted? #(= :sample-budget (:reason %))]
+    (not (or (exhausted? decision)
+             (exhausted? (:prefix-acquisition decision))
+             (some exhausted? (:orders decision))))))
 
 (defn settings
   []
   [*strategy* *sample-size* *max-rows* *min-improvement* *max-orders*
    c/init-exec-size-threshold
    c/magic-cost-link-probe c/magic-cost-link-retrieval
+   c/magic-cost-hash-join-output-tuple c/magic-cost-hash-join-output-cell
    c/magic-cost-merge-scan-v c/magic-cost-pred c/magic-cost-init-scan-e])
 
 (defn- unsupported!
@@ -53,13 +70,21 @@
 
 (def ^:dynamic ^:private *work* nil)
 
+(defn- reserve! [^AtomicLong remaining ^long n]
+  (loop []
+    (let [left (.get remaining)]
+      (when (< left n) (unsupported! :sample-budget))
+      (when-not (.compareAndSet remaining left (- left n))
+        (recur)))))
+
 (defn- charge!
   [budget operation ^long n]
   (timeout/assert-time-left)
-  (let [used (+ (long @budget) n)]
-    (when (> used (long *max-rows*)) (unsupported! :sample-budget))
+  (let [used (long @budget)]
+    (when (> n (- (long *max-rows*) used)) (unsupported! :sample-budget))
+    (when *budget* (reserve! *budget* n))
     (when *work* (vswap! *work* update operation (fnil + 0) n))
-    (vreset! budget used)))
+    (vreset! budget (+ used n))))
 
 (defn- bounded
   [^List tuples]
@@ -307,6 +332,64 @@
       (unsupported!
         (keyword (str "unsupported-" (name (plan/step-type physical))))))))
 
+(defn- sample-initial-values
+  "Charge every input value before decoding, even if the predicate rejects
+  it. A hidden EAV value contributes at most one row per sampled entity
+  occurrence. An AVE range instead samples individual datoms."
+  [database {:keys [attr vars pred range mcount]} budget]
+  (let [schema (db/-schema database)
+        props  (get schema attr)
+        type   (:db/valueType props)
+        size   (long *sample-size*)
+        left   (min (- (long *max-rows*) (long @budget))
+                    (if *budget* (.get ^AtomicLong *budget*) Long/MAX_VALUE))
+        value? (< 1 (count vars))
+        output (FastList.)
+        match? (volatile! false)
+        policy {:schema schema
+                :check! timeout/assert-time-left
+                :admit-row! (fn [])
+                :visit-value!
+                (fn [raw eid emit]
+                  (charge! budget :acquired-rows 1)
+                  (let [v (when (or pred value?)
+                            (bits/avg->inline-value raw))]
+                    (when (or (nil? pred) (pred v))
+                      (cond
+                        value? (emit v)
+                        range  (.add output (object-array [eid]))
+                        :else  (vreset! match? true)))))}]
+    (when-not (#{:db.type/long :db.type/ref :db.type/boolean
+                 :db.type/instant :db.type/double :db.type/float} type)
+      (unsupported! :unsupported-initialization))
+    (when-not (pos? left) (unsupported! :sample-budget))
+    (if range
+      (let [ranks (u/reservoir-sampling (long mcount) size)]
+        (doseq [interval range]
+          (let [bounds (scan/ave-key-range (:db/aid props) type interval)]
+            (db/-init-tuples-controlled
+              database output attr true
+              (assoc policy :sample-indices ranks
+                     :index-range [bounds :avg])))))
+      (do
+        ;; Bound seed reads too. An estimated mcount can be smaller than
+        ;; the actual population used by the entity sampler.
+        (when (and (< left size)
+                   (< left (long (i/a-size (:store database) attr))))
+          (unsupported! :sample-budget))
+        (let [seeds (binding [c/init-exec-size-threshold size]
+                      (scan/sort-tuples-by-eid (db/-e-sample database attr) 0))
+              policy
+              (if value? policy
+                  (assoc policy :with-key!
+                         (fn [key read!]
+                           (vreset! match? false)
+                           (read! {})
+                           (when @match? (.add output key)))))]
+          (db/-lookup-tuples-controlled database output attr seeds true
+                                        policy))))
+    output))
+
 (defn- read-initial
   [database physical budget]
   (let [entity (first (:vars physical))
@@ -323,19 +406,7 @@
         {:rel       (r/relation! {entity 0} (bounded rows))
          :rows      (.size rows)
          :all-rows? (<= (.size rows) (long *sample-size*))})
-      (let [props  (get (db/-schema database) attr)
-            _      (when-not (#{:db.type/long :db.type/ref :db.type/boolean
-                                :db.type/instant :db.type/double :db.type/float}
-                               (:db/valueType props))
-                     (unsupported! :unsupported-initialization))
-
-            _      (charge! budget :acquired-rows
-                            (min (long *sample-size*)
-                                 (long (:mcount physical))))
-
-            tuples (binding [c/init-exec-size-threshold *sample-size*]
-                     (plan/step-sample
-                       (assoc physical :result nil) database nil))]
+      (let [tuples (sample-initial-values database physical budget)]
         {:rel  (r/relation!
                  (plan/cols->attrs (:cols physical)) (bounded tuples))
          :rows (:mcount physical)}))))
@@ -577,7 +648,8 @@
 
 (defn- prefix-quote
   "Start from a retained root cohort. Each link checks the degree before
-  seeking and decoding its postings. Include predicate and repricing work."
+  seeking and decoding its postings. The trial also materializes the
+  hash join of each set of postings with its incoming sample."
   [plan site early]
   (let [root (first (:steps (first plan)))
         rows (or (:result root) (when-not (:pred root) (:sample root)))]
@@ -589,14 +661,17 @@
             cost (loop [i     0
                         total (* n (double c/magic-cost-init-scan-e))]
                    (if (< i (max (long site) (long (or early 0))))
-                     (let [m   (max 1 (long (:size (plan i))))
-                           out (double (:size (plan (inc i))))
-                           in  (min n m)]
+                     (let [m     (max 1 (long (:size (plan i))))
+                           stage (plan (inc i))
+                           width (count (:cols (first (:steps stage))))
+                           in    (min n m)
+                           out   (* in (/ (double (:size stage)) m))]
                        (recur (inc i)
                               (+ total
                                  (* 2 in (double c/magic-cost-link-probe))
-                                 (* in (/ out m)
-                                    (double c/magic-cost-link-retrieval)))))
+                                 (* out (double c/magic-cost-link-retrieval))
+                                 (est/materialized-output-cost
+                                   (est/estimate-round out) width))))
                      (+ total (est/estimate-row-evaluation-cost (+ n 2))
                         (if early (* n (check-unit)) 0.0))))]
         (when (and (pos? n)
@@ -663,6 +738,13 @@
             (cond-> {:plan plan :order (order-key plan) :site site
                      :fixed fixed :remaining (+ suffix check) :check-cost check
                      :quote (prefix-quote plan site (first sites))}
+              (and (seq sites)
+                   (<= (long site) (long (first sites))))
+              (assoc :check-expansions
+                     (mapv (fn [^long i]
+                             (/ (double (:size (plan (inc i))))
+                                (max 1 (long (:size (plan i))))))
+                           (range site (first sites))))
               entries
               (assoc :late (dec (count plan)) :margin *min-improvement*
                      :early

@@ -450,7 +450,7 @@
               (concat qwith (dp/collect-vars-distinct qhaving))))))
 
 (defn- match-range-comparisons
-  [context pending idx source-db {:keys [value] :as producer}]
+  [context pending idx source-db {:keys [value] :as producer} vt]
   ;; Only the two comparisons may consume the value. Stop at the third
   ;; other use before resolving any bound terms.
   (let [uses (into [] (comp (keep-indexed
@@ -468,15 +468,18 @@
           (when-let [b (range-boundary context value right)]
             (when (not= (:side a) (:side b))
               (let [[lower upper] (if (= :lower (:side a)) [a b] [b a])
-                    clause        (nth pending idx)]
-                (assoc producer
-                       :kind :indexed-range
-                       :source-db source-db
-                       :pattern-clause clause
-                       :predicate-clauses [left right]
-                       :selected-idxs [idx i j]
-                       :selected-clauses [clause left right]
-                       :range [(:endpoint lower) (:endpoint upper)])))))))))
+                    clause        (nth pending idx)
+                    bounds        [(:endpoint lower) (:endpoint upper)]]
+                (when (every? #(qor/exact-inequality-bound? vt (second %))
+                              bounds)
+                  (assoc producer
+                         :kind :indexed-range
+                         :source-db source-db
+                         :pattern-clause clause
+                         :predicate-clauses [left right]
+                         :selected-idxs [idx i j]
+                         :selected-clauses [clause left right]
+                         :range bounds))))))))))
 
 (defn- indexed-range-candidate
   [context pending current-entity idx clause]
@@ -495,7 +498,7 @@
                        (not (contains? (qresolve/bound-vars context) value))
                        (not (query-result-var? context value)))
               (match-range-comparisons context pending idx source-db
-                                       producer))))))))
+                                       producer (idx/value-type field)))))))))
 
 (defn- indexed-range-fanout
   [source attr [[lower-kind lower] [upper-kind upper]]]

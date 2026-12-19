@@ -351,17 +351,36 @@
                    (first ranges))))))
 
 (defn exact-inequality-range?
-  "Whether AVE ordering exactly implements Datalog inequality ordering for a
-  value type. BigDecimal values retain a residual predicate because their
-  index encoding starts with an inexact double approximation. Generic data
-  uses serialization order, which need not match logical value comparison."
+  "Whether AVE keys preserve the consumer's comparison across the domain.
+  UTF-8 and UTF-16 disagree on supplementary characters. UUID words are
+  unsigned in the index. Generic serialization and giant prefixes also
+  cannot certify a range or an ordered page."
   [value-type]
-  (not (contains? #{nil :data :db.type/data :db.type/bigdec} value-type)))
+  (case value-type
+    (:db.type/long :db.type/ref :db.type/float :db.type/double
+     :db.type/instant :db.type/boolean) true
+    false))
 
-(defn- inexact-inequality-range-attr?
-  [helpers source attr]
-  (when-let [attr-value-type (:attr-value-type helpers)]
-    (not (exact-inequality-range? (attr-value-type source attr)))))
+(defn exact-inequality-bound?
+  "An order-preserving index still needs a lossless endpoint. Coercing a
+  fractional bound to long or rounding a double to float moves the cut.
+  Keep mixed integer/floating comparisons on long keys in the predicate,
+  since adjacent large integers can compare equal to the same double."
+  [value-type x]
+  (case value-type
+    :db.type/long (int? x)
+    :db.type/ref (and (int? x)
+                      (not (neg? (long x))))
+    (:db.type/float :db.type/double)
+    (and (or (float? x)
+             (and (int? x)
+                  (<= -9007199254740992 (long x) 9007199254740992)))
+         (Double/isFinite (double x))
+         (or (= value-type :db.type/double)
+             (== (double x) (double (unchecked-float x)))))
+    :db.type/instant (= java.util.Date (class x))
+    :db.type/boolean (boolean? x)
+    false))
 
 (defn- optimize-like
   [helpers m pred [input pattern {:keys [escape]}] v not?]
@@ -572,6 +591,20 @@
                 arms)]
       (when (every? some? ranges) (combine-ranges ranges)))))
 
+(defn- string-interval
+  "A short printable ASCII bound can restrict a scan without certifying
+  the order within it. Widen lower bounds for NUL suffixes and retain the
+  decoded comparison at both ends."
+  [op args v]
+  (when (every? #(or (= v %)
+                     (and (string? %)
+                          (<= 1 (count %) c/+val-bytes-trunc+)
+                          (every? (fn [ch] (<= 32 (int ch) 126)) %)))
+                args)
+    (let [[[lo hi]] (:range (inequality->range {} op args v))]
+      [(if (= c/v0 (second lo)) lo (first (guarded-prefix-range (second lo))))
+       hi])))
+
 (defn- apply-scan-predicate
   [helpers source v m pred]
   (let [[f & args] pred]
@@ -585,11 +618,18 @@
               m)))
       (case f
         (< <= > >=)
-        (if (and (exact-inequality-shape? v args)
-                 (not (inexact-inequality-range-attr?
-                        helpers source (:attr m))))
-          (inequality->range m f args v)
-          (push-residual m pred (activate-var-pred helpers v pred)))
+        (let [vt (when (exact-inequality-shape? v args)
+                   (when-let [type-of (:attr-value-type helpers)]
+                     (type-of source (:attr m))))]
+          (if (and vt
+                   (every? #(or (= % v) (exact-inequality-bound? vt %)) args))
+            (inequality->range m f args v)
+            (let [test (activate-var-pred helpers v pred)
+                  scan (push-residual m pred test)]
+              (if-let [interval (when (= vt :db.type/string)
+                                  (string-interval f args v))]
+                (add-range scan interval)
+                scan))))
         =
         (if-some [value (equality-constant v args)]
           (add-range m [[:closed value] [:closed value]])

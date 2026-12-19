@@ -389,7 +389,8 @@
                 (and (:pred init)
                      (nil? (:value-scan-keys init)))
                 (assoc :sample-input-size
-                       (if (or (:range init) (some? (:val init)))
+                       (if (or (:range init) (some? (:val init))
+                               (db/multival? db (:attr init)))
                          (min (long mcount) (long c/init-exec-size-threshold))
                          (.size ^List (-sample
                                         (assoc init :pred nil) db nil))))

@@ -318,26 +318,30 @@
                            (price candidate demand facts)))
                   {} choices))))))
 
+(defn- target-population [base attr]
+  (let [target (first (:steps base))]
+    (when (and (= :init (qplan/step-type target))
+               (= attr (:attr target))
+               (not (:know-e? target))
+               (nil? (:val target))
+               (nil? (:range target))
+               (nil? (:pred target)))
+      (:mcount target))))
+
 (defn- visit-ceiling
   "Bound visits at the given input price. Distinct producer keys visit
   each target fact at most once. Only an unrestricted AVE span supplies
   that limit. The target's estimated output cannot replace it."
   [schema previous link base attr]
-  (let [root   (first (:steps previous))
-        target (first (:steps base))]
+  (let [root  (first (:steps previous))
+        total (target-population base attr)]
     (cond
       (:db/unique (schema attr))
       {:visits (:size previous) :source :unique-target}
 
       (and (= 1 (count (:steps previous)))
            (= :init (qplan/step-type root))
-           (= :init (qplan/step-type target))
-           (= attr (:attr target))
-           (:mcount target)
-           (not (:know-e? target))
-           (nil? (:val target))
-           (nil? (:range target))
-           (nil? (:pred target))
+           total
            (case (:type link)
              :_ref (or (some? (:val root))
                        (and (schema (:attr root))
@@ -345,7 +349,19 @@
                                   (:db/cardinality (schema (:attr root))))))
              :val-eq (:db/unique (schema (:attr root)))
              false))
-      {:visits (:mcount target) :source :distinct-producer-keys})))
+      {:visits total :source :distinct-producer-keys})))
+
+(defn- visit-prior
+  "Repeated keys can revisit the same posting many times. Use the mean
+  posting length as a prior only, never as a bound. An absent counter
+  must not trigger a scan of the target."
+  [db base attr bound]
+  (or (when-not bound
+        (when-some [total (target-population base attr)]
+          (when-some [keys (evidence/distinct-values db attr :visits)]
+            (when (pos? (long keys))
+              (/ (double total) (long keys))))))
+      c/magic-link-ratio))
 
 (defn- order-input
   [db {:keys [source previous link index base attr sample reprice]}]
@@ -369,11 +385,11 @@
     {:source source :previous previous :ledger ledger :reprice reprice
      :size (:size previous) :limit limit :mode policy :ceiling bound
      :span (when (= n limit) (degree/sample-span sample index))
-     :prior c/magic-link-ratio :price prices :report! report
+     :prior (visit-prior db base attr bound) :price prices :report! report
      :read! (acq/degree-reader ledger db sample attr index)}))
 
 (defn- finish-order
-  [{:keys [ledger previous reprice rival shared]} visits]
+  [{:keys [ledger previous reprice rival shared prior]} visits]
   (let [pair   (reprice visits)
         idx    (:indexed pair)
         hashed (:hash pair)
@@ -382,7 +398,7 @@
       (let [request (-> @ledger
                         (cond-> rival (assoc :rival-source rival)
                                 shared (assoc :shared-visits-from shared))
-                        (assoc :prior c/magic-link-ratio)
+                        (assoc :prior prior)
                         (assoc-in [:work :join-decisions] (if shared 0 1))
                         (assoc-in [:work :join-repricings]
                                   (count (:observations @ledger))))]

@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.query.access :as access]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.test.core :refer [db-fixture]])
@@ -56,6 +57,70 @@
                                (assoc family :lower (constantly {})))]
       (is (= :conventional (:kind (:selected retry))))
       (is (= :unsupported-lowering (:reason (peek (:rejected retry))))))))
+
+(deftest binding-must-preserve-a-completion-proof
+  (let [demand   '{:basis #{?e} :ordering [?e :asc] :limit 2}
+        page     '{:bindings #{?e} :ordering [?e :asc]
+                   :complete? false :window [0 2]}
+        partial  (dissoc page :window)
+        full     (assoc partial :complete? true)
+        fast     (memo/->Candidate :page page 1)
+        fallback (memo/->Candidate :conventional full 2)
+        run      (fn [actual choices]
+                   (memo/optimize
+                     :page demand nil
+                     {:generate (fn [_ _] choices)
+                      :price (fn [{:keys [payload]} _ _]
+                               {:plan {} :size 2 :cost payload})
+                      :lower (constantly
+                               '{:input {:op :access-rows :columns [?e]}
+                                 :operators []
+                                 :sink {:op :residual-query :columns [?e]}})
+                      :bind (fn [plan _] (assoc plan :delivery actual))
+                      :bound-properties :delivery}))
+        select   #(run % [fast fallback])
+        adaptive (assoc partial :capabilities access/top-k-proof-capabilities)]
+    (doseq [actual [partial (assoc page :window [1 2])
+                    (update adaptive :capabilities disj :tie-complete)]]
+      (is (not (memo/alternative-satisfies? {:properties actual} demand)))
+      (let [result (select actual)]
+        (is (= :conventional (get-in result [:selected :kind])))
+        (is (= [{:kind :page :reason :unsupported-lowering}]
+               (:rejected result)))))
+    (is (nil? (run partial [fast])))
+    ;; The consumer could accept a page, but a producer priced as a
+    ;; complete stream must still deliver all rows.
+    (is (nil? (run page [(assoc fast :properties full)])))
+    (doseq [actual [page full adaptive]]
+      (is (memo/alternative-satisfies? {:properties actual} demand))
+      (is (= :page (get-in (select actual) [:selected :kind]))))))
+
+(deftest common-window-preserves-the-incumbent-and-its-price
+  (let [demand  '{:required-vars #{?e} :quality :exact
+                  :ordering [?e :asc] :limit 3 :offset 1}
+        full    '{:bindings #{?e} :quality :exact :complete? true}
+        partial (assoc full :complete? false :tuple-columns '[?e]
+                       :ordering (:ordering demand) :window [1 3])
+        base    {:kind :conventional :logical-key :root :properties full
+                 :cost 10 :size 7}
+        current {:logical-key :root :selected base :frontier [base]
+                 :alternatives [base] :demand (assoc demand :required-count 4)}
+        offer   {:demand (assoc demand :tuple-columns '[?e])
+                 :selected {:kind :column-top-k :properties partial
+                            :cost 5 :size 3 :plan {:delivery partial}}}
+        choose  #(memo/compare-window current %)]
+    (is (= :column-top-k (get-in (choose offer) [:selected :kind])))
+    (is (nil? (memo/compare-window
+                (assoc-in current [:demand :complete?] true) offer)))
+    (doseq [cost [10 20]]
+      (let [result (choose (assoc-in offer [:selected :cost] cost))]
+        (is (= base (:selected result) (first (:alternatives result))))))
+    (doseq [bad [(assoc-in offer [:demand :offset] 2)
+                 (assoc-in offer [:demand :required-vars] '#{?e ?hidden})
+                 (update-in offer [:selected :plan :delivery] dissoc :window)
+                 (assoc-in offer [:selected :plan :delivery :tuple-columns]
+                           '[?other])]]
+      (is (nil? (choose bad))))))
 
 (deftest access-program-validates-each-input-layout
   (let [program '{:input     {:op :access-rows :columns [?p]}

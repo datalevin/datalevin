@@ -283,37 +283,38 @@
     (scan! policy)))
 
 (defn ave-tuples-scan-controlled
-  "Read an attribute through the ordinary AVE scan driver with
-  explicit row admission and a bounded raw-value visitor. This execution-only
-  API neither samples nor populates native tuple/result caches. The policy's
-  visitor must complete synchronously before the cursor advances."
+  "Read an attribute or selected ranks with explicit row admission and a
+  bounded raw-value visitor. The visitor must complete synchronously before
+  the cursor advances. No native tuple or result caches are populated."
   [lmdb ^Collection out aid get-v? {:keys [check! key value-first?] :as policy}]
   (check!)
   (let [failure (volatile! nil)]
     (try
       (controlled-key! policy key
-        (fn [{:keys [index-range admit-row! visit-value!]}]
+        (fn [{:keys [index-range admit-row! visit-value! sample-indices]}]
           (let [[key-range key-type] (or index-range
                                           [[:closed-open (int aid)
                                             (unchecked-inc-int (int aid))]
-                                           :int])]
-            (visit-list-key-range
-              lmdb c/ave
-              (fn [kv]
-                (try
-                  (check!)
-                  (let [eid (.getLong ^ByteBuffer (lmdb/v kv) 0)]
-                    (if get-v?
-                      (visit-value! (lmdb/k kv) eid
-                                    (fn [value]
-                                      (check!) (admit-row!)
-                                      (.add out
-                                            (object-array
-                                              (if value-first? [value eid]
-                                                [eid value])))))
-                      (do (admit-row!) (.add out (object-array [eid])))))
-                  (catch Throwable e (vreset! failure e) (throw e))))
-              key-range key-type :id))))
+                                           :int])
+                visit
+                (fn [kv]
+                  (try
+                    (check!)
+                    (let [eid (.getLong ^ByteBuffer (lmdb/v kv) 0)]
+                      (if get-v?
+                        (visit-value!
+                          (lmdb/k kv) eid
+                          (fn [value]
+                            (check!) (admit-row!)
+                            (.add out (object-array
+                                        (if value-first? [value eid]
+                                            [eid value])))))
+                        (do (admit-row!) (.add out (object-array [eid])))))
+                    (catch Throwable e (vreset! failure e) (throw e))))]
+            (if sample-indices
+              (visit-list-sample lmdb c/ave sample-indices visit
+                                 key-range key-type :id)
+              (visit-list-key-range lmdb c/ave visit key-range key-type :id)))))
       ;; The ordinary storage visitor adds native context to failures. Preserve
       ;; the original controlled admission/cancellation error after that scan
       ;; has unwound its cursor and transaction leases.

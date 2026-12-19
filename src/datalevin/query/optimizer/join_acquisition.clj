@@ -50,6 +50,14 @@
   ^double [costs incumbent]
   (- (double (get costs incumbent)) (double (get costs (cheaper costs)))))
 
+(defn- integrate-outcomes [price incumbent outcomes]
+  (let [points (outcomes)]
+    {:evaluations (count points)
+     :expected-saving
+     (reduce (fn [^double total [p v]]
+               (+ total (* (double p) (saving (price v) incumbent))))
+             0.0 points)}))
+
 (defn decision
   "Price observations, including inconclusive outcomes, against keeping
   the incumbent under the same outcomes. Costs are monotone in visits,
@@ -60,20 +68,19 @@
         incumbent (cheaper now)
         ceiling   (saving-limit price bounds incumbent now)
         evaluate
-        (fn [{:keys [outcomes cost] :as offer}]
-          (let [offer (dissoc offer :outcomes)]
+        (fn [{:keys [outcomes integrate cost] :as offer}]
+          (let [offer (dissoc offer :outcomes :integrate)]
             (cond
               (<= ceiling 0.0) (assoc offer :reason :settled)
               (<= ceiling (double cost)) (assoc offer :reason :too-expensive)
-              (nil? outcomes) (assoc offer :reason :no-model)
+              (not (or outcomes integrate)) (assoc offer :reason :no-model)
               :else
-              (let [gain (reduce
-                           (fn [^double total [p v]]
-                             (+ total (* (double p)
-                                         (saving (price v) incumbent))))
-                           0.0 (outcomes))]
-                (assoc offer :expected-saving gain
-                       :net (- (double gain) (double cost)))))))
+              (let [result (if integrate
+                             (integrate price incumbent)
+                             (integrate-outcomes price incumbent outcomes))]
+                (assoc (merge offer result)
+                       :net (- (double (:expected-saving result))
+                               (double cost)))))))
         quotes    (mapv evaluate offers)
         best      (reduce
                     (fn [best quote]
@@ -201,24 +208,102 @@
   (let [prices (prefix-prices order 0.5)]
     (double (get prices (cheaper prices)))))
 
+(defn- pass-cells
+  "Predictive outcomes of a pass fraction after n Bernoulli trials under
+  a uniform prior. The pass count is uniform on 0..n with posterior mean
+  (k+1)/(n+2). Matching only the mean and variance can place every
+  outcome on one side of a crossover the exact predictive reaches, and
+  value a profitable trial at zero. Return [probability mean] pairs,
+  exact when m exceeds n. Otherwise group consecutive counts into m
+  cells of nearly equal probability, each at its mean, so the extreme
+  cells still reach the tails."
+  [^long n ^long m]
+  (let [k     (inc n)
+        cells (min k (max 1 m))]
+    (mapv (fn [^long c]
+            (let [lo (quot (* c k) cells)
+                  hi (quot (* (inc c) k) cells)]
+              [(/ (double (- hi lo)) k)
+               (/ (double (+ lo hi 1)) (* 2.0 (+ n 2.0)))]))
+          (range cells))))
+
+(defn- check-trials
+  "A check before the comparison sees the original cohort. Otherwise
+  follow the survivors through each bounded expansion to the check."
+  ^long [order ^long n ^long passed]
+  (if-some [links (:check-expansions order)]
+    (long (reduce (fn [^long rows ratio]
+                    (min n (Math/round (* rows (double ratio)))))
+                  passed links))
+    n))
+
+(defn- check-costs
+  "For a fixed scalar pass count each schedule is affine in the check
+  rate. Interpolate each schedule before taking the minimum. At zero
+  survivors the only outcome is the unchanged check prior."
+  ^doubles [low high branch ^long trials]
+  (let [costs (double-array (inc trials) Double/POSITIVE_INFINITY)]
+    (reduce-kv
+      (fn [_ key base]
+        (when (or (nil? branch) (= branch (first key)))
+          (let [base (double base)
+                step (/ (- (double (high key)) base) (+ trials 2.0))]
+            (dotimes [i (alength costs)]
+              (aset costs i (min (aget costs i) (+ base (* (inc i) step))))))))
+      nil low)
+    costs))
+
+(defn- mean-minimum
+  "The branches share the scalar count and have independent checks
+  conditional on it. Only compare already priced winners here."
+  ^double [^doubles a ^doubles b]
+  (let [n (alength a)
+        m (alength b)]
+    (loop [i 0
+           total 0.0]
+      (if (< i n)
+        (let [x          (aget a i)
+              next-total (loop [j 0
+                                sum total]
+                           (if (< j m)
+                             (recur (inc j) (+ sum (min x (aget b j))))
+                             sum))]
+          (recur (inc i) (double next-total)))
+        (/ total (* n m))))))
+
+(defn- joint-prediction
+  "Under uniform priors each scalar count k has mass 1/(n+1), then
+  each check count has mass 1/(trials(k)+1). Two price calls per k
+  suffice, including when the same scalar sample prices two orders."
+  [price incumbent order other]
+  (let [n     (long (get-in order [:quote :positions]))
+        fixed (double-array [Double/POSITIVE_INFINITY])
+        gain
+        (loop [k 0
+               total 0.0]
+          (if (<= k n)
+            (let [p    (/ (double (inc k)) (+ n 2.0))
+                  low  (price {:pass p :check-pass 0.0})
+                  high (price {:pass p :check-pass 1.0})
+                  keep (* 0.5 (+ (double (low incumbent))
+                                 (double (high incumbent))))
+                  a    (check-costs low high (when other 0)
+                                    (check-trials order n k))
+                  b    (if other
+                         (check-costs low high 1 (check-trials other n k))
+                         fixed)]
+              (recur (inc k) (+ total (- keep (mean-minimum a b)))))
+            (/ total (inc n))))]
+    {:expected-saving (max 0.0 (double gain)) :evaluations (* 2 (inc n))}))
+
 (defn- prefix-offer
-  "Two outcomes matching the mean and variance of the posterior mean
-  after n Bernoulli trials with a uniform prior on the pass fraction."
-  [{:keys [positions cost check? shared?]}]
-  (let [n     (double positions)
-        delta (Math/sqrt (/ n (* 12.0 (+ n 2.0))))
-        lo    (- 0.5 delta)
-        hi    (+ 0.5 delta)]
-    {:method :sample-prefix :positions positions :cost cost
-     :outcomes
-     (fn []
-       (cond
-         shared?
-         (for [p [lo hi] q [lo hi] r [lo hi]]
-           [0.125 {:pass p :check-pass q :other {:pass p :check-pass r}}])
-         check?
-         (for [p [lo hi] q [lo hi]] [0.25 {:pass p :check-pass q}])
-         :else [[0.5 lo] [0.5 hi]]))}))
+  [{:keys [quote] :as order} other]
+  (let [{:keys [positions cost check? shared?]} quote
+        n (long positions)]
+    (cond-> {:method :sample-prefix :positions positions :cost cost}
+      check? (assoc :integrate #(joint-prediction %1 %2 order
+                                                   (when shared? other)))
+      (not check?) (assoc :outcomes #(pass-cells n (inc n))))))
 
 (defn- prefix-decision [states i]
   ;; Keep the identity of every schedule across outcomes. A shared trial
@@ -235,7 +320,7 @@
                        (reduce-kv #(assoc %1 [j %2] %3)
                                   out (scores state rates))))
                    (array-map) states))
-        offers (if quote [(prefix-offer quote)] [])]
+        offers (if quote [(prefix-offer order (second states))] [])]
     (decision price (:rates order) [0.0 1.0] offers)))
 
 (defn- finish-prefixes [states trials choices]
@@ -282,9 +367,13 @@
       (if-some [i (next-order decisions)]
         (let [{:keys [read! draws sum] :as order} (nth states i)
               decision (nth decisions i)
-              offer    (dissoc (selected-offer decision)
-                               :cost :expected-saving :net :reason)]
+              offer    (dissoc (selected-offer decision) :cost :expected-saving
+                               :net :reason :evaluations)]
           (report! order decision)
+          (when b
+            (let [j (- 1 (long i))]
+              (report! (states j) (assoc (decisions j) :action :defer
+                                         :reason :other-order))))
           (let [n     (+ (long draws) (long (:positions offer)))
                 total (+ (double sum) (double (read! offer draws)))]
             (recur (assoc states i (prepare order n total)))))

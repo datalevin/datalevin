@@ -51,32 +51,17 @@
                (not-any? #(instance? SrcVar (:variable %)) (rest qin)))
       (into {} (map-indexed #(vector (:symbol (:variable %2)) %1)) qin))))
 
-(defn- range-pattern
-  [indexes {:keys [source pattern]}]
-  (let [[entity attr value] pattern]
-    (when (and (instance? DefaultSrc source)
-               (= 3 (count pattern))
-               (instance? Variable entity)
-               (instance? Constant attr)
-               (keyword? (:value attr))
-               (instance? Variable value)
-               (not (contains? indexes (:symbol value))))
-      {:entity (:symbol entity)
-       :attr   (:value attr)
-       :value  (:symbol value)})))
-
 (defn- range-clauses
   [qwhere indexes order-var]
   (let [patterns (filterv #(instance? Pattern %) qwhere)]
     (when (= (inc (count patterns)) (count qwhere))
       (when-let [pred (some #(when (instance? Predicate %) %) qwhere)]
-        (let [parts (mapv #(range-pattern indexes %) patterns)]
+        (let [parts (mapv #(ave/free-pattern indexes %) patterns)]
           (when (every? some? parts)
             (let [anchor (some #(when (= order-var (:value %)) %) parts)
                   entity (:entity anchor)
                   fields (filterv #(not (identical? anchor %)) parts)]
               (when (and anchor
-                         (not (contains? indexes entity))
                          (every? #(= entity (:entity %)) fields)
                          (apply distinct? (map :attr parts)))
                 {:anchor anchor :fields fields :predicate pred}))))))))
@@ -200,7 +185,7 @@
                         nil nil))))))
 
 (defn- layout-reader
-  [attr fields projection encoded?]
+  [attr fields projection encoded? [order-term direction]]
   (let [cache (AtomicReference.)]
     (fn [schema]
       (let [^MapEntry cached (.get cache)]
@@ -211,13 +196,13 @@
                 layout
                 ;; Reference resolution and custom ordering use the general
                 ;; planner's normalization and residual predicates.
-                (when (and (not (:db/noindex props))
-                           (or (empty? fields) (:db/unique props))
-                           (#{:db.type/long :db.type/string :db.type/keyword
-                              :db.type/symbol :db.type/float :db.type/double
-                              :db.type/instant :db.type/uuid}
-                             (:db/valueType props)))
-                  (field-layout schema fields projection encoded?))]
+                (when (and (or (empty? fields) (:db/unique props))
+                           (not= :db.type/ref (:db/valueType props)))
+                  (when-let [path (ave/ordered-template schema attr direction
+                                                         order-term)]
+                    (when-let [fields (field-layout schema fields projection
+                                                    encoded?)]
+                      [fields path])))]
             (.set cache (MapEntry/create schema layout))
             layout))))))
 
@@ -239,9 +224,12 @@
                                                      start-value))
               (.add selected (object-array [(aget tuple 0) (aget tuple 1)
                                             (.size selected)]))))
-          (if (or exhausted? (>= (.size selected) limit))
-            selected
-            (recur))))
+          (cond
+            (or exhausted? (>= (.size selected) limit)) selected
+            ;; A spent allowance cannot prove a short page. Decline before
+            ;; projection or encoding and let the general plan finish.
+            (empty? tuples) nil
+            :else (recur))))
       (finally (access/close-cursor cursor)))))
 
 (defn- project-key-page
@@ -336,11 +324,16 @@
   [parsed-q {:keys [attr direction start strict? projection pulls fields]}
    encoded?]
   (let [get-db        (if encoded? encoded-range-db range-db)
-        get-layout    (layout-reader attr fields projection encoded?)
+        ordering      (:qorder parsed-q)
+        layout-for    (layout-reader attr fields projection encoded? ordering)
+        bind-layout   (fn [database start]
+                        (let [schema (db/-schema database)]
+                          (when-let [[layout template] (layout-for schema)]
+                            (when-let [path (ave/bind-start template schema
+                                                            attr start)]
+                              [layout path]))))
         check-offset? (and (seq fields)
                            (symbol? (:qoffset parsed-q)))
-        path-template (ave/ordered-path nil attr direction nil)
-        ordering      (:qorder parsed-q)
         accepts?      (if (= :asc direction)
                         (if strict? pos? #(not (neg? (long %))))
                         (if strict? neg? #(not (pos? (long %)))))
@@ -350,18 +343,20 @@
         read-page
         (cond
           encoded?
-          (fn [database _ path demand start-value _]
+          (fn [database _ _ demand start-value _]
             (fn [out]
               ;; Recheck the layout after run-query refreshes the store.
-              (if-let [layout (get-layout (db/-schema database))]
-                (write-key-page! out database layout
-                                 (select-page database path demand start-value))
+              (if-let [[layout path] (bind-layout database start-value)]
+                (if-let [page (select-page database path demand start-value)]
+                  (write-key-page! out database layout page)
+                  unsupported)
                 unsupported)))
 
           (seq fields)
           (fn [database layout path demand start-value _]
-            (project-key-page database layout
-                              (select-page database path demand start-value)))
+            (if-let [page (select-page database path demand start-value)]
+              (project-key-page database layout page)
+              unsupported))
 
           :else
           (range-page-reader parsed-q projection accepts?))
@@ -378,12 +373,10 @@
       (or (when (or (not check-offset?) (zero? (long (:qoffset resolved-q))))
             (when-some [start-value (start inputs)]
               (when-let [database (get-db inputs)]
-                (when-let [layout (get-layout (db/-schema database))]
+                (when-let [[layout path] (bind-layout database start-value)]
                   (let [demand (access/top-k-demand
                                  ordering (:qoffset resolved-q)
-                                 (:qlimit resolved-q))
-                        path   (assoc-in path-template [:options :start-value]
-                                         start-value)]
+                                 (:qlimit resolved-q))]
                     (read-page database layout path demand start-value
                                inputs))))))
           unsupported))))

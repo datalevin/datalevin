@@ -65,6 +65,44 @@
         (is (= :sample-budget (:reason stop)))
         (is (= 0 (:winner stop)))))))
 
+(deftest exact-predictive-reaches-a-tail-crossover
+  ;; Plans cost 1000p and 900 under a uniform prior. Two points matching
+  ;; the first two moments sit at 0.220 and 0.780, both below the
+  ;; crossover at 0.9, and would value this trial at zero. The exact
+  ;; predictive is uniform over 33 pass counts and values it at 3.743.
+  (let [run (fn [cost]
+              (acquisition/search-prefixes
+                [{:fixed 0.0 :remaining 1000.0
+                  :quote {:positions 32 :cost cost}}
+                 {:fixed 900.0 :remaining 0.0}]
+                (fn [i] (is (= 0 i)) {:pass 0.95})))]
+    (testing "a trial worth more than its cost is bought"
+      (let [result (run 2.0)
+            offer  (get-in result [:trials 0 :choices 0 :offers 0])]
+        (is (< (Math/abs (- 3.7433155 (double (:expected-saving offer))))
+               1e-6))
+        (is (= 1 (count (:trials result))))
+        (is (= 1 (:winner result)))))
+    (testing "the same trial is declined above its value"
+      (let [result (run 4.0)]
+        (is (empty? (:trials result)))
+        (is (= 0 (:winner result)))))))
+
+(deftest coarse-pass-cells-keep-the-tails
+  (let [cells  #'acquisition/pass-cells
+        sum    #(reduce + (map (comp double first) %))
+        mean   #(reduce + (map (fn [[w m]] (* (double w) (double m))) %))
+        exact  (cells 32 1089)
+        coarse (cells 32 10)]
+    (is (= 33 (count exact)))
+    (is (= 10 (count coarse)))
+    (doseq [c [exact coarse]]
+      (is (< (Math/abs (- 1.0 (double (sum c)))) 1e-12))
+      (is (< (Math/abs (- 0.5 (double (mean c)))) 1e-12)))
+    (testing "the extreme cells still cross a boundary at 0.9"
+      (is (< 0.9 (double (second (peek coarse)))))
+      (is (> 0.1 (double (second (first coarse))))))))
+
 (deftest reprice-the-other-prefix-after-a-trial
   (let [order (fn [cost] {:fixed 10.0 :remaining 100.0
                           :quote {:positions 32 :cost cost}})
@@ -89,6 +127,35 @@
     (is (= 125.0 (:cost (run 0.05))))
     (is (= 3 (:site (run 0.45))))
     (is (= 150.0 (:cost (run 0.45))))))
+
+(deftest joint-prediction-matches-enumeration
+  ;; The late plan costs 50. Each early plan costs 200 times the joint
+  ;; pass fraction. A shared trial draws the scalar only once.
+  (let [n     32
+        order {:fixed 50.0 :remaining 0.0 :late 3
+               :early [{:site 1 :fixed 0.0 :scalar-tail 0.0
+                        :check-tail 0.0 :joint-tail 200.0}]}
+        rates (fn [n] (map #(/ (double (inc %)) (+ n 2)) (range (inc n))))
+        mean  (fn [xs] (/ (reduce + 0.0 xs) (count xs)))]
+    (doseq [[links trials shared?]
+            [[nil (constantly n) false] [[] identity false]
+             [[2.0] #(min n (* 2 %)) false] [[] identity true]]]
+      (let [offer  {:positions n :check? true :shared? shared? :cost 1.0}
+            branch (cond-> (assoc order :quote offer)
+                     links (assoc :check-expansions links))
+            orders (cond-> [branch] shared? (conj order))
+            result (acquisition/search-prefixes
+                     orders (constantly {:reason :sample-budget}))
+            quote  (get-in result [:trials 0 :choices 0 :offers 0])
+            oracle
+            (mean
+              (for [[k p] (map-indexed vector (rates n))]
+                (mean
+                  (for [q (rates (trials k))
+                        r (if shared? (rates n) [1.0])]
+                    (max 0.0 (- 50.0 (* 200.0 p (min q r))))))))]
+        (is (= 66 (:evaluations quote)))
+        (is (< (Math/abs (- oracle (:expected-saving quote))) 1e-9))))))
 
 (deftest only-new-positions-are-bought
   (let [price (fn [v] {:indexed v :hash 100000})
@@ -136,6 +203,41 @@
     (doseq [change [{:attr :other} {:val 5} {:range [[0 10]]}
                     {:pred odd?} {:know-e? true}]]
       (is (nil? (bound single [root] (merge target change)))))))
+
+(deftest multivalued-samples-retain-one-row-per-drawn-datom
+  (let [schema {:a {:db/valueType :db.type/long
+                    :db/cardinality :db.cardinality/many}}
+        step   (plan/map->InitStep {:attr :a :mcount 64 :vars '[?e ?v]})]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :a (vec (range 64))}])
+      (doseq [limit [32 8]]
+        (binding [c/init-exec-size-threshold limit
+                  u/*reservoir-sampling-seed* 396]
+          (let [draw (fn [init] (mapv vec (plan/step-sample init @conn nil)))
+                rows (draw step)]
+            (is (= limit (count rows) (count (distinct rows))))
+            (is (= (filterv (comp odd? second) rows)
+                   (draw (assoc step :pred odd?))))))))))
+
+(deftest repeated-keys-use-the-stored-mean-as-a-prior
+  (let [ref    {:db/valueType :db.type/ref
+                :db/cardinality :db.cardinality/many}
+        ids    (vec (range 1 65))
+        query  '[:find ?x ?y :where [?x :a ?z] [?z :b ?y]]]
+    (with-open [^Closeable conn (d/create-conn nil {:a ref :b ref})]
+      (d/transact! conn (mapv #(hash-map :db/id % :a ids :b ids) ids))
+      (binding [u/*reservoir-sampling-seed* 396]
+        (let [info (d/explain {:evidence? true} query @conn)
+              join (some #(when (:decisions %) %)
+                         (get-in info [:evidence :observations]))
+              pick (first (:decisions join))]
+          (is (= 2000 (get-in info [:evidence :work :root-rows])))
+          (is (= (reduce + (keep :evaluations
+                                 (mapcat :offers (:decisions join))))
+                 (get-in info [:evidence :work :join-evaluations])))
+          (is (nil? (:bounds pick)))
+          (is (= 64.0 (:prior join)))
+          (is (= (* 64 64 64) (:visits pick))))))))
 
 (deftest span-counts-preserve-position-weights
   (let [span #(degree/sample-span (tuples %) 0)]

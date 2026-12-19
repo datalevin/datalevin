@@ -137,16 +137,19 @@
         (into [] (remove #(alternative-dominates? candidate %)) alternatives)
         candidate))))
 
-(defn alternative-satisfies?
+(defn- delivery-satisfies?
   "An incomplete stream needs a proof for the requested finite window."
+  [props demand]
+  (boolean
+    (and (properties-satisfy? props (req/producer-demand props demand))
+         (or (:complete? props)
+             (:window props)
+             (qaccess/adaptive-top-k-properties?
+               (:ordering props) (:capabilities props) demand)))))
+
+(defn alternative-satisfies?
   [candidate demand]
-  (let [props (:properties candidate)]
-    (boolean
-      (and (properties-satisfy? props (req/producer-demand props demand))
-           (or (:complete? props)
-               (:window props)
-               (qaccess/adaptive-top-k-properties?
-                 (:ordering props) (:capabilities props) demand))))))
+  (delivery-satisfies? (:properties candidate) demand))
 
 (defrecord Candidate [kind properties payload])
 
@@ -258,6 +261,39 @@
     1 (first frontier)
     (reduce cheaper frontier)))
 
+(defn compare-window
+  "Offer a bound page to the selected access or ordinary implementation
+  of the same query. Both searches have already retried failed lowerings.
+  Keep the ordinary baseline and the existing winner on a tie."
+  [incumbent page]
+  (let [current (:selected incumbent)
+        offered (:selected page)
+        actual  (get-in offered [:plan :delivery])
+        key     (:logical-key incumbent)
+        request (:demand incumbent)
+        demand  (assoc (:demand page)
+                       :required-count (:required-count request)
+                       :result-processor? true)]
+    (when (and current
+               (:window actual)
+               (not (:complete? request))
+               (= (:quality demand) (:quality request))
+               (= (:required-vars demand) (:required-vars request))
+               (= (:ordering demand) (:ordering request))
+               (= (:limit demand) (:limit request))
+               (= (or (:offset demand) 0) (or (:offset request) 0))
+               (alternative-satisfies? current demand)
+               (properties-satisfy? actual (:properties offered))
+               (delivery-satisfies? actual demand))
+      (let [candidate (assoc offered :logical-key key :properties actual)
+            frontier  (retain-property-alternative
+                        (:frontier incumbent) candidate)]
+        (assoc incumbent
+               :demand demand
+               :alternatives (conj (:alternatives incumbent) candidate)
+               :frontier frontier
+               :selected (cheaper current candidate))))))
+
 (defn smaller-rival
   "Keep one strictly smaller alternative when the next extension can
   still recover its higher cost. Do not depend on generation order."
@@ -279,16 +315,18 @@
 (defn- implement
   "A family may supply an already executable incumbent. Families that
   lower the incumbent use the same validation and retry as every rival."
-  [{:keys [kind plan properties] :as best}
+  [{:keys [kind plan properties] :as best} demand
    {:keys [bound-properties] :as family}]
   (if (and (= :conventional kind)
            (not (:lower-conventional? family)))
     best
     (when-let [bound (bind-plan plan family)]
-      ;; A structurally valid program can still read the wrong slot.
+      ;; Property coverage alone cannot prove that a partial stream
+      ;; delivers the requested page. Recheck the bound producer itself.
       (when (or (nil? bound-properties)
                 (when-let [actual (bound-properties bound)]
-                  (properties-satisfy? actual properties)))
+                  (and (properties-satisfy? actual properties)
+                       (delivery-satisfies? actual demand))))
         (assoc best :plan bound)))))
 
 (defn optimize
@@ -303,7 +341,7 @@
            rejected @declined]
       (let [frontier (frontier plans)]
         (when-let [best (winner frontier)]
-          (if-let [selected (implement best family)]
+          (if-let [selected (implement best demand family)]
             (assoc (qplan/->PropertyMemo key demand plans selected
                                          {key frontier})
                    :frontier frontier :rejected rejected)

@@ -60,11 +60,13 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.execute.shared-neighbor :as shared-neighbor]
    [datalevin.query.execute.triangle :as triangle]
+   [datalevin.query.optimizer.access-plan :as access-plan]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
    [datalevin.query.optimizer.plan-build :as build]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.root :as root]
    [datalevin.query.optimizer.join-columns :as join-columns]
    [datalevin.query.optimizer.requirements :as req]
@@ -73,6 +75,7 @@
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.count :as plan-count]
@@ -883,7 +886,6 @@
       (first (tuples->return-map return-map [(first tuples)]))
       (first tuples))))
 
-(def ^:private ^:const ^long top-k-max-candidate-batches 32)
 
 (defn- access-outer-query
   [parsed-q {:keys [outer-cols outer-joins]}]
@@ -1168,6 +1170,8 @@
           sample-batch
           (assoc :resume  (:frontier sample-batch)
                  :emitted sample-scanned))
+        initial        (if sample-batch 1 0)
+        stop           (access-plan/window-stop work initial sample-scanned)
         fallback-query #(execute-access-fallback fallback inputs %)]
     (cond
       (and empty-window?
@@ -1177,25 +1181,17 @@
       sample-done?
       (finish sample-rows)
 
-      (and budgeted?
-           (or (not (pos? (long work-budget)))
-               (>= sample-scanned (long work-budget))))
-      (fallback-query :candidate-budget)
+      stop (fallback-query stop)
 
       :else
       (let [cursor (qaccess/open-access
                      path demand (:bounds source) attempt-work source-db nil)]
         (try
           (loop [rows    sample-rows
-                 batches (if sample-batch 1 0)
+                 batches initial
                  scanned sample-scanned]
-            (if (or (and (not budgeted?)
-                         (>= (long batches) top-k-max-candidate-batches))
-                    (and budgeted?
-                         (>= (long scanned) (long work-budget))))
-              (fallback-query (if budgeted?
-                                :candidate-budget
-                                :batch-limit))
+            (if-let [reason (access-plan/window-stop work batches scanned)]
+              (fallback-query reason)
               (let [{:keys [tuples frontier exhausted?] :as batch}
                     (qaccess/next-batch cursor)
                     batch-work (long (qaccess/batch-work batch))
@@ -1701,17 +1697,77 @@
                   (assoc (qplan/make-context query true)
                          :sources {'$ db} :rels [rows]))))
 
+(defn- execute-access-choice
+  [parsed-q inputs planned-context]
+  (let [alternative (qo/selected-alternative planned-context)]
+    (if qplan/*explain*
+      (if (= :access (:kind alternative))
+        (let [execution   (volatile! {:batches [] :subqueries []})
+              result
+              (binding [qplan/*explain*    nil
+                        *access-execution* execution]
+                (execute-alternative
+                  parsed-q inputs (:access-plans planned-context)
+                  alternative))
+              actual-size (query-result-size parsed-q result)
+              explained-context
+              (assoc planned-context
+                     :run? true
+                     :explain-actual-result-size actual-size
+                     :access-path-execution
+                     (access-execution-plan
+                       planned-context alternative @execution
+                       actual-size))]
+          (result-explain explained-context result)
+          result)
+        (let [deferred         (volatile! nil)
+              result
+              (binding [*deferred-result-explain* deferred]
+                (execute-alternative
+                  parsed-q inputs (:access-plans planned-context)
+                  alternative))
+              executed-context (:context @deferred)]
+          (result-explain
+            (assoc executed-context
+                   :property-memo (:property-memo planned-context))
+            result)
+          result))
+      (execute-alternative
+        parsed-q inputs (:access-plans planned-context)
+        alternative))))
+
+(defn- offer-page
+  "Compare an eligible page while its columns are leased. Keep the
+  prepared access plan for a loss or a runtime decline, without retaining
+  borrowed columns or repeating discovery and evidence acquisition."
+  [parsed inputs page fallback planned!]
+  (if-let [paths (not-empty (discover-access-plans parsed inputs))]
+    (let [context  (access-query-plan parsed inputs paths)
+          ordinary (:property-memo context)
+          compared (memo/compare-window ordinary page)
+          accept?  (= (get-in page [:selected :kind])
+                      (get-in compared [:selected :kind]))]
+      (vreset! fallback
+               (if (and compared
+                        (not accept?))
+                 (assoc context :property-memo compared)
+                 context))
+      (when (and accept? planned!) (planned! compared))
+      accept?)
+    (do (when planned! (planned! page)) true)))
+
 (defn- try-direct
-  "A bounded producer publishes only a proved result. Keep diagnostics
-  from a declined attempt while the general planner starts from scratch."
+  "Publish only a proved result. Reuse a competing plan after a decline."
   [parsed inputs run? kind]
   (when (= default-access-methods *access-methods*)
     (let [explain  qplan/*explain*
           selected (when explain (volatile! nil))
+          fallback (when (= kind :column-top-k) (volatile! nil))
           planned! (when explain
                      (fn [memo]
                        (vreset! selected memo)
-                       (vswap! explain assoc :building-time 0)
+                       (when-not (and fallback @fallback)
+                         (vswap! explain assoc :building-time 0))
                        (plan-explain)))
           trial    (case kind
                      :ordered-minimum
@@ -1719,11 +1775,13 @@
                      :bound-limit
                      (bound-limit/attempt parsed inputs run? planned!)
                      :column-top-k
-                     (column-top-k/attempt parsed inputs run? planned!)
+                     (column-top-k/attempt
+                       parsed inputs run?
+                       #(offer-page parsed inputs % fallback planned!))
                      :bound-top-k
                      (bound-top-k/attempt parsed inputs run?
                                           finish-prefix planned!))]
-      (when trial
+      (if trial
         (let [summary (dissoc trial :result :row)
               row     (:row trial)
               result  (if row
@@ -1732,12 +1790,21 @@
           (when explain (vswap! explain assoc kind summary))
           (when (or (not run?) (some? result))
             (when explain
-              (result-explain {:run? run? :graph {} :property-memo @selected
-                               :explain-actual-result-size
-                               (if row 1 (count result))})
+              (result-explain
+                (assoc (if (and fallback @fallback)
+                         (select-keys @fallback
+                                      [:access-plans :preferred-access-plan
+                                       :graph])
+                         {:graph {}})
+                       :run? run? :property-memo @selected
+                       :explain-actual-result-size (if row 1 (count result))))
               (vswap! explain assoc :plan summary)
               (when run? (vswap! explain assoc :result result)))
-            (if run? result trial)))))))
+            (if run? result trial)))
+        (when-let [context (and fallback @fallback)]
+          (if run?
+            (execute-access-choice parsed inputs context)
+            (result-explain context)))))))
 
 (defn- try-window [parsed inputs run?]
   (when (:qlimit parsed)
@@ -1751,50 +1818,16 @@
   [parsed-q inputs]
   (let [plans (discover-access-plans parsed-q inputs)]
     (if (seq plans)
-      (let [planned-context (access-query-plan parsed-q inputs plans)
-            alternative     (qo/selected-alternative planned-context)]
-        (if qplan/*explain*
-          (if (= :access (:kind alternative))
-            (let [execution   (volatile! {:batches [] :subqueries []})
-                  result
-                  (binding [qplan/*explain*    nil
-                            *access-execution* execution]
-                    (execute-alternative
-                      parsed-q inputs (:access-plans planned-context)
-                      alternative))
-                  actual-size (query-result-size parsed-q result)
-                  explained-context
-                  (assoc planned-context
-                         :run? true
-                         :explain-actual-result-size actual-size
-                         :access-path-execution
-                         (access-execution-plan
-                           planned-context alternative @execution
-                           actual-size))]
-              (result-explain explained-context result)
-              result)
-            (let [deferred         (volatile! nil)
-                  result
-                  (binding [*deferred-result-explain* deferred]
-                    (execute-alternative
-                      parsed-q inputs (:access-plans planned-context)
-                      alternative))
-                  executed-context (:context @deferred)]
-              (result-explain
-                (assoc executed-context
-                       :property-memo (:property-memo planned-context))
-                result)
-              result))
-          (execute-alternative
-            parsed-q inputs (:access-plans planned-context)
-            alternative)))
+      (execute-access-choice parsed-q inputs
+                             (access-query-plan parsed-q inputs plans))
       (or (try-direct parsed-q inputs true :ordered-minimum)
           (execute-query parsed-q inputs plans)))))
 
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
-   (binding [probe/*budget*     (probe/query-budget inputs)
+   (binding [placement/*budget* (placement/query-budget)
+             probe/*budget*     (probe/query-budget inputs)
              timeout/*deadline* (timeout/effective-deadline
                                   (:qtimeout parsed-q))]
      (let [parsed-q (resolve-window parsed-q inputs)
@@ -1845,7 +1878,8 @@
 
 (defn plan-context*
   [parsed-q inputs]
-  (binding [probe/*budget*     (probe/query-budget inputs)
+  (binding [placement/*budget* (placement/query-budget)
+            probe/*budget*     (probe/query-budget inputs)
             timeout/*deadline* (timeout/effective-deadline
                                  (:qtimeout parsed-q))]
     (let [parsed-q          (resolve-window parsed-q inputs)
@@ -1859,7 +1893,9 @@
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
       (explain-point-lookup-projection-plan! parsed-q shape)
-      (binding [timeout/*deadline* (timeout/effective-deadline
+      (binding [placement/*budget* (placement/query-budget)
+                probe/*budget*     (probe/query-budget inputs)
+                timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
         (let [parsed-q (resolve-window parsed-q inputs)]
           (or (try-window parsed-q inputs false)
@@ -1882,6 +1918,7 @@
   ;; This probe consumes the binary steps directly.
   (binding [live-projection/*enabled?* false
             triangle/*enabled?*        false
+            placement/*budget*         (placement/query-budget)
             probe/*budget*             (probe/query-budget inputs)
             timeout/*deadline*         (timeout/effective-deadline
                                          (:qtimeout parsed-q))]

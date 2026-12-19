@@ -8,7 +8,24 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.columns
-  "Plan column layouts and decide when to scan retained columns.")
+  "Plan column layouts and decide when to scan retained columns."
+  (:require
+   [datalevin.parser])
+  (:import
+   [datalevin.parser Constant DefaultSrc Variable]))
+
+(defn scan-pattern
+  "Return the logical field of a local scalar scan before schema checks."
+  [{:keys [source pattern]}]
+  (let [[entity attr value] pattern]
+    (when (and (= 3 (count pattern))
+               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
+               (instance? Variable entity)
+               (instance? Variable value)
+               (instance? Constant attr)
+               (keyword? (:value attr)))
+      {:entity (:symbol entity) :attr (:value attr)
+       :variable (:symbol value)})))
 
 (defn broad-scan?
   "Keep the index when it would visit under 5% of a projected input.

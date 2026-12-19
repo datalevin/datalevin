@@ -5,6 +5,7 @@
    [datalevin.core :as d]
    [datalevin.query :as q]
    [datalevin.query.optimizer.existence-placement :as placement]
+   [datalevin.query.plan :as plan]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -12,6 +13,64 @@
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest initial-sample-admits-each-value-before-testing
+  (let [schema {:n {:db/valueType :db.type/long
+                    :db/cardinality :db.cardinality/many}}]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn
+        (mapv (fn [e] {:db/id e :n (vec (range 52))}) (range 1 65)))
+      (let [probe
+            (fn [vars ranges keep? used]
+              (let [budget (volatile! used)
+                    calls  (volatile! 0)
+                    pred   (fn [_] (vswap! calls #(inc (long %))) keep?)
+                    init   (plan/map->InitStep
+                             {:attr :n :mcount (if ranges 64 (* 64 52))
+                              :pred pred
+                              :range ranges :vars vars :cols vars})
+                    result (try
+                             (let [sample (#'placement/read-initial
+                                            @conn init budget)]
+                               (mapv vec (:tuples (:rel sample))))
+                             (catch clojure.lang.ExceptionInfo ex
+                               (:reason (ex-data ex))))]
+                [result @budget @calls]))]
+        (binding [placement/*max-rows* 32
+                  placement/*sample-size* 32
+                  u/*reservoir-sampling-seed* 396]
+          (doseq [vars ['[?e ?v] '[?e]]
+                  keep? [true false]]
+            (is (= [:sample-budget 32 32] (probe vars nil keep? 0))))
+          (testing "an underestimated fanout cannot price a partial sample"
+            (let [cols  '[?e ?v]
+                  root  (plan/map->InitStep
+                          {:attr :n :mcount 1 :vars cols :cols cols})
+                  tail  (plan/map->IdentityStep {:cols cols})
+                  plans [{:steps [root]} {:steps [tail]}]]
+              (is (= {:reason :sample-budget :sample-work 32
+                      :strategy :late :site 1}
+                     (placement/select @conn plans
+                                       '[(not-join [?e] [?e :n 0])])))))
+          (binding [placement/*sample-size* 1]
+            (is (= [:sample-budget 32 7] (probe '[?e ?v] nil false 25)))))
+        (testing "all AVE intervals draw from the same budget"
+          (binding [placement/*max-rows* 10
+                    placement/*sample-size* 8]
+            (let [ranges [[[:closed 0] [:closed 0]]
+                          [[:closed 1] [:closed 1]]]]
+              (is (= [:sample-budget 10 10]
+                     (probe '[?e ?v] ranges false 0))))))
+        (testing "a complete expansion can use the last unit"
+          (binding [placement/*max-rows* 52
+                    placement/*sample-size* 1]
+            (let [[rows used calls] (probe '[?e ?v] nil true 0)]
+              (is (= 52 used calls))
+              (is (= 1 (count rows)))
+              (is (= 2 (count (first rows)))))
+            (let [[rows used calls] (probe '[?e] nil true 0)]
+              (is (= 52 used calls))
+              (is (= 1 (count rows) (count (first rows)))))))))))
 
 (deftest apply-the-margin-only-to-the-complete-choice
   (let [trial  (fn [order costs]
@@ -314,6 +373,24 @@
             (is (= (set (for [^long i (range 96) :when (pos? (rem i 13))]
                           [i (/ 1 i)]))
                    (set rows)))))))))
+
+(deftest placement-shares-a-budget-with-nested-planning
+  (fixture
+    (fn [conn]
+      (let [query  (conj two anti)
+            budget (placement/query-budget)
+            [limited rows]
+            (binding [placement/*budget* budget]
+              (is (identical? budget (placement/query-budget)))
+              (#'placement/charge! (volatile! 0) :consumed-rows
+                                   (long placement/*max-rows*))
+              (explain query @conn))
+            [fresh again] (explain query @conn)]
+        (is (= :sample-budget (:reason limited)))
+        (is (zero? (long (:sample-work limited))))
+        (is (false? (:cache-hit? fresh)))
+        (is (pos? (long (:sample-work fresh))))
+        (is (= (set rows) (set again)))))))
 
 (deftest placement-reuse-and-decline
   (fixture

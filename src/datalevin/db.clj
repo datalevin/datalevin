@@ -282,7 +282,7 @@
 (defn- sample-init-cache-key
   [a mcount v-ranges pred get-v?]
   [:sample-init-tuples a mcount v-ranges pred get-v?
-   u/*reservoir-sampling-seed*])
+   c/init-exec-size-threshold u/*reservoir-sampling-seed*])
 
 (defn- cached-e-sample [store a]
   (wrap-cache

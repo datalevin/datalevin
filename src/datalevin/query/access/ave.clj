@@ -14,6 +14,7 @@
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query.access :as access]
+   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.plan.index-ir :as index])
   (:import
    [datalevin.datom Datom]
@@ -24,7 +25,7 @@
 
 (declare discover-plans)
 
-(deftype AVECursor [db attr reverse? start-value ^long batch-size
+(deftype AVECursor [db attr reverse? ordered? start-value ^long batch-size
                     max-candidates state closed?]
 
   access/IAccessCursor
@@ -88,7 +89,8 @@
                               (not more?)
                               (< size requested))
             boundary-complete?
-            (and (some? boundary)
+            (and ordered?
+                 (some? boundary)
                  (or exhausted?
                      (and more?
                           (not= boundary
@@ -125,40 +127,64 @@
                                    (:batch-size work)
                                    batch-size
                                    default-batch-size))]
-      (AVECursor. db attribute (identical? direction :desc) start-value
+      (AVECursor. db attribute (identical? direction :desc)
+                  (contains? (:capabilities path) :exact-frontier) start-value
                   (max 1 requested-size)
                   (:max-candidates work)
                   (volatile! {:frontier (:resume work)
                               :emitted  (long (or (:emitted work) 0))})
                   (volatile! false))))
 
-  (-frontier-satisfies? [_ path _demand frontier cutoff]
-    (when-let [certificate (:certificate frontier)]
-      (let [direction (get-in path [:physical-ir :input :direction])
-            c         (compare certificate (:primary-value cutoff))]
-        (if (identical? direction :desc)
-          (not (pos? c))
-          (not (neg? c)))))))
+  (-frontier-satisfies? [_ path demand frontier cutoff]
+    (when-some [certificate (:certificate frontier)]
+      (when (access/adaptive-top-k? path demand)
+        (let [direction (get-in path [:physical-ir :input :direction])
+              c         (compare certificate (:primary-value cutoff))]
+          (if (identical? direction :desc)
+            (not (pos? c))
+            (not (neg? c))))))))
 
 (def access-method (->AVEAccessMethod))
+
+(defn- scan-path [db attr direction order-term]
+  (assoc
+    (access/->AccessPath
+      :ave access-method
+      (if order-term :ordered-scan :unordered-scan)
+      (when order-term [[order-term direction]])
+      (if order-term
+        #{:complete :ordered :resumable :monotone :tie-complete :exact-frontier}
+        #{:complete :resumable})
+      {:db db :start-value nil :batch-size default-batch-size}
+      (access/access-policy :resumable :planning))
+    :quality :exact
+    :physical-ir (index/cursor attr direction)))
+
+(defn ordered-template
+  "Certify the order of unseen keys against the current schema. Prepared
+  readers can retain the template for that schema without retaining a DB."
+  [schema attr direction order-term]
+  (let [props (get schema attr)]
+    (when (and (not (:db/noindex props))
+               (ranges/exact-inequality-range? (:db/valueType props)))
+      (scan-path nil attr direction order-term))))
+
+(defn bind-start
+  "Check the actual endpoint on each invocation of a prepared template."
+  [template schema attr start]
+  (when (or (nil? start)
+            (ranges/exact-inequality-bound? (get-in schema [attr :db/valueType])
+                                            start))
+    (assoc-in template [:options :start-value] start)))
 
 (defn ordered-path
   ([db attr direction start-value]
    (ordered-path db attr direction start-value attr))
   ([db attr direction start-value order-term]
-   (assoc
-     (access/->AccessPath
-       :ave
-       access-method
-       :ordered-scan
-       [[order-term direction]]
-       #{:complete :ordered :resumable :monotone :tie-complete :exact-frontier}
-       {:db          db
-        :start-value start-value
-        :batch-size  default-batch-size}
-       (access/access-policy :resumable :planning))
-     :quality :exact
-     :physical-ir (index/cursor attr direction))))
+   (let [schema (when db (db/-schema db))]
+     (some-> (ordered-template schema attr direction order-term)
+             (bind-start schema attr start-value)
+             (assoc-in [:options :db] db)))))
 
 (defn- finite-limit?
   [limit]
@@ -175,7 +201,7 @@
               (and (dp/pull? %)
                    (let [pattern (:pattern %)]
                      (or (instance? Constant pattern)
-                         (contains? @input-values (:symbol pattern))))))
+                         (contains? input-values (:symbol pattern))))))
          find-elements)
        (every?
          (fn [order-var]
@@ -191,20 +217,40 @@
     (when (symbol? order-var)
       [order-var (if (keyword? (second order)) (second order) :asc)])))
 
-(defn- ranked-pattern
-  [parsed-q order-var]
-  (first
-    (keep-indexed
-      (fn [i clause]
-        (when-let [[e a v] (dp/variable-attribute-pattern clause)]
-          (when (= order-var (:symbol ^Variable v))
-            {:clause-idx i
-             :clause clause
-             :orig-clause (nth (:qorig-where parsed-q) i)
-             :entity-var (:symbol ^Variable e)
-             :order-var order-var
-             :attr (:value ^Constant a)})))
-      (:qwhere parsed-q))))
+(defn free-pattern
+  "A default-source scan produces two distinct, previously unbound columns.
+  Repeated variables and input bindings require additional equality checks."
+  [bound clause]
+  (when-let [[e a v] (dp/variable-attribute-pattern clause)]
+    (let [entity (:symbol ^Variable e)
+          value  (:symbol ^Variable v)]
+      (when (and entity
+                 value
+                 (not= entity value)
+                 (not (contains? bound entity))
+                 (not (contains? bound value)))
+        {:entity entity :attr (:value ^Constant a) :value value}))))
+
+(defn- scan-pattern [schema bound clause]
+  (when-let [{:keys [attr] :as pattern} (free-pattern bound clause)]
+    (let [props      (get schema attr)
+          value-type (:db/valueType props)]
+      ;; Resuming by value/tie equality requires a scalar or tuple.
+      (when (and (not (:db/noindex props))
+                 (or (c/tuple-value-types value-type)
+                     (= :db.type/tuple value-type)))
+        pattern))))
+
+(defn- scan-expression [parsed-q i clause {:keys [entity value]}]
+  (access/map->AccessExpr
+    {:method            :ave
+     :covers            #{clause}
+     :covered-originals #{(nth (:qorig-where parsed-q) i)}
+     :requires          #{}
+     :produces          #{entity value}
+     :join-vars         #{entity}
+     :cols              [entity value]
+     :source            '$}))
 
 (defn- term-value
   [values term]
@@ -248,151 +294,75 @@
             :else nil))))
     (:qwhere parsed-q)))
 
-(defn- discover-ordered-plans
-  [{:keys [parsed-q inputs input-values demand]}]
-  (let [find          (:qfind parsed-q)
-        find-elements (dp/find-elements find)
-        limit         (:qlimit parsed-q)
-        dbs           (filterv db/db? inputs)
-        values        (delay (access/planning-input-values
-                               {:parsed-q parsed-q :inputs inputs
-                                :input-values input-values}))]
-    (if (and (ordered-projection? find-elements (:qorder parsed-q) values)
-             (= 1 (count dbs))
-             (not (db/pending-tx-cache? (first dbs))))
-      (if-let [[order-var direction] (first-order-key (:qorder parsed-q))]
-        (if-let [ranked (ranked-pattern parsed-q order-var)]
-          (if-some [start-value
-                    (ordered-range-start parsed-q @values order-var direction)]
-            (let [expr
-                  (access/map->AccessExpr
-                    {:method     :ave
-                     :covers     #{(:clause ranked)}
-                     :covered-originals #{(:orig-clause ranked)}
-                     :requires   #{}
-                     :produces   #{(:entity-var ranked) order-var}
-                     :join-vars  #{(:entity-var ranked)}
-                     :cols       [(:entity-var ranked) order-var]
-                     :source     '$})
-                  path
-                  (ordered-path (first dbs) (:attr ranked) direction
-                                start-value order-var)
-                  demand
-                  (or demand
-                      (access/top-k-demand (:qorder parsed-q)
-                                           (:qoffset parsed-q) limit))
-                  range-rows
-                  (long
-                    (if (identical? direction :desc)
-                      (db/-index-range-size (first dbs) (:attr ranked)
-                                            nil start-value)
-                      (db/-index-range-size (first dbs) (:attr ranked)
-                                            start-value nil)))
-                  required-count (long (:required-count demand))
-                  ;; A plain range does not need a thousand-row planning
-                  ;; sample to return a small page. Keep larger samples for
-                  ;; joins and other residual clauses whose yield is unknown.
-                  range-only?    (and (= 2 (count (:qwhere parsed-q)))
-                                      (some #(instance? Predicate %)
-                                            (:qwhere parsed-q)))
-                  batch-size     (if range-only?
-                                   (min required-count default-batch-size)
-                                   default-batch-size)
-                  rows
-                  (long (min range-rows
-                             (max required-count batch-size)))
-                  estimate
-                  (assoc
-                    (access/->AccessEstimate 1.0 1.0 rows
-                                             (+ 1.0 (double rows)) :low)
-                    :range-rows range-rows)]
-              [(access/->AccessPlan
-                 expr path (access/source-bounds)
-                 (access/->AccessWork
-                   (when range-only? batch-size) batch-size nil nil 0)
-                 estimate)])
-            [])
-          [])
-        [])
-      [])))
+(defn- scan-request [parsed-q values demand]
+  (let [find-elements (dp/find-elements (:qfind parsed-q))
+        order         (:qorder parsed-q)
+        offset        (:qoffset parsed-q)
+        limit         (:qlimit parsed-q)]
+    (if (seq order)
+      (when (ordered-projection? find-elements order values)
+        (when-let [[key direction] (first-order-key order)]
+          (when-some [start (ordered-range-start parsed-q values key direction)]
+            {:order-var key :direction direction :start start
+             :demand (or demand (access/top-k-demand order offset limit))})))
+      ;; Unordered limits support only patterns and filters.
+      (when (and (every? #(instance? Variable %) find-elements)
+                 (every? #(or (instance? Pattern %) (instance? Predicate %))
+                         (:qwhere parsed-q)))
+        {:direction :asc
+         :demand (or demand (access/limit-demand offset limit :exact nil))}))))
 
-(defn- limit-pattern
-  [schema bound clause]
-  (when-let [[e a v] (dp/variable-attribute-pattern clause)]
-    (let [evar (:symbol ^Variable e)
-          vvar (:symbol ^Variable v)]
-      (when (and evar
-                 vvar
-                 (not= evar vvar)
-                 (not (bound evar))
-                 (not (bound vvar)))
-        (let [attr       (:value ^Constant a)
-              props      (get schema attr)
-              value-type (:db/valueType props)]
-          ;; Resuming by value/tie equality requires a scalar or tuple.
-          (when (and (not (:db/noindex props))
-                     (or (c/tuple-value-types value-type)
-                         (= :db.type/tuple value-type)))
-            {:attr attr :entity-var evar :value-var vvar}))))))
+(defn- scan-plan
+  [source parsed-q {:keys [order-var direction start demand]} i clause pattern]
+  (let [attr (:attr pattern)]
+    (when-let [path (if order-var
+                      (when (= order-var (:value pattern))
+                        (ordered-path source attr direction start order-var))
+                      (scan-path source attr :asc nil))]
+      (let [range-rows
+            (long (if (identical? direction :desc)
+                    (db/-index-range-size source attr nil start)
+                    (db/-index-range-size source attr start nil)))]
+        (when (or order-var (pos? range-rows))
+          (let [required (long (:required-count demand))
+                ;; A plain range or limit needs only a window-sized sample.
+                ;; Keep the larger sample for ordered joins and filters.
+                small?   (or (nil? order-var)
+                             (and (= 2 (count (:qwhere parsed-q)))
+                                  (some #(instance? Predicate %)
+                                        (:qwhere parsed-q))))
+                batch    (if small?
+                           (min required default-batch-size)
+                           default-batch-size)
+                rows     (min range-rows (if order-var
+                                           (max required batch)
+                                           batch))]
+            (access/->AccessPlan
+              (scan-expression parsed-q i clause pattern)
+              path (access/source-bounds)
+              (access/->AccessWork (when small? batch) batch nil nil 0)
+              (assoc (access/->AccessEstimate
+                       1.0 1.0 rows (+ 1.0 (double rows)) :low)
+                     :range-rows range-rows))))))))
 
-(defn- limit-access-plan
-  [source parsed-q demand i clause {:keys [attr entity-var value-var]}]
-  (let [range-rows (long (db/-index-range-size source attr nil nil))
-        batch-size (min default-batch-size (long (:required-count demand)))
-        rows       (min range-rows batch-size)]
-    (when (pos? range-rows)
-      (access/->AccessPlan
-        (access/map->AccessExpr
-          {:method            :ave
-           :covers            #{clause}
-           :covered-originals #{(nth (:qorig-where parsed-q) i)}
-           :requires          #{}
-           :produces          #{entity-var value-var}
-           :join-vars         #{entity-var}
-           :cols              [entity-var value-var]
-           :source            '$})
-        (assoc (ordered-path source attr :asc nil value-var)
-               :strategy :unordered-scan
-               :ordering nil
-               :capabilities #{:complete :resumable})
-        (access/source-bounds)
-        ;; Match the reusable planning sample to the small root demand.
-        ;; Existing adaptive execution handles residual filters, duplicates,
-        ;; continuation and fallback when the sampled yield was optimistic.
-        (access/->AccessWork batch-size batch-size nil nil 0)
-        (assoc (access/->AccessEstimate
-                 1.0 1.0 rows (+ 1.0 (double rows)) :low)
-               :range-rows range-rows)))))
-
-(defn- discover-limit-plans
-  [{:keys [parsed-q inputs demand] :as planning-context}]
-  (let [find  (:qfind parsed-q)
-        limit (:qlimit parsed-q)]
-    (if (and (every? #(instance? Variable %) (dp/find-elements find))
-             ;; Function access, rules and disjunctions keep their existing
-             ;; planning paths. This alternative covers patterns and filters.
-             (every? #(or (instance? Pattern %) (instance? Predicate %))
-                     (:qwhere parsed-q)))
-      (let [values (access/planning-input-values planning-context)
-            source (access/resolve-source values '$)]
-        (if (and (db/db? source)
-                 (= 1 (count (filter db/db? inputs)))
-                 (not (db/pending-tx-cache? source)))
-          (let [schema (db/-schema source)
-                bound  (into #{} (map :symbol)
-                             (dp/collect-vars-distinct (:qin parsed-q)))
-                demand (or demand
-                           (access/limit-demand (:qoffset parsed-q) limit
-                                                :exact nil))]
-            (into []
-                  (keep-indexed
-                    (fn [i clause]
-                      (when-let [pattern (limit-pattern schema bound clause)]
-                        (limit-access-plan source parsed-q demand i clause
-                                           pattern))))
-                  (:qwhere parsed-q)))
-          []))
-      [])))
+(defn- discover-scans [{:keys [parsed-q inputs demand] :as context}]
+  (let [values (access/planning-input-values context)
+        source (access/resolve-source values '$)]
+    (when (and (db/db? source)
+               (= 1 (count (filter db/-searchable? inputs)))
+               (not (db/pending-tx-cache? source)))
+      (when-let [request (scan-request parsed-q values demand)]
+        (let [schema (db/-schema source)
+              bound  (into #{} (map :symbol)
+                           (dp/collect-vars-distinct (:qin parsed-q)))
+              plans  (keep-indexed
+                       (fn [i clause]
+                         (when-let [pattern (scan-pattern schema bound clause)]
+                           (scan-plan source parsed-q request i clause
+                                      pattern))))]
+          ;; Stop before counting a second producer for the same order key.
+          (into [] (if (:order-var request) (comp plans (take 1)) plans)
+                (:qwhere parsed-q)))))))
 
 (defn discover-plans
   [{:keys [parsed-q] :as planning-context}]
@@ -403,7 +373,5 @@
              (nil? (:qwith parsed-q))
              (empty? (:qhaving parsed-q))
              (nil? (:qreturn-map parsed-q)))
-      (if (seq (:qorder parsed-q))
-        (discover-ordered-plans planning-context)
-        (discover-limit-plans planning-context))
+      (or (discover-scans planning-context) [])
       [])))

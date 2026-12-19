@@ -135,21 +135,21 @@
       join (assoc :access :column-join :build-path (:path join)))))
 
 (defn- run-page
-  [database version parts slots schema plan memo run? planned! rows]
+  [database version parts slots schema plan memo run? accept! rows]
   (let [program (get-in memo [:selected :plan :physical-ir])]
     (when-let [kernel (pipeline/prepare program slots parts)]
-      (let [summary (page-summary (:attrs plan) rows kernel)]
-        (when planned! (planned! memo))
-        (cond
-          (not run?)   summary
-          (:join plan) (execute-join database version schema parts
-                                     kernel summary)
-          :else
-          (execute (.-lmdb ^Store (:store database)) version parts
-                   kernel summary))))))
+      (when (or (nil? accept!) (accept! memo))
+        (let [summary (page-summary (:attrs plan) rows kernel)]
+          (cond
+            (not run?)   summary
+            (:join plan) (execute-join database version schema parts
+                                       kernel summary)
+            :else
+            (execute (.-lmdb ^Store (:store database)) version parts
+                     kernel summary)))))))
 
 (defn- attempt-local
-  [database parsed window run? planned!]
+  [database parsed window run? accept!]
   (let [store  ^Store (:store database)
         pool   (.-column-pool store)
         lmdb   (.-lmdb store)
@@ -174,11 +174,11 @@
                                     :ordering (:qorder parsed))]
                   (when-let [memo (direct/choose parsed :column-top-k choice)]
                     (run-page database version parts slots schema plan memo
-                              run? planned! rows)))))))))))
+                              run? accept! rows)))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."
-  [{:keys [qin qorder qlimit qoffset] :as parsed} inputs run? planned!]
+  [{:keys [qin qorder qlimit qoffset] :as parsed} inputs run? accept!]
   (let [database (first inputs)
         source   (first qin)
         limit    (long (or qlimit -1))
@@ -196,4 +196,4 @@
                (result/adaptive-limit-query? parsed)
                (db/standalone-local-kv database)
                (not (db/pending-tx-cache? database)))
-      (attempt-local database parsed (+ offset limit) run? planned!))))
+      (attempt-local database parsed (+ offset limit) run? accept!))))

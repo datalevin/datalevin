@@ -24,7 +24,7 @@
    [datalevin.storage.metadata :as metadata])
   (:import
    [datalevin.db DB]
-   [datalevin.parser BindScalar Constant DefaultSrc FindColl FindRel
+   [datalevin.parser BindScalar Constant FindColl FindRel
     Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.storage Store]))
 
@@ -36,22 +36,13 @@
     :db.type/uuid :db.type/ref})
 
 (defn scan-field [schema pattern]
-  (let [[entity attr value :as terms] (:pattern pattern)
-        source                        (:source pattern)]
-    (when (and (= 3 (count terms))
-               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
-               (instance? Variable entity)
-               (instance? Variable value)
-               (instance? Constant attr)
-               (keyword? (:value attr)))
-      (let [attribute (:value attr)
-            spec      (get schema attribute)]
-        (when (and (value-types (:db/valueType spec))
-                   (not= :db.cardinality/many (:db/cardinality spec))
-                   (not (:db/noindex spec))
-                   (integer? (:db/aid spec)))
-          {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
-           :variable (:symbol value)})))))
+  (when-let [field (cols/scan-pattern pattern)]
+    (let [spec (get schema (:attr field))]
+      (when (and (value-types (:db/valueType spec))
+                 (not= :db.cardinality/many (:db/cardinality spec))
+                 (not (:db/noindex spec))
+                 (integer? (:db/aid spec)))
+        (assoc field :aid (:db/aid spec))))))
 
 (defn comparison
   "Translate a supported variable-to-literal comparison into a block test."

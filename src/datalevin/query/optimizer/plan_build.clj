@@ -1165,7 +1165,8 @@
                              :attribute-group-planning nil})]
                       (if (some #(some nil? %) plans)
                         (reduced (resolve-original-clauses context))
-                        (do (when cacheable?
+                        (do (when (and cacheable?
+                                       (placement/cacheable-decision? decision))
                               (pc/put!
                                 cache k
                                 {:bindings   bindings
@@ -1231,7 +1232,8 @@
           (assoc (:decision cached) :cache-hit? true)
           (let [state    (plan-sources sources)
                 decision (placement/select database plans clauses)]
-            (when cacheable?
+            (when (and cacheable?
+                       (placement/cacheable-decision? decision))
               (pc/put!
                 cache key
                 {:bindings   bindings
@@ -1248,7 +1250,9 @@
   [context]
   (let [prefix (:prefix-acquisition (::decision context))
         spent  (long (or (:sample-work prefix) 0))
-        place  (if (and (pos? spent)
+        place  (if (and (nil? placement/*budget*)
+                        (not (:cache-hit? (::decision context)))
+                        (pos? spent)
                         (seq (:optimizable-not-joins context)))
                  (fn [ctx src plans clauses]
                    (binding [placement/*max-rows*

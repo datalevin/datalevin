@@ -134,6 +134,25 @@
                                      :where [?v :c ?v]]
                                    db [1 2 3 4])))))))))
 
+(deftest inequalities-match-collection-order-without-pagination
+  ;; JVM strings compare UTF-16 units. UUIDs compare two signed longs.
+  (doseq [[vt values]
+          [[:db.type/string ["😀" "Ａ"]]
+           [:db.type/uuid [#uuid "80000000-0000-0000-0000-000000000000"
+                           #uuid "00000000-0000-0000-8000-000000000000"
+                           #uuid "00000000-0000-0000-0000-000000000000"]]]]
+    (let [schema {:v {:db/valueType vt}}
+          ids    (range 1 (inc (count values)))
+          data   (mapv #(vector %1 :v %2) ids values)]
+      (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+        (d/transact! conn (mapv #(into [:db/add] %) data))
+        (doseq [op    '[< <= > >=]
+                bound values
+                pred  [(list op '?v bound) (list op bound '?v)]]
+          (testing (pr-str pred)
+            (let [query [:find '?v :where '[?e :v ?v] [pred]]]
+              (check-rows @conn query (set (d/q query data))))))))))
+
 (deftest chained-comparisons-preserve-every-operand
   (let [schema {:x {:db/valueType :db.type/long}}
         all    #{[1] [2] [3] [4]}]

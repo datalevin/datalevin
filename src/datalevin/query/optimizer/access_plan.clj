@@ -46,6 +46,28 @@
     RuleExpr]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
+(def ^:private ^:const max-window-batches 32)
+
+(defn window-stop
+  "After testing completion, decide whether another batch is admissible.
+  A candidate cap replaces the default batch limit."
+  [{:keys [max-candidates]} ^long batches ^long scanned]
+  (if (some? max-candidates)
+    (when (>= scanned (long max-candidates)) :candidate-budget)
+    (when (>= batches max-window-batches) :batch-limit)))
+
+(defn forced-restart?
+  "An AVE page ending inside a tie has no frontier certificate. If the
+  reused batch already consumes the candidate limit, execution must
+  restart regardless of how many rows survive the residual predicates."
+  [{:keys [path sample-batch work]}]
+  (and (= :ave (:method path))
+       sample-batch
+       (not (:exhausted? sample-batch))
+       (nil? (get-in sample-batch [:frontier :certificate]))
+       (= :candidate-budget
+          (window-stop work 1 (count (:tuples sample-batch))))))
+
 (defn- access-join-candidate
   [db access-source covered clause-idx clause]
   (when (and (not (contains? covered clause))

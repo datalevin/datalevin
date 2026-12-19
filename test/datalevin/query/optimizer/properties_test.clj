@@ -4,6 +4,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.parser :as dp]
+   [datalevin.query.access :as cursor]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.optimizer.access-plan :as access]
    [datalevin.query.optimizer.plan-build :as build]
@@ -65,6 +66,59 @@
         (if (= :sort (:type op))
           (is (props/properties-satisfy? output '{:grouping #{?v}}))
           (is (= #{:complete} (:capabilities output))))))))
+
+(deftest adaptive-roots-deliver-only-the-requested-window
+  (let [schema  {:rank {:db/valueType :db.type/long}}
+        ordered '{:find [?e ?rank]
+                  :where [[?e :rank ?rank] [(>= ?rank 1)]]
+                  :order-by [[?rank :asc]] :offset 2 :limit 7}]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv #(hash-map :db/id % :rank %) (range 1 2049)))
+      (doseq [[mode query] [[:adaptive-top-k ordered]
+                            [:adaptive-limit (dissoc ordered :order-by)]]]
+        (let [info   (d/explain {:run? true} query @conn)
+              demand (:physical-plan-demand info)]
+          (is (= 7 (count (:result info))))
+          (doseq [plan [(:selected-plan-alternative info)
+                        (:executed-plan-alternative info)]]
+            (let [root     (:properties plan)
+                  fragment (:fragment-properties plan)]
+              (is (= mode (:mode plan)))
+              (is (true? (:complete? fragment)))
+              (is (contains? (:capabilities fragment) :complete))
+              (is (nil? (:window fragment)))
+              (is (false? (:complete? root)))
+              (is (not (contains? (:capabilities root) :complete)))
+              (is (= [2 7] (:window root)))
+              (is (props/alternative-satisfies? plan demand))
+              (doseq [other [(assoc demand :offset 3)
+                             (assoc demand :limit 8)
+                             (assoc demand :complete? true)
+                             (dissoc demand :offset :limit :required-count)]]
+                (is (not (props/alternative-satisfies? plan other)))))))))))
+
+(deftest access-page-is-derived-from-the-executable-request
+  (let [parsed (dp/parse-query '[:find ?v ?e :where [?e :v ?v]
+                                 :order-by [?v :asc] :offset 2 :limit 7])
+        demand (assoc (cursor/top-k-demand '[?v :asc] 2 7)
+                      :required-vars '#{?e ?v})
+        source {:expr {:covers (set (:qwhere parsed)) :conventional-cost 300}
+                :step {:cols '[?e ?v]}
+                :path {:quality :exact :ordering '[[?v :asc]]
+                       :capabilities cursor/top-k-proof-capabilities}
+                :estimate {:rows 9 :cost 1 :per-row 1}}
+        choose (fn [request]
+                 (props/selected-alternative
+                   (props/build-property-memo
+                     {:parsed-q parsed :access-demand demand
+                      :result-set #{}
+                      :access-plans [(assoc source :demand request)]})))
+        plan   (choose demand)]
+    (is (= :access (:kind plan)))
+    (is (= '[?v ?e] (get-in plan [:properties :tuple-columns])))
+    (is (= [2 7] (get-in plan [:properties :window])))
+    ;; The same prefix length does not entitle a different page to compete.
+    (is (= :conventional (:kind (choose (assoc demand :offset 1 :limit 8)))))))
 
 (deftest access-must-export-witnesses-and-residual-join-keys
   (doseq [form ['[:find ?p :with ?i :where [?p :i ?i] [?p :l ?l]]
