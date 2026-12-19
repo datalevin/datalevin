@@ -751,6 +751,36 @@
       :avg true)
     (aget seen 0)))
 
+(defn legacy-fanout
+  "Estimate fanout when the attribute has no stored distinct count.
+  A posting of length d is d times as likely to be sampled as a singleton.
+  The mean inverse posting length estimates distinct keys divided by rows."
+  ^double [lmdb schema attr ^long rows]
+  (let [limit 256
+        seen  (bounded-attribute-cardinality lmdb schema attr limit)]
+    (cond
+      (zero? seen)    1.0
+      (<= seen limit) (/ (double rows) seen)
+      :else
+      (let [keys  (FastList. (int limit))
+            ;; This prior is shared across queries, independent of their seeds.
+            ranks (binding [u/*reservoir-sampling-seed* (:db/aid (schema attr))]
+                    (u/reservoir-sampling rows limit))]
+        (visit-list-sample
+          lmdb c/ave ranks
+          (fn [kv]
+            (.add keys (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))))
+          [:closed
+           (datom->indexable lmdb schema (d/datom c/e0 attr nil) false)
+           (datom->indexable lmdb schema (d/datom c/emax attr nil) true)]
+          :avg :id true)
+        (loop [i   0
+               sum 0.0]
+          (if (< i (.size keys))
+            (let [n (long (i/list-count lmdb c/ave (.get keys i) :raw))]
+              (recur (inc i) (+ sum (/ 1.0 n))))
+            (min (/ (double rows) seen) (/ (double i) sum))))))))
+
 (defn bounded-ea-count
   "Count just the EAV duplicates for one attribute of one entity. Stop at
   cap without decoding values or fetching giant datoms."

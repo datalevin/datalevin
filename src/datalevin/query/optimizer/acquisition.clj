@@ -17,7 +17,7 @@
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.population :as pop])
   (:import
-   [java.util List]))
+   [java.util List Map]))
 
 (defn install [database role id f]
   (when-not (and (keyword? id)
@@ -68,9 +68,25 @@
       {:kind kind :value (cardinality value)
        :authority :advisory :source source :work work})))
 
-(defn fanout [database request]
-  (let [{:keys [answer source work]} (supply database request)]
-    (if (some? answer)
+(defn- read-prior
+  "The search owns the ratio table. Bare attributes identify native
+  population means, separate from the vector keys for observed edges."
+  ^double [database ^Map ratios attr]
+  (let [value (double (db/-default-ratio database attr))]
+    (when ratios (.put ratios attr value))
+    value))
+
+(defn native-fanout ^double [database ^Map ratios attr]
+  (if-some [prior (when ratios (.get ratios attr))]
+    (double prior)
+    (read-prior database ratios attr)))
+
+(defn fanout [database request ^Map ratios]
+  (let [{:keys [answer source work]} (supply database request)
+        attr                         (:attr request)]
+    ;; Only the native prior is independent of the join population.
+    (cond
+      (some? answer)
       (do
         (when-not (and (number? answer)
                        (Double/isFinite (double answer))
@@ -78,8 +94,15 @@
           (throw (ex-info "Invalid fanout ratio" {:value answer})))
         {:kind :estimate :source source
          :value (double answer) :authority :advisory :work work})
-      {:kind :estimate :source :native
-       :value (db/-default-ratio database (:attr request))
+
+      (and ratios
+           (.containsKey ratios attr))
+      {:kind :estimate :source :reuse :authority :advisory
+       :value (.get ratios attr) :work (assoc work :ratio-reuses 1)}
+
+      :else
+      {:kind :estimate :source :native :authority :advisory
+       :value (read-prior database ratios attr)
        :work (assoc work :default-ratios 1)})))
 
 (defn sample-ranks
@@ -218,6 +241,33 @@
     (acquire-degrees context db cache rows attr index floor
                      :producer :sample :visits)
     (degree/summary-cached db cache rows attr index floor nil)))
+
+(defn degree-reader
+  "Return a reader for disjoint positions of one conditioned sample.
+  Charge only the work performed, including draws with no hits."
+  [context db rows attr index]
+  (let [work   (when context (volatile! nil))
+        report (when context
+                 (fn [method n] (vreset! work (read-work method n))))
+        read!  (degree/batch-reader db rows attr index report)]
+    (fn [{:keys [method positions] :as offer} start]
+      (let [end     (+ (long start) (long positions))
+            summary (if (= method :degrees)
+                      (read! start end)
+                      {:n positions :sum (degree/span-total db attr offer)})]
+        (when context
+          (observe! context
+                    (assoc summary :quantity :degrees :attr attr
+                           :kind :sample :source :index :method method
+                           :scope {:side :producer :input :sample
+                                   :purpose :visits :offset start
+                                   :positions (:n summary)})
+                    (assoc (case method
+                             :posting {:degree-lookups 1}
+                             :ranks   {:boundary-ranks 2}
+                             :degrees @work)
+                           :degree-draws (:n summary))))
+        (:sum summary)))))
 
 (defn complete-total [context db cache rows attr index]
   (if context

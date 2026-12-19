@@ -64,6 +64,7 @@
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
+   [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.root :as root]
    [datalevin.query.optimizer.join-columns :as join-columns]
    [datalevin.query.optimizer.requirements :as req]
@@ -534,11 +535,23 @@
 
 (def ^:dynamic ^:private *specialize?* true)
 
+(defn- original-clauses [context]
+  ;; Every implementation declined, including the bound component layout.
+  ;; Reuse the inputs and reader, but discard decisions about those columns.
+  (-> context
+      build/resolve-original-clauses
+      (dissoc :property-memo :components :post-top-k-enrichment
+              :keyed-group-reduction :range-proven-prefixes)
+      sort-planned-late-clauses))
+
 (defn- select-root
   "Expose the chosen layout to plan inspection. Execution dispatches only
   on the kernel bound by the optimizer."
   [context memo]
-  (let [{:keys [kernel choice kind]} (get-in memo [:selected :plan])
+  (let [original                     (when-not memo (original-clauses context))
+        memo
+        (or memo (root/plan original (req/terminal (:parsed-q original)) false))
+        {:keys [kernel choice kind]} (get-in memo [:selected :plan])
         summary                      (:summary choice)
         planned                      (assoc context :property-memo memo)]
     (when (and qplan/*explain*
@@ -549,6 +562,9 @@
                         (assoc branch :delivers (get provided [per attr var])))
                       (:factors choice)))))
     (case kernel
+      ;; Unresolved dependencies may be invalid user clauses. Let the
+      ;; ordinary resolver diagnose them without claiming a proven layout.
+      nil (assoc original :components [])
       (:empty :merged-datoms :conventional) (assoc choice :property-memo memo)
       :project (assoc planned ::column-scan/plan choice
                       :column-scan-plan summary)
@@ -609,7 +625,7 @@
 
 (defn execute-plan [context]
   (let [{:keys [kernel choice]} (:plan (qo/selected-alternative context))]
-    (case kernel
+    (case (or kernel (when (:merged-datoms? context) :merged-datoms))
       :empty context
       :merged-datoms
       (binding [qu/*implicit-source*              (get (:sources context) '$)

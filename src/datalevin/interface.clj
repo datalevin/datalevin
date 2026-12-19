@@ -402,7 +402,9 @@ values;")
   (analyze [this a])
   (e-sample [this a]
     "Return a sample of eids sampled from full value range of an attribute")
-  (default-ratio [this a] "default fan-out, i.e. size / cardinality")
+  (default-ratio [this a]
+    "Estimate average fanout. Use size / cardinality when the counter exists
+  and a bounded sample for large domains without counters.")
   (v-size [this v]
     "Return the numbers of ref datoms with the given v value")
   (av-size [this a v]

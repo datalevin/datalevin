@@ -13,17 +13,57 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
    [datalevin.parser :as dp]
+   [datalevin.query.execute :as execute]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.root :as root]
+   [datalevin.query.plan :as plan]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest conventional-root-checks-the-bound-layout
+  (let [parsed (dp/parse-query '[:find ?p :with ?i :where [?p :i ?i]])
+        demand (req/terminal parsed)
+        choose (fn [cols extra]
+                 (let [init (plan/map->InitStep
+                              {:vars cols :attr :i :cols cols
+                               :out cols :mcount 10})
+                       base {:steps [init] :size 10 :cost 1}
+                       ctx  {:parsed-q parsed :plan {'$ [[base]]}}]
+                   (get-in (root/plan (merge ctx extra) demand false)
+                           [:selected :kind])))]
+    (is (nil? (choose '[?p] {})))
+    (is (nil? (choose '[?p] {:late-clauses '[(not-join [?p] [?p :i ?i])]})))
+    (is (nil? (choose '[?p] {:late-clauses '[[(inc ?missing) ?i]]})))
+    (is (= :conventional (choose '[?p #{:i ?i}] {})))
+    (is (= :conventional (choose '[?p] {:rels [{:attrs '{?i 0}}]})))
+    (is (= :conventional (choose '[?p] {:late-clauses '[[(inc ?p) ?i]]})))
+    (is (= :conventional (choose '[?p] {:result-set #{}})))))
+
+(deftest retry-original-clauses-after-a-layout-decline
+  (let [query   '[:find ?p :with ?i :where [?p :i ?i]]
+        parsed  (dp/parse-query query)
+        context (assoc (plan/make-context parsed true)
+                       :sources {'$ [[1 :i 10] [1 :i 20]]}
+                       :plan {'$ [[{:steps [{:cols '[?p]}]}]]})
+        retried (#'execute/select-root context nil)
+        inputs  (vals (:sources retried))]
+    (is (nil? (:plan retried)))
+    (is (= (:qorig-where parsed) (:late-clauses retried)))
+    (is (= :conventional (get-in retried [:property-memo :selected :kind])))
+    (is (= [[1] [1]] (#'execute/execute-planned-query retried inputs)))))
+
+(deftest unresolved-clauses-keep-the-resolver-diagnostic
+  (let [query '[:find ?e :where (or-join [[?e]] [?e :i 10])]
+        db    [[1 :i 10]]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Insufficient bindings"
+                          (d/q query db)))))
 
 (deftest conventional-price-is-independent-of-other-candidates
   (let [parsed  (dp/parse-query '[:find ?u :where [?u :x ?v]])

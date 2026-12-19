@@ -36,12 +36,13 @@
         graph))
 
 (defn- conventional-price
-  [context properties demand samples access-cost]
+  [context properties demand observations]
   (let [plan-size     (estimated-plan-size context)
         base-cost     (estimated-plan-cost context)
-        late          (estimated-late-cost context plan-size samples)
+        late          (estimated-late-cost context plan-size observations)
         size          (:output-size late)
         late-cost     (:cost late)
+        access-cost   (conventional-access-cost (map :expr observations))
         effective-late-cost
         (max (double late-cost) (double access-cost))
         enforcer-cost (top-k-enforcer-cost size demand)
@@ -269,6 +270,17 @@
            (:capabilities path))
          :bindings (set (:cols step))))
 
+(defn- conventional-evidence?
+  "Only a legal source can supply logical work or observed residual yield.
+  A physical path's estimated execution cost belongs to that path alone."
+  [demand {:keys [expr estimate path step] :as source}]
+  (and (or (:conventional-cost expr)
+           (= :sampled (:confidence estimate)))
+       (memo/alternative-satisfies?
+         {:properties (root-access-properties
+                        (access-fragment-properties path step) demand source)}
+         demand)))
+
 (defn- add-subset-alternative
   [subsets alternative]
   (update subsets (:logical-key alternative)
@@ -464,13 +476,13 @@
                    (:ordering demand) false true :exact
                    #{:complete :top-k-enforced})
                  :bindings (set/intersection bindings (:required-vars demand)))
-          logical-cost (conventional-access-cost (map :expr executable))
+          observations (filterv #(conventional-evidence? demand %) executable)
           subsets      (access-subset-memo executable)
           evidence     {:key logical-key :executable executable
                         :baseline baseline :subsets subsets
                         :conventional
                         (delay (conventional-price context baseline demand
-                                                   executable logical-cost))}
+                                                   observations))}
           memo         (memo/optimize logical-key demand evidence
                                       access-family)]
       (cond-> (assoc context :access-plans executable)

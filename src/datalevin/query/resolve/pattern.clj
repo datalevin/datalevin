@@ -225,31 +225,44 @@
       (<= Short/MIN_VALUE n Short/MAX_VALUE) (conj (short n))
       (<= Byte/MIN_VALUE n Byte/MAX_VALUE) (conj (byte n)))))
 
+(defn- incompatible-numeric-key?
+  "After resolving lookup refs, a non-number cannot join a numeric column.
+  Keep generic values and custom codecs on their usual lookup paths."
+  [value-type value]
+  (and (not (number? value))
+       (case value-type
+         (:db.type/long :db.type/ref :db.type/double :db.type/float) true
+         false)))
+
 (defn- key-candidates
   [database [e a v :as pattern]]
-  (cond
-    ;; Generic storage retains boxed integer widths in separate encoded keys.
-    ;; Enumerate their finite representations instead of scanning the attribute.
-    (and (keyword? a)
-         (int? v)
-         (= :data (index/value-type (get (db/-schema database) a))))
-    (distinct (mapcat #(db/-search database (assoc pattern 2 %))
-                     (integer-representations v)))
+  (let [schema (db/-schema database)
+        vt     (index/value-type (get schema a))]
+    (cond
+      (incompatible-numeric-key? vt v) []
 
-    (scan/content-scan? (index/value-type (get (db/-schema database) a)) v)
-    (db/-search database (assoc pattern 2 nil))
+      ;; Generic storage retains boxed integer widths in separate encoded
+      ;; keys. Enumerate their finite representations to avoid a full scan.
+      (and (keyword? a)
+           (int? v)
+           (= :data vt))
+      (distinct (mapcat #(db/-search database (assoc pattern 2 %))
+                        (integer-representations v)))
 
-    (and (nil? e)
-         a
-         (some? v))
-    (do
-      (vld/validate-indexed-attr (db/-schema database) a)
-      ;; AV entity probes echo the requested value. Decode the candidate range
-      ;; instead, so key checks see the stored value, including normalization.
-      (db/-range-datoms database :ave
-                        (datom/datom c/e0 a v) (datom/datom c/emax a v)))
+      (scan/content-scan? vt v)
+      (db/-search database (assoc pattern 2 nil))
 
-    :else (db/-search database pattern)))
+      (and (nil? e)
+           a
+           (some? v))
+      (do
+        (vld/validate-indexed-attr schema a)
+        ;; AV entity probes echo the requested value. Decode the candidate
+        ;; range so key checks see the stored value, including normalization.
+        (db/-range-datoms database :ave
+                          (datom/datom c/e0 a v) (datom/datom c/emax a v)))
+
+      :else (db/-search database pattern))))
 
 (defn- exact-index-key?
   "Whether an indexed probe preserves this bound key without decoding it.
@@ -290,18 +303,19 @@
 
 (defn- resolve-value-pairs
   [db attr values]
-  (let [ref-attr? (and (keyword? attr)
-                       (db/ref? db attr))]
+  (let [value-type (get-in (db/-schema db) [attr :db/valueType])
+        ref-attr?  (and (keyword? attr)
+                        (db/ref? db attr))]
     (keep-indexed
       (fn [i value]
         (check-domain-deadline! i)
-        (if ref-attr?
-          (when-some [resolved (if (or (shape/lookup-ref? value)
-                                       (keyword? value))
-                                 (db/entid db value)
-                                 value)]
+        (cond
+          (and ref-attr?
+               (or (shape/lookup-ref? value) (keyword? value)))
+          (when-some [resolved (db/entid db value)]
             [value resolved])
-          [value value]))
+          (incompatible-numeric-key? value-type value) nil
+          :else [value value]))
       values)))
 
 (defn- pairs-by-resolved

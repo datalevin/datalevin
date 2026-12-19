@@ -262,15 +262,20 @@
          (/ (Math/log (double retained)) (Math/log 2.0))))
     0.0))
 
-(defn group-sort-cost
-  "Estimate the final sort on groups. Only a single ascending term on the
-  group column can reuse verified group order."
-  ^double [^long rows {:keys [consumer estimated-groups]} ordered?]
-  (if (and ordered?
-           (= [(:key-column consumer) :asc] (:ordering consumer)))
-    0.0
-    (double (top-k-enforcer-cost (min rows (long (or estimated-groups rows)))
-                                 consumer))))
+(defn group-completion
+  "Charge one group key per unordered witness, then sort the groups.
+  A filter that can reorder batches must budget for ordinary replay."
+  [^long rows {:keys [consumer estimated-groups reorder?]} ordered?]
+  (let [runs?  (and ordered?
+                    (not reorder?))
+        groups (min rows (long (or estimated-groups rows)))]
+    {:grouping (if runs?
+                 0.0
+                 (* (double rows) (double c/magic-cost-hash-join-output-cell)))
+     :enforcer (if (and runs?
+                        (= [(:key-column consumer) :asc] (:ordering consumer)))
+                 0.0
+                 (double (top-k-enforcer-cost groups consumer)))}))
 
 (defn selective-anchor-cost
   ^double [^long fanout]

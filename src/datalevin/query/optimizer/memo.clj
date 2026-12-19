@@ -81,16 +81,29 @@
   (when-let [{:keys [consumer expected] :as hint} (:prefix-opportunity prefix)]
     (when (useful? consumer expected) hint)))
 
+(defn- single-finish [plan]
+  (when (= 1 (count plan))
+    (let [components (val (first plan))]
+      (when (= 1 (count components))
+        (last (first components))))))
+
 (defn grouped-opportunity
   "Only the final prefix of a single component can deliver groups to this
   consumer. Recheck the complete basis and window on a cached plan."
   [parsed plan]
-  (when (= 1 (count plan))
-    (let [components (val (first plan))]
-      (when (= 1 (count components))
-        (when-let [hint (prefix-opportunity (last (first components)))]
-          (when (= (:consumer hint) (req/grouped-count parsed))
-            hint))))))
+  (when-let [hint (prefix-opportunity (single-finish plan))]
+    (when (= (:consumer hint) (req/grouped-count parsed))
+      hint)))
+
+(defn group-estimate
+  "Cardinality survives losing order. It never authorizes ordered execution."
+  [parsed plan]
+  (let [finish (single-finish plan)
+        hint   (prefix-opportunity finish)]
+    (when-let [estimate (or (:group-estimate finish) hint)]
+      (when (= (:consumer estimate) (req/grouped-count parsed))
+        (assoc estimate :ordered? (and (= (:consumer hint) (:consumer estimate))
+                                       (not (:reorder? hint))))))))
 
 (defn- alternative-dominates?
   [left right]
@@ -182,27 +195,52 @@
     (if (< (long (:size right)) (long (:size left))) right left)
     (cheaper left right)))
 
+(defn earlier-check?
+  "A prefix can offer an earlier legal site for a particular occurrence.
+  Unbound occurrences have no site yet. This is a reason to retain a rival,
+  never permission to omit a check."
+  [candidate incumbent]
+  (when-let [sites (::check-sites candidate)]
+    (let [other (::check-sites incumbent)]
+      (loop [i 0]
+        (when (< i (count sites))
+          (let [site (nth sites i)
+                prev (get other i)]
+            (if (and site
+                     (or (nil? prev) (< (long site) (long prev))))
+              true
+              (recur (inc i)))))))))
+
+(defn- useful-rival? [candidate incumbent]
+  (or (and (prefix-opportunity candidate)
+           (not (prefix-opportunity incumbent)))
+      (earlier-check? candidate incumbent)))
+
+(defn prefixes [best]
+  (if-let [rival (::rival best)] [best rival] [best]))
+
 (defn- offer-rival
   [prefer best other]
-  (let [saved   (::rival best)
-        ordered (and (prefix-opportunity other)
-                     (not (prefix-opportunity best)))
-        keep?   (cond
-                  ordered
-                  (or (not (prefix-opportunity saved))
-                      (identical? other (prefer saved other)))
+  (let [saved (::rival best)
+        keep? (cond
+                (useful-rival? other best)
+                (or (not (useful-rival? saved best))
+                    (let [earlier? (earlier-check? other saved)
+                          later?   (earlier-check? saved other)]
+                      (if (= (boolean earlier?) (boolean later?))
+                        (identical? other (prefer saved other))
+                        earlier?)))
 
-                  (>= (long (:size other)) (long (:size best))) false
-                  (nil? saved) true
-                  (and (prefix-opportunity saved)
-                       (not (prefix-opportunity best))) false
-                  :else (identical? other (prefer-prefix saved other)))]
+                (>= (long (:size other)) (long (:size best))) false
+                (nil? saved) true
+                (useful-rival? saved best) false
+                :else (identical? other (prefer-prefix saved other)))]
     (if keep? (assoc best ::rival (dissoc other ::rival)) best)))
 
 (defn retain-rival
-  "The search has one interesting property per invocation. Reserve at most
-  one alternative per subset. Prefer a useful property missing from the
-  winner, otherwise keep its smaller rival. Each entry owns its predecessor."
+  "Reserve at most one alternative per subset. Prefer a useful property
+  missing from the winner, otherwise keep its smaller rival. Each entry
+  owns its predecessor."
   [prefer best loser]
   (let [best (offer-rival prefer best loser)]
     (if-let [other (::rival loser)]

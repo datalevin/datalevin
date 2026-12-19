@@ -939,9 +939,10 @@ Only usable for debug output.
        :doc      "Warm the Datalog planner cache for `attr`, or for all
   indexed user attributes if omitted. Returns `:done`.
 
-  Transactions maintain index counts. The planner uses them to sample
-  entities and compute fan-out on demand. Analysis is optional and does
-  not persist statistics."}
+  Transactions maintain index counts. The planner samples entities and
+  computes fan-out on demand. For attributes without a distinct-value
+  counter, it estimates fan-out from a bounded sample when the domain
+  is large. Analysis is optional and does not persist statistics."}
   analyze db/analyze)
 
 (def ^{:arglists '([db index]

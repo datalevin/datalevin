@@ -19,6 +19,7 @@
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.index-ir :as index]
@@ -91,16 +92,18 @@
   "For few groups, seek once per AVE key. A wide domain can cost more
   seeks than a single scan of warm columns. Fixed-width distinct keys
   need only one range count."
-  [^Store store schema {:keys [attrs groups tests]} estimate]
-  (let [attr (first attrs)
+  [database schema {:keys [attrs groups tests]} estimate]
+  (let [store ^Store (:store database)
+        attr (first attrs)
         pool (.-column-pool store)]
     (cond
       (and (= 1 (count attrs))
            (empty? tests)
            (or (and (empty? groups)
                     (not= :db.type/string (:db/valueType (schema attr))))
-               (<= (long (i/cardinality store attr))
-                   (min 4096 (quot (long estimate) 256)))))
+               (when-some [keys (evidence/distinct-values
+                                  database attr :grouped-count)]
+                 (<= (long keys) (min 4096 (quot (long estimate) 256))))))
       :ave
 
       (and (columns/available? pool (.-lmdb store) attrs 1.0)
@@ -121,7 +124,7 @@
 (defn- scalar-plan [database schema parsed elements estimate]
   (let [store ^Store (:store database)]
     (when-let [p (shape parsed (vec elements) schema)]
-      (when-let [path (access store schema p estimate)]
+      (when-let [path (access database schema p estimate)]
         (let [snapshot (i/schema-snapshot store)
               base     {:database database :schema schema
                         :revision (:revision snapshot) :attrs (:attrs p)

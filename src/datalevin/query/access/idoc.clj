@@ -161,10 +161,10 @@
                       startup per-row output-rows cost :low)
                     :range-rows scan-rows
                     :scan-rows scan-rows
-                    :output-rows output-rows
-                    :conventional-cost cost)]
+                    :output-rows output-rows)]
               [(access/->AccessPlan
-                 expr path (access/source-bounds)
+                 (assoc expr :conventional-cost cost)
+                 path (access/source-bounds)
                  (access/access-work default-batch-size) estimate)])
             []))
         [])))

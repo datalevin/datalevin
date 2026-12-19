@@ -14,17 +14,20 @@
    [clojure.core.reducers :as rd]
    [datalevin.custom-datalog :as cd]
    [datalevin.db :as db]
-   [datalevin.interface :refer [av-size]]
+   [datalevin.interface :refer [av-range-size av-size]]
    [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.resolve :as qresolve]
    [datalevin.storage :as storage]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-   [java.util BitSet HashMap IdentityHashMap LinkedHashSet List Random]
+   [java.util ArrayList BitSet HashMap IdentityHashMap LinkedHashSet List
+    Random]
    [java.util.concurrent ThreadLocalRandom]
+   [org.eclipse.collections.impl.map.mutable.primitive IntIntHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (defn- overlay-summary [db ^List rows attr index report!]
@@ -117,6 +120,66 @@
                      (+ sum degree)))
             (do (when report! (report! (if degrees :batch :scalar) n))
                 {:n n :sum sum :hits hits}))))))
+
+(defn sample-span
+  "A single posting counts a repeated key. A rank difference counts
+  consecutive integer keys once each. Reject gaps, mixed repeats and
+  other orderings without sorting or retaining the producer."
+  [^List rows index]
+  (let [n     (.size rows)
+        value (fn [i] (aget ^objects (.get rows (int i)) (int index)))
+        a     (when (> n 1) (value 0))
+        b     (when a (value (dec n)))]
+    (when (and (instance? Long a)
+               (instance? Long b))
+      (let [lo   (long a)
+            hi   (long b)
+            same (= lo hi)]
+        (when (and (or same
+                       (and (< lo hi)
+                            (= hi (unchecked-add lo (dec n)))))
+                   (loop [i 1]
+                     (or (= i (dec n))
+                         (let [v (value i)]
+                           (and (instance? Long v)
+                                (= (long v) (if same lo (+ lo i)))
+                                (recur (inc i)))))))
+          {:method (if same :posting :ranks)
+           :lo lo :hi hi :positions n})))))
+
+(defn span-total
+  "Return a multiplicity-weighted total over the sampled positions."
+  ^double [^DB db attr {:keys [method lo hi positions]}]
+  (timeout/assert-time-left)
+  (if (= method :posting)
+    (* (double positions) (long (av-size (.-store db) attr lo)))
+    (double (av-range-size (.-store db) attr lo hi))))
+
+(defn batch-reader
+  "Draw without replacement from the producer's surviving positions.
+  AVE samples can be in key order. A partial Fisher-Yates shuffle tracks
+  just the positions displaced by paid draws, even on a large expansion."
+  [db ^List rows attr index report!]
+  (let [draw
+        (delay
+          (let [moved (IntIntHashMap.)
+                ^Random rng
+                (if-some [seed u/*reservoir-sampling-seed*]
+                  (Random. (bit-xor (long seed) 0x67cf529d))
+                  (ThreadLocalRandom/current))]
+            (fn [^long i]
+              (let [j (+ i (.nextInt rng (int (- (.size rows) i))))
+                    k (.getIfAbsent moved (int j) (int j))]
+                (.put moved (int j) (.getIfAbsent moved (int i) (int i)))
+                (.get rows k)))))]
+    (fn [start end]
+      (timeout/assert-time-left)
+      (let [n     (- (long end) (long start))
+            batch (ArrayList. (int n))
+            pick  @draw]
+        (dotimes [i n]
+          (.add batch (pick (+ (long start) i))))
+        (read-summary db batch attr index report!)))))
 
 (defn- stable-fanout?
   [n population sum bound floor]

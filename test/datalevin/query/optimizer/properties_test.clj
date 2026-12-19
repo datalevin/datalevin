@@ -98,6 +98,37 @@
     (is (= '#{?p ?i} (get-in winner [:properties :bindings])))
     (is (= '[?p ?i] (get-in winner [:plan :fragment-cols])))))
 
+(deftest access-rivals-cannot-reprice-conventional-execution
+  (let [parsed (dp/parse-query '[:find ?p :with ?i :where [?p :i ?i]])
+        demand {:quality :exact :required-vars '#{?p ?i}}
+        expr   {:covers (set (:qwhere parsed)) :conventional-cost 300}
+        source {:prepared? true :expr expr :step {:cols '[?p ?i]}
+                :demand demand
+                :path {:quality :exact :capabilities #{:complete}}
+                :estimate {:rows 1 :cost 30 :per-row 30}}
+        loser  (assoc source :estimate {:rows 1 :cost 90 :per-row 90
+                                        :conventional-cost 1})
+        bad    (-> loser
+                   (assoc-in [:step :cols] '[?p])
+                   (assoc-in [:expr :conventional-cost] 1)
+                   (update :estimate merge
+                           {:confidence :sampled :sample-rows 1
+                            :sample-output 1000 :yield 1000.0}))
+        lossy  (-> bad
+                   (assoc :step (:step source))
+                   (assoc-in [:path :quality] :approximate))
+        choose (fn [paths]
+                 (let [ctx  {:parsed-q parsed :access-plans paths
+                             :late-clauses (:qorig-where parsed)}
+                       memo (:property-memo (props/build-property-memo ctx))
+                       base (first (:alternatives memo))]
+                   [(get-in memo [:selected :kind]) (:kind base)
+                    (:cost base) (:size base)]))
+        base   (choose [source])]
+    (is (= [:access :conventional 300.0] (subvec base 0 3)))
+    (doseq [other [bad lossy loser]]
+      (is (= base (choose [other source]) (choose [source other]))))))
+
 (deftest witness-cost-can-change-the-aggregate-winner
   (let [many {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}]
     (with-open [^Closeable conn (d/create-conn nil {:i many :l many}

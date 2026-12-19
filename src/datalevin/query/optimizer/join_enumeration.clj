@@ -13,16 +13,23 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost group-sort-cost]]
+    :refer [add-plan-cost estimate-hash-join-cost group-completion]]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.population :as population]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.plan :as qplan]
-   [datalevin.query.plan.alternative-ir :as ir]))
+   [datalevin.query.plan.alternative-ir :as ir])
+  (:import
+   [datalevin.storage Store]
+   [java.util List]))
 
 (deftype ^:private Extension [previous link index base estimates leaf])
 (defrecord ^:private JoinBinding
@@ -45,49 +52,74 @@
 (def ^:private index-leaf [indexed semi])
 (def ^:private all-leaf [indexed hashed semi])
 
-(defn- ordered-base [db plan hint]
-  (let [consumer (:consumer hint)
-        init     (first (:steps plan))
-        prior    (when (and (:ordering consumer)
-                            (= (:key consumer) (second (:vars init))))
-                   (evidence/distinct-values db (:attr init) :grouping))
-        groups   (min (long (:size plan)) (long (or prior Long/MAX_VALUE)))]
+(defn grouping-hint
+  "Observe the group domain once, before choosing a driving scan. A small
+  posting can execute eagerly and leave no ordered rival to price."
+  [db nodes consumer]
+  (let [group (:key consumer)
+        hint  (memo/opportunity consumer {:ordering [group :asc]})
+        attr  (when (:ordering consumer)
+                (some #(when (= group (:var %)) (:attr %))
+                      (mapcat :free (vals nodes))))]
+    (cond-> hint
+      attr (assoc :estimated-groups
+                  (evidence/distinct-values db attr :grouping)))))
+
+(defn- ordered-base [plan hint]
+  (let [size   (long (:size plan))
+        groups (min size (long (or (:estimated-groups hint) size)))]
     (assoc plan :prefix-opportunity (assoc hint :estimated-groups groups))))
 
 (defn- retain-group-scan [db schema entity node base hint]
   (if-let [proposed (::scan/alternative node)]
-    (let [group   (get-in hint [:consumer :key])
-          scan    (scan/group-scan db schema entity node base group)
-          bounded (when (and scan
-                             (evidence/revision db))
-                    (scan/group-membership node base scan))
-          ;; Same bindings, witness population, order opportunity and
-          ;; row estimate. Every suffix charges these two starts equally.
-          other   (if bounded (memo/prefer-prefix scan bounded) scan)]
+    (let [group    (get-in hint [:consumer :key])
+          scan     (scan/group-scan db schema entity node base group)
+          bounded  (when (and scan
+                              (evidence/revision db))
+                     (scan/group-membership node base scan))
+          ;; Sorting EAV probes by entity can split a group. Compete that
+          ;; scan against the unordered start and preserve membership for
+          ;; the ordered slot, even if the hash build costs more.
+          reorder? (and scan
+                        (> (long c/query-pipe-batch-size) 1)
+                        (> (long (:mcount (first (:steps scan)))) 1))
+          primary  (if (and reorder?
+                            bounded)
+                     (memo/prefer-prefix base scan)
+                     base)
+          other    (cond
+                     (nil? bounded) scan
+                     reorder?       bounded
+                     :else          (memo/prefer-prefix scan bounded))]
       (when trace/*trace*
-        (trace/bases! entity group base proposed scan bounded other))
+        (trace/bases! entity group base proposed scan bounded primary other))
       (if other
         (let [ctx   (::population/context base)
-              rival (cond-> (ordered-base db other hint)
+              hint  (cond-> hint
+                      (and reorder?
+                           (identical? other scan)) (assoc :reorder? true))
+              rival (cond-> (ordered-base other hint)
                       ctx (assoc ::population/context ctx))]
-          (memo/retain-rival memo/prefer-prefix base rival))
+          (memo/retain-rival
+            memo/prefer-prefix
+            (cond-> primary ctx (assoc ::population/context ctx))
+            rival))
         base))
     base))
 
 (defn ordered-bases
   "Retain one useful alternative as a starting prefix only. AVE order is
   a prediction through an EAV filter. The consumer must verify actual order."
-  [database bases consumer nodes]
+  [database bases hint nodes]
   (let [schema (db/-schema database)
-        group  (:key consumer)
-        hint   (memo/opportunity consumer {:ordering [group :asc]})]
+        group  (get-in hint [:consumer :key])]
     (update-vals
       bases
       (fn [{:keys [steps] :as base}]
         (let [{:keys [vars attr val range know-e?]} (first steps)
               [entity value] vars]
           (cond
-            (or (nil? hint) know-e?) base
+            know-e? base
             (and (= 1 (count steps))
                  (or (and (= entity group)
                           (some? val))
@@ -95,7 +127,7 @@
                           (<= (count range) 1)
                           (#{:db.type/long :db.type/ref}
                             (get-in schema [attr :db/valueType])))))
-            (ordered-base database base hint)
+            (ordered-base base hint)
             :else
             (retain-group-scan database schema entity (nodes entity)
                                base hint)))))))
@@ -267,6 +299,234 @@
           (cond-> choice
             rival (assoc ::memo/rival (:plan rival))))))))
 
+(defn- pair-pricer
+  "Freeze legality before considering any optional work. Repricing and
+  the eventual lowering use the same candidate declarations."
+  [previous link index base live]
+  (let [demand  (assoc complete :required-vars live)
+        initial (Extension. previous link index base [0 0] false)
+        choices (generate demand initial)]
+    (when (and (some #(= :indexed (:kind %)) choices)
+               (not (join/prefix-supplies-vars?
+                      (:cols (peek (:steps previous))) live))
+               (every? #(memo/alternative-satisfies? % demand) choices))
+      (fn [visits]
+        (let [rows  (cost/estimate-scan-v-size visits (:steps base))
+              facts (Extension. previous link index base [visits rows] false)]
+          (reduce (fn [plans candidate]
+                    (assoc plans (:kind candidate)
+                           (price candidate demand facts)))
+                  {} choices))))))
+
+(defn- visit-ceiling
+  "Bound visits at the given input price. Distinct producer keys visit
+  each target fact at most once. Only an unrestricted AVE span supplies
+  that limit. The target's estimated output cannot replace it."
+  [schema previous link base attr]
+  (let [root   (first (:steps previous))
+        target (first (:steps base))]
+    (cond
+      (:db/unique (schema attr))
+      {:visits (:size previous) :source :unique-target}
+
+      (and (= 1 (count (:steps previous)))
+           (= :init (qplan/step-type root))
+           (= :init (qplan/step-type target))
+           (= attr (:attr target))
+           (:mcount target)
+           (not (:know-e? target))
+           (nil? (:val target))
+           (nil? (:range target))
+           (nil? (:pred target))
+           (case (:type link)
+             :_ref (or (some? (:val root))
+                       (and (schema (:attr root))
+                            (not= :db.cardinality/many
+                                  (:db/cardinality (schema (:attr root))))))
+             :val-eq (:db/unique (schema (:attr root)))
+             false))
+      {:visits (:mcount target) :source :distinct-producer-keys})))
+
+(defn- order-input
+  [db {:keys [source previous link index base attr sample reprice]}]
+  (let [ledger (join/join-ledger db source link previous base)
+        n      (.size ^List sample)
+        policy (when (acq/policy db)
+                 (let [scope {:side :producer :input :sample :positions n
+                              :purpose :visits}]
+                   (acq/decide db (assoc (acq/conditioning ledger)
+                                         :quantity :degrees :attr attr
+                                         :scope scope)
+                               :native #{:native :skip :full})))
+        limit  (if (= policy :full)
+                 n
+                 (min n (long c/init-exec-size-threshold)))
+        prices (fn [visits] (update-vals (reprice visits) :cost))
+        report (when evidence/*trace*
+                 (fn [choice]
+                   (vswap! ledger update :decisions (fnil conj []) choice)))
+        bound  (visit-ceiling (db/-schema db) previous link base attr)]
+    {:source source :previous previous :ledger ledger :reprice reprice
+     :size (:size previous) :limit limit :mode policy :ceiling bound
+     :span (when (= n limit) (degree/sample-span sample index))
+     :prior c/magic-link-ratio :price prices :report! report
+     :read! (acq/degree-reader ledger db sample attr index)}))
+
+(defn- finish-order
+  [{:keys [ledger previous reprice rival shared]} visits]
+  (let [pair   (reprice visits)
+        idx    (:indexed pair)
+        hashed (:hash pair)
+        best   (if hashed (memo/cheaper idx hashed) idx)]
+    (when evidence/*trace*
+      (let [request (-> @ledger
+                        (cond-> rival (assoc :rival-source rival)
+                                shared (assoc :shared-visits-from shared))
+                        (assoc :prior c/magic-link-ratio)
+                        (assoc-in [:work :join-decisions] (if shared 0 1))
+                        (assoc-in [:work :join-repricings]
+                                  (count (:observations @ledger))))]
+        (evidence/trace-native-join!
+          request [visits (:result-size best)]
+          (evidence/price-origin previous))))
+    (cond-> best
+      hashed (assoc ::fallback (if (identical? best idx) hashed idx)))))
+
+(defn- sampled-order
+  "One sampled producer, one equality and its legal expansions.
+  Leave additional keys, range corrections, ordering, semijoins and
+  externally supplied evidence with their existing estimator."
+  [db source previous link index base live]
+  (let [sample (:sample (peek (:steps previous)))
+        attr   (case (:type link)
+                 :_ref (:attr link)
+                 :val-eq (get (:attrs link) (:tgt link))
+                 nil)]
+    (when (and attr
+               (seq sample)
+               (contains? live (:tgt link))
+               (not (memo/prefix-opportunity previous))
+               (not (:fanout-count-floors previous))
+               (not (and (= :_ref (:type link))
+                         (:range (first (:steps previous)))
+                         (:range (first (:steps base)))))
+               (instance? Store (:store db))
+               (not (db/pending-tx-cache? db))
+               (not (db/runtime-opt db :sample-fanout-bounds))
+               (not (acq/provider db))
+               (not (evidence/estimator db))
+               (#{:db.type/long :db.type/ref}
+                (:db/valueType ((db/-schema db) attr))))
+      (when-let [reprice (pair-pricer previous link index base live)]
+        {:source source :previous previous :link link :index index
+         :base base :attr attr :sample sample :reprice reprice}))))
+
+(defn acquired-choice
+  "One order without an independently priced competitor."
+  [db source previous link index base live]
+  (when (<= (long c/hash-join-min-input-size) (long (:size previous)))
+    (when-let [order (sampled-order db source previous link index base live)]
+      (let [input (order-input db order)]
+        (finish-order input (first (acquisition/search-orders [input])))))))
+
+(defn- sampled-edge [db bases {:keys [source target links live]}]
+  (let [previous (bases [source])
+        link     (first links)
+        cols     (:cols (peek (:steps previous)))]
+    (when-some [index (join/index-by-link cols source link)]
+      (sampled-order db source previous link index (bases [target]) live))))
+
+(defn- forward-choice
+  [previous base {:keys [source target live links]}]
+  (let [link (first links)
+        cols (:cols (peek (:steps base)))]
+    (when-some [index (join/index-by-link cols source link)]
+      (let [rows (cost/estimate-scan-v-size (:size base) (:steps previous))
+            fwd  (select (alternatives [source target] base link index previous
+                                       [nil rows] true live))]
+        (when (= :indexed (:kind fwd)) fwd)))))
+
+(defn- reference-orders
+  "Forward EAV work is priced per referencing row. It is a constant
+  rival to both implementations of the reverse lookup. Decline when
+  computing the forward size itself needs a coverage observation."
+  [db bases reverse-edge forward-edge]
+  (when-let [rev (sampled-edge db bases reverse-edge)]
+    (let [{:keys [previous base]} rev
+          {:keys [source target links]} forward-edge
+          link (first links)]
+      (when (and (= (:attr rev) (:attr link))
+                 (not (::join/filtered-keys previous)))
+        (when-let [fwd (forward-choice previous base forward-edge)]
+          (let [input (assoc (order-input db rev) :rival source)
+                price (:price input)
+                fixed (assoc input :price
+                             #(assoc (price %) :rival (:cost fwd)))
+                [v]   (acquisition/search-orders [fixed])]
+            (when evidence/*trace*
+              (evidence/trace-native-join!
+                @(join/join-ledger db source link base previous)
+                [nil (:result-size fwd)] (evidence/price-origin base)))
+            {source fwd target (finish-order input v)}))))))
+
+(defn- whole-key-scan? [{:keys [previous index source link]}]
+  (let [[step :as steps] (:steps previous)]
+    (and (= 1 (count steps))
+         (= :init (qplan/step-type step))
+         (= index 1)
+         (= (:attr step) (get (:attrs link) source))
+         (not (:know-e? step))
+         (nil? (:val step))
+         (nil? (:pred step))
+         (nil? (:range step)))))
+
+(defn- shared-orders
+  "Both raw visit totals count exactly the same pairs. Compare the lower
+  indexed cost and the lower legal hash cost at each common estimate.
+  Use the cheaper initial producer to measure the total once."
+  [a b]
+  (let [[primary other] (if (<= (long (:size a)) (long (:size b)))
+                          [a b] [b a])
+        price (fn [v] (merge-with min ((:price a) v) ((:price b) v)))
+        input (assoc primary :price price)
+        [v]   (acquisition/search-orders [input])]
+    {(:source primary) (finish-order primary v)
+     (:source other)   (finish-order (assoc other :shared (:source primary))
+                                     v)}))
+
+(defn- equality-orders [db bases left right]
+  (when-let [a (sampled-edge db bases left)]
+    (when-let [b (sampled-edge db bases right)]
+      (let [x  (:source a)
+            y  (:source b)
+            ia (assoc (order-input db a) :rival y)
+            ib (assoc (order-input db b) :rival x)]
+        (if (and (whole-key-scan? a)
+                 (whole-key-scan? b)
+                 (= (:mode ia) (:mode ib)))
+          (shared-orders ia ib)
+          (let [[u v] (acquisition/search-orders [ia ib])]
+            {x (finish-order ia u) y (finish-order ib v)}))))))
+
+(defn competing-orders
+  "Price both directions before the subset search discards either.
+  The returned choices still go through normal DP binding and retry."
+  [db bases edges]
+  (when (and (= 2 (count edges))
+             (every? #(and (some? (:semi-vars %))
+                           (= 1 (count (:links %)))
+                           (symbol? (:source %)))
+                     edges))
+    (let [[a b] (sort-by :source edges)
+          kind  #(-> % :links first :type)]
+      (when (and (= (:source a) (:target b))
+                 (= (:source b) (:target a)))
+        (case [(kind a) (kind b)]
+          [:_ref :ref] (reference-orders db bases a b)
+          [:ref :_ref] (reference-orders db bases b a)
+          [:val-eq :val-eq] (equality-orders db bases a b)
+          nil)))))
+
 (defn- keyed-candidates
   [_ {:keys [kind previous input]}]
   (let [cols     (:cols (peek (:steps previous)))
@@ -322,25 +582,35 @@
                          :source source :target target :live live
                          :ratios ratios :build-cache cache})))
 
-(defn prefer-grouping?
-  "Charge the unordered consumer for retaining a group key per witness.
-  Both plans still deduplicate witnesses. Use the lower row estimate so
-  a disagreement on fanout cannot inflate the credit."
+(defn finish-grouping
+  "Keep group cardinality for either winner. Only the ordered prefix may
+  offer runs to execution. Use the lower fanout to bound potential savings."
   [ordinary grouped]
-  (let [hint     (:prefix-opportunity grouped)
-        rows     (min (long (:size ordinary)) (long (:size grouped)))
-        work     (* (double rows) (double c/magic-cost-hash-join-output-cell))
-        sort     (group-sort-cost rows hint false)
-        saved    (- sort (group-sort-cost rows hint true))
-        wins?    (<= (- (long (:cost grouped)) (long (:cost ordinary)))
-                     (+ work saved))]
+  (let [hint    (:prefix-opportunity grouped)
+        rows    (min (long (:size ordinary)) (long (:size grouped)))
+        plain   (group-completion rows hint false)
+        ordered (group-completion rows hint true)
+        savings (+ (- (double (:grouping plain)) (double (:grouping ordered)))
+                   (- (double (:enforcer plain)) (double (:enforcer ordered))))
+        wins?   (<= (- (long (:cost grouped)) (long (:cost ordinary)))
+                    savings)]
     (when trace/*trace*
-      (trace/grouping! ordinary grouped work sort saved wins?))
-    wins?))
+      (trace/grouping! ordinary grouped plain ordered wins?))
+    (assoc (if wins? grouped ordinary)
+           :group-estimate {:consumer (:consumer hint)
+                            :estimated-groups (:estimated-groups hint)
+                            :witness-rows rows})))
 
 (defn materialize
   "Bind after order pruning. A declined implementation leaves the search
   free to continue with another prefix."
   [db previous source output choice]
-  (memo/bind-plan (->JoinBinding db previous source output choice nil)
-                  family))
+  (or (memo/bind-plan (->JoinBinding db previous source output choice nil)
+                      family)
+      (when-let [fallback (::fallback choice)]
+        (let [input (->JoinBinding db previous source output fallback nil)
+              bound (memo/bind-plan input family)]
+          (when evidence/*trace*
+            (evidence/trace-join-retry! (:kind choice) (:kind fallback)
+                                        (some? bound)))
+          bound))))

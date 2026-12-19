@@ -84,29 +84,28 @@
         (* (double (:mcount init)) (inc (count fields)))))))
 
 (defn- conventional-price
-  [context demand rows size scans]
-  (let [hint (when (and agg/*unique-group-aggregation?*
-                        (:ordering demand)
-                        (:reduction demand))
-               (memo/grouped-opportunity (:parsed-q context) (:plan context)))
-        sort (if hint
-               (estimates/group-sort-cost (long size) hint true)
-               (double (estimates/top-k-enforcer-cost size demand)))]
+  [context demand rows size scans estimate]
+  (let [finish (if estimate
+                 (estimates/group-completion
+                   (long (or (:witness-rows estimate) size))
+                   estimate (:ordered? estimate))
+                 {:enforcer (estimates/top-k-enforcer-cost size demand)})
+        charge (+ (double (:enforcer finish))
+                  (double (or (:grouping finish) 0)))]
     (if-some [checks (existence-checks context demand)]
-      {:size size :cost (+ (double checks) sort)
-       :cost-breakdown {:checks checks :enforcer sort}}
+      {:size size :cost (+ (double checks) charge)
+       :cost-breakdown (assoc finish :checks checks)}
       (let [base   (double (cost/estimated-plan-cost context))
             late   (cost/estimated-late-cost context rows [])
             access (+ base (double scans) (double (:cost late)))
             output (estimates/materialized-output-cost
                      (max (long (:output-size late)) (long scans))
                      (count (:basis demand)))]
-        {:size size :cost (+ access output sort)
-         :cost-breakdown {:access access :materialize output
-                          :enforcer sort}}))))
+        {:size size :cost (+ access output charge)
+         :cost-breakdown (assoc finish :access access :materialize output)}))))
 
 (defn- price
-  [{:keys [kind payload]} demand {:keys [context scan-rows]}]
+  [{:keys [kind payload]} demand {:keys [context scan-rows group-estimate]}]
   (let [summary (:summary payload)
         plan    (cond-> {:kind kind :choice payload}
                   (nil? payload) (assoc :context context))
@@ -120,12 +119,15 @@
 
       payload
       (let [visits (double (or (:cost summary) (input-rows summary)))
-            sort   (double (estimates/top-k-enforcer-cost size demand))]
+            groups (min size (long (or (:estimated-groups group-estimate)
+                                       size)))
+            sort   (double (estimates/top-k-enforcer-cost groups demand))]
         {:plan plan :size size :cost (+ visits sort)
          :cost-breakdown {:access visits :enforcer sort}})
 
       :else
-      (assoc (conventional-price context demand rows size scans) :plan plan))))
+      (assoc (conventional-price context demand rows size scans group-estimate)
+             :plan plan))))
 
 (defn- ordinary [context]
   (-> context projection/plan aggregate/plan-local-minima))
@@ -182,6 +184,11 @@
                                   :contributions
                                   (req/contributions factors needs)))
         evidence {:context context :choices choices
+                  :group-estimate
+                  (when (and agg/*unique-group-aggregation?*
+                             (:reduction demand)
+                             (seq (:group-by demand)))
+                    (memo/group-estimate (:parsed-q context) (:plan context)))
                   :scan-rows (or scan-rows (relation-rows context))}]
     (memo/optimize (props/logical-plan-key (:graph context))
                    demand evidence family)))

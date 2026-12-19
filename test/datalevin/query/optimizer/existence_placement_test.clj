@@ -13,10 +13,28 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest apply-the-margin-only-to-the-complete-choice
+  (let [trial  (fn [order costs]
+                 (let [prices (mapv (fn [i cost] {:site i :cost cost})
+                                    (range) costs)]
+                   (#'placement/with-site
+                     {:order order :alternatives prices}
+                     (apply min-key :cost prices))))
+        start  (trial :start [100.0])
+        rival  (trial :rival [80.0 90.0])
+        close  (trial :close [88.0 90.0])
+        choose #'placement/choose-order]
+    (binding [placement/*min-improvement* 1.15]
+      (is (= rival (choose [start rival])))
+      (is (= start (choose [start close])))
+      (is (= start (choose [start {:reason :sample-budget}])))
+      (is (= 1 (:site (choose [(trial :start [95.0 100.0]) close])))))))
+
 (def ^:private schema
   {:a       {:db/valueType :db.type/long}
    :b       {:db/valueType :db.type/long}
    :c       {:db/valueType :db.type/long}
+   :d       {:db/valueType :db.type/long}
    :copies  {:db/valueType :db.type/long}
    :except  {:db/valueType :db.type/ref}
    :block   {:db/valueType :db.type/boolean}
@@ -29,14 +47,16 @@
                                              :cache-limit 0})]
     (d/transact! conn
       (concat
-        (for [^long i (range 96)] {:db/id (inc i) :a i :copies i})
+        (for [^long i (range 96)]
+          {:db/id (inc i) :a i :copies i :other (zero? (rem i 11))})
         (for [^long i (range 96)] {:db/id (+ 101 i) :copies i})
         (for [^long i (range 100)
               :let [keep? (zero? (rem i 13))]]
           (cond-> {:db/id (+ 201 i) :b i :block (not keep?) :other keep?}
             (< i 96)    (assoc :except (inc i))
             (not keep?) (assoc :private -1)))
-        (for [^long i (range 100)] {:db/id (+ 301 i) :c i})))
+        (for [^long i (range 100)] {:db/id (+ 301 i) :c i})
+        (for [^long i (range 100)] {:db/id (+ 401 i) :d i})))
     ;; Exercise the search on small, exhaustively enumerable inputs.
     (binding [c/init-exec-size-threshold 64
               u/*reservoir-sampling-seed* 396
@@ -47,13 +67,170 @@
 (def ^:private two '[:find ?x ?y :where [?x :a ?v] [?y :b ?v]])
 (def ^:private three
   '[:find ?x ?y ?z :where [?x :a ?v] [?y :b ?v] [?z :c ?v]])
+(def ^:private four
+  '[:find ?x ?y ?z ?w
+    :where [?x :a ?v] [?y :b ?v] [?z :c ?v] [?w :d ?v]])
+(def ^:private other-x '(not-join [?x] [?x :other true]))
 (def ^:private anti '(not-join [?y] [?y :block true]))
 (def ^:private weak '(not-join [?y] [?y :other true]))
 (def ^:private semi '(not-join [?y] (not-join [?y] [?y :other true])))
 
+(deftest scalar-comparison-prices-the-remaining-joins
+  (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+    ;; The only row with z < y lies outside the sampled keys at this seed.
+    (d/transact! conn
+      (concat
+        (for [^long i (range 6000)] {:db/id (inc i) :a i})
+        (for [^long i (range 6050)]
+          {:db/id (+ 10001 i) :b i :block (not (zero? (rem i 3)))})
+        (for [^long i (range 6500)]
+          {:db/id (if (= i 126) 8000 (+ 20001 i)) :c i})
+        (for [^long i (range 6080)] {:db/id (+ 30001 i) :d i})))
+    (binding [u/*reservoir-sampling-seed* 396
+              q/*cache?* false
+              q/*plan-cache* (LRUCache. 16)]
+      (let [db       @conn
+            rare     (conj four '[(< ?z ?y)])
+            common   (conj four '[(< ?y ?z)])
+            expected #{[127 10127 8000 30127]}
+            explain  #(d/explain {:run? true} % db)
+            info     (explain rare)
+            choice   (:prefix-acquisition info)
+            other    (explain common)]
+        (is (= expected (set (:result info))))
+        (is (= 0 (get-in choice [:trials 0 :sample-output])))
+        (is (pos? (double (get-in choice [:trials 0 :pass]))))
+        (is (= 1 (:winner choice)))
+        (is (= 5999 (count (:result other))))
+        (is (= 0 (get-in other [:prefix-acquisition :winner])))
+        (is (false? (get-in other [:prefix-acquisition :cache-hit?])))
+        (is (true? (get-in (explain rare) [:prefix-acquisition :cache-hit?])))
+        (is (= 1 (count (filter #(re-find #"Filter by" %)
+                                (mapcat :steps (get-in info [:plan '$ 0]))))))
+        (testing "a pending check is priced and still runs on the selected plan"
+          (let [info   (d/explain {:run? true :evidence? true}
+                                  (conj rare anti) db)
+                prefix (:prefix-acquisition info)
+                check  (get-in info [:existence-placement 0])
+                work   (:work (some #(when (= :prefix-selection (:quantity %))
+                                       %)
+                                    (get-in info [:evidence :observations])))]
+            (is (= expected (set (:result info))))
+            (is (every? #(pos? (double (:check-cost %))) (:orders prefix)))
+            (is (= :joint-prefix (:reason check)))
+            (is (= 0 (:sample-work check)))
+            (is (= (:site check) (:site prefix)
+                   (get-in prefix [:orders (:winner prefix) :site])))
+            (let [reject '(not-join [?y] [?y :block false])
+                  result (explain (conj rare reject))]
+              (is (false? (get-in result [:prefix-acquisition :cache-hit?])))
+              (is (empty? (:result result))))
+            (is (= 32 (:predicate-tests work) (:degree-lookups work)))
+            (is (= 1 (:prefix-trials work)))
+            (is (<= (+ (long (:sample-work prefix))
+                       (long (:sample-work check)))
+                    (long placement/*max-rows*)))))
+        (testing "the key alone can justify retaining and switching orders"
+          (doseq [[value winner site] [[true 1 0] [false 0 3]]]
+            (let [check  (list 'not-join '[?y] ['?y :block value])
+                  query  (conj four '[(< ?v ?z)] check)
+                  result (explain query)
+                  prefix (:prefix-acquisition result)
+                  placed (get-in result [:existence-placement 0])
+                  orders (:orders prefix)
+                  oracle (binding [placement/*strategy* :late]
+                           (d/q query db))]
+              (is (= (frequencies oracle) (frequencies (:result result))))
+              (is (= [1 1] (mapv :site orders)))
+              (is (= winner (:winner prefix)))
+              (is (= site (:site placed) (:site prefix)))
+              (is (= :joint-prefix (:reason placed)))
+              (is (= (:order (orders winner)) (:order placed)))
+              (is (= 0 (:sample-work placed)))
+              (is (= (:sample-work prefix)
+                     (reduce + (map :sample-work (:trials prefix)))))
+              (is (= 1 (count (filter #(re-find #"Anti-join" %)
+                                      (mapcat :steps
+                                              (get-in result [:plan '$ 0]))))))
+              (is (:cache-hit? (get-in (explain query)
+                                       [:existence-placement 0]))))))
+        (testing "both branches share one scalar cohort"
+          (let [query  (conj four '[(< ?v ?x)] anti)
+                result (d/explain {:evidence? true :run? true} query db)
+                prefix (:prefix-acquisition result)
+                trial  (first (:trials prefix))
+                fact   (some #(when (= :prefix-selection (:quantity %)) %)
+                             (get-in result [:evidence :observations]))]
+            (is (= 2000 (count (:result result))))
+            (is (get-in prefix [:orders 0 :quote :shared?]))
+            (is (= anti (:check fact)))
+            (is (= 32 (get-in fact [:work :predicate-tests])
+                   (get-in fact [:work :consumed-rows])))
+            (is (= (:pass trial) (get-in trial [:other :pass])))
+            (is (= 1 (count (:trials prefix))))))
+        (testing "a failed check trial does not buy a second placement sample"
+          (binding [placement/*max-rows* 200]
+            (let [result (explain (conj rare anti))
+                  prefix (:prefix-acquisition result)
+                  check  (get-in result [:existence-placement 0])]
+              (is (= expected (set (:result result))))
+              (is (= :sample-budget (:reason prefix) (:reason check)))
+              (is (= 3 (:site check)))
+              (is (= 0 (:sample-work check)))
+              (is (<= (long (:sample-work prefix)) 200)))))
+        (testing "a budget failure retains the original executable order"
+          (binding [placement/*max-rows* 33]
+            (let [info   (explain rare)
+                  prefix (:prefix-acquisition info)]
+              (is (= expected (set (:result info))))
+              (is (= :sample-budget (:reason prefix)))
+              (is (= 0 (:winner prefix)))
+              (is (<= (long (:sample-work prefix)) 33)))))
+        (testing "unpriced calls stay out of speculative execution"
+          (let [query (conj rare '[(pos? ?v)])]
+            (is (nil? (:prefix-acquisition (explain query)))))))
+      (testing "a projection retains hidden witnesses"
+        (let [query '[:find ?v :with ?w
+                      :where [?x :a ?v] [?y :b ?v] [?z :c ?v] [?w :d ?v]
+                      [(< ?z ?y)]]]
+          (d/transact! conn [{:db/id 40001 :d 126}])
+          (is (= {[126] 2} (frequencies (d/q query @conn)))))))))
+
 (defn- explain [query database]
   (let [info (d/explain {:run? true} query database)]
     [(first (:existence-placement info)) (:result info)]))
+
+(deftest unsupported-lookup-keys-decline-placement-sampling
+  (fixture
+    (fn [conn]
+      (let [db       @conn
+            expected (set (for [^long i (range 96)]
+                            [(inc i) (+ 201 i)]))]
+        (doseq [pattern ['[?k :b ?z] '[?z :b ?k]]]
+          (testing (str "Boolean used as a lookup key in " pattern)
+            (let [check (list 'not-join '[?x] '[?x :other ?k] pattern)
+                  query (conj two check)]
+              (is (= expected (binding [placement/*strategy* :late]
+                                (set (d/q query db)))))
+              (is (= expected (set (d/q query db))))
+              (binding [q/*plan-cache* (LRUCache. 16)]
+                (let [[decision rows] (explain query db)]
+                  (is (= expected (set rows)))
+                  (is (= :unsupported-lookup-key (:reason decision)))
+                  (is (= :late (:strategy decision))))))))))))
+
+(deftest mixed-keys-retain-matching-numeric-bindings
+  (fixture
+    (fn [conn]
+      (let [keys     [true 1 false 2]
+            expected #{[202 1] [203 2]}]
+        (is (= expected
+               (set (d/q '[:find ?y ?k :in $ [?k ...] :where [?y :b ?k]]
+                         @conn keys))))
+        (is (= expected
+               (set (d/q '[:find ?y ?k :in $ [?y ...] [?k ...]
+                           :where [?y :b ?k]]
+                         @conn (vec (range 201 301)) keys))))))))
 
 (defn- oracle [base check]
   (set (for [^long i (range 96)
@@ -171,3 +348,96 @@
         (let [[fresh actual] (explain query @conn)]
           (is (not (:cache-hit? fresh)))
           (is (= (disj (set rows) [1 201]) (set actual))))))))
+
+(deftest checks-survive-subset-pruning
+  (fixture
+    (fn [conn]
+      (let [expected (set (for [^long i (range 0 96 13)
+                                :when   (pos? (rem i 11))]
+                            [(inc i) (+ 201 i) (+ 301 i) (+ 401 i)]))]
+        (doseq [limit  [1 Integer/MAX_VALUE]
+                strong [anti semi]
+                checks [[strong other-x] [other-x strong]]]
+          (binding [c/plan-search-max limit
+                    q/*plan-cache* (LRUCache. 16)]
+            (let [query (into four checks)
+                  [decision rows] (explain query @conn)
+                  [cached again] (explain query @conn)
+                  positions (zipmap checks (:placements decision))]
+              (is (= expected (set rows) (set again)
+                     (binding [placement/*strategy* :late]
+                       (set (d/q query @conn)))))
+              (is (:cache-hit? cached))
+              (is (= (:placements decision) (:placements cached)))
+              (is (= 2 (count (:orders decision))))
+              (is (= '[?y] (first (:order decision))))
+              (is (= 0 (positions strong)))
+              (is (pos? (long (positions other-x))))
+              (is (<= (:sample-work decision) placement/*max-rows*)))))))))
+
+(deftest two-checks-by-occurrence
+  (fixture
+    (fn [conn]
+      (testing "enumerate every legal pair and keep the all-late completion"
+        (binding [placement/*min-improvement* 1.0
+                  placement/*sample-size* 256]
+          (let [query (conj two other-x anti)
+                [decision rows] (explain query @conn)
+                prices (mapcat :alternatives (:orders decision))]
+            (is (= (disj (oracle two anti) [1 201]) (set rows)))
+            (is (= (:cost decision) (apply min (map :cost prices))))
+            (is (= #{[0 1] [1 1] [1 0]} (set (map :placements prices))))
+            (is (= [1 0] (:placements decision)))
+            (is (every? #(= [1 1] (:placements (peek (:alternatives %))))
+                        (:orders decision))))))
+      (testing "the parser removes identical clauses before planning"
+        (let [[choice rows] (explain (conj two anti anti) @conn)]
+          (is (= [anti] (:clauses choice)))
+          (is (= (oracle two anti) (set rows)))))
+      (testing "different checks can accept exactly the same keys"
+        (let [info   (d/explain {:run? true} (conj two anti semi) @conn)
+              choice (first (:existence-placement info))
+              prices (mapcat :alternatives (:orders choice))
+              splits (keep :conditional-yield prices)
+              steps  (mapcat :steps (get-in info [:plan '$ 0]))]
+          (is (= (oracle two anti) (set (:result info))))
+          (is (= 2 (count (:placements choice))))
+          (is (= 1 (count (filter #(re-find #"Anti-join" %) steps))))
+          (is (= 1 (count (filter #(re-find #"Semi-join" %) steps))))
+          (is (seq splits))
+          (is (every? #(< 0.5 (double %)) splits))))
+      (testing "one retained order still permits independent sites"
+        (binding [placement/*max-orders* 1]
+          (let [query (conj two '(not-join [?x] [?x :other false]) weak)
+                [decision rows] (explain query @conn)]
+            (is (= 1 (count (:orders decision))))
+            (is (= [0 1] (:placements decision)))
+            (is (= (set (for [^long i (range 11 96 11)]
+                          [(inc i) (+ 201 i)]))
+                   (set rows))))))
+      (testing "a bound second key is mandatory, even under a tiny budget"
+        (let [query (conj two anti '(not-join [?x ?y] [?y :except ?x]))]
+          (doseq [budget [1 32768]]
+            (binding [placement/*max-rows* budget]
+              (let [[choice rows] (explain query @conn)]
+                (is (empty? rows))
+                (is (= 1 (or (second (:placements choice))
+                             (:site choice))))))))))))
+
+(deftest paired-checks-preserve-hidden-witnesses
+  (fixture
+    (fn [conn]
+      (let [query '[:find ?v :with ?x
+                    :where [?x :copies ?v] [?y :b ?v]
+                    (not-join [?x] [?x :other true])
+                    (not-join [?y] [?y :private ?x])]
+            expected (frequencies
+                       (cons [0] (mapcat #(repeat 2 [%]) (range 13 96 13))))
+            [choice rows] (explain query @conn)]
+        (is (= 2 (count (:placements choice))))
+        (is (= expected (frequencies rows)
+               (frequencies ((d/prepare-q @conn query) []))))
+        (d/transact! conn [{:db/id 201 :private -1}])
+        (let [[fresh actual] (explain query @conn)]
+          (is (not (:cache-hit? fresh)))
+          (is (= (dissoc expected [0]) (frequencies actual))))))))

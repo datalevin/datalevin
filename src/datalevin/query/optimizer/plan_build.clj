@@ -14,7 +14,9 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
+   [datalevin.query.aggregate :as agg]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost
             incoming-link-counts]]
@@ -148,12 +150,17 @@
                             source output link base live)
        (when-some [index (join/index-by-link (:cols (peek (:steps prev)))
                                              source link)]
-         (let [estimates (join/estimate-join-size
-                           db sources rules source link ratios cache
-                           prev index base)]
-           (enumeration/select
-             (enumeration/alternatives output prev link index base estimates
-                                       leaf? live))))))))
+         (or (when (and leaf?
+                        (= 2 (count bases))
+                        (= 2 (count output)))
+               (enumeration/acquired-choice db source prev link index base
+                                            live))
+             (let [estimates (join/estimate-join-size
+                               db sources rules source link ratios cache
+                               prev index base)]
+               (enumeration/select
+                 (enumeration/alternatives output prev link index base
+                                           estimates leaf? live)))))))))
 
 (defn- materialize-join-choice
   [db prev-plan link-e new-key choice]
@@ -272,6 +279,8 @@
   (let [entry (->PendingExtension (:cost choice) (:size choice)
                                   previous source output choice)]
     (cond-> entry
+      (::memo/check-sites previous)
+      (assoc ::memo/check-sites (::memo/check-sites previous))
       (:prefix-opportunity choice)
       (assoc :prefix-opportunity (:prefix-opportunity choice))
       (::memo/rival choice)
@@ -289,6 +298,7 @@
                        (pending prev source output choice) current)
     (or (:prefix-opportunity choice)
         (::memo/rival choice)
+        (memo/earlier-check? prev current)
         (< (long (:size choice)) (long (:size current))))
     (memo/retain-rival memo/prefer-prefix
                        current (pending prev source output choice))
@@ -332,6 +342,7 @@
                                         useful?
                                         (<= (long (:cost prev-plan))
                                             (long (:cost cur-plan)))
+                                        (memo/earlier-check? prev-plan cur-plan)
                                         (and (< (count (:output cur-plan))
                                                 width)
                                              (within-rival-budget?
@@ -344,10 +355,11 @@
                               choice (if-let [group (get groups new-e)]
                                        (enumeration/attribute-group
                                          prev-plan output group)
-                                       (binary-plan
-                                         db sources rules base-plans ratios
-                                         build-cache
-                                         prev-plan edge output))]
+                                       (or (::priced-choice edge)
+                                           (binary-plan
+                                             db sources rules base-plans ratios
+                                             build-cache
+                                             prev-plan edge output)))]
                           (if choice
                             (let [entry
                                   (offer-extension
@@ -434,7 +446,10 @@
       (let [plan (evidence/inherit-price
                    (join/inherit-key-sources prev bound)
                    (if (enumeration/choice? choice) choice prev))
-            ctx  (::population/context prev)]
+            ctx  (::population/context prev)
+            plan (if-let [entries (::placement/entries prev)]
+                   (placement/track-prefix entries prev plan)
+                   plan)]
         (cond-> (if ctx (join/extend-population ctx choice plan) plan)
           (:prefix-opportunity entry)
           (assoc :prefix-opportunity (:prefix-opportunity entry))
@@ -450,6 +465,7 @@
         rival (when (and other
                          (or (nil? best)
                              (memo/prefix-opportunity other)
+                             (memo/earlier-check? other entry)
                              (within-rival-budget? entry other (:size other))))
                 (build-extension db other shrink?))]
     (cond
@@ -459,7 +475,7 @@
 
 (defn- finish-layer
   "Apply the order and width budgets before building steps. For a surviving
-  subset keep at most one smaller or ordered rival for the next extension."
+  subset keep at most one useful rival for the next extension."
   [db layer node-ids order-limit budget?]
   (let [shrink? (< (long order-limit) (count layer))
         reduced (if shrink? (shrink-space layer node-ids) layer)
@@ -499,6 +515,7 @@
          plan  finish
          plans ()]
     (let [stage (dissoc plan ::join/key-sources ::population/context
+                        ::placement/entries ::memo/check-sites
                         ::memo/rival ::secondary? ::parent)]
       (if (zero? i)
         (cons (dissoc stage ::join/merge-layout ::join/value-columns
@@ -515,9 +532,8 @@
   (let [finals (vals (.get tables n-1))
         best   (reduce #(memo/merge-prefixes memo/cheaper %2 %1) finals)
         rival  (::memo/rival best)
-        finish (if (and (memo/prefix-opportunity rival)
-                        (enumeration/prefer-grouping? best rival))
-                 rival
+        finish (if (memo/prefix-opportunity rival)
+                 (enumeration/finish-grouping best rival)
                  best)]
     (trace-finish tables n-1 node-ids finish)))
 
@@ -607,7 +623,6 @@
                  pairs         (prepare-edges raw-pairs node-ids nodes targets
                                               incoming-link-counts required-vars
                                               groups bindings)
-                 visit-edges   (frontier-reducer pairs node-ids)
                  predecessors  (when (seq entity-order)
                                  (into {}
                                        (map-indexed
@@ -631,6 +646,30 @@
                                  (enumeration/ordered-bases
                                    db initial-bases consumer nodes)
                                  initial-bases)
+                 initial-bases
+                 (if (and checks
+                          (< 1 (long placement/*max-orders*))
+                          (empty? groups)
+                          (or (< 3 n)
+                              (< (long c/plan-search-max) (* n (dec n)))))
+                   (let [entries (req/clause-entries #{} {} checks)]
+                     (update-vals initial-bases
+                                  (partial placement/track-prefix entries nil)))
+                   initial-bases)
+                 choices       (when (and (= n 2)
+                                          (= 2 (count initial-bases))
+                                          (nil? consumer)
+                                          (nil? checks)
+                                          (empty? groups)
+                                          (<= 2 (long c/plan-search-max)))
+                                 (enumeration/competing-orders
+                                   db initial-bases pairs))
+                 visit-edges   (frontier-reducer
+                                 (if choices
+                                   (mapv #(assoc % ::priced-choice
+                                                 (choices (:source %))) pairs)
+                                   pairs)
+                                 node-ids)
                  initial-plans (if node-ids
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
@@ -677,11 +716,16 @@
                        ;; fit the existing eager execution allowance.
                        (and checks
                             free?
-                            (next finals)
+                            (or (= 2 (count checks))
+                                (next finals)
+                                (::memo/rival (first finals)))
                             (some #(> (long (:size %))
                                       (long c/init-exec-size-threshold))
                                   incumbent))
-                       (assoc :orders (mapv trace finals))))))))))))))
+                       (assoc :orders
+                              (into [] (comp (mapcat memo/prefixes)
+                                             (map trace))
+                                    finals))))))))))))))
 
 (def ^:private connected-components qog/connected-components)
 
@@ -689,9 +733,11 @@
   [db sources rules nodes required-vars projected-vars witnesses consumer
    checks]
   (let [cc              (connected-components nodes)
-        consumer        (when (= 1 (count cc)) consumer)
+        hint            (when (and consumer
+                                   (= 1 (count cc)))
+                          (enumeration/grouping-hint db nodes consumer))
         checks          (when (= 1 (count cc)) checks)
-        plan-component  (partial plan-component consumer witnesses checks)
+        plan-component  (partial plan-component hint witnesses checks)
         incoming-counts (incoming-link-counts nodes)
         components      (mapv
                           (fn [component]
@@ -719,11 +765,25 @@
         alternatives    (mapv prepare alternatives)
         {:keys [plan orders]} (first alternatives)
         choice          (when (seq orders)
-                          (placement/select-order
-                            db plan (map #(:plan (prepare {:plan %})) orders)
-                            checks))
-        selected        (if choice [choice] alternatives)]
-    {:plans    (mapv #(join/annotate-sip-targets db (vec (:plan %))) selected)
+                          (let [select (if (shape/scalar-comparison-predicate?
+                                             (first checks))
+                                         placement/select-prefix
+                                         placement/select-order)]
+                            (select db plan
+                                    (map #(:plan (prepare {:plan %})) orders)
+                                    checks)))
+        selected        (if choice [choice] alternatives)
+        plans           (mapv #(join/annotate-sip-targets db (vec (:plan %)))
+                              selected)
+        finish          (when hint (peek (first plans)))]
+    {:plans
+     (if (and finish
+              (:estimated-groups hint)
+              (not (:group-estimate finish))
+              (not (:prefix-opportunity finish)))
+       (assoc-in plans [0 (dec (count (first plans))) :group-estimate]
+                 (select-keys hint [:consumer :estimated-groups]))
+       plans)
      :decision (:decision choice)
      :deferred deferred
      :attribute-group-planning
@@ -909,6 +969,10 @@
 
 (defn- assoc-source-plan
   [context src plans deferred attribute-group-planning decision]
+  (when-let [prefix (:prefix-acquisition decision)]
+    (when qplan/*explain*
+      (vswap! qplan/*explain* assoc :prefix-acquisition
+              (assoc prefix :cache-hit? (:cache-hit? decision)))))
   (let [context (cond-> (assoc-in context [:plan src] plans)
                   decision (assoc ::decision decision))
         context
@@ -927,7 +991,7 @@
         (cond-> (dissoc context :attribute-group-planning)
           remaining (assoc :attribute-group-planning remaining))))))
 
-(defn- resolve-original-clauses
+(defn resolve-original-clauses
   "Exhausting the legal prefixes says nothing about the answer. Restore
   every clause, including predicates absorbed into the graph, on the
   original inputs. Discard partial plans for all sources."
@@ -949,18 +1013,61 @@
                            (shape/scalar-comparison-predicate? (dp/source %))))
                  (:qwhere parsed-q)))))
 
+(defn- prefix-filters
+  "Limit trials to numeric comparisons with a known cost for any remaining
+  existence check. Never run arbitrary user calls on a speculative prefix."
+  [database nodes clause checks]
+  (let [schema   (db/-schema database)
+        numeric? (into (set (keys nodes))
+                       (keep (fn [{:keys [attr var]}]
+                               (when (#{:db.type/ref :db.type/long}
+                                       (:db/valueType (schema attr)))
+                                 var)))
+                       (mapcat :free (vals nodes)))
+        [head inputs body :as check]
+        (some-> (first checks) shape/strip-clause-source)]
+    (when (and (instance? Store (:store database))
+               (not (acq/configured? database))
+               (not (evidence/estimator database))
+               (shape/scalar-comparison-predicate? clause)
+               (= 3 (count (first clause)))
+               (every? shape/binding-var? (rest (first clause)))
+               (every? numeric? (rest (first clause)))
+               (or (empty? checks)
+                   (and (= 1 (count checks))
+                        (= 'not-join head)
+                        (= 3 (count check))
+                        (shape/eav-pattern? body)
+                        (= inputs [(first body)])
+                        (contains? nodes (first body))
+                        (schema (second body))
+                        (not= :db.cardinality/many
+                              (:db/cardinality (schema (second body)))))))
+      (into [clause] checks))))
+
 (defn- order-checks
-  "Up to six complete orders. Keep partial calls, other consumers and
-  disconnected components on their conventional schedule."
+  "Compare keyed checks or one scalar comparison with a pending check."
   [{:keys [graph late-clauses optimizable-not-joins] :as context} src nodes]
-  (when (and (= 1 (count optimizable-not-joins))
-             (= placement/*strategy* :cost)
-             (< 1 (long placement/*max-orders*))
-             (<= 2 (count nodes) 3)
-             (= 1 (count graph))
-             (empty? late-clauses)
-             (placement-context? context src))
-    optimizable-not-joins))
+  (let [n      (count optimizable-not-joins)
+        orders (long placement/*max-orders*)
+        scalar (and (= 1 (count late-clauses))
+                    (< 2 (count nodes))
+                    (< 1 orders)
+                    (<= n 1))]
+    (when (and (or scalar
+                   (and (empty? late-clauses)
+                        (<= 1 n 2)
+                        (or (< 1 orders)
+                            (and (= 1 orders)
+                                 (= 2 n)))))
+               (= placement/*strategy* :cost)
+               (< 1 (count nodes))
+               (= 1 (count graph))
+               (placement-context? context src))
+      (if scalar
+        (prefix-filters (get-in context [:sources src]) nodes
+                        (first late-clauses) optimizable-not-joins)
+        optimizable-not-joins))))
 
 (defn build-plan
   "Generate a query plan that looks like this:
@@ -991,25 +1098,29 @@
                   (when (and (< 1 (count nodes))
                              (evidence/detailed? db))
                     (population/witnesses (req/result parsed-q consumer)))
-                  group          (when (and (< 1 (count nodes))
-                                            (= 1 (count graph))
-                                            (empty? (:rels context))
-                                            (empty? (:late-clauses context))
-                                            (empty? (:optimizable-not-joins
-                                                      context)))
-                                   (req/grouped-count parsed-q))
+                  group
+                  (when (and agg/*unique-group-aggregation?*
+                             (nil? (:datalevin.query.execute/result-policy
+                                     context))
+                             (< 1 (count nodes))
+                             (= 1 (count graph))
+                             (empty? (:rels context))
+                             (empty? (:late-clauses context))
+                             (empty? (:optimizable-not-joins context)))
+                    (req/grouped-count parsed-q))
                   ;; A materialization bound is only valid on the reader
                   ;; that established it. Unpinned plans cannot use it.
-                  group-key      (if (and group
-                                          (some #(scan/membership-shape?
-                                                   (:key group) %)
-                                                (vals nodes)))
-                                   [group (evidence/revision db)
-                                    c/hash-join-max-probe-keys]
-                                   group)
+                  group-key
+                  (when group
+                    (cond-> [group (> (long c/query-pipe-batch-size) 1)]
+                      (some #(scan/membership-shape? (:key group) %)
+                            (vals nodes))
+                      (conj (evidence/revision db)
+                            c/hash-join-max-probe-keys)))
                   checks         (order-checks context src nodes)
                   check-key      (when checks
                                    [checks (placement/settings)
+                                    c/plan-search-max
                                     (or (evidence/revision db)
                                         (i/max-tx (.-store db)))])
                   k              [(pc/store-key (.-store db))
@@ -1089,10 +1200,10 @@
         decision (::decision context)]
     (cond
       (not (placement-context? context src)) fallback
-      (and decision
+      (and (:order decision)
            (= clauses (:optimizable-not-joins context))
            (placement/valid-site? plans clauses decision))
-      decision
+      (dissoc decision :prefix-acquisition)
       :else
       (let [store      (.-store ^DB database)
             ;; Scoped keys already identify every input's native reader.
@@ -1135,4 +1246,13 @@
   "Schedule scalar comparisons at their first bound site, then place keyed
   existence checks by estimated total work. Unlinked clauses stay late."
   [context]
-  (dissoc (filters/plan-not-joins context existence-placement) ::decision))
+  (let [prefix (:prefix-acquisition (::decision context))
+        spent  (long (or (:sample-work prefix) 0))
+        place  (if (and (pos? spent)
+                        (seq (:optimizable-not-joins context)))
+                 (fn [ctx src plans clauses]
+                   (binding [placement/*max-rows*
+                             (- (long placement/*max-rows*) spent)]
+                     (existence-placement ctx src plans clauses)))
+                 existence-placement)]
+    (dissoc (filters/plan-not-joins context place) ::decision)))

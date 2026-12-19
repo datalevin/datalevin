@@ -18,6 +18,7 @@
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.population :as pop]
    [datalevin.query.snapshot :as snapshot]
+   [datalevin.storage :as storage]
    [datalevin.storage.scan :as scans]
    [datalevin.validate :as validate])
   (:import
@@ -327,8 +328,17 @@
     (acq/observe! ledger (dissoc fact :work) (:work fact))
     (record! fact)))
 
+(defn- counter
+  "An optional domain price must never fall through to counting every
+  distinct AVE key. An unavailable counter leaves the domain unknown."
+  [^DB db attr]
+  (let [store (.-store db)]
+    (when (instance? Store store)
+      (when-some [aid (:db/aid ((db/-schema db) attr))]
+        (storage/stored-cardinality (.-lmdb ^Store store) aid)))))
+
 (defn- attribute-fact
-  [db {:keys [quantity attr] :as request} base decision]
+  [db {:keys [quantity attr] :as request} base decision ratios]
   (cond
     (= :skip decision)
     (assoc base :source :policy :kind :unknown :work {})
@@ -337,7 +347,7 @@
     (describe-count base (probe db {:attr attr}) false)
 
     (= :fanout-ratio quantity)
-    (merge base (acq/fanout db request))
+    (merge base (acq/fanout db request ratios))
 
     :else
     (let [response (acq/supply db request)]
@@ -345,9 +355,11 @@
         (merge base given)
         (if (= quantity :scan-entries)
           (counted-fact db nil {:attr attr} Long/MAX_VALUE base response)
-          (assoc base :source :index :kind :exact
-                 :value (db/-cardinality db attr)
-                 :work (assoc (:work response) :cardinalities 1)))))))
+          (let [fact (assoc base :source :index
+                            :work (assoc (:work response) :cardinalities 1))]
+            (if-some [n (counter db attr)]
+              (assoc fact :kind :exact :value n)
+              (assoc fact :kind :unknown :reason :no-counter))))))))
 
 (defn- domain-price [model ledger request base fact]
   (let [answer ((:invoke model) (assoc request :observations [fact]))
@@ -361,7 +373,7 @@
 (defn- attribute-stat
   "Acquire a cost input for the whole attribute. Keep the consuming
   join's restrictions in the request, outside the measured scope."
-  [db ledger attr quantity purpose variable]
+  [db ledger attr quantity purpose variable ratios]
   (validate-scan db nil attr)
   (let [rows?    (= quantity :scan-entries)
         domain?  (= quantity :distinct-values)
@@ -369,6 +381,8 @@
                           :revision (if ledger (:revision @ledger)
                                         (revision db))
                           :scope (if domain? :stored-ave-keys :attribute)}
+                   domain? (assoc :budget :counter-only)
+                   (= quantity :fanout-ratio) (assoc :budget :bounded-sample)
                    variable (assoc :var (pop/describe variable))
                    rows? (assoc :cap Long/MAX_VALUE :clause {:attr attr}))
         request  (merge base (acq/conditioning ledger))
@@ -376,7 +390,7 @@
                    (acq/decide db request :count #{:count :probe :skip})
                    (acq/decide db request :native #{:native :skip}))
         base     (assoc base :policy (:id (acq/policy db)) :decision decision)
-        fact     (attribute-fact db request base decision)]
+        fact     (attribute-fact db request base decision ratios)]
     (report-stat! ledger fact)
     ;; Predictions cannot decide which degree probes or samples to acquire.
     (if-some [model (when (and domain?
@@ -389,26 +403,32 @@
   "Price a value domain. A skipped observation leaves the caller's prior."
   ([db attr purpose]
    (if (detailed? db)
-     (attribute-stat db nil attr :distinct-values purpose nil)
-     (db/-cardinality db attr)))
+     (attribute-stat db nil attr :distinct-values purpose nil nil)
+     (do (validate-scan db nil attr)
+         (counter db attr))))
   ([db ledger attr variable]
    (if (or ledger (detailed? db))
-     (attribute-stat db ledger attr :distinct-values :additional-key variable)
-     (db/-cardinality db attr))))
+     (attribute-stat db ledger attr :distinct-values :additional-key variable
+                     nil)
+     (do (validate-scan db nil attr)
+         (counter db attr)))))
 
 (defn fanout-prior
-  "The stored average is a prior, even under a pinned reader."
-  ^double [db ledger attr]
-  (if ledger
-    (double (or (attribute-stat db ledger attr :fanout-ratio :visits nil)
-                c/magic-link-ratio))
-    (double (db/-default-ratio db attr))))
+  "Share the native attribute mean within one search. Providers and policies
+  still see each conditioned request, including on reuse."
+  (^double [db ledger attr] (fanout-prior db ledger attr nil))
+  (^double [db ledger attr ratios]
+   (if (or ledger (detailed? db))
+     (double (or (attribute-stat db ledger attr :fanout-ratio :visits nil
+                                 ratios)
+                 c/magic-link-ratio))
+     (acq/native-fanout db ratios attr))))
 
 (defn normalization-rows
   "A missing denominator supplies no selectivity discount."
   ^long [db ledger attr purpose]
   (if (or ledger (detailed? db))
-    (long (or (attribute-stat db ledger attr :scan-entries purpose nil) 0))
+    (long (or (attribute-stat db ledger attr :scan-entries purpose nil nil) 0))
     (long (db/-count db [nil attr nil]))))
 
 (defn- priced-scan [db e clause cap request]
@@ -597,3 +617,15 @@
     (cond-> (assoc request :kind :estimate :source :native
                    :value rows :visits visits)
       origin (assoc :derived-from origin))))
+
+(defn trace-prefix! [clause check prices result work]
+  (record! (assoc result :quantity :prefix-selection :source :native
+                  :predicate (pop/describe clause) :check (pop/describe check)
+                  :orders prices
+                  :work (assoc work :prefix-decisions 1
+                               :prefix-trials (count (:trials result))))))
+
+(defn trace-join-retry! [declined fallback bound?]
+  (record! {:quantity :join-binding :source :native
+            :declined declined :fallback fallback :bound? bound?
+            :work {:failed-join-bindings (if bound? 1 2)}}))

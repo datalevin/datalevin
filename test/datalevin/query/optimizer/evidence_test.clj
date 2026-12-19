@@ -2,8 +2,10 @@
   (:require
    [clojure.edn :as edn]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.pipe :as pipe]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
@@ -618,6 +620,9 @@
              ((juxt :kind :n :hits :sum) (fact first :degrees))))
       (is (= 0 (get-in second [:work :degree-lookups])))
       (is (= 1 (get-in second [:work :summary-reuses])))
+      (is (nil? (get-in second [:work :default-ratios])))
+      (is (= [:reuse :attribute 2.0]
+             ((juxt :source :scope :value) (fact second :fanout-ratio))))
       (is (= 0 (get-in reuse [:work :degree-lookups])))
       (is (= 1 (get-in reuse [:work :ratio-reuses])))
       (is (= (:value first) (:value second) (:value reuse))))))
@@ -749,6 +754,51 @@
         (let [model (ev/with-estimator db :zero (constantly 0))]
           (is (= 1 (ev/distinct-values model :rank :value-scan)))
           (is (= 4 (ev/distinct-values model :rank :reverse-sample))))))))
+
+(deftest optional-domain-does-not-enumerate-a-legacy-index
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn (mapv (fn [n] {:rank n}) (range 300)))
+    (let [db      @conn
+          kv      (d/datalog-kv conn)
+          aid     (get-in (i/schema (:store db)) [:rank :db/aid])
+          ledger  (acq/join-context {})
+          request (atom nil)
+          view    (ev/with-provider db :observer
+                                    (fn [r] (reset! request r) nil))]
+      (is (= 300 (ev/distinct-values db :rank :reverse-sample)))
+      (i/transact-kv kv [[:del c/meta (card/count-key aid) :int-int]])
+      (is (nil? (ev/distinct-values db :rank :reverse-sample)))
+      (is (nil? (ev/distinct-values view ledger :rank '?key)))
+      (is (= :counter-only (:budget @request)))
+      (is (= [:unknown :no-counter nil]
+             ((juxt :kind :reason :value) (first (:observations @ledger)))))
+      (is (= 300 (d/cardinality db :rank)))
+      (is (= 300 (count (d/q '[:find ?r :where [_ :rank ?r]] db)))))))
+
+(deftest native-prior-reuse-preserves-conditioned-acquisition
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :owner 1} {:db/id 3 :owner 1}])
+    (let [ratios (java.util.concurrent.ConcurrentHashMap.)
+          calls  (atom [])
+          view   (ev/with-provider
+                   @conn :catalog
+                   (fn [r]
+                     (swap! calls conj [(:producer r) (:budget r)])
+                     (when (= :special (:producer r)) 7.0)))
+          prior  (fn [db producer]
+                   (let [ledger (acq/join-context {:producer producer})
+                         value  (ev/fanout-prior db ledger :owner ratios)]
+                     [value (:source (first (:observations @ledger)))]))]
+      (is (= [2.0 :native] (prior view :a)))
+      (is (= [7.0 :catalog] (prior view :special)))
+      (is (= [2.0 :reuse] (prior view :b)))
+      (is (= [1.0 :policy]
+             (prior (ev/with-acquisition-policy view :skip
+                                                (constantly :skip)) :c)))
+      (is (= [[:a :bounded-sample] [:special :bounded-sample]
+              [:b :bounded-sample]]
+             @calls)))))
 
 (deftest join-priors-and-normalization
   (with-open [^Closeable conn (database)]

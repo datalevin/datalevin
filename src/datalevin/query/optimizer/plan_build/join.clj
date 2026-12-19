@@ -379,7 +379,7 @@
     (let [ratio (reusable-link-ratio entry prev-plan index)]
       (when ledger (acq/ratio! ledger attr ratio))
       (* ^long prev-size (double ratio)))
-    (let [ratio (evidence/fanout-prior db ledger attr)]
+    (let [ratio (evidence/fanout-prior db ledger attr ratios)]
       (.put ratios ratio-key ratio)
       (* ^long prev-size ratio))))
 
@@ -395,7 +395,7 @@
     (estimate-round
       (cond
         (< 0 ssize)
-        (let [matching-degree (evidence/fanout-prior db ledger attr)
+        (let [matching-degree (evidence/fanout-prior db ledger attr ratios)
               floor           (max matching-degree (double c/magic-link-ratio))
               summary         (acq/sample-degrees
                                 ledger db build-cache sample attr index floor)
@@ -655,19 +655,21 @@
                         (plan-population ctx plan)))]
     (assoc plan ::population/context (assoc ctx :side side))))
 
+(defn join-ledger [db link-e link prev-plan new-base-plan]
+  (let [ctx (::population/context new-base-plan)]
+    (when (or ctx (evidence/detailed? db))
+      (let [producer (when ctx
+                       (or (:side (::population/context prev-plan))
+                           (plan-population ctx prev-plan)))]
+        (acq/join-context
+          (evidence/join-request
+            db link-e link (:size prev-plan) (:size new-base-plan)
+            producer ctx))))))
+
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
    new-base-plan]
-  (let [ctx       (::population/context new-base-plan)
-        ledger    (when (or ctx (evidence/detailed? db))
-                    (let [producer
-                          (when ctx
-                            (or (:side (::population/context prev-plan))
-                                (plan-population ctx prev-plan)))]
-                      (acq/join-context
-                        (evidence/join-request
-                          db link-e link (:size prev-plan) (:size new-base-plan)
-                          producer ctx))))
+  (let [ledger    (join-ledger db link-e link prev-plan new-base-plan)
         ;; Standalone cost requests can lack a native search context.
         native    (when ratios
                     (primary-join-size db sources rules link-e link ratios

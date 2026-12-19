@@ -145,6 +145,39 @@
     (d/transact! conn [[:db/retract 3 :a 20]])
     (is (zero? (stored-count conn :a)))))
 
+(deftest bulk-load-and-missing-fanout-counters
+  (let [schema {:movie {:db/valueType :db.type/ref}
+                :actor {:db/valueType :db.type/ref}
+                :role  {:db/valueType :db.type/long}}
+        datoms (mapcat (fn [e]
+                         [(d/datom e :movie (inc (mod e 1000)))
+                          (d/datom e :actor (min e 5001))
+                          (d/datom e :role (mod e 5))])
+                       (range 1 10001))
+        db     (d/fill-db (d/empty-db nil schema {:closed-schema? true})
+                          datoms)
+        store  (:store db)
+        kv     (db/standalone-local-kv db)
+        key    #(card/count-key (get-in (i/schema store) [% :db/aid]))
+        stored #(i/get-value kv c/meta (key %) :int-int :id)]
+    (try
+      (is (= 1000 (stored :movie)))
+      (is (= 5 (stored :role)))
+      (i/transact-kv kv [[:del c/meta (key :movie) :int-int]
+                         [:del c/meta (key :actor) :int-int]
+                         [:del c/meta (key :role) :int-int]])
+      (is (< (Math/abs (- 10.0 (double (i/default-ratio store :movie))))
+             1.0e-9))
+      (is (= 2000.0 (i/default-ratio store :role)))
+      ;; Half the rows share a key. Averaging sampled degrees would give
+      ;; roughly 2500 instead of the true fanout of about two.
+      (is (< 1.5 (double (i/default-ratio store :actor)) 2.5))
+      (is (= 5001 (d/cardinality db :actor)))
+      (is (= 1000 (d/cardinality db :movie)))
+      (is (nil? (stored :movie)))
+      (is (nil? (stored :role)))
+      (finally (d/close-db db)))))
+
 (defn- now [] (System/currentTimeMillis))
 
 (deftest test-uuid

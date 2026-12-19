@@ -17,6 +17,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :refer [column-var]]
@@ -153,11 +154,16 @@
         root             (first (:steps (first prefix)))
         ;; The terminal EAV step caches the qualifying result by entity
         ;; within each pipeline. Charge each partition for the whole domain.
+        domain
+        (when-not (false? (get-in check [:attrs-v 0 1 :cache-eids?]))
+          (evidence/distinct-values database (ffirst (:attrs-v lookup))
+                                    :witness-checks))
+        workers (long (.availableProcessors (Runtime/getRuntime)))
         check-keys
-        (if (false? (get-in check [:attrs-v 0 1 :cache-eids?]))
-          Long/MAX_VALUE
-          (* (long (.availableProcessors (Runtime/getRuntime)))
-             (long (i/cardinality store (ffirst (:attrs-v lookup))))))]
+        (if (and domain
+                 (<= (long domain) (quot Long/MAX_VALUE workers)))
+          (* workers (long domain))
+          Long/MAX_VALUE)]
     (loop [i      0
            sample (sampling/initial-sample store root sampling/sample-limit)
            work   {}]

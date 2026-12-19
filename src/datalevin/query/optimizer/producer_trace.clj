@@ -61,12 +61,13 @@
                              (outcome memo alt (= winner selected-idxs)))}))
              choices)})))
 
-(defn bases! [entity group base proposed scan bounded retained]
+(defn bases! [entity group base proposed scan bounded primary retained]
   (let [ordered (fn [kind plan]
                   (cond-> {:kind kind :attr (:attr proposed)
                            :outcome (cond
                                       (nil? plan) :declined
-                                      (identical? retained plan) :retained
+                                      (or (identical? primary plan)
+                                          (identical? retained plan)) :retained
                                       (= (:cost plan) (:cost retained)) :tie
                                       :else :dominated)}
                     plan (assoc :cost (:cost plan) :size (:size plan))))]
@@ -74,32 +75,31 @@
       {:stage :initial-producers :entity entity :group group
        :alternatives
        (cond-> [{:kind :initial-scan :attr (:attr (first (:steps base)))
-                 :cost (:cost base) :size (:size base) :outcome :retained}
+                 :cost (:cost base) :size (:size base)
+                 :outcome (if (identical? base primary) :retained :dominated)}
                 (ordered (:kind proposed) scan)]
          scan (conj (cond-> (ordered :group-membership bounded)
                       bounded (assoc :membership (:membership bounded)))))})))
 
-(defn grouping! [ordinary grouped work sort-cost saved wins?]
-  (record!
-    {:stage :grouped-finish
-     :group (get-in grouped [:prefix-opportunity :consumer :key])
-     :alternatives
-     (mapv (fn [kind plan charge selected?]
-             (let [sort (if (= kind :ordered)
-                          (- (double sort-cost) (double saved))
-                          (double sort-cost))]
-               {:kind kind :size (:size plan)
-                :cost (+ (double (:cost plan)) (double charge) sort)
-                :cost-breakdown {:prefix (:cost plan) :grouping charge
-                                 :enforcer sort}
-                :outcome (cond
-                           selected? :selected
-                           (== (+ (double (:cost ordinary)) (double work)
-                                  (double saved))
-                               (double (:cost grouped))) :tie
-                           :else :higher-cost)}))
-           [:unordered :ordered] [ordinary grouped] [work 0.0]
-           [(not wins?) wins?])}))
+(defn grouping! [ordinary grouped plain ordered wins?]
+  (let [hint  (:prefix-opportunity grouped)
+        total (fn [plan finish]
+                (+ (double (:cost plan)) (double (:grouping finish))
+                   (double (:enforcer finish))))
+        tie?  (= (total ordinary plain) (total grouped ordered))]
+    (record!
+      {:stage :grouped-finish
+       :group (get-in hint [:consumer :key])
+       :estimated-groups (:estimated-groups hint)
+       :alternatives
+       (mapv (fn [kind plan finish selected?]
+               {:kind kind :size (:size plan) :cost (total plan finish)
+                :cost-breakdown (assoc finish :prefix (:cost plan))
+                :outcome (cond selected? :selected
+                               tie? :tie
+                               :else :higher-cost)})
+             [:unordered (if (:reorder? hint) :replay :ordered)]
+             [ordinary grouped] [plain ordered] [(not wins?) wins?])})))
 
 (defn- describe [{:keys [pattern entity-sym source-sym] :as candidate}]
   (cond-> (select-keys candidate [:clause-idx :rule :saving :fanout])

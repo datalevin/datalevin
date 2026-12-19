@@ -33,12 +33,12 @@
     (let [cols (:cols step)]
       (every? #(some? (find-index % cols)) vars))))
 
-(defn- insert-filter-step
-  "Insert after the first step that supplies every dependency."
-  [plans vars make-step]
+(defn filter-position
+  "First stage and step supplying every dependency, including aliases."
+  [plans vars]
   (loop [idx 0]
     (when (< idx (count plans))
-      (let [steps (vec (:steps (nth plans idx)))
+      (let [steps (:steps (nth plans idx))
             pos   (first
                     (keep-indexed
                       (fn [i step]
@@ -46,20 +46,23 @@
                                       vars)
                           i))
                       steps))]
-        (if (some? pos)
-          (let [pos (long pos)
-                pos (+ pos
-                       (count (take-while
+        (if (some? pos) [idx pos] (recur (inc idx)))))))
+
+(defn- insert-filter-step
+  [plans vars make-step]
+  (when-let [[idx pos] (filter-position plans vars)]
+    (let [steps (vec (:steps (nth plans idx)))
+          pos   (long pos)
+          pos   (+ pos (count (take-while
                                 #(#{:tuple-predicate :not-join}
                                    (qplan/step-type %))
                                 (subvec steps (inc pos)))))]
-            ;; Later samples were computed before the filter was inserted.
-            (assoc-in (vec plans) [idx :steps]
-                      (into (conj (subvec steps 0 (inc pos))
-                                  (make-step (nth steps pos)))
-                            (map #(assoc % :result nil :sample nil))
-                            (subvec steps (inc pos)))))
-          (recur (inc idx)))))))
+      ;; Later samples were computed before the filter was inserted.
+      (assoc-in (vec plans) [idx :steps]
+                (into (conj (subvec steps 0 (inc pos))
+                            (make-step (nth steps pos)))
+                      (map #(assoc % :result nil :sample nil))
+                      (subvec steps (inc pos)))))))
 
 (defn- plan-tuple-predicates
   [{:keys [plan late-clauses] :as context}]
@@ -91,22 +94,23 @@
   [place-existence {:keys [sources rules] :as context} src plans clauses]
   (let [plans    (vec plans)
         decision (place-existence context src plans clauses)
-        plan-idx (:site decision)
-        selected (plans plan-idx)
-        previous (peek (:steps selected))
-        steps
-        (mapv
-          (fn [clause]
-            (qplan/->NotJoinStep
-              clause (shape/not-join-vars clause) sources rules
-              (:out previous) (:out previous) (:cols previous)
-              (:strata previous) (:seen-or-joins previous)))
-          clauses)]
+        sites    (or (:placements decision)
+                     (repeat (count clauses) (:site decision)))
+        planned
+        (reduce
+          (fn [out [i clause]]
+            (let [prev (peek (:steps (out i)))
+                  step (qplan/->NotJoinStep
+                         clause (shape/not-join-vars clause) sources rules
+                         (:out prev) (:out prev) (:cols prev)
+                         (:strata prev) (:seen-or-joins prev))]
+              (update-in out [i :steps] conj step)))
+          plans (map vector sites clauses))]
     (when qplan/*explain*
       (vswap! qplan/*explain* update :existence-placement (fnil conj [])
               (assoc decision :clauses clauses)))
     ;; Root comparison consumes the cost of the completed component.
-    (cond-> (assoc plans plan-idx (update selected :steps into steps))
+    (cond-> planned
       (:cost decision)
       (assoc-in [(dec (count plans)) :cost]
                 (estimate-round (:cost decision))))))

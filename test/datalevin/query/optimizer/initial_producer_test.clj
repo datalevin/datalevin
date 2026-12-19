@@ -4,6 +4,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.aggregate :as agg]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
    [datalevin.query.optimizer.plan-build.producer :as producer]
@@ -81,6 +82,12 @@
                      (long (:cost (second scans)))))
               (is (pos? (get-in finish [0 :cost-breakdown :enforcer])))
               (is (zero? (get-in finish [1 :cost-breakdown :enforcer])))
+              (let [winner (if ordered? (second finish) (first finish))
+                    root   (:selected-plan-alternative result)]
+                (is (= (select-keys (:cost-breakdown winner)
+                                    [:grouping :enforcer])
+                       (select-keys (:cost-breakdown root)
+                                    [:grouping :enforcer]))))
               (is (= (if ordered?
                        [:higher-cost :selected]
                        [:selected :higher-cost])
@@ -127,11 +134,41 @@
                   agg    (:unique-group-aggregation report)]
               (is (= outcomes (mapv :outcome (rest (:alternatives scans)))))
               (is (= expected (:result report) (d/q form @conn) (prepare [])))
-              (is (= 0.0 (get-in report [:selected-plan-alternative
-                                         :cost-breakdown :enforcer])))
-              ;; The EAV batch sorts by entity. The complete replay must
-              ;; retain all 72 pairs even when a team occurs in many runs.
+              (let [finish (:alternatives (decision report :grouped-finish))
+                    root   (get-in report [:selected-plan-alternative
+                                           :cost-breakdown])]
+                (is (= (= 120 limit) (zero? (double (:enforcer root)))))
+                (when (= 119 limit)
+                  (is (= :replay (:kind (second finish))))
+                  (is (= :selected (:outcome (first finish))))
+                  (is (= (mapv #(get-in % [:cost-breakdown :enforcer]) finish)
+                         (repeat 2 (:enforcer root))))))
               (is (= (= 120 limit) (= :ordered-count (:aggregation agg)))))))
+        ;; A more expensive membership build can still avoid replay.
+        (binding [c/magic-cost-hash-join 100.0
+                  q/*plan-cache* (LRUCache. 16)]
+          (let [report (explain form)
+                [_ scan semi] (:alternatives
+                                (decision report :initial-producers))]
+            (is (< (long (:cost scan)) (long (:cost semi))))
+            (is (= :retained (:outcome semi)))
+            (is (= :ordered-count
+                   (get-in report [:unique-group-aggregation :aggregation])))
+            (is (= expected (:result report)))))
+        (binding [agg/*unique-group-aggregation?* false]
+          (let [report (explain form)]
+            (is (nil? (decision report :grouped-finish)))
+            (is (nil? (:unique-group-aggregation report)))
+            (is (= expected (:result report)))))
+        ;; A materialized lookup can remove the ordered alternative. The
+        ;; sort still sees only the 20 teams, never the 1440 witnesses.
+        (binding [c/init-exec-size-threshold 1000
+                  q/*plan-cache* (LRUCache. 16)]
+          (let [report (explain form)]
+            (is (= expected (:result report)))
+            (is (= (* 20.0 (/ (Math/log 20.0) (Math/log 2.0)))
+                   (get-in report [:selected-plan-alternative
+                                   :cost-breakdown :enforcer])))))
         (let [desc   (into (pop form) '[[?team :desc] :offset 2 :limit 4])
               report (explain desc)
               finish (decision report :grouped-finish)
@@ -158,12 +195,13 @@
 (deftest charge-for-the-required-sort
   (let [ordinary {:size 1000 :cost 100}
         prefer?  (fn [order]
-                   (enumeration/prefer-grouping?
-                     ordinary
-                     {:size 1000 :cost 150
-                      :prefix-opportunity
-                      {:consumer {:key-column 1 :ordering order}
-                       :estimated-groups 20}}))]
+                   (:prefix-opportunity
+                     (enumeration/finish-grouping
+                       ordinary
+                       {:size 1000 :cost 150
+                        :prefix-opportunity
+                        {:consumer {:key-column 1 :ordering order}
+                         :estimated-groups 20}})))]
     (binding [c/magic-cost-hash-join-output-cell 0.0]
       (is (prefer? [1 :asc]))
       (is (not (prefer? [0 :asc])))

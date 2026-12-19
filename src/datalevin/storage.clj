@@ -185,6 +185,11 @@
   (or (get-value lmdb c/meta :max-tx :attr :long)
       c/tx0))
 
+(defn stored-cardinality
+  "Read the maintained AVE counter. Missing counters never trigger a scan."
+  [lmdb aid]
+  (get-value lmdb c/meta (card/count-key aid) :int-int :id))
+
 (defn- init-state-sync-ms
   [lmdb]
   (long (or (get-value lmdb c/meta :last-modified :attr :long) 0)))
@@ -981,11 +986,13 @@
 
   (default-ratio [this a]
     (with-read-schema [schema]
-      (if (:db/unique (schema a))
-        1.0
-        (cd/with-snapshot lmdb
-          (let [n ^long (.cardinality this a)]
-            (if (zero? n) 1.0 (/ (double (.a-size this a)) n)))))))
+      (let [{:db/keys [aid unique noindex]} (schema a)]
+        (if (or unique noindex (nil? aid))
+          1.0
+          (cd/with-snapshot lmdb
+            (if-some [n (stored-cardinality lmdb aid)]
+              (if (zero? (long n)) 1.0 (/ (double (.a-size this a)) (long n)))
+              (scans/legacy-fanout lmdb schema a (.a-size this a))))))))
 
   (analyze [this a]
     (analyze-attributes this a i/e-sample i/default-ratio))
@@ -1027,7 +1034,7 @@
             aid   (:db/aid props)]
         (if (and aid
                  (not (:db/noindex props)))
-          (or (get-value lmdb c/meta (card/count-key aid) :int-int :id)
+          (or (stored-cardinality lmdb aid)
               ;; Existing databases acquire a counter on the first write.
               (key-range-count
                 lmdb c/ave
