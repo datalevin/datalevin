@@ -4,7 +4,9 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan :as plan]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
@@ -168,6 +170,27 @@
         (is (true? (get-in (explain rare) [:prefix-acquisition :cache-hit?])))
         (is (= 1 (count (filter #(re-find #"Filter by" %)
                                 (mapcat :steps (get-in info [:plan '$ 0]))))))
+        (testing "counts from the same prefix and revision can settle the order"
+          (d/with-read-transaction [view conn]
+            (let [pred  (peek common)
+                  cuts  {[pred '[[?x :a ?v] [?z :c ?v] [?y :b ?v]]]
+                         {:rows 6000 :left 6000 :right 1}
+                         [pred '[[?y :b ?v] [?z :c ?v]]]
+                         {:rows 6050 :left 6050 :right 1}}
+                  rates {:unit 1 :plan 1 :flat 1 :cursor [0 2.5]
+                         :scalar [0 2.5] :posting 1 :ranks 2 :batch [1 1 1]}
+                  run   (fn [rev]
+                          (let [facts {:store (:store view) :revision rev
+                                       :cuts cuts}]
+                            (pricing/call-with-prices
+                              (assoc rates :prefix-counts facts) :shared
+                              #(d/explain {:run? true} common view))))
+                  now   (run (evidence/revision view))
+                  stale (run -1)]
+              (is (= (set (:result other)) (set (:result now))
+                     (set (:result stale))))
+              (is (empty? (get-in now [:prefix-acquisition :trials])))
+              (is (seq (get-in stale [:prefix-acquisition :trials]))))))
         (testing "a pending check is priced and still runs on the selected plan"
           (let [info   (d/explain {:run? true :evidence? true}
                                   (conj rare anti) db)

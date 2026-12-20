@@ -12,6 +12,7 @@
   Only the selected action can touch the index."
   (:require
    [datalevin.constants :as c]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates :as est]))
 
@@ -67,13 +68,16 @@
   [price visits bounds offers]
   (let [now       (price visits)
         incumbent (cheaper now)
-        ceiling   (saving-limit price bounds incumbent now)
+        ceiling   (if (seq offers)
+                    (saving-limit price bounds incumbent now)
+                    0.0)
         evaluate
         (fn [{:keys [outcomes integrate cost] :as offer}]
           (let [offer (dissoc offer :outcomes :integrate)]
             (cond
               (<= ceiling 0.0) (assoc offer :reason :settled)
-              (<= ceiling (double cost)) (assoc offer :reason :too-expensive)
+              (<= ceiling (+ (double cost) (double (:e offer 0.0))))
+              (assoc offer :reason :too-expensive)
               (not (or outcomes integrate)) (assoc offer :reason :no-model)
               :else
               (let [result (if integrate
@@ -92,6 +96,8 @@
     (cond-> {:incumbent incumbent :cost (get now incumbent) :costs now
              :offers quotes :action (or (:method best) :execute)}
       bounds (assoc :bounds bounds)
+      (and bounds
+           (seq offers)) (assoc :saving-limit (max 0.0 ceiling))
       (nil? best)
       (assoc :reason (if (seq offers)
                        (or (:reason (first quotes)) :not-profitable)
@@ -113,27 +119,58 @@
          [p (visits (+ mean up))]])
       [[1.0 (visits mean)]])))
 
+(defn- uncached-points
+  "The current price has zero switching gain. Preserve the original
+  mass of all other points, combining adjacent equal estimates."
+  [current points]
+  (reduce (fn [out [w v :as point]]
+            (cond
+              (= current v) out
+              (= v (second (peek out)))
+              (conj (pop out) [(+ (double w) (double (first (peek out)))) v])
+              :else (conj out point)))
+          [] points))
+
 (defn- quote-probe
-  [visits mean weight mode offer]
+  [visits mean weight mode costs current offer]
   (let [n      (long (:positions offer))
         access (or (:access offer) (:method offer))
         ;; Pure model callers may supply a batch without a storage provider.
         access (if (= access :degrees) :scalar access)
-        work   (acq/degree-work access n (:runs offer) (:keys offer))
-        calls  (+ (long (:degree-lookups work 0))
-                  (long (:boundary-ranks work 0))
-                  (long (:cursor-setups work 0))
-                  (long (:batch-native-calls work 0)))
-        io     (+ (* calls (double c/magic-cost-link-probe))
-                  (* (long (:batch-keys work 0))
-                     (double c/magic-cost-link-retrieval)))
-        cpu    (est/estimate-row-evaluation-cost 2)
-        ;; Keep the previous rule for paired runs until calibration.
-        seeks  (case (:method offer) :posting 1 :ranks 2 n)
-        flat   (* (long seeks) (double c/magic-cost-link-probe))]
-    (cond-> (assoc offer :cost (+ (if (= mode :by-method) io flat) cpu)
-                   :outcomes #(outcomes visits mean weight n))
-      (:access offer) (assoc :work work :method-cost (+ io cpu)))))
+        work   (acq/degree-work access n (:runs offer) (:keys offer))]
+    (if pricing/*profile*
+      (let [points (uncached-points current (outcomes visits mean weight n))]
+        (pricing/quote (assoc offer :work work :outcomes (constantly points))
+                       (pricing/degree-cost access work (:keys offer))
+                       (or (:plan-count (meta costs))
+                           (count (dissoc costs :rival)))
+                       (count points)))
+      (let [calls  (+ (long (:degree-lookups work 0))
+                      (long (:boundary-ranks work 0))
+                      (long (:cursor-setups work 0))
+                      (long (:batch-native-calls work 0)))
+            io     (+ (* calls (double c/magic-cost-link-probe))
+                      (* (long (:batch-keys work 0))
+                         (double c/magic-cost-link-retrieval)))
+            cpu    (est/estimate-row-evaluation-cost 2)
+            seeks  (case (:method offer) :posting 1 :ranks 2 n)
+            flat   (* (long seeks) (double c/magic-cost-link-probe))
+            cost   (+ (if (= mode :by-method) io flat) cpu)]
+        (cond-> (assoc offer :cost cost
+                       :outcomes #(outcomes visits mean weight n))
+          (:access offer) (assoc :work work :method-cost (+ io cpu)))))))
+
+(defn- replay-offer
+  [{:keys [population index]} offset offer]
+  (if (:replay-id pricing/*profile*)
+    (let [draw (cond
+                 (:rows offer)
+                 (mapv #(aget ^objects % (int index)) (:rows offer))
+                 (some? (:lo offer)) [(:lo offer) (:hi offer)]
+                 :else (:draw offer))]
+      (assoc (dissoc offer :rows)
+             :population population :offset offset :draw draw))
+    (dissoc offer :rows)))
 
 (defn- prepare
   [{:keys [size prior limit ceiling span price] :as order} ^long n ^double sum]
@@ -154,12 +191,13 @@
                     (prepare! n batch)
                     {:method :degrees :positions batch}))
         offers  (cond-> []
-                  span (conj span)
-                  drawn (conj (dissoc drawn :rows)))]
+                  span (conj (replay-offer order n span))
+                  drawn (conj (replay-offer order n drawn)))]
     (assoc order :draws n :sum sum :visits current
            :batch (:rows drawn)
            :costs costs :best ((cheaper costs) costs)
-           :quotes (mapv #(quote-probe visits mean weight (:mode order) %)
+           :quotes (mapv #(quote-probe visits mean weight (:mode order)
+                                       costs current %)
                          offers))))
 
 (defn- consider
@@ -259,7 +297,7 @@
     (long (reduce (fn [^long rows ratio]
                     (min n (Math/round (* rows (double ratio)))))
                   passed links))
-    n))
+    (if (seq (:early order)) n 0)))
 
 (defn- check-costs
   "For a fixed scalar pass count each schedule is affine in the check
@@ -320,33 +358,91 @@
             (/ total (inc n))))]
     {:expected-saving (max 0.0 (double gain)) :evaluations (* 2 (inc n))}))
 
+(defn- schedule-count ^long [order]
+  (inc (count (:early order))))
+
+(defn- restrict-scalar [bounds ^double p]
+  (if-let [[lo hi] bounds]
+    (max (double lo) (min (double hi) p))
+    p))
+
+(defn- scalar-points [{:keys [rates pass-bounds]} n]
+  (let [n (long n)]
+    (uncached-points
+      rates
+      (map (fn [[w p]] [w (restrict-scalar pass-bounds p)])
+           (pass-cells n (inc n))))))
+
 (defn- prefix-offer
   [{:keys [quote] :as order} other]
   (let [{:keys [positions cost check? shared?]} quote
-        n (long positions)]
-    (cond-> {:method :sample-prefix :positions positions :cost cost}
-      (:work quote) (assoc :work (:work quote))
-      check? (assoc :integrate #(joint-prediction %1 %2 order
-                                                   (when shared? other)))
-      (not check?) (assoc :outcomes #(pass-cells n (inc n))))))
+        n     (long positions)
+        offer (cond-> {:method :sample-prefix :positions positions :cost cost}
+                (:work quote) (assoc :work (:work quote))
+                check? (assoc :integrate
+                              #(joint-prediction %1 %2 order
+                                                 (when shared? other))))]
+    (if pricing/*profile*
+      (let [points (when-not check? (scalar-points order n))
+            plans  (+ (schedule-count order)
+                      (if shared? (schedule-count other) 0))
+            scoped (cond-> offer
+                     points (assoc :outcomes (constantly points))
+                     (:population order)
+                     (assoc :population [(:population order)
+                                         (when shared? (:population other))]))]
+        (pricing/quote scoped cost plans
+                       (if check? (* 2 (inc n)) (count points))))
+      (cond-> offer
+        (not check?) (assoc :outcomes #(pass-cells n (inc n)))))))
+
+(defn comparison-bounds
+  "For x < y, count x <= k and y <= k over the SAME prefix witnesses.
+  At least left - right pass and at least right - left fail. Marginals
+  over distinct keys, estimates and samples do not establish this."
+  [{:keys [rows left right]}]
+  (when (and (int? rows)
+             (int? left)
+             (int? right)
+             (pos? (long rows))
+             (<= 0 (long left) (long rows))
+             (<= 0 (long right) (long rows)))
+    (let [n     (long rows)
+          delta (- (long left) (long right))]
+      [(/ (double (max 0 delta)) n)
+       (/ (double (+ n (min 0 delta))) n)])))
+
+(defn- restrict-pass [bounds rates]
+  (if bounds
+    (let [p    (double (if (map? rates) (:pass rates) rates))
+          pass (restrict-scalar bounds p)]
+      (if (map? rates) (assoc rates :pass pass) pass))
+    rates))
+
+(defn- prefix-state [order rates]
+  (let [rates (restrict-pass (:pass-bounds order) rates)]
+    (assoc order :rates rates :scores (scores order rates))))
 
 (defn- prefix-decision [states i]
-  ;; Keep the identity of every schedule across outcomes. A shared trial
-  ;; moves both prices, including that of the current winner.
+  ;; Each independent trial updates one order. Reuse the actual prices
+  ;; of all other orders, including when evaluating hypothetical outcomes.
   (let [order  (states i)
         quote  (:quote order)
+        bounds (or (:pass-bounds order) [0.0 1.0])
         price  (fn [result]
                  (reduce-kv
                    (fn [out j state]
-                     (let [rates (cond
-                                   (= i j) result
-                                   (:shared? quote) (or (:other result) result)
-                                   :else (:rates state))]
-                       (reduce-kv #(assoc %1 [j %2] %3)
-                                  out (scores state rates))))
+                     (let [prices
+                           (if (or (= result (:rates order))
+                                   (not (or (= i j) (:shared? quote))))
+                             (:scores state)
+                             (scores state
+                                     (restrict-pass (:pass-bounds state)
+                                                    result)))]
+                       (reduce-kv #(assoc %1 [j %2] %3) out prices)))
                    (array-map) states))
         offers (if quote [(prefix-offer order (second states))] [])]
-    (decision price (:rates order) [0.0 1.0] offers)))
+    (decision price (:rates order) bounds offers)))
 
 (defn- finish-prefixes [states trials choices]
   (let [[i site] (:incumbent (first choices))
@@ -363,7 +459,14 @@
   observation. A failed trial leaves the original plan in place."
   [orders read!]
   {:pre [(<= 1 (count orders) 2)]}
-  (loop [states (mapv #(assoc % :rates 0.5) orders)
+  (loop [states
+         (mapv (fn [{:keys [early counted-cut] :as order}]
+                 ;; A scalar bound alone cannot settle a keyed test.
+                 (let [bounds (when (and counted-cut
+                                         (empty? early))
+                                (comparison-bounds counted-cut))]
+                   (prefix-state (assoc order :pass-bounds bounds) 0.5)))
+               orders)
          trials []]
     (let [choices (mapv #(prefix-decision states %) (range (count states)))]
       (if-some [i (next-order choices)]
@@ -371,9 +474,9 @@
               trial  (assoc result :index i :choices choices)
               done   (conj trials trial)]
           (if (:pass result)
-            (recur (cond-> (update states i #(-> % (dissoc :quote)
-                                                  (assoc :rates result)))
-                     (:other result) (assoc-in [1 :rates] (:other result)))
+            (recur (cond-> (update states i
+                                   #(prefix-state (dissoc % :quote) result))
+                     (:other result) (update 1 prefix-state (:other result)))
                    done)
             {:winner 0 :trials done :reason (:reason result)}))
         (finish-prefixes states trials choices)))))

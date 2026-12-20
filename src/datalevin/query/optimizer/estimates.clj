@@ -16,6 +16,7 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.degree :as degree]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-util :as qu])
@@ -355,7 +356,8 @@
 (defn estimate-link-cost
   [^long outer-size ^long result-size]
   (estimate-round
-    (+ (* outer-size ^double c/magic-cost-link-probe)
+    (+ (pricing/setup)
+       (* outer-size ^double c/magic-cost-link-probe)
        (* result-size ^double c/magic-cost-link-retrieval))))
 
 (defn estimate-hash-join-cost

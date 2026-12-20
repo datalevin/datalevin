@@ -699,14 +699,13 @@
         charges   (offer-work work decisions
                               :prefix-offers :prefix-evaluations)
         failed    (count (remove :pass trials))
-        ;; Each round calls the current price for each order, even if
-        ;; only its rival changed. Count every schedule actually priced.
-        rounds    (concat (map :choices trials) [(:choices result)])
-        repriced  (reduce + 0 (for [round (next rounds)
-                                    choice round]
-                                (count (:costs choice))))]
+        initial   (or (:choices (first trials)) (:choices result))
+        repriced  (reduce + 0 (for [{:keys [index pass other]} trials
+                                    :when pass
+                                    i (if other [index 1] [index])]
+                                (inc (count (:early (prices i))))))]
     (trace-search! :prefix (count trials)
-                   (:incumbent (first (first rounds)))
+                   (:incumbent (first initial))
                    (:incumbent (first (:choices result))))
     (record! (assoc result :quantity :prefix-selection :source :native
                     :predicate (pop/describe clause) :check (pop/describe check)

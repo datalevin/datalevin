@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.aggregate :as agg]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost
@@ -935,10 +936,12 @@
         runtime   (if (or rules (seq qualified))
                     [qresolve/*resolver-mode* rules qualified]
                     qresolve/*resolver-mode*)]
-    (if (snapshot/scoped?)
-      (when-let [revisions (source-revisions sources)]
-        [runtime revisions])
-      runtime)))
+    ;; A replay must neither consume nor publish ordinary cached plans.
+    (when-not pricing/*profile*
+      (if (snapshot/scoped?)
+        (when-let [revisions (source-revisions sources)]
+          [runtime revisions])
+        runtime))))
 
 (defn- function-bindings [parsed-q]
   (when-not (qresolve/server-safe-resolver?)

@@ -19,6 +19,8 @@
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.filters :as schedule]
+   [datalevin.query.optimizer.population :as population]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
@@ -661,7 +663,7 @@
         (vswap! *work* update :prefix-quote-calculations (fnil inc 0)))
       (let [n    (min (.size ^List rows) (long *sample-size*)
                       acquisition/initial-batch)
-            work (when *work*
+            work (when (or *work* pricing/*profile*)
                    (volatile! {:consumed-rows n :predicate-tests n
                                :check-keys (if early n 0)}))
             cost (loop [i     0
@@ -678,11 +680,17 @@
                                   :posting-entries out :sample-pairs out}))
                        (recur (inc i)
                               (+ total
-                                 (* 2 in (double c/magic-cost-link-probe))
+                                 (pricing/setup)
+                                 (* in (double c/magic-cost-link-probe))
+                                 (if pricing/*profile*
+                                   (pricing/degree-cost
+                                     :scalar {:degree-lookups in} nil)
+                                   (* in (double c/magic-cost-link-probe)))
                                  (* out (double c/magic-cost-link-retrieval))
                                  (est/materialized-output-cost
                                    (est/estimate-round out) width))))
-                     (+ total (est/estimate-row-evaluation-cost (+ n 2))
+                     (+ total (est/estimate-row-evaluation-cost
+                                (if pricing/*profile* n (+ n 2)))
                         (if early (* n (check-unit)) 0.0))))]
         (when (and (pos? n)
                    (<= n (long *max-rows*)))
@@ -817,10 +825,13 @@
       (let [common (prefix-quote (:plan a) site nil)
             cost   (+ (double (:cost qa)) (double (:cost qb))
                       (- (double (:cost common)))
-                      (est/estimate-row-evaluation-cost 2))]
+                      (if pricing/*profile*
+                        0.0
+                        (double (est/estimate-row-evaluation-cost 2))))]
         [(assoc a :quote
-                (cond-> (assoc qa :shared? true :cost cost)
-                  *work*
+                (cond-> (assoc qa :shared? true :cost cost
+                               :check? (or (:check? qa) (:check? qb)))
+                  (:work qa)
                   (assoc :work (merge-with - (merge-with + (:work qa)
                                                          (:work qb))
                                            (:work common)))))
@@ -881,6 +892,51 @@
                      {:site (if (= :prefix k) (:late order) k) :cost cost})
                    (:prices choice))))))
 
+(defn- comparison-scope
+  "Only unrestricted, fresh entity bindings on a common value have this
+  witness population. Preserve every pattern through the comparison."
+  [clause {:keys [plan site]}]
+  (let [steps (mapv (comp first :steps) (subvec plan 0 (inc (long site))))
+        root  (first steps)
+        [e v] (:vars root)
+        links (rest steps)]
+    (when (and (= '< (ffirst clause))
+               (= 2 (count (:vars root)))
+               (not (:know-e? root))
+               (nil? (:pred root))
+               (nil? (:range root))
+               (nil? (:val root))
+               (every? #(and (= :val-eq (:type %))
+                             (= 1 (:index %))
+                             (nil? (:fidx %))
+                             (symbol? (:var %))) links)
+               (apply distinct? e v (map :var links)))
+      [clause (into [[e (:attr root) v]]
+                    (map (fn [link] [(:var link) (:attr link) v])) links)])))
+
+(defn- replay-cuts
+  "Use only counts already available for the same pinned population.
+  An unrecognised shape, another reader revision or a pending transaction
+  retains the full interval. Never read additional data for this screen."
+  [database clause orders]
+  (let [{:keys [store revision cuts]} (:prefix-counts pricing/*profile*)]
+    (if (and revision
+             (identical? store (:store database))
+             (= revision (evidence/revision database)))
+      (mapv (fn [order]
+              (if-let [cut (some->> (comparison-scope clause order)
+                                    (get cuts))]
+                (assoc order :counted-cut cut)
+                order))
+            orders)
+      orders)))
+
+(defn- prefix-population [clause check order]
+  (population/describe
+    [clause check (:site order) (key-site order)
+     (mapv #(select-keys (first (:steps %)) [:attr :out :index :var])
+           (:plan order))]))
+
 (defn- select-prefix*
   [database incumbent orders [clause raw-check]]
   (let [vars    (shape/collect-vars clause)
@@ -902,7 +958,17 @@
           (let [plans  (share-prefix
                          (cond-> [(assoc base :original? true)]
                            rival (conj rival)))
+                plans  (if (and (nil? check)
+                                (:prefix-counts pricing/*profile*))
+                         (replay-cuts database clause plans)
+                         plans)
                 prices (mapv #(dissoc % :plan) plans)
+                prices (if (:replay-id pricing/*profile*)
+                         (mapv (fn [price plan]
+                                 (assoc price :population
+                                        (prefix-population clause check plan)))
+                               prices plans)
+                         prices)
                 read!  (fn [i]
                          (binding [*sample-size* (get-in plans
                                                         [i :quote :positions])]

@@ -13,6 +13,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
@@ -393,19 +394,26 @@
                  (fn [choice]
                    (vswap! ledger update :decisions (fnil conj []) choice)))
         bound  (visit-ceiling (db/-schema db) previous link base attr)]
-    {:source source :previous previous :ledger ledger :reprice reprice
-     :size (:size previous) :limit limit :mode policy :ceiling bound
-     :span! (when (and (= n limit)
-                       (> n 1))
-              (fn []
-                (let [note (when ledger
-                             #(vswap! ledger assoc-in [:work :span-key-tests]
-                                      %))]
-                  (when-let [span (degree/sample-span sample index note)]
-                    (assoc span :access (:method span))))))
-     :prior (visit-prior db base attr bound) :price prices :report! report
-     :prepare! (acq/degree-preparer ledger db sample index)
-     :read! (acq/degree-reader ledger db attr index)}))
+    (cond->
+      {:source source :previous previous :ledger ledger :reprice reprice
+       :size (:size previous) :limit limit :mode policy :ceiling bound
+       :span! (when (and (= n limit)
+                         (> n 1))
+                (fn []
+                  (let [note (when ledger
+                               #(vswap! ledger assoc-in [:work :span-key-tests]
+                                        %))]
+                    (when-let [span (degree/sample-span sample index note)]
+                      (assoc span :access (:method span))))))
+       :prior (visit-prior db base attr bound) :price prices :report! report
+       :prepare! (acq/degree-preparer ledger db sample index)
+       :read! (acq/degree-reader ledger db attr index)}
+      (:replay-id pricing/*profile*)
+      (assoc :index index :population
+             (population/describe
+               {:source source :target (:tgt link) :attr attr
+                :prefix (mapv #(select-keys % [:attr :out :index :var])
+                              (:steps previous))})))))
 
 (defn- trace-orders! [left a right b]
   ;; A shared price takes minima across sources and loses their identity.
@@ -576,7 +584,13 @@
   [a b]
   (let [[primary other] (if (<= (long (:size a)) (long (:size b)))
                           [a b] [b a])
-        price (fn [v] (merge-with min ((:price a) v) ((:price b) v)))
+        price (fn [v]
+                (let [x     ((:price a) v)
+                      y     ((:price b) v)
+                      costs (merge-with min x y)]
+                  (if pricing/*profile*
+                    (with-meta costs {:plan-count (+ (count x) (count y))})
+                    costs)))
         input (assoc primary :price price)
         [v]   (acquisition/search-orders [input])]
     (finish-pair primary v (assoc other :shared (:ledger primary)) v)))
