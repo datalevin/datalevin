@@ -367,13 +367,11 @@
       (unsupported! :unsupported-initialization))
     (when-not (pos? left) (unsupported! :sample-budget))
     (if range
-      (let [ranks (u/reservoir-sampling (long mcount) size)]
-        (doseq [interval range]
-          (let [bounds (scan/ave-key-range (:db/aid props) type interval)]
-            (db/-init-tuples-controlled
-              database output attr true
-              (assoc policy :sample-indices ranks
-                     :index-range [bounds :avg])))))
+      (db/-init-tuples-controlled
+        database output attr true
+        (assoc policy :sample-ranges
+               {:type type :ranges range :population mcount :limit size
+                :charge! #(charge! budget :range-requests 1)}))
       (do
         ;; Bound seed reads too. An estimated mcount can be smaller than
         ;; the actual population used by the entity sampler.

@@ -75,7 +75,7 @@
                  (rt/own! runtime #(source/release! token)) index))
         member
         (fn [^objects values index]
-          (let [found (index (aget values 0))
+          (let [found (contains? index (aget values 0))
                 not?  (or (= f 'not-in)
                           (and (= 3 (alength values))
                                (aget values 2)))]

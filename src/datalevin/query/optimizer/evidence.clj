@@ -530,6 +530,20 @@
    :scope    (mapv :attr (concat (:bound node) (:free node)))
    :star     (pop/star node pop/clause)})
 
+(defn trace-rejected-sample!
+  "Charge an abandoned draw separately from the fallback's yield."
+  [db init acquired projected]
+  (when *trace*
+    (record!
+      {:quantity :star-sample :source :native :purpose :dimension-point
+       :revision (revision db) :entity (pop/describe (first (:vars init)))
+       :attr (:attr init) :population (:mcount init) :scope (pop/clause init)
+       :reason (if projected :missing-projection :short-draw)
+       :output-rows projected
+       :work {:acquired-rows acquired
+              :consumed-rows (if projected acquired 0)}}))
+  nil)
+
 (defn- star-acquisition
   "Record the work on this candidate even if another plan ultimately wins."
   [request steps]

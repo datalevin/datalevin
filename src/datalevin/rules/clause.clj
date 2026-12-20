@@ -65,12 +65,23 @@
           (binding-form [x]
             (if (sequential? x) (rebuild x (map binding-form x)) (term x)))
           (call [expr]
-            (rebuild expr
-                     (map #(if (and (list? %)
-                                    (not (shape/quoted-form? %)))
-                             (call %)
-                             (term %))
-                          expr)))
+            (rebuild
+              expr
+              (map-indexed
+                (fn [i arg]
+                  (cond
+                    (and (list? arg)
+                         (not (shape/quoted-form? arg)))
+                    (call arg)
+                    ;; LIKE accepts an input as its escape character.
+                    ;; Other map entries are literal data.
+                    (and (= i 3)
+                         (#{'like 'not-like} (first expr))
+                         (map? arg)
+                         (shape/free-var? (:escape arg)))
+                    (update arg :escape f)
+                    :else (term arg)))
+                expr)))
           (rewrite [form node]
             (cond
               (or (instance? Not node)

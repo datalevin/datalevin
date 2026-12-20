@@ -487,6 +487,16 @@
           (when-let [bf (ea->avg-buffer lmdb e aid)]
             (decode lmdb bf)))))))
 
+(defn ^:no-doc sample-ave-rows
+  "Append sampled tuples and return the number drawn before filtering."
+  [lmdb props out mcount ranges pred get-v? charge!]
+  (let [aid   (:db/aid props)
+        vt    (idx/storage-type lmdb props)
+        visit (scans/ave-tuple-visitor lmdb out pred get-v?)]
+    (scans/sample-ave-ranges
+      lmdb aid vt ranges mcount c/init-exec-size-threshold
+      charge! visit)))
+
 (deftype Store [lmdb
                 index-lmdb
                 writer-indexes
@@ -1262,10 +1272,11 @@
       (p/remove-end-scan out)
       out))
 
-  (sample-ave-tuples [store out attr mcount val-ranges vpred get-v?]
+  (sample-ave-tuples [_ out attr mcount val-ranges vpred get-v?]
     (when mcount
-      (let [indices (u/reservoir-sampling mcount c/init-exec-size-threshold)]
-        (.ave-tuples store out attr val-ranges vpred get-v? indices)
+      (with-read-schema [schema]
+        (when-let [props (schema attr)]
+          (sample-ave-rows lmdb props out mcount val-ranges vpred get-v? nil))
         (p/remove-end-scan out))))
 
   (sample-ave-tuples-list [store attr mcount val-ranges vpred get-v?]

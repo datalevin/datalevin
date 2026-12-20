@@ -92,9 +92,8 @@
    (assert (clojure.core/and (coll? coll)
                              (clojure.core/not (map? coll)))
            "function `in` expects a collection")
-   (let [checker (let [s (clojure.core/set coll)]
-                   (if not? #(clojure.core/not (s %)) s))]
-     (checker input))))
+   (let [found? (clojure.core/contains? (clojure.core/set coll) input)]
+     (if not? (clojure.core/not found?) found?))))
 
 (defn not-in
   "Predicate similar to `NOT IN` in SQL,

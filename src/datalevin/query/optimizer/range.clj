@@ -470,15 +470,6 @@
       [[[:closed constant] [:closed constant]]]
       (:range (inequality->range {} operator args variable)))))
 
-(defn- in-convert-range
-  [m [_ coll] not?]
-  (assert (and (coll? coll)
-               (not (map? coll)))
-          "function `in` expects a collection")
-  (apply add-range m
-         (let [ranges (map (fn [v] [[:closed v] [:closed v]]) (sort coll))]
-           (if not? (flip-ranges ranges) ranges))))
-
 (defn- nested-pred
   [helpers f args v]
   (let [len      (count args)
@@ -537,26 +528,33 @@
 (defn- exact-equality-value?
   [value-type value]
   (case value-type
-    (:db.type/long :db.type/ref) (int? value)
+    (:db.type/long :db.type/ref) (exact-inequality-bound? value-type value)
     :db.type/string (and (string? value)
-                         (inline-string-bound? value))
+                         (inline-string-bound? value)
+                         (.canEncode (.newEncoder StandardCharsets/UTF_8)
+                                     ^String value))
     :db.type/keyword (and (keyword? value)
+                          (not (#{c/v0 c/vmax} value))
                           (inline-string-bound? (str value)))
     :db.type/boolean (boolean? value)
     :db.type/uuid (uuid? value)
     :db.type/instant (= java.util.Date (class value))
     false))
 
-(defn- equality-union-range
-  "Use point ranges only for a complete equality union in an exact native
-  domain. Unknown branches, decimal scale, signed zero and serialized values
-  keep the original predicate; no inferred bound may discard their matches."
-  [helpers source m pred v]
-  (when-let [attr-value-type (:attr-value-type helpers)]
-    (when-let [values (equality-union-values pred v)]
-      (let [value-type (attr-value-type source (:attr m))]
-        (when (every? #(exact-equality-value? value-type %) values)
-          (in-convert-range m [v values] false))))))
+(defn- point-ranges
+  "Each point must preserve equality. Its complement also needs the same
+  ordering in AVE and in the decoded comparisons used by a merge scan."
+  [helpers source m values negate?]
+  (if (empty? values)
+    (if negate? m (assoc m :range :empty-range))
+    (when-let [type-of (:attr-value-type helpers)]
+      (let [vt (type-of source (:attr m))]
+        (when (and (or (not negate?) (exact-inequality-range? vt))
+                   (every? #(exact-equality-value? vt %) values))
+          (let [xs     (distinct (seq values))
+                points (map (fn [x] [[:closed x] [:closed x]])
+                            (if negate? (sort xs) xs))]
+            (apply add-range m (if negate? (flip-ranges points) points))))))))
 
 (defn- guarded-prefix-range
   [^String prefix]
@@ -610,7 +608,8 @@
   (let [[f & args] pred]
     (if (some list? pred)
       (or (when (= f 'or)
-            (equality-union-range helpers source m pred v))
+            (when-let [values (equality-union-values pred v)]
+              (point-ranges helpers source m values false)))
           (let [m (push-residual m pred (nested-pred helpers f args v))]
             (if-let [ranges (when (= f 'or)
                               (like-union-ranges helpers source m args v))]
@@ -631,13 +630,20 @@
                 (add-range scan interval)
                 scan))))
         =
-        (if-some [value (equality-constant v args)]
-          (add-range m [[:closed value] [:closed value]])
-          (push-residual m pred (activate-var-pred helpers v pred)))
+        (or (when-some [value (equality-constant v args)]
+              (point-ranges helpers source m [value] false))
+            (push-residual m pred (activate-var-pred helpers v pred)))
         like     (optimize-like helpers m pred args v false)
         not-like (optimize-like helpers m pred args v true)
-        in       (in-convert-range m args false)
-        not-in   (in-convert-range m args true)
+        (in not-in)
+        (let [[input values] args]
+          (or (when (and (= 2 (count args))
+                         (= input v)
+                         (coll? values)
+                         (not (map? values))
+                         (not (sorted? values)))
+                (point-ranges helpers source m values (= f 'not-in)))
+              (push-residual m pred (activate-var-pred helpers v pred))))
         (push-residual m pred
                        (activate-var-pred helpers v pred))))))
 

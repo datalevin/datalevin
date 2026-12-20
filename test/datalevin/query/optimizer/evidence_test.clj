@@ -914,6 +914,28 @@
           (is (= 3 (:acquired-rows work) (:consumed-rows work)))
           (is (= 2 (:sample-rows work))))))))
 
+(deftest rejected-dimension-draw-is-charged-once
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn
+      (concat (for [i (range 1 65)] {:db/id i :rank 8})
+              (for [i (range 65 130)] {:db/id i :score i})
+              [{:db/id 130 :owner 1}]))
+    (binding [c/init-exec-size-threshold 32
+              scan/*root-sample-target* 8]
+      (let [query  '[:find ?o ?s ?e :where
+                     [?o :rank 8] [?o :score ?s] [?e :owner ?o]]
+            info   (d/explain {:evidence? true :run? true} query @conn)
+            facts  (get-in info [:evidence :observations])
+            failed (filter #(= :missing-projection (:reason %)) facts)
+            root   (some #(when (and (= :star-rows (:quantity %))
+                                     (= '?o (:entity %))) %) facts)
+            work   (get-in info [:evidence :work])]
+        (is (empty? (:result info)))
+        (is (= 1 (count failed)))
+        (is (= {:acquired-rows 8 :consumed-rows 8} (:work (first failed))))
+        (is (= 32 (get-in root [:work :acquired-rows])))
+        (is (= 40 (:acquired-rows work) (:consumed-rows work)))))))
+
 (deftest replaceable-sample-ranks
   (with-open [^Closeable conn (database)]
     (let [n     (+ 3 (long c/init-exec-size-threshold))

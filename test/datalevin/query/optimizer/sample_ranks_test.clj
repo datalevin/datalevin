@@ -6,12 +6,59 @@
    [datalevin.interface :as i]
    [datalevin.interpret :as inter]
    [datalevin.query.optimizer.evidence :as ev]
-   [datalevin.test.core :refer [db-fixture]])
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
    [java.util ArrayList]))
 
 (use-fixtures :each db-fixture)
+
+(deftest ranks-address-the-concatenated-scan
+  (let [schema {:v {:db/valueType :db.type/long}
+                :x {:db/valueType :db.type/ref}}
+        values (mapv #(* 2 %) (range 64))]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn
+        (mapv #(hash-map :db/id %1 :v %2 :x %1) (range 1 65) values))
+      (let [store  (:store @conn)
+            spans  [[[:open 0] [:closed 4]]
+                    [[:closed 5] [:open 6]]
+                    [[:closed 8] [:open 16]]]
+            ranks  (long-array [1 2 5])
+            out    (ArrayList.)
+            query  {:find '[?e ?v ?b]
+                    :where ['[?e :v ?v] [(list 'in '?v values)]
+                            '[?b :x ?e]]}]
+        (i/ave-tuples store out :v spans nil true ranks)
+        (is (= [[3 4] [5 8] [8 14]] (mapv vec out)))
+        (is (= [1 2 5] (vec ranks)))
+        (binding [c/init-exec-size-threshold 32]
+          (is (= [2 4 8 10 12 14]
+                 (mapv second
+                       (i/sample-ave-tuples-list store :v 9 spans nil true))))
+          (doseq [seed [0 9]]
+            (binding [u/*reservoir-sampling-seed* seed]
+              (let [info  (d/explain {:run? true :evidence? true} query @conn)
+                    facts (get-in info [:evidence :observations])
+                    work  (some #(when (and (= :star-rows (:quantity %))
+                                            (= '?e (:entity %)))
+                                   (:work %)) facts)]
+                (is (= 64 (count (:result info)) (:range-requests work)))
+                (is (= 32 (:acquired-rows work) (:sample-rows work)))))))))))
+
+(deftest open-start-excludes-the-entire-posting
+  (let [schema {:v {:db/valueType :db.type/long}}
+        span   [[[:open 1] [:open 4]]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv #(hash-map :v %) [1 1 1 2 2 3 4 4]))
+      (let [store (:store @conn)
+            out   (ArrayList.)]
+        (i/ave-tuples store out :v span nil true (long-array [0 2 3]))
+        (is (= [2 3] (mapv second out)))
+        (is (= [2 2 3]
+               (mapv second
+                     (i/sample-ave-tuples-list store :v 8 span nil true))))))))
 
 (defn- sample [db value ranks]
   (let [query [:find '?o '?e :where ['?o :payload value] '[?e :owner ?o]]

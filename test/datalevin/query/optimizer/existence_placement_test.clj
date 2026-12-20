@@ -59,8 +59,10 @@
                     placement/*sample-size* 8]
             (let [ranges [[[:closed 0] [:closed 0]]
                           [[:closed 1] [:closed 1]]]]
-              (is (= [:sample-budget 10 10]
-                     (probe '[?e ?v] ranges false 0))))))
+              ;; Two interval counts and eight draws across both spans.
+              (is (= [[] 10 8] (probe '[?e ?v] ranges false 0)))
+              (is (= [:sample-budget 10 7]
+                     (probe '[?e ?v] ranges false 1))))))
         (testing "a complete expansion can use the last unit"
           (binding [placement/*max-rows* 52
                     placement/*sample-size* 1]

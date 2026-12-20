@@ -33,6 +33,8 @@
    [datalevin.query.predicate :as qpred]
    [datalevin.query.snapshot :refer [map+]]
    [datalevin.query.resolve :as qresolve]
+   [datalevin.storage :as storage]
+   [datalevin.storage.scan :as scans]
    [datalevin.util :as u :refer [concatv]])
   (:import
    [datalevin.db DB]
@@ -293,7 +295,7 @@
             bound [:closed value]]
         (i/ave-tuples store rows (:attr init) [[bound bound]] nil
                       (< 1 (count (:vars init))) (stratified-ranks n k))
-        (when (= k (.size ^List (pipe/remove-end-scan rows))) rows)))))
+        (pipe/remove-end-scan rows)))))
 
 (defn- sparse-reverse-links?
   [db links ^long population]
@@ -330,10 +332,13 @@
         (let [k (min (long *root-sample-target*)
                      (long c/init-exec-size-threshold))]
           (when-let [rows (sample-point-rows store init value k)]
-            (let [^List projected (-sample step db rows)]
-              (when (= k (.size projected))
+            (let [n         (.size ^List rows)
+                  projected (when (= k n) (-sample step db rows))
+                  kept      (when projected (.size ^List projected))]
+              (if (= k kept)
                 [(assoc init :sample rows)
-                 (assoc step :sample projected)]))))))))
+                 (assoc step :sample projected)]
+                (evidence/trace-rejected-sample! db init n kept)))))))))
 
 (defn- merge-sample
   "Filter sampled roots in random order. With a survivor target, stop after
@@ -362,49 +367,61 @@
                        ^List (-sample step db (FastList. (.subList rows i j))))
               (recur j))))))))
 
+(defn- root-sample
+  [^DB db [{:keys [attr vars pred range mcount] :as init} step :as steps]]
+  (let [store    (.-store db)
+        raw      (when (:value-scan-keys init) (db/-e-sample db attr))
+        measured (when (and (nil? raw)
+                            (instance? Store store)
+                            (seq range)
+                            (scans/measure-spans? range))
+                   (FastList.))
+        requests (when (and measured
+                            (evidence/detailed? db))
+                   (volatile! 0))
+        drawn    (when measured
+                   (storage/sample-ave-rows
+                     (.-lmdb ^Store store) ((db/-schema db) attr)
+                     measured mcount range pred (< 1 (count vars))
+                     (when requests #(vswap! requests inc))))
+        rows     (cond
+                   raw
+                   (db/-eav-scan-v-list
+                     db raw 0 [[attr {:pred pred :skip? (= 1 (count vars))}]])
+                   measured measured
+                   :else (-sample init db nil))
+        ;; Measure yield before the merge retains only an inspected prefix.
+        input    (cond
+                   raw (.size ^List raw)
+                   measured drawn
+                   (nil? pred) nil
+                   (or range (some? (:val init)) (db/multival? db attr))
+                   (min (long mcount) (long c/init-exec-size-threshold))
+                   :else (.size ^List (db/-e-sample db attr)))
+        initial  (cond-> (assoc init :sample rows)
+                   input (assoc :sample-input-size input)
+                   (or raw (and pred
+                                step
+                                rows))
+                   (assoc :sample-hit-count (.size ^List rows)))
+        sampled  (if (and step
+                          rows)
+                   (merge-sample initial step db)
+                   (assoc steps 0 initial))]
+    (if requests
+      (vary-meta sampled assoc-in [::acq/sample-work :range-requests]
+                 @requests)
+      sampled)))
+
 (defn- native-base-steps
   [[{:keys [mcount] :as init} step :as steps] db {:keys [links]}]
   (if (<= (long mcount) (long c/init-exec-size-threshold))
     (let [rows (qplan/step-execute init db nil)]
       (cond-> (assoc-in steps [0 :result] rows)
         (and step
-             rows) (assoc-in [1 :result]
-                                  (qplan/step-execute step db rows))))
+             rows) (assoc-in [1 :result] (qplan/step-execute step db rows))))
     (or (dimension-point-sample db links init step)
-        (let [raw  (when (:value-scan-keys init)
-                     (db/-e-sample db (:attr init)))
-              rows (if raw
-                     (db/-eav-scan-v-list
-                       db raw 0
-                       [[(:attr init)
-                         {:pred  (:pred init)
-                          :skip? (= 1 (count (:vars init)))}]])
-                     (-sample init db nil))
-              initial
-              (cond-> (assoc init :sample rows)
-                raw
-                (assoc :sample-input-size (.size ^List raw)
-                       :sample-hit-count (.size ^List rows))
-                ;; The init predicate has already filtered its sample.
-                (and (:pred init)
-                     (nil? (:value-scan-keys init)))
-                (assoc :sample-input-size
-                       (if (or (:range init) (some? (:val init))
-                               (db/multival? db (:attr init)))
-                         (min (long mcount) (long c/init-exec-size-threshold))
-                         (.size ^List (-sample
-                                        (assoc init :pred nil) db nil))))
-                ;; Record the predicate's yield before the merge sample keeps
-                ;; only the roots it inspected.
-                (and (:pred init)
-                     (nil? (:value-scan-keys init))
-                     step
-                     rows)
-                (assoc :sample-hit-count (.size ^List rows)))]
-          (if (and step
-                   rows)
-            (merge-sample initial step db)
-            (assoc steps 0 initial))))))
+        (root-sample db steps))))
 
 (defn- ranked-sample
   "Custom ranks are relative to one unfiltered point or attribute span."

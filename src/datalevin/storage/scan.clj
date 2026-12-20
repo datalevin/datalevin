@@ -180,19 +180,111 @@
             (when (giant-value-equal? value v) (emit entry))))
         k-range :avg :id))))
 
+(defn- point-range?
+  [[[cl lv] [ch hv]]]
+  (and (identical? cl :closed)
+       (identical? ch :closed)
+       (= lv hv)))
+
+(defn- checked-point? [vt interval bounds]
+  (and (point-range? interval)
+       (or (map? vt) (b/giant? (second bounds)))))
+
+(defn- range-population
+  ^long [lmdb vt interval bounds]
+  (if (checked-point? vt interval bounds)
+    (let [n (volatile! 0)]
+      (visit-matching-point lmdb bounds (second (first interval)) nil
+                            (fn [_] (vswap! n #(inc (long %)))))
+      (long @n))
+    (i/key-range-list-count lmdb c/ave bounds :avg)))
+
+(defn- visit-ranked-ranges
+  "Partition sorted global ranks across the concatenated AVE spans.
+  Count with the scan's actual endpoints, including full-value checks.
+  Never mutate the caller's ranks, which can be shared between samples."
+  [lmdb aid vt ranges draw charge! visit!]
+  (let [sizes
+        (mapv (fn [interval]
+                (parallel/check!)
+                (when charge! (charge!))
+                (range-population lmdb vt interval
+                                  (ave-key-range aid vt interval)))
+              ranges)
+        ^longs ranks (draw (reduce + 0 sizes))
+        n            (alength ranks)]
+    (loop [i      0
+           offset 0
+           start  0]
+      (when (and (< start n)
+                 (< i (count sizes)))
+        (let [end  (+ offset (long (sizes i)))
+              stop (loop [j start]
+                     (if (and (< j n)
+                              (< (aget ranks j) end))
+                       (recur (inc j))
+                       j))]
+          (when (< start stop)
+            ;; The native rank iterator always includes its start key.
+            ;; Skip that entire posting for an exclusive lower bound.
+            (let [interval (nth ranges i)
+                  bounds   (ave-key-range aid vt interval)
+                  skip     (if (#{:open :open-closed} (first bounds))
+                             (do (when charge! (charge!))
+                                 (long (i/list-count lmdb c/ave
+                                                     (second bounds) :avg)))
+                             0)
+                  local    (long-array (- stop start))]
+              (dotimes [j (alength local)]
+                (aset-long local j (+ skip (- (aget ranks (+ start j))
+                                             offset))))
+              (visit! interval bounds local)))
+          (recur (inc i) end (long stop)))))
+    n))
+
+(defn measure-spans?
+  "Planner counts include both endpoints. Open or multiple spans need
+  exact counts to draw ranks from the rows the scan actually visits."
+  [ranges]
+  (boolean (or (next ranges)
+               (some #(= :open (first %)) (first ranges)))))
+
+(defn- visit-ave-interval
+  [lmdb vt interval bounds ranks work]
+  (if (checked-point? vt interval bounds)
+    (visit-matching-point lmdb bounds (second (first interval)) ranks work)
+    (let [visit (if (map? vt) (comp work cd/copy-kv) work)]
+      (if ranks
+        (visit-list-sample lmdb c/ave ranks visit bounds :avg :id)
+        (visit-list-key-range lmdb c/ave visit bounds :avg :id)))))
+
+(defn sample-ave-ranges
+  "Draw once across all intervals and return the pre-predicate sample size."
+  [lmdb aid vt ranges population limit charge! work]
+  (let [draw  (fn [^long n]
+                (u/reservoir-sampling n (min n (long limit))))
+        read! (fn [interval bounds ranks]
+                (visit-ave-interval lmdb vt interval bounds ranks work))]
+    (if (measure-spans? ranges)
+      (visit-ranked-ranges lmdb aid vt ranges draw charge! read!)
+      (let [^longs ranks (draw population)
+            interval     (first ranges)]
+        (when (and interval
+                   (pos? (alength ranks)))
+          (read! interval (ave-key-range aid vt interval) ranks))
+        (alength ranks)))))
+
 (defn ave-tuples-scan*
   [lmdb aid vt val-ranges sample-indices work]
-  (doseq [val-range val-ranges]
-    (let [[[cl lv] [ch hv]] val-range
-          k-range           (ave-key-range aid vt val-range)]
-      (if (and (= cl ch :closed)
-               (= lv hv)
-               (or (map? vt) (b/giant? (second k-range))))
-        (visit-matching-point lmdb k-range lv sample-indices work)
-        (let [visit (if (map? vt) (comp work cd/copy-kv) work)]
-          (if sample-indices
-            (visit-list-sample lmdb c/ave sample-indices visit k-range :avg :id)
-            (visit-list-key-range lmdb c/ave visit k-range :avg :id)))))))
+  (if (and sample-indices
+           (measure-spans? val-ranges))
+    (visit-ranked-ranges
+      lmdb aid vt val-ranges (constantly sample-indices) nil
+      (fn [interval bounds ranks]
+        (visit-ave-interval lmdb vt interval bounds ranks work)))
+    (doseq [interval val-ranges]
+      (visit-ave-interval lmdb vt interval (ave-key-range aid vt interval)
+                          sample-indices work))))
 
 (defn ave-tuple-visitor
   "Return a visitor that adds one tuple per AVE entry to out. Read the entity
@@ -291,7 +383,8 @@
   (let [failure (volatile! nil)]
     (try
       (controlled-key! policy key
-        (fn [{:keys [index-range admit-row! visit-value! sample-indices]}]
+        (fn [{:keys [index-range admit-row! visit-value! sample-indices
+                     sample-ranges]}]
           (let [[key-range key-type] (or index-range
                                           [[:closed-open (int aid)
                                             (unchecked-inc-int (int aid))]
@@ -311,9 +404,16 @@
                                             [eid value])))))
                         (do (admit-row!) (.add out (object-array [eid])))))
                     (catch Throwable e (vreset! failure e) (throw e))))]
-            (if sample-indices
+            (cond
+              sample-ranges
+              (let [{:keys [type ranges population limit charge!]}
+                    sample-ranges]
+                (sample-ave-ranges lmdb aid type ranges population limit
+                                   charge! visit))
+              sample-indices
               (visit-list-sample lmdb c/ave sample-indices visit
                                  key-range key-type :id)
+              :else
               (visit-list-key-range lmdb c/ave visit key-range key-type :id)))))
       ;; The ordinary storage visitor adds native context to failures. Preserve
       ;; the original controlled admission/cancellation error after that scan
@@ -658,12 +758,6 @@
       (when (every? read! (range 1 (count specs)))
         (parallel/check!)
         (.finish writer)))))
-
-(defn- point-range?
-  [[[cl lv] [ch hv]]]
-  (and (identical? cl :closed)
-       (identical? ch :closed)
-       (= lv hv)))
 
 (defn ave-tuples-parallel
   "Scan large AVE value ranges in rank-split key chunks on the common pool.
