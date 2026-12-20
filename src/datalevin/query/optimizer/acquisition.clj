@@ -242,32 +242,49 @@
                      :producer :sample :visits)
     (degree/summary-cached db cache rows attr index floor nil)))
 
-(defn degree-reader
-  "Return a reader for disjoint positions of one conditioned sample.
-  Charge only the work performed, including draws with no hits."
-  [context db rows attr index]
-  (let [work   (when context (volatile! nil))
-        report (when context
-                 (fn [method n] (vreset! work (read-work method n))))
-        read!  (degree/batch-reader db rows attr index report)]
-    (fn [{:keys [method positions] :as offer} start]
-      (let [end     (+ (long start) (long positions))
-            summary (if (= method :degrees)
-                      (read! start end)
-                      {:n positions :sum (degree/span-total db attr offer)})]
+(defn degree-work
+  "Logical count operations. One Java batch submission calls DLMDB to
+  create, finish iteration and destroy the batch, plus next and count
+  for each distinct hit. Quote all distinct keys until hits are known."
+  [access n runs groups]
+  (assoc (case access
+           :posting {:degree-lookups 1}
+           :ranks   {:boundary-ranks 2}
+           :scalar  {:degree-lookups n}
+           :cursor  {:cursor-setups 1 :degree-lookups runs}
+           :batch   {:degree-batches 1 :batch-keys n
+                     :batch-native-calls (+ 3 (* 2 (long groups)))})
+         :degree-draws n))
+
+(defn degree-preparer
+  "Draw once before quoting. The search retains the batch across
+  deferrals. Preparation is sunk even if the planner never buys it."
+  [context db rows index]
+  (let [draw (degree/batch-draw rows)]
+    (fn [start n]
+      (let [batch (draw start n)]
         (when context
+          (vswap! context update :work (partial merge-with +)
+                  {:degree-preparations 1 :degree-prepared-positions n}))
+        (when-let [quote (degree/prepare-batch (:store db) batch index)]
+          (assoc quote :rows batch))))))
+
+(defn degree-reader
+  "Read only the offered access method over the prepared positions.
+  Unavailable storage paths cannot silently substitute scalar probes."
+  [context db attr index]
+  (fn [{:keys [access] :as offer} start]
+    (when-let [summary (degree/read-prepared db attr index offer context)]
+      (when context
+        (let [{:keys [n probes matches]} summary]
           (observe! context
                     (assoc summary :quantity :degrees :attr attr
-                           :kind :sample :source :index :method method
+                           :kind :sample :source :index :method access
                            :scope {:side :producer :input :sample
                                    :purpose :visits :offset start
-                                   :positions (:n summary)})
-                    (assoc (case method
-                             :posting {:degree-lookups 1}
-                             :ranks   {:boundary-ranks 2}
-                             :degrees @work)
-                           :degree-draws (:n summary))))
-        (:sum summary)))))
+                                   :positions n})
+                    (degree-work access n probes matches))))
+      (:sum summary))))
 
 (defn complete-total [context db cache rows attr index]
   (if context

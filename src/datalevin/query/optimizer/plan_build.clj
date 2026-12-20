@@ -594,6 +594,10 @@
          ;; A deferred attribute scan still needs its owner after the join.
          required-vars     (into required-vars (map :owner) (vals groups))
          materialized-vars (plan-materialized-vars nodes required-vars)]
+     ;; Both sampled join paths require a two-base component. Count
+     ;; components here, separately from individual edge rejections.
+     (when evidence/*trace*
+       (swap! evidence/*trace* update-in [:component-sizes n] (fnil inc 0)))
      (if (= n 1)
        {:plan [(scan/base-plan db nodes (first component) true true
                                materialized-vars)]}
@@ -776,6 +780,16 @@
         plans           (mapv #(join/annotate-sip-targets db (vec (:plan %)))
                               selected)
         finish          (when hint (peek (first plans)))]
+    (when evidence/*trace*
+      (when-let [reason (cond
+                          (next cc) :multiple-components
+                          (nil? checks) :no-check
+                          (empty? orders) :no-retained-orders
+                          (not (shape/scalar-comparison-predicate?
+                                 (first checks))) :non-scalar
+                          (nil? choice) :no-candidate)]
+        (swap! evidence/*trace* update-in [:prefix-exclusions reason]
+               (fnil inc 0))))
     {:plans
      (if (and finish
               (:estimated-groups hint)

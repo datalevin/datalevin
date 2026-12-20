@@ -12,6 +12,7 @@
   Only the selected action can touch the index."
   (:require
    [datalevin.constants :as c]
+   [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates :as est]))
 
 (set! *warn-on-reflection* true)
@@ -113,13 +114,26 @@
       [[1.0 (visits mean)]])))
 
 (defn- quote-probe
-  [visits mean weight offer]
-  (let [n     (long (:positions offer))
-        seeks (case (:method offer) :posting 1 :ranks 2 n)
-        io    (* (long seeks) (double c/magic-cost-link-probe))
-        cpu   (est/estimate-row-evaluation-cost 2)]
-    (assoc offer :cost (+ io cpu)
-           :outcomes #(outcomes visits mean weight n))))
+  [visits mean weight mode offer]
+  (let [n      (long (:positions offer))
+        access (or (:access offer) (:method offer))
+        ;; Pure model callers may supply a batch without a storage provider.
+        access (if (= access :degrees) :scalar access)
+        work   (acq/degree-work access n (:runs offer) (:keys offer))
+        calls  (+ (long (:degree-lookups work 0))
+                  (long (:boundary-ranks work 0))
+                  (long (:cursor-setups work 0))
+                  (long (:batch-native-calls work 0)))
+        io     (+ (* calls (double c/magic-cost-link-probe))
+                  (* (long (:batch-keys work 0))
+                     (double c/magic-cost-link-retrieval)))
+        cpu    (est/estimate-row-evaluation-cost 2)
+        ;; Keep the previous rule for paired runs until calibration.
+        seeks  (case (:method offer) :posting 1 :ranks 2 n)
+        flat   (* (long seeks) (double c/magic-cost-link-probe))]
+    (cond-> (assoc offer :cost (+ (if (= mode :by-method) io flat) cpu)
+                   :outcomes #(outcomes visits mean weight n))
+      (:access offer) (assoc :work work :method-cost (+ io cpu)))))
 
 (defn- prepare
   [{:keys [size prior limit ceiling span price] :as order} ^long n ^double sum]
@@ -133,13 +147,20 @@
         current (visits mean)
         costs   (price current)
         batch   (min (- (long limit) n) (max initial-batch n))
+        span    (when (zero? n)
+                  (if-let [span! (:span! order)] (span!) span))
+        drawn   (when (pos? batch)
+                  (if-let [prepare! (:prepare! order)]
+                    (prepare! n batch)
+                    {:method :degrees :positions batch}))
         offers  (cond-> []
-                  (and (zero? n)
-                       span) (conj span)
-                  (pos? batch) (conj {:method :degrees :positions batch}))]
+                  span (conj span)
+                  drawn (conj (dissoc drawn :rows)))]
     (assoc order :draws n :sum sum :visits current
+           :batch (:rows drawn)
            :costs costs :best ((cheaper costs) costs)
-           :quotes (mapv #(quote-probe visits mean weight %) offers))))
+           :quotes (mapv #(quote-probe visits mean weight (:mode order) %)
+                         offers))))
 
 (defn- consider
   "A probe can change the best kernel, the best order, or both. Hold the
@@ -180,8 +201,11 @@
 (defn- prefix-prices
   "A schedule pays for the work before either filter, after just one
   filter and after both. Only the prior assumes independent filters."
-  [{:keys [fixed remaining early]} rates]
+  [{:keys [fixed remaining early price-work]} rates]
   (let [p (double (if (map? rates) (:pass rates) rates))]
+    (when price-work
+      (vswap! price-work update :prefix-plan-prices
+              (fnil + 0) (inc (count early))))
     (reduce
       (fn [prices {:keys [site fixed scalar-tail check-tail joint-tail]}]
         (let [q    (double (or (:check-pass rates) p))
@@ -301,6 +325,7 @@
   (let [{:keys [positions cost check? shared?]} quote
         n (long positions)]
     (cond-> {:method :sample-prefix :positions positions :cost cost}
+      (:work quote) (assoc :work (:work quote))
       check? (assoc :integrate #(joint-prediction %1 %2 order
                                                    (when shared? other)))
       (not check?) (assoc :outcomes #(pass-cells n (inc n))))))
@@ -365,18 +390,26 @@
           decisions (cond-> [(consider a (:best b))]
                       b (conj (consider b (:best a))))]
       (if-some [i (next-order decisions)]
-        (let [{:keys [read! draws sum] :as order} (nth states i)
+        (let [{:keys [read! draws sum batch] :as order} (nth states i)
               decision (nth decisions i)
               offer    (dissoc (selected-offer decision) :cost :expected-saving
-                               :net :reason :evaluations)]
-          (report! order decision)
+                               :net :reason :evaluations)
+              request  (cond-> offer
+                         (and batch
+                              (= :degrees (:method offer))) (assoc :rows batch))
+              result   (read! request draws)]
+          (report! order (if (some? result)
+                           decision
+                           (assoc decision :reason :unavailable)))
           (when b
             (let [j (- 1 (long i))]
               (report! (states j) (assoc (decisions j) :action :defer
                                          :reason :other-order))))
-          (let [n     (+ (long draws) (long (:positions offer)))
-                total (+ (double sum) (double (read! offer draws)))]
-            (recur (assoc states i (prepare order n total)))))
+          (if (nil? result)
+            (recur (assoc states i (assoc order :quotes [] :batch nil)))
+            (let [n     (+ (long draws) (long (:positions offer)))
+                  total (+ (double sum) (double result))]
+              (recur (assoc states i (prepare order n total))))))
         (do (run! (fn [[o d]] (report! o d)) (map vector states decisions))
             (mapv :visits states))))))
 

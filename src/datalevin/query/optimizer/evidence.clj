@@ -118,16 +118,17 @@
   (when-not (or (identical? v c/v0) (identical? v c/vmax)) v))
 
 (defn- range-count
-  ^long [db attr ranges ^long cap]
-  (if (identical? ranges :empty-range)
+  ^long [db {:keys [attr range]} ^long cap requests]
+  (if (identical? range :empty-range)
     0
-    (loop [rs  (seq ranges)
+    (loop [rs  (seq range)
            sum 0]
       (if rs
         (let [[[_ lo] [_ hi]] (first rs)
               lo              (endpoint lo)
               hi              (endpoint hi)
               left            (- cap sum)
+              _               (when requests (vswap! requests #(inc (long %))))
               n               (if (db/pending-tx-cache? db)
                                 (bounded-count
                                   left (db/-index-range db attr lo hi))
@@ -159,13 +160,13 @@
     (validate/validate-indexed-attr (db/-schema db) attr)))
 
 (defn- count-span
-  ^long [^DB db e {:keys [attr val range]} ^long cap]
+  ^long [^DB db e {:keys [attr val range] :as clause} ^long cap]
   (cond
     (int? e)    (entity-attribute-count db e attr cap)
     (some? val) (if (db/pending-tx-cache? db)
                   (db/-count db [nil attr val] cap)
                   (i/av-size (.-store db) attr val))
-    range       (range-count db attr range cap)
+    range       (range-count db clause cap (::requests clause))
     :else       (db/-count db [nil attr nil] cap)))
 
 (defn index-count
@@ -178,14 +179,14 @@
 (defn- present?
   "Confirm absence against actual entries. Count metadata once reported
   zero for a populated attribute (issue #371)."
-  [^DB db {:keys [attr val range]}]
+  [^DB db {:keys [attr val range] :as clause}]
   (let [store (.-store db)]
     (cond
       ;; Pending writes can introduce an attribute before it has a stored ID.
       (db/pending-tx-cache? db)
       (if (and range
                (nil? val))
-        (pos? (range-count db attr range 1))
+        (pos? (range-count db clause 1 nil))
         (db/-first db [nil attr val]))
 
       (nil? (:db/aid ((db/-schema db) attr))) false
@@ -252,9 +253,21 @@
                    counted? (assoc :counts 1)
                    (= source :existence-probe) (assoc :probes 1)))))
 
+(defn- range-quote [db request]
+  (when-let [spans (get-in request [:scope :inclusive-spans])]
+    {:method (if (db/pending-tx-cache? db) :overlay-range :range-count)
+     :work {:range-requests (count spans)}}))
+
 (defn- counted-fact [db e clause cap request response]
-  (let [counted (live-count db e clause (long cap))]
+  ;; Count requests, not physical descents. A cached interval may never
+  ;; reach storage, and a cap can stop before later intervals are opened.
+  (let [quote    (or (:quote request) (range-quote db request))
+        requests (when quote (volatile! 0))
+        input    (cond-> clause requests (assoc ::requests requests))
+        counted  (live-count db e input (long cap))]
     (cond-> (describe-count request counted true)
+      quote (assoc :quote quote)
+      requests (assoc-in [:work :range-requests] @requests)
       response (update :work merge (:work response)))))
 
 (defn proven-empty? [{:keys [quantity kind value authority]}]
@@ -328,17 +341,20 @@
     (acq/observe! ledger (dissoc fact :work) (:work fact))
     (record! fact)))
 
+(defn- counter-id
+  [^DB db attr]
+  (when (instance? Store (.-store db))
+    (:db/aid ((db/-schema db) attr))))
+
 (defn- counter
   "An optional domain price must never fall through to counting every
   distinct AVE key. An unavailable counter leaves the domain unknown."
-  [^DB db attr]
-  (let [store (.-store db)]
-    (when (instance? Store store)
-      (when-some [aid (:db/aid ((db/-schema db) attr))]
-        (storage/stored-cardinality (.-lmdb ^Store store) aid)))))
+  [^DB db aid]
+  (when aid
+    (storage/stored-cardinality (.-lmdb ^Store (.-store db)) aid)))
 
 (defn- attribute-fact
-  [db {:keys [quantity attr] :as request} base decision ratios]
+  [db {:keys [quantity attr] :as request} base decision ratios aid]
   (cond
     (= :skip decision)
     (assoc base :source :policy :kind :unknown :work {})
@@ -355,9 +371,10 @@
         (merge base given)
         (if (= quantity :scan-entries)
           (counted-fact db nil {:attr attr} Long/MAX_VALUE base response)
-          (let [fact (assoc base :source :index
-                            :work (assoc (:work response) :cardinalities 1))]
-            (if-some [n (counter db attr)]
+          (let [quote (:native-quote request)
+                fact  (assoc base :source :index :quote quote
+                             :work (merge (:work response) (:work quote)))]
+            (if-some [n (counter db aid)]
               (assoc fact :kind :exact :value n)
               (assoc fact :kind :unknown :reason :no-counter))))))))
 
@@ -385,12 +402,17 @@
                    (= quantity :fanout-ratio) (assoc :budget :bounded-sample)
                    variable (assoc :var (pop/describe variable))
                    rows? (assoc :cap Long/MAX_VALUE :clause {:attr attr}))
-        request  (merge base (acq/conditioning ledger))
+        aid      (when domain? (counter-id db attr))
+        request  (cond-> (merge base (acq/conditioning ledger))
+                   domain?
+                   (assoc :native-quote
+                          {:method :counter
+                           :work {:cardinalities (if aid 1 0)}}))
         decision (if rows?
                    (acq/decide db request :count #{:count :probe :skip})
                    (acq/decide db request :native #{:native :skip}))
         base     (assoc base :policy (:id (acq/policy db)) :decision decision)
-        fact     (attribute-fact db request base decision ratios)]
+        fact     (attribute-fact db request base decision ratios aid)]
     (report-stat! ledger fact)
     ;; Predictions cannot decide which degree probes or samples to acquire.
     (if-some [model (when (and domain?
@@ -405,13 +427,13 @@
    (if (detailed? db)
      (attribute-stat db nil attr :distinct-values purpose nil nil)
      (do (validate-scan db nil attr)
-         (counter db attr))))
+         (counter db (counter-id db attr)))))
   ([db ledger attr variable]
    (if (or ledger (detailed? db))
      (attribute-stat db ledger attr :distinct-values :additional-key variable
                      nil)
      (do (validate-scan db nil attr)
-         (counter db attr)))))
+         (counter db (counter-id db attr))))))
 
 (defn fanout-prior
   "Share the native attribute mean within one search. Providers and policies
@@ -432,7 +454,9 @@
     (long (db/-count db [nil attr nil]))))
 
 (defn- priced-scan [db e clause cap request]
-  (let [query     (assoc request :clause (pop/clause clause))
+  (let [quote     (range-quote db request)
+        query     (cond-> (assoc request :clause (pop/clause clause))
+                    quote (assoc :native-quote quote))
         decision  (acq/decide db query :count #{:count :probe})
         request   (if-let [policy (acq/policy db)]
                     (assoc request :policy (:id policy) :decision decision)
@@ -443,7 +467,10 @@
         count?    (and (= decision :count)
                        (nil? supplied))
         live      (if count?
-                    (counted-fact db e clause cap request response)
+                    (counted-fact db e clause cap
+                                  (cond-> request
+                                    quote (assoc :quote quote))
+                                  response)
                     (describe-count request (probe db clause) false))
         facts     (cond-> [live] supplied (conj supplied))
         estimator (estimator db)
@@ -475,7 +502,7 @@
   (let [request (scan-request db e clause cap)]
     (if (or (int? e)
             (not (or (estimator db) (acq/configured? db))))
-      (record! (describe-count request (live-count db e clause cap) true))
+      (record! (counted-fact db e clause cap request nil))
       (priced-scan db e clause cap request))))
 
 (defn planner-count
@@ -490,8 +517,8 @@
   "Sampling ranks and the eager execution threshold require a live count."
   [db e clause]
   (validate-scan db e (:attr clause))
-  (record! (describe-count (scan-request db e clause Long/MAX_VALUE)
-                           (live-count db e clause Long/MAX_VALUE) true)))
+  (record! (counted-fact db e clause Long/MAX_VALUE
+                         (scan-request db e clause Long/MAX_VALUE) nil)))
 
 (defn planner-population [db e clause]
   (if (detailed? db)
@@ -622,26 +649,73 @@
            evaluations-key (reduce + 0 (keep :evaluations offers)))))
 
 (defn trace-native-join! [request [visits rows] origin]
-  (record!
-    (cond-> (assoc request :kind :estimate :source :native
-                   :value rows :visits visits)
-      (:decisions request)
-      (update :work offer-work (:decisions request)
-              :join-offers :join-evaluations)
-      origin (assoc :derived-from origin))))
+  (let [decisions (:decisions request)]
+    (record!
+      (cond-> (assoc request :kind :estimate :source :native
+                     :value rows :visits visits)
+        decisions
+        (update :work offer-work decisions :join-offers :join-evaluations)
+        ;; A deferred order keeps its prepared offers. Only a purchase
+        ;; advances its draw offset and creates a new set of quotes.
+        decisions
+        (assoc-in [:work :join-prepared-offers]
+                  (reduce + 0 (map #(count (:offers (first %)))
+                                   (partition-by :draws decisions))))
+        decisions
+        (assoc-in [:work :join-probes] (count (:observations request)))
+        origin (assoc :derived-from origin)))))
+
+(defn trace-search!
+  "Count a competition once, independently of the number of orders,
+  offers and retained events. A switch compares the initial and final
+  cheapest alternatives before binding. A failed trial has no winner."
+  [family purchases before after]
+  (swap! *trace* update-in [:searches family] (partial merge-with +)
+         {:decisions 1 :purchases purchases
+          :switches (if (and after
+                             (not= before after)) 1 0)}))
+
+(defn trace-unused-prefix! [work]
+  (swap! *trace* update :work (partial merge-with +)
+         (assoc work :prefix-declines 1)))
 
 (defn trace-prefix! [clause check prices result work]
   (let [trials    (:trials result)
         decisions (concat (mapcat :choices trials) (:choices result))
         charges   (offer-work work decisions
-                              :prefix-offers :prefix-evaluations)]
+                              :prefix-offers :prefix-evaluations)
+        failed    (count (remove :pass trials))
+        ;; Each round calls the current price for each order, even if
+        ;; only its rival changed. Count every schedule actually priced.
+        rounds    (concat (map :choices trials) [(:choices result)])
+        repriced  (reduce + 0 (for [round (next rounds)
+                                    choice round]
+                                (count (:costs choice))))]
+    (trace-search! :prefix (count trials)
+                   (:incumbent (first (first rounds)))
+                   (:incumbent (first (:choices result))))
     (record! (assoc result :quantity :prefix-selection :source :native
                     :predicate (pop/describe clause) :check (pop/describe check)
                     :orders prices
                     :work (assoc charges :prefix-decisions 1
-                                 :prefix-trials (count trials))))))
+                                 :prefix-prepared-offers
+                                 (count (filter :quote prices))
+                                 :prefix-trials (count trials)
+                                 :failed-prefix-trials failed
+                                 :prefix-repricings (- (count trials) failed)
+                                 :prefix-plan-repricings repriced
+                                 :prefix-sample-work
+                                 (reduce + 0 (keep :sample-work trials)))))))
+
+(defn trace-join-binding!
+  "Successful bindings need no event in the bounded observation list."
+  []
+  (swap! *trace* update-in [:work :join-bindings] (fnil inc 0)))
 
 (defn trace-join-retry! [declined fallback bound?]
   (record! {:quantity :join-binding :source :native
             :declined declined :fallback fallback :bound? bound?
-            :work {:failed-join-bindings (if bound? 1 2)}}))
+            :work {:join-bindings (if fallback 2 1)
+                   :join-retries (if fallback 1 0)
+                   :failed-join-bindings (if (and fallback
+                                                  (not bound?)) 2 1)}}))

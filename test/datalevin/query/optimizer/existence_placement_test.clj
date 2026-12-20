@@ -222,21 +222,54 @@
                              (get-in result [:evidence :observations]))]
             (is (= 2000 (count (:result result))))
             (is (get-in prefix [:orders 0 :quote :shared?]))
+            (let [quote (get-in prefix [:orders 0 :quote :work])]
+              (is (= 32 (:consumed-rows quote) (:predicate-tests quote)))
+              (is (= 64 (:check-keys quote)))
+              (is (= quote (get-in trial [:choices 0 :offers 0 :work])))
+              (is (= 32 (get-in trial [:work :consumed-rows])))
+              (is (= 32 (get-in trial [:work :predicate-tests]))))
             (is (= anti (:check fact)))
+            (let [work (:work fact)]
+              (is (= 1 (:prefix-trials work) (:prefix-repricings work)
+                     (:prefix-prepared-offers work)))
+              (is (= 0 (:failed-prefix-trials work)))
+              (is (<= 3 (:prefix-quote-calculations work)))
+              (is (pos? (:prefix-plan-repricings work)))
+              (is (= 66 (:prefix-evaluations work)))
+              (is (< 66 (:prefix-plan-prices work)))
+              (is (= (:sample-work trial) (:prefix-sample-work work)
+                     (get-in result [:evidence :work :prefix-sample-work]))))
             (is (= 32 (get-in fact [:work :predicate-tests])
                    (get-in fact [:work :consumed-rows])))
             (is (= (:pass trial) (get-in trial [:other :pass])))
             (is (= 1 (count (:trials prefix))))))
         (testing "a failed check trial does not buy a second placement sample"
           (binding [placement/*max-rows* 200]
-            (let [result (explain (conj rare anti))
+            (let [result (d/explain {:run? true :evidence? true}
+                                    (conj rare anti) db)
                   prefix (:prefix-acquisition result)
+                  work   (get-in result [:evidence :work])
                   check  (get-in result [:existence-placement 0])]
               (is (= expected (set (:result result))))
               (is (= :sample-budget (:reason prefix) (:reason check)))
               (is (= 3 (:site check)))
               (is (= 0 (:sample-work check)))
+              (is (= 1 (:prefix-trials work) (:failed-prefix-trials work)))
+              (is (= {:decisions 1 :purchases 1 :switches 0}
+                     (get-in result [:evidence :searches :prefix])))
+              (is (= 0 (:prefix-repricings work)))
+              (is (= 0 (:prefix-plan-repricings work)))
+              (is (pos? (:prefix-sample-work work)))
+              (is (seq (get-in prefix [:trials 0 :work])))
+              (is (= (:sample-work prefix) (:prefix-sample-work work)))
               (is (<= (long (:sample-work prefix)) 200)))))
+        (testing "a zero optional budget leaves the answer intact"
+          (binding [placement/*max-rows* 0]
+            (let [info (d/explain {:run? true :evidence? true} rare db)
+                  work (get-in info [:evidence :work])]
+              (is (= expected (set (:result info))))
+              (is (zero? (:prefix-sample-work work 0)))
+              (is (zero? (:prefix-trials work 0))))))
         (testing "a budget failure retains the original executable order"
           (binding [placement/*max-rows* 33]
             (let [info   (explain rare)

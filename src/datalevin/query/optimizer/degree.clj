@@ -81,16 +81,20 @@
                        repeats
                        (inc repeats))))))))))
 
-(defn- cursor-probes
-  "The single cursor shares a probe across consecutive equal long keys."
-  ^long [^List rows index]
-  (loop [i 0 last-key 0 probes 0]
-    (if (< i (.size rows))
-      (let [k (long (aget ^objects (.get rows i) index))]
-        (recur (inc i) k
-               (if (and (pos? i)
-                        (= k last-key)) probes (inc probes))))
-      probes)))
+(defn- sum-degrees
+  [store ^List rows attr index ^longs degrees]
+  (let [n (.size rows)]
+    (loop [i    0
+           hits 0
+           sum  0.0]
+      (if (< i n)
+        (let [degree (if degrees
+                       (aget degrees i)
+                       (let [^objects row (.get rows i)]
+                         (long (av-size store attr (aget row index)))))]
+          (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
+                 (+ sum degree)))
+        {:n n :sum sum :hits hits}))))
 
 (defn- read-summary
   [^DB db ^List rows attr index report!]
@@ -106,46 +110,44 @@
                    (nil? degrees))
           (when-let [result (storage/long-key-fanout-summary
                               store attr rows index)]
-            (when report! (report! :cursor (cursor-probes rows index)))
-            result))
-        (loop [i    0
-               hits 0
-               sum  0.0]
-          (if (< i n)
-            (let [degree (if degrees
-                           (aget degrees i)
-                           (let [^objects row (.get rows i)]
-                             (long (av-size store attr (aget row index)))))]
-              (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
-                     (+ sum degree)))
-            (do (when report! (report! (if degrees :batch :scalar) n))
-                {:n n :sum sum :hits hits}))))))
+            (when report! (report! :cursor (:probes result)))
+            (dissoc result :probes)))
+        (let [result (sum-degrees store rows attr index degrees)]
+          (when report! (report! (if degrees :batch :scalar) n))
+          result))))
 
 (defn sample-span
   "A single posting counts a repeated key. A rank difference counts
   consecutive integer keys once each. Reject gaps, mixed repeats and
   other orderings without sorting or retaining the producer."
-  [^List rows index]
-  (let [n     (.size rows)
-        value (fn [i] (aget ^objects (.get rows (int i)) (int index)))
-        a     (when (> n 1) (value 0))
-        b     (when a (value (dec n)))]
-    (when (and (instance? Long a)
-               (instance? Long b))
-      (let [lo   (long a)
-            hi   (long b)
-            same (= lo hi)]
-        (when (and (or same
-                       (and (< lo hi)
-                            (= hi (unchecked-add lo (dec n)))))
-                   (loop [i 1]
-                     (or (= i (dec n))
+  ([rows index] (sample-span rows index nil))
+  ([^List rows index report!]
+   (let [n     (.size rows)
+         value (fn [i] (aget ^objects (.get rows (int i)) (int index)))]
+     (when (> n 1)
+       (let [a     (value 0)
+             b     (value (dec n))
+             same  (= a b)
+             match (and (instance? Long a)
+                        (instance? Long b)
+                        (or same
+                            (= (long b) (unchecked-add (long a) (dec n))))
+                        (<= (long a) (long b)))
+             stop  (if match
+                     (loop [i 1]
+                       (if (= i (dec n))
+                         i
                          (let [v (value i)]
-                           (and (instance? Long v)
-                                (= (long v) (if same lo (+ lo i)))
-                                (recur (inc i)))))))
-          {:method (if same :posting :ranks)
-           :lo lo :hi hi :positions n})))))
+                           (if (and (instance? Long v)
+                                    (= (long v) (if same (long a)
+                                                    (+ (long a) i))))
+                             (recur (inc i))
+                             i))))
+                     0)]
+         (when report! (report! (min n (+ (long stop) 2))))
+         (when (= (long stop) (dec n))
+           {:method (if same :posting :ranks)
+            :lo a :hi b :positions n}))))))
 
 (defn span-total
   "Return a multiplicity-weighted total over the sampled positions."
@@ -155,31 +157,91 @@
     (* (double positions) (long (av-size (.-store db) attr lo)))
     (double (av-range-size (.-store db) attr lo hi))))
 
-(defn batch-reader
-  "Draw without replacement from the producer's surviving positions.
-  AVE samples can be in key order. A partial Fisher-Yates shuffle tracks
-  just the positions displaced by paid draws, even on a large expansion."
-  [db ^List rows attr index report!]
-  (let [draw
-        (delay
-          (let [moved (IntIntHashMap.)
-                ^Random rng
-                (if-some [seed u/*reservoir-sampling-seed*]
-                  (Random. (bit-xor (long seed) 0x67cf529d))
-                  (ThreadLocalRandom/current))]
-            (fn [^long i]
-              (let [j (+ i (.nextInt rng (int (- (.size rows) i))))
-                    k (.getIfAbsent moved (int j) (int j))]
-                (.put moved (int j) (.getIfAbsent moved (int i) (int i)))
-                (.get rows k)))))]
-    (fn [start end]
+(defn- batch-access
+  [store n repeated?]
+  (cond
+    (and repeated?
+         (storage/long-key-access? store :batch n)) :batch
+    (and (<= 32 (long n))
+         (storage/long-key-access? store :cursor n)) :cursor
+    :else :scalar))
+
+(defn prepare-batch
+  "Inspect drawn positions without touching AVE. A range replaces
+  shuffled keys only if every integer occurs exactly once. Equal endpoints
+  alone do not prove that a posting can stand in for the entire batch."
+  [store ^List rows index]
+  (let [n    (.size rows)
+        seen (LongHashSet. n)]
+    (loop [i       0
+           prev    0
+           runs    0
+           repeats 0
+           lo      Long/MAX_VALUE
+           hi      Long/MIN_VALUE]
+      (if (< i n)
+        (let [v (aget ^objects (.get rows i) (int index))]
+          (when (instance? Long v)
+            (let [k     (long v)
+                  new?  (.add seen k)
+                  same? (and (pos? i)
+                             (= prev k))]
+              (recur (inc i) k (if same? runs (inc runs))
+                     (if (or new? same? (>= i 32)) repeats (inc repeats))
+                     (min lo k) (max hi k)))))
+        (when (pos? n)
+          (let [keys (.size seen)
+                span (cond
+                       (= 1 keys) :posting
+                       (and (= n keys)
+                            (= hi (unchecked-add lo (dec n)))) :ranks)]
+            (cond-> {:method :degrees :positions n :runs runs :keys keys
+                     :access (or span (batch-access store n (>= repeats 6)))}
+              span (assoc :lo lo :hi hi))))))))
+
+(defn batch-draw
+  "Partial Fisher-Yates shuffle over one sample. Prepare each offset
+  once, keeping its rows private until accepted or discarded."
+  [^List rows]
+  (let [moved (IntIntHashMap.)
+        ^Random rng
+        (if-some [seed u/*reservoir-sampling-seed*]
+          (Random. (bit-xor (long seed) 0x67cf529d))
+          (ThreadLocalRandom/current))]
+    (fn [start n]
       (timeout/assert-time-left)
-      (let [n     (- (long end) (long start))
-            batch (ArrayList. (int n))
-            pick  @draw]
-        (dotimes [i n]
-          (.add batch (pick (+ (long start) i))))
-        (read-summary db batch attr index report!)))))
+      (let [batch (ArrayList. (int n))]
+        (dotimes [offset (int n)]
+          (let [i (+ (int start) offset)
+                j (+ i (.nextInt rng (int (- (.size rows) i))))
+                k (.getIfAbsent moved (int j) (int j))]
+            (.put moved (int j) (.getIfAbsent moved (int i) (int i)))
+            (.add batch (.get rows k))))
+        batch))))
+
+(defn- matching-keys
+  ^long [^List rows index ^longs degrees]
+  (let [hits (LongHashSet.)]
+    (dotimes [i (alength degrees)]
+      (when (pos? (aget degrees i))
+        (.add hits (long (aget ^objects (.get rows i) (int index))))))
+    (.size hits)))
+
+(defn read-prepared
+  "Execute only the quoted method. A lost capability returns nil before
+  any fallback lookup. For tracing, report distinct matching batch groups."
+  [^DB db attr index {:keys [access rows positions] :as offer} trace?]
+  (timeout/assert-time-left)
+  (let [store (.-store db)]
+    (case access
+      (:posting :ranks)
+      {:n positions :sum (span-total db attr (assoc offer :method access))}
+      :scalar (sum-degrees store rows attr index nil)
+      :cursor (storage/long-key-fanout-summary store attr rows index)
+      :batch
+      (when-let [counts (storage/long-key-batch-counts store attr rows index)]
+        (cond-> (sum-degrees store rows attr index counts)
+          trace? (assoc :matches (matching-keys rows index counts)))))))
 
 (defn- stable-fanout?
   [n population sum bound floor]

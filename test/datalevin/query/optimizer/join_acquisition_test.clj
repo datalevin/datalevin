@@ -135,11 +135,12 @@
         order {:fixed 50.0 :remaining 0.0 :late 3
                :early [{:site 1 :fixed 0.0 :scalar-tail 0.0
                         :check-tail 0.0 :joint-tail 200.0}]}
-        rates (fn [n] (map #(/ (double (inc %)) (+ n 2)) (range (inc n))))
-        mean  (fn [xs] (/ (reduce + 0.0 xs) (count xs)))]
+        rates (fn [^long n]
+                (map #(/ (double (inc (long %))) (+ n 2)) (range (inc n))))
+        mean  (fn [xs] (/ (double (reduce + 0.0 xs)) (count xs)))]
     (doseq [[links trials shared?]
             [[nil (constantly n) false] [[] identity false]
-             [[2.0] #(min n (* 2 %)) false] [[] identity true]]]
+             [[2.0] #(min n (* 2 (long %))) false] [[] identity true]]]
       (let [offer  {:positions n :check? true :shared? shared? :cost 1.0}
             branch (cond-> (assoc order :quote offer)
                      links (assoc :check-expansions links))
@@ -153,9 +154,11 @@
                 (mean
                   (for [q (rates (trials k))
                         r (if shared? (rates n) [1.0])]
-                    (max 0.0 (- 50.0 (* 200.0 p (min q r))))))))]
+                    (let [pass (min (double q) (double r))]
+                      (max 0.0 (- 50.0 (* 200.0 (double p) pass))))))))]
         (is (= 66 (:evaluations quote)))
-        (is (< (Math/abs (- oracle (:expected-saving quote))) 1e-9))))))
+        (is (< (Math/abs (- (double oracle) (double (:expected-saving quote))))
+               1e-9))))))
 
 (deftest only-new-positions-are-bought
   (let [price (fn [v] {:indexed v :hash 100000})
@@ -204,6 +207,22 @@
                     {:pred odd?} {:know-e? true}]]
       (is (nil? (bound single [root] (merge target change)))))))
 
+(deftest declined-orders-report-only-the-first-failed-guard
+  (let [producer {:size 100 :steps [{:sample [[1]]}]}
+        attempt  (fn [prev link]
+                   (enumeration/acquired-choice nil '?x prev link 0 {} #{}))
+        link     '{:type :_ref :attr :a :tgt ?y}]
+    (binding [evidence/*trace* (atom {:observations [] :work {}})
+              c/hash-join-min-input-size 1]
+      (is (nil? (attempt (assoc producer :size 0) link)))
+      (is (nil? (attempt producer {})))
+      (is (nil? (attempt (assoc producer :steps []) link)))
+      (is (nil? (attempt producer link)))
+      (is (= {:small-input 1 :link 1 :no-sample 1 :target-not-live 1}
+             (:join-exclusions @evidence/*trace*)))
+      (is (empty? (:observations @evidence/*trace*)))
+      (is (empty? (:work @evidence/*trace*))))))
+
 (deftest multivalued-samples-retain-one-row-per-drawn-datom
   (let [schema {:a {:db/valueType :db.type/long
                     :db/cardinality :db.cardinality/many}}
@@ -251,10 +270,9 @@
       (doseq [[xs method total] [[[-1 0 1] :ranks 3.0]
                                 [[1 1 1] :posting 6.0]
                                 [[0 0] :posting 0.0]]]
-        (let [rows    (tuples xs)
-              ledger  (acq/join-context {})
-              measure (acq/degree-reader ledger @conn rows :k 0)
-              offer   (span xs)]
+        (let [ledger  (acq/join-context {})
+              measure (acq/degree-reader ledger @conn :k 0)
+              offer   (assoc (span xs) :access method)]
           (is (= method (:method offer)))
           (is (= total (measure offer 0)))
           (is (= (count xs) (get-in @ledger [:work :degree-draws])))
@@ -264,14 +282,91 @@
               rows (tuples xs)
               run  (fn [ends]
                      (binding [u/*reservoir-sampling-seed* 42]
-                       (let [read! (degree/batch-reader @conn rows :k 0 nil)]
-                         (mapv read! (cons 0 ends) ends))))
+                       (let [prepare! (acq/degree-preparer nil @conn rows 0)
+                             read!    (acq/degree-reader nil @conn :k 0)]
+                         (mapv (fn [start end]
+                                 (let [n (- (long end) (long start))]
+                                   (read! (prepare! start n) start)))
+                               (cons 0 ends) ends))))
               [a b c] (run [32 64 75])
-              partial-sum (+ (double (:sum a)) (double (:sum b)))]
-          (is (= 4.0 (+ partial-sum (double (:sum c)))))
+              partial-sum (+ (double a) (double b))]
+          (is (= 4.0 (+ partial-sum (double c))))
           (is (= a (first (run [32]))))
-          (is (= (:sum (first (run [64]))) partial-sum))
+          (is (= (first (run [64])) partial-sum))
           (is (= xs (mapv #(aget ^objects % 0) rows))))))))
+
+(deftest prepared-degree-methods-preserve-weight-and-work
+  (with-open [^Closeable conn
+              (d/create-conn nil {:k {:db/valueType :db.type/long}})]
+    (d/transact! conn [{:k -1} {:k 1} {:k 1} {:k 2}])
+    (let [db      @conn
+          prepare #(degree/prepare-batch (:store db) % 0)
+          repeats (vec (take 256 (cycle [1 9 -1 1])))
+          runs    (vec (mapcat #(repeat 8 %) [1 9 2 1]))]
+      (doseq [[xs method expected]
+              [[[9 9 9] :posting {:degree-lookups 1}]
+               [[2 -1 0 1] :ranks {:boundary-ranks 2}]
+               [[1 -1 1] :scalar {:degree-lookups 3}]
+               [runs :cursor {:cursor-setups 1 :degree-lookups 4}]
+               [repeats :batch {:degree-batches 1 :batch-keys 256
+                                :batch-native-calls 7}]]]
+        (let [rows   (tuples xs)
+              offer  (prepare rows)
+              ledger (acq/join-context {})
+              read!  (acq/degree-reader ledger db :k 0)
+              actual (read! (assoc offer :rows rows) 0)
+              fact   (first (:observations @ledger))
+              oracle (reduce + (map #(get {-1 1 1 2 2 1} % 0) xs))]
+          (is (= method (:access offer) (:method fact)))
+          (is (== (double oracle) (double actual)))
+          (is (= (assoc expected :degree-draws (count xs)) (:work fact)))
+          (when (= method :batch)
+            (is (= 9 (:batch-native-calls
+                       (acq/degree-work method 256 (:runs offer)
+                                        (:keys offer))))))))
+      (testing "the same sample agrees on every applicable reader"
+        (let [rows (tuples repeats)]
+          (doseq [access [:batch :cursor :scalar]]
+            (let [offer (assoc (prepare rows) :access access :rows rows)]
+              (is (= 320.0 (:sum (degree/read-prepared
+                                   db :k 0 offer false))))))))
+      (testing "mixed keys decline and signed overflow cannot prove a range"
+        (is (nil? (prepare (tuples [1 true 2]))))
+        (is (= :scalar (:access (prepare (tuples [Long/MAX_VALUE
+                                                   Long/MIN_VALUE])))))))))
+
+(deftest prepared-batches-use-the-same-permutation
+  (let [entries (tuples (range 128))
+        draw    (fn [sizes]
+                  (binding [u/*reservoir-sampling-seed* 396]
+                    (let [pick (degree/batch-draw entries)]
+                      (into [] (mapcat #(pick %1 %2)
+                                       (reductions + 0 sizes) sizes)))))
+        sample  (draw [32 32 64])]
+    (is (= (set entries) (set sample)))
+    (is (= 128 (count sample)))
+    (is (= (draw [128]) sample))
+    (is (= (draw [32]) (subvec sample 0 32)))))
+
+(deftest unavailable-batch-preserves-prior
+  (let [seen    (atom [])
+        reports (atom [])
+        price   (fn [v] {:indexed v :hash 10})
+        opts    {:size 100 :prior 2 :limit 64 :mode :full
+                 :prepare! (fn [start n]
+                             (swap! seen conj [start n])
+                             {:method :degrees :access :cursor
+                              :positions n :runs 2 :rows :private})}
+        read!   (fn [offer start]
+                  (is (= :private (:rows offer)))
+                  (is (zero? (long start)))
+                  nil)
+        result  (acquisition/search price read! opts #(swap! reports conj %))]
+    (is (= 200 result))
+    (is (= [[0 32]] @seen))
+    (is (= :unavailable (:reason (first @reports))))
+    (is (not (contains? (get-in @reports [0 :offers 0]) :rows)))
+    (is (= [0 0] (mapv :draws @reports)))))
 
 (deftest replay-without-storage-and-retry-lowering
   (binding [c/hash-join-min-input-size 0]
@@ -300,10 +395,17 @@
                        (acquisition/decision costs 100 nil [])))]
         (is (= (replay [:hash :indexed]) (replay [:indexed :hash]))))
       (is (nil? (bind stale)))
-      (binding [evidence/*trace* (atom {:work {} :observations []})]
-        (is (= (bind (:hash pair))
-               (bind (assoc stale ::enumeration/fallback (:hash pair)))))
-        (is (= 1 (get-in @evidence/*trace* [:work :failed-join-bindings])))))))
+      (let [expected (bind (:hash pair))
+            retry    #(bind (assoc stale ::enumeration/fallback %))]
+        (binding [evidence/*trace* (atom {:work {} :observations []})]
+          (is (= expected (retry (:hash pair))))
+          (is (= {:join-bindings 2 :join-retries 1 :failed-join-bindings 1}
+                 (:work @evidence/*trace*)))
+          (is (nil? (bind stale)))
+          (is (nil? (retry stale)))
+          (is (= expected (bind (:hash pair))))
+          (is (= {:join-bindings 6 :join-retries 2 :failed-join-bindings 4}
+                 (:work @evidence/*trace*))))))))
 
 (deftest two-table-query-buys-only-useful-degrees
   (let [schema {:owner {:db/valueType :db.type/ref}
@@ -324,6 +426,7 @@
         (doseq [[cost mode draws] [[0.0 nil 0]
                                    [1.0 nil 0]
                                    [0.6 nil 32]
+                                   [0.6 :by-method 32]
                                    [0.6 :skip 0]
                                    [0.6 :full c/init-exec-size-threshold]]]
           (binding [c/magic-cost-hash-join cost]
@@ -334,13 +437,39 @@
                   plan (d/explain {:evidence? true} form view)
                   fact (some #(when (:decisions %) %)
                              (get-in plan [:evidence :observations]))
-                  end  (peek (:decisions fact))]
+                  end  (peek (:decisions fact))
+                  work (:work fact)
+                  paid (count (:observations fact))]
               (is (= :execute (:action end)))
               (is (= :distinct-producer-keys (:bound-source end)))
               (is (= 1 (get-in plan [:evidence :work :join-decisions])))
+              ;; The fixed forward scan competes with both reverse kernels.
+              (let [start (:incumbent (first (:decisions fact)))]
+                (is (= {:decisions 1 :purchases paid
+                        :switches (if (= start (:incumbent end)) 0 1)}
+                       (get-in plan [:evidence :searches :join-order]))))
+              (is (= paid (:join-probes work) (:join-repricings work)))
+              (when (= 32 draws)
+                (let [offer (get-in fact [:decisions 0 :offers 0])]
+                  (is (= :cursor (:access offer)))
+                  (is (= (= :by-method mode)
+                         (= (:method-cost offer) (:cost offer))))))
+              (is (= 2 (:join-final-prices work)))
+              (is (= (* 2 paid) (:join-plan-repricings work)))
+              (is (<= (* 2 (inc paid)) (:join-plan-prices work)))
+              (is (= (:join-offers work) (:join-prepared-offers work)))
+              (is (pos? (:join-prepared-offers work)))
               (when (= 32 draws)
                 (is (= [:hash :indexed] (mapv :incumbent (:decisions fact)))))
               (is (= draws (:draws end)))
+              (is (= (:degree-preparations work) (min 6 (inc paid))))
+              (doseq [[step observation] (map vector (:decisions fact)
+                                              (:observations fact))]
+                (let [offer (some #(when (= (:method %) (:action step)) %)
+                                  (:offers step))]
+                  (is (= (:method observation) (:access offer)))
+                  (is (= (:work observation) (:work offer)))
+                  (is (not (contains? offer :rows)))))
               (is (= draws (get-in fact [:work :degree-draws] 0)))
               (is (= draws (reduce + (map :n (:observations fact)))))
               (is (= oracle (set (d/q form view)))))))))))
@@ -377,6 +506,78 @@
       (is (= [[:b 0 32]] @draws))
       (is (= {:a 10000 :b 304} (zipmap order sizes))))))
 
+(deftest ledger-matches-reader-and-pricer-calls
+  (with-open [^Closeable conn
+              (d/create-conn nil {:owner {:db/valueType :db.type/ref}})]
+    (let [ids (range 1 33)]
+      (d/transact! conn (mapv #(hash-map :db/id % :owner %) ids))
+      (doseq [mode [:skip :full]]
+        (binding [evidence/*trace* (atom {:observations [] :work {}})]
+          (let [prices (atom [])
+                reads  (atom [])
+                price  (fn [v]
+                         (swap! prices conj v)
+                         {:indexed {:cost v :result-size v}
+                          :hash {:cost 32 :result-size v}})
+                target (plan/map->InitStep {:attr :owner :mcount 32})
+                input  (#'enumeration/order-input
+                         @conn {:source '?x :previous {:size 32}
+                                :link '{:type :_ref :attr :owner :tgt ?y}
+                                :base {:size 32 :steps [target]}
+                                :attr :owner :index 0
+                                :sample (tuples ids) :reprice price})
+                read!  (fn [offer start]
+                         (swap! reads conj [start (:positions offer)])
+                         ((:read! input) offer start))
+                order  (assoc input :mode mode :read! read!)
+                [v]    (acquisition/search-orders [order])
+                calls  (count @prices)
+                _      (#'enumeration/finish-order order v)
+                work   (:work @evidence/*trace*)]
+            (is (= (if (= :skip mode) [] [[0 32]]) @reads))
+            (is (= (count @reads) (:join-probes work)))
+            (is (= 1 (:degree-preparations work)))
+            (is (= 32 (:degree-prepared-positions work)))
+            (is (= (if (= :skip mode) 0 2) (:boundary-ranks work 0)))
+            (is (= (* 2 calls) (:join-plan-prices work)))
+            (is (= (inc calls) (count @prices)))
+            (is (= 2 (:join-final-prices work)))))))))
+
+(deftest deferred-offers-are-prepared-once
+  (let [run (fn [n]
+              (let [trace  (atom {:work {} :observations (vec (repeat n {}))
+                                  :omitted 0})
+                    seen   (atom [])
+                    ledger (acq/join-context {})
+                    steps  (atom [])
+                    side   {:size 100000 :limit 32 :prior 1 :mode :full
+                            :price (fn [v] {:indexed v :hash 100000})
+                            :read! (fn [offer _]
+                                     (swap! seen conj (:positions offer))
+                                     (:positions offer))}
+                    read!  (fn [offer start]
+                             (let [n ((:read! side) offer start)]
+                               (acq/observe! ledger {:n n} {:degree-draws n})
+                               n))
+                    a      (assoc side :report! #(swap! steps conj %)
+                                  :read! read!)]
+                (binding [evidence/*trace* trace]
+                  (acquisition/search-orders [side a])
+                  (evidence/trace-native-join!
+                    (assoc @ledger :decisions @steps)
+                    [100000 100000] nil))
+                (is (= [32 32] @seen))
+                (is (= [:defer :degrees :execute] (mapv :action @steps)))
+                @trace))
+        full (run 0)
+        cut  (run 256)]
+    (is (= 1 (:omitted cut)))
+    (is (= (:work full) (:work cut)))
+    (is (= {:degree-lookups 0 :degree-draws 32
+            :join-prepared-offers 1 :join-offers 2
+            :join-evaluations 4 :join-probes 1}
+           (:work full)))))
+
 (deftest reverse-degree-can-change-the-driving-table
   (let [schema {:owner {:db/valueType :db.type/ref}
                 :score {:db/valueType :db.type/long}}
@@ -405,6 +606,9 @@
             (is (= #{:indexed :rival} (set (keys (:costs end)))))
             (is (= :rival (:incumbent (first (:decisions join)))))
             (is (= winner (:incumbent end)))
+            (is (= (if (= mode :skip) 0 1)
+                   (get-in info [:evidence :searches :join-order :switches])))
+            (is (= {2 1} (get-in info [:evidence :component-sizes])))
             (is (= n (:draws end)))
             (is (= (get-in end [:costs winner])
                    (:cost (peek (get-in info [:plan '$ 0])))))))))))
@@ -444,6 +648,7 @@
                 facts  (filter #(= :join-rows (:quantity %))
                                (get-in report [:evidence :observations]))
                 shared (filter :shared-visits-from facts)
+                work   (get-in report [:evidence :work])
                 oracle (into #{}
                              (keep (fn [{:keys [b] :db/keys [id]}]
                                      (when (and (pos? (long b))
@@ -452,6 +657,17 @@
                              rows)]
             (is (= oracle (set (:result report))))
             (is (= 2 (count facts)))
+            (is (= 1 (get-in report [:evidence :searches :join-order
+                                     :decisions])))
+            (is (= (:join-probes work)
+                   (get-in report [:evidence :searches :join-order
+                                   :purchases])))
+            (is (= (:join-probes work)
+                   (reduce + (map (comp count :observations) facts))))
+            (is (= (* (if filtered? 1 2) (long (:join-probes work)))
+                   (:join-repricings work)))
+            (is (= (* 2 (long (:join-repricings work)))
+                   (:join-plan-repricings work)))
             (is (= (if filtered? 0 1) (count shared)))
             (if filtered?
               (is (every? :decisions facts))

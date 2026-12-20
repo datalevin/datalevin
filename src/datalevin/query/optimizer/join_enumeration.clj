@@ -373,20 +373,64 @@
                    (acq/decide db (assoc (acq/conditioning ledger)
                                          :quantity :degrees :attr attr
                                          :scope scope)
-                               :native #{:native :skip :full})))
+                               :native #{:native :skip :full :by-method})))
         limit  (if (= policy :full)
                  n
                  (min n (long c/init-exec-size-threshold)))
-        prices (fn [visits] (update-vals (reprice visits) :cost))
+        price  (fn [visits] (update-vals (reprice visits) :cost))
+        ;; Count actual candidate prices before shared orders merge their
+        ;; minima. A cached price or a fixed forward rival does no work here.
+        prices (if evidence/*trace*
+                 (fn [visits]
+                   (let [costs (price visits)]
+                     (when-not (:initial-costs @ledger)
+                       (vswap! ledger assoc :initial-costs costs))
+                     (vswap! ledger update-in [:work :join-plan-prices]
+                             (fnil + 0) (count costs))
+                     costs))
+                 price)
         report (when evidence/*trace*
                  (fn [choice]
                    (vswap! ledger update :decisions (fnil conj []) choice)))
         bound  (visit-ceiling (db/-schema db) previous link base attr)]
     {:source source :previous previous :ledger ledger :reprice reprice
      :size (:size previous) :limit limit :mode policy :ceiling bound
-     :span (when (= n limit) (degree/sample-span sample index))
+     :span! (when (and (= n limit)
+                       (> n 1))
+              (fn []
+                (let [note (when ledger
+                             #(vswap! ledger assoc-in [:work :span-key-tests]
+                                      %))]
+                  (when-let [span (degree/sample-span sample index note)]
+                    (assoc span :access (:method span))))))
      :prior (visit-prior db base attr bound) :price prices :report! report
-     :read! (acq/degree-reader ledger db sample attr index)}))
+     :prepare! (acq/degree-preparer ledger db sample index)
+     :read! (acq/degree-reader ledger db attr index)}))
+
+(defn- trace-orders! [left a right b]
+  ;; A shared price takes minima across sources and loses their identity.
+  ;; Compare the original alternatives without another call to the pricer.
+  (let [initial (fn [order best]
+                  (if-let [ledger (:ledger order)]
+                    (let [{:keys [indexed hash]} (:initial-costs @ledger)]
+                      (if (and hash
+                               (neg? (compare hash indexed)))
+                        {:kind :hash :cost hash}
+                        {:kind :indexed :cost indexed}))
+                    best))
+        winner  (fn [x y]
+                  (if (and y
+                           (neg? (compare (:cost y) (:cost x))))
+                    [1 (:kind y)]
+                    [0 (:kind x)]))
+        probes  (fn [order]
+                  (if-let [ledger (:ledger order)]
+                    (count (:observations @ledger))
+                    0))]
+    (evidence/trace-search!
+      (if b :join-order :join-implementation)
+      (+ (long (probes left)) (long (probes right)))
+      (winner (initial left a) (initial right b)) (winner a b))))
 
 (defn- finish-order
   [{:keys [ledger previous reprice rival shared prior]} visits]
@@ -395,18 +439,29 @@
         hashed (:hash pair)
         best   (if hashed (memo/cheaper idx hashed) idx)]
     (when evidence/*trace*
-      (let [request (-> @ledger
+      (let [owner   (or shared ledger)
+            updates (count (:observations @owner))
+            request (-> @ledger
                         (cond-> rival (assoc :rival-source rival)
-                                shared (assoc :shared-visits-from shared))
+                                shared (assoc :shared-visits-from rival))
                         (assoc :prior prior)
                         (assoc-in [:work :join-decisions] (if shared 0 1))
-                        (assoc-in [:work :join-repricings]
-                                  (count (:observations @ledger))))]
+                        (assoc-in [:work :join-repricings] updates)
+                        (assoc-in [:work :join-plan-repricings]
+                                  (* updates (count pair)))
+                        (assoc-in [:work :join-final-prices] (count pair)))]
         (evidence/trace-native-join!
           request [visits (:result-size best)]
           (evidence/price-origin previous))))
     (cond-> best
       hashed (assoc ::fallback (if (identical? best idx) hashed idx)))))
+
+(defn- exclude-order! [reason]
+  ;; The same edge can be considered by paired and single-order search.
+  ;; Count attempts without filling the bounded observation list.
+  (when evidence/*trace*
+    (swap! evidence/*trace* update-in [:join-exclusions reason] (fnil inc 0)))
+  nil)
 
 (defn- sampled-order
   "One sampled producer, one equality and its legal expansions.
@@ -418,32 +473,42 @@
                  :_ref (:attr link)
                  :val-eq (get (:attrs link) (:tgt link))
                  nil)]
-    (when (and attr
-               (seq sample)
-               (contains? live (:tgt link))
-               (not (memo/prefix-opportunity previous))
-               (not (:fanout-count-floors previous))
-               (not (and (= :_ref (:type link))
-                         (:range (first (:steps previous)))
-                         (:range (first (:steps base)))))
-               (instance? Store (:store db))
-               (not (db/pending-tx-cache? db))
-               (not (db/runtime-opt db :sample-fanout-bounds))
-               (not (acq/provider db))
-               (not (evidence/estimator db))
-               (#{:db.type/long :db.type/ref}
-                (:db/valueType ((db/-schema db) attr))))
-      (when-let [reprice (pair-pricer previous link index base live)]
+    (cond
+      (not attr) (exclude-order! :link)
+      (not (seq sample)) (exclude-order! :no-sample)
+      (not (contains? live (:tgt link))) (exclude-order! :target-not-live)
+      (memo/prefix-opportunity previous) (exclude-order! :prefix-opportunity)
+      (:fanout-count-floors previous) (exclude-order! :fanout-floor)
+      (and (= :_ref (:type link))
+           (:range (first (:steps previous)))
+           (:range (first (:steps base))))
+      (exclude-order! :paired-ranges)
+      (not (instance? Store (:store db))) (exclude-order! :store)
+      (db/pending-tx-cache? db) (exclude-order! :overlay)
+      (db/runtime-opt db :sample-fanout-bounds) (exclude-order! :fanout-bounds)
+      (acq/provider db) (exclude-order! :provider)
+      (evidence/estimator db) (exclude-order! :estimator)
+      (:db/noindex ((db/-schema db) attr)) (exclude-order! :unindexed)
+      (not (#{:db.type/long :db.type/ref}
+             (:db/valueType ((db/-schema db) attr))))
+      (exclude-order! :key-type)
+      :else
+      (if-let [reprice (pair-pricer previous link index base live)]
         {:source source :previous previous :link link :index index
-         :base base :attr attr :sample sample :reprice reprice}))))
+         :base base :attr attr :sample sample :reprice reprice}
+        (exclude-order! :delivery)))))
 
 (defn acquired-choice
   "One order without an independently priced competitor."
   [db source previous link index base live]
-  (when (<= (long c/hash-join-min-input-size) (long (:size previous)))
+  (if (< (long (:size previous)) (long c/hash-join-min-input-size))
+    (exclude-order! :small-input)
     (when-let [order (sampled-order db source previous link index base live)]
-      (let [input (order-input db order)]
-        (finish-order input (first (acquisition/search-orders [input])))))))
+      (let [input (order-input db order)
+            best  (finish-order input
+                                (first (acquisition/search-orders [input])))]
+        (when evidence/*trace* (trace-orders! input best nil nil))
+        best))))
 
 (defn- sampled-edge [db bases {:keys [source target links live]}]
   (let [previous (bases [source])
@@ -478,12 +543,14 @@
                 price (:price input)
                 fixed (assoc input :price
                              #(assoc (price %) :rival (:cost fwd)))
-                [v]   (acquisition/search-orders [fixed])]
+                [v]   (acquisition/search-orders [fixed])
+                best  (finish-order input v)]
             (when evidence/*trace*
+              (trace-orders! input best nil fwd)
               (evidence/trace-native-join!
                 @(join/join-ledger db source link base previous)
                 [nil (:result-size fwd)] (evidence/price-origin base)))
-            {source fwd target (finish-order input v)}))))))
+            {source fwd target best}))))))
 
 (defn- whole-key-scan? [{:keys [previous index source link]}]
   (let [[step :as steps] (:steps previous)]
@@ -496,6 +563,12 @@
          (nil? (:pred step))
          (nil? (:range step)))))
 
+(defn- finish-pair [left u right v]
+  (let [a (finish-order left u)
+        b (finish-order right v)]
+    (when evidence/*trace* (trace-orders! left a right b))
+    {(:source left) a (:source right) b}))
+
 (defn- shared-orders
   "Both raw visit totals count exactly the same pairs. Compare the lower
   indexed cost and the lower legal hash cost at each common estimate.
@@ -506,9 +579,7 @@
         price (fn [v] (merge-with min ((:price a) v) ((:price b) v)))
         input (assoc primary :price price)
         [v]   (acquisition/search-orders [input])]
-    {(:source primary) (finish-order primary v)
-     (:source other)   (finish-order (assoc other :shared (:source primary))
-                                     v)}))
+    (finish-pair primary v (assoc other :shared (:ledger primary)) v)))
 
 (defn- equality-orders [db bases left right]
   (when-let [a (sampled-edge db bases left)]
@@ -522,7 +593,7 @@
                  (= (:mode ia) (:mode ib)))
           (shared-orders ia ib)
           (let [[u v] (acquisition/search-orders [ia ib])]
-            {x (finish-order ia u) y (finish-order ib v)}))))))
+            (finish-pair ia u ib v)))))))
 
 (defn competing-orders
   "Price both directions before the subset search discards either.
@@ -621,12 +692,17 @@
   "Bind after order pruning. A declined implementation leaves the search
   free to continue with another prefix."
   [db previous source output choice]
-  (or (memo/bind-plan (->JoinBinding db previous source output choice nil)
-                      family)
-      (when-let [fallback (::fallback choice)]
-        (let [input (->JoinBinding db previous source output fallback nil)
-              bound (memo/bind-plan input family)]
-          (when evidence/*trace*
-            (evidence/trace-join-retry! (:kind choice) (:kind fallback)
-                                        (some? bound)))
-          bound))))
+  (let [bound (memo/bind-plan
+                (->JoinBinding db previous source output choice nil) family)]
+    (if bound
+      (do (when evidence/*trace* (evidence/trace-join-binding!))
+          bound)
+      (let [fallback (::fallback choice)
+            retry    (when fallback
+                       (memo/bind-plan
+                         (->JoinBinding db previous source output fallback nil)
+                         family))]
+        (when evidence/*trace*
+          (evidence/trace-join-retry! (:kind choice) (:kind fallback)
+                                      (some? retry)))
+        retry))))

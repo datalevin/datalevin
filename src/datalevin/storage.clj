@@ -1651,16 +1651,32 @@
   [n]
   (<= 256 n 4096))
 
+(defn- packed-counts? [raw dbi-name n]
+  (and (batch-count-size? n)
+       (instance? datalevin.binding.cpp.CppLMDB raw)
+       (not (lmdb/writing? raw))
+       (nil? (i/key-compressor raw))
+       (not (custom-kv/custom-dbi? raw dbi-name))))
+
+(defn- ave-cursor? [raw]
+  (and (instance? datalevin.binding.cpp.CppLMDB raw)
+       (not (custom-kv/custom-dbi? raw c/ave))))
+
+(defn long-key-access?
+  "Check AVE capabilities without opening a cursor or reading a posting.
+  The caller validates the sampled keys and the attribute type."
+  [^Store store access n]
+  (let [raw (kv/raw-lmdb (.-lmdb store))]
+    (case access
+      :batch (packed-counts? raw c/ave n)
+      :cursor (ave-cursor? raw))))
+
 (defn- packed-list-counts
   "Count a bounded batch of uncompressed, fixed-width keys. The cursor
   and key buffer remain live until the native batch is destroyed."
   ^longs [lmdb dbi-name n width fill!]
   (let [raw (kv/raw-lmdb lmdb)]
-    (when (and (batch-count-size? n)
-               (instance? datalevin.binding.cpp.CppLMDB raw)
-               (not (lmdb/writing? raw))
-               (nil? (i/key-compressor raw))
-               (not (custom-kv/custom-dbi? raw dbi-name)))
+    (when (packed-counts? raw dbi-name n)
       (let [buf (bf/allocate-buffer (* (long n) (long width)))]
         (try
           (when (fill! buf)
@@ -1716,28 +1732,30 @@
     (when (and aid
                (or (identical? vt :db.type/ref)
                    (identical? vt :db.type/long))
-               (instance? datalevin.binding.cpp.CppLMDB raw)
-               (not (custom-kv/custom-dbi? raw c/ave)))
+               (ave-cursor? raw))
       #_{:clj-kondo/ignore [:unused-binding]} ; scan manages the DBI internally
       (scan/scan raw c/ave
         (loop [i           0
                last-key    0
                last-degree 0
+               probes      0
                hits        0
                sum         0.0]
           (if (< i n)
             (let [v (aget ^objects (.get rows i) index)]
               (when (instance? Long v)
                 (let [k      (long v)
-                      degree (if (and (pos? i)
-                                      (= k last-key))
+                      reuse? (and (pos? i)
+                                  (= k last-key))
+                      degree (if reuse?
                                last-degree
                                (long (cpp/list-count-at
                                        rtx cur (b/indexable c/e0 aid k vt c/g0)
                                        :avg)))]
-                  (recur (inc i) k degree (if (pos? degree) (inc hits) hits)
+                  (recur (inc i) k degree (if reuse? probes (inc probes))
+                         (if (pos? degree) (inc hits) hits)
                          (+ sum degree)))))
-            {:n n :sum sum :hits hits}))
+            {:n n :sum sum :hits hits :probes probes}))
         (throw e)))))
 
 (defn- check [store attr old new]

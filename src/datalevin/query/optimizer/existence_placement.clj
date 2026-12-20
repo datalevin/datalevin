@@ -265,10 +265,13 @@
                       (= vars (second (first clauses))))
         clauses  (if semi? (nnext (first clauses)) clauses)
         keys     (sample-keys outer vars)
+        probes   (.size ^List (:tuples keys))
+        _        (when *work*
+                   (vswap! *work* update :check-keys (fnil + 0) probes))
         sampled  (body database keys clauses budget)
         matched  (sample-keys (:rel sampled) vars)
         rejected (if semi? (join/subtract-rel keys matched) matched)]
-    {:probes (.size ^List (:tuples keys))
+    {:probes probes
      :rejected rejected
      :rel    (join/subtract-rel outer rejected)
      :work (+ (double (:work sampled)) (.size ^List (:tuples outer)))}))
@@ -656,8 +659,13 @@
     (when (and (instance? List rows)
                (not (:know-e? root))
                (pos? (long *sample-size*)))
+      (when *work*
+        (vswap! *work* update :prefix-quote-calculations (fnil inc 0)))
       (let [n    (min (.size ^List rows) (long *sample-size*)
                       acquisition/initial-batch)
+            work (when *work*
+                   (volatile! {:consumed-rows n :predicate-tests n
+                               :check-keys (if early n 0)}))
             cost (loop [i     0
                         total (* n (double c/magic-cost-init-scan-e))]
                    (if (< i (max (long site) (long (or early 0))))
@@ -666,6 +674,10 @@
                            width (count (:cols (first (:steps stage))))
                            in    (min n m)
                            out   (* in (/ (double (:size stage)) m))]
+                       (when work
+                         (vswap! work (partial merge-with +)
+                                 {:degree-lookups in :posting-seeks in
+                                  :posting-entries out :sample-pairs out}))
                        (recur (inc i)
                               (+ total
                                  (* 2 in (double c/magic-cost-link-probe))
@@ -676,7 +688,8 @@
                         (if early (* n (check-unit)) 0.0))))]
         (when (and (pos? n)
                    (<= n (long *max-rows*)))
-          {:positions n :cost cost :check? (some? early)})))))
+          (cond-> {:positions n :cost cost :check? (some? early)}
+            work (assoc :work @work)))))))
 
 (defn- check-schedule
   "At the same stage the scalar comparison runs first. Before it, a
@@ -807,11 +820,16 @@
             cost   (+ (double (:cost qa)) (double (:cost qb))
                       (- (double (:cost common)))
                       (est/estimate-row-evaluation-cost 2))]
-        [(assoc a :quote (assoc qa :shared? true :cost cost))
+        [(assoc a :quote
+                (cond-> (assoc qa :shared? true :cost cost)
+                  *work*
+                  (assoc :work (merge-with - (merge-with + (:work qa)
+                                                         (:work qb))
+                                           (:work common)))))
          (dissoc b :quote)])
       orders)))
 
-(defn- sample-prefix
+(defn- sample-prefix*
   [database [clause check] budget orders i]
   (let [{:keys [plan site quote] :as order} (orders i)
         before (long @budget)]
@@ -840,6 +858,16 @@
           {:reason (:reason (ex-data e)) :sample-work (- (long @budget) before)}
           (throw e))))))
 
+(defn- sample-prefix [database filters budget orders i]
+  (if-not *work*
+    (sample-prefix* database filters budget orders i)
+    (let [trial  (volatile! {})
+          result (binding [*work* trial]
+                   (sample-prefix* database filters budget orders i))
+          work   @trial]
+      (vswap! *work* (partial merge-with +) work)
+      (assoc result :work work))))
+
 (defn- key-site ^long [order]
   (long (or (:site (first (:early order))) (:late order) Long/MAX_VALUE)))
 
@@ -855,9 +883,7 @@
                      {:site (if (= :prefix k) (:late order) k) :cost cost})
                    (:prices choice))))))
 
-(defn select-prefix
-  "Retain a rival making either filter available earlier. Return the
-  unfiltered plan and the winning placement for normal installation."
+(defn- select-prefix*
   [database incumbent orders [clause raw-check]]
   (let [vars    (shape/collect-vars clause)
         check   (some-> raw-check shape/strip-clause-source)
@@ -869,7 +895,10 @@
                        (keep offer)
                        (filter #(or (< (long (:site %)) (long (:site base)))
                                     (< (key-site %) (key-site base))))
-                       (sort-by acquisition/initial-price)
+                       (sort-by (if *work*
+                                  #(acquisition/initial-price
+                                     (assoc % :price-work *work*))
+                                  acquisition/initial-price))
                        first)]
         (when (or rival (seq (:early base)))
           (let [plans  (share-prefix
@@ -881,17 +910,29 @@
                                                         [i :quote :positions])]
                            (sample-prefix database [clause check] budget
                                           plans i)))
-                ledger (when evidence/*trace* (volatile! {}))
-                choice (binding [*work* ledger]
-                         (acquisition/search-prefixes prices read!))
+                inputs (if *work*
+                         (mapv #(assoc % :price-work *work*) prices)
+                         prices)
+                choice (acquisition/search-prefixes inputs read!)
                 winner (plans (:winner choice))]
-            (when ledger
-              (evidence/trace-prefix! clause check prices choice @ledger))
+            (when *work*
+              (evidence/trace-prefix! clause check prices choice @*work*))
             {:plan (:plan winner)
              :decision
              (assoc (when check (prefix-placement winner choice))
                     :prefix-acquisition
                     (assoc choice :orders prices :sample-work @budget))}))))))
+
+(defn select-prefix
+  "Retain a rival making either filter available earlier. Return the
+  unfiltered plan and the winning placement for normal installation."
+  [database incumbent orders checks]
+  (if evidence/*trace*
+    (binding [*work* (volatile! {})]
+      (or (select-prefix* database incumbent orders checks)
+          (do (evidence/trace-unused-prefix! @*work*)
+              nil)))
+    (select-prefix* database incumbent orders checks)))
 
 (defn- candidate [entries plans]
   (let [sites (legal-sites plans entries)]

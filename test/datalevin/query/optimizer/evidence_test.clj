@@ -95,6 +95,17 @@
         (is (= [:lower-bound 1] ((juxt :kind :value) (read! 1))))
         (is (= :entity-attribute
                (:scope (ev/scan-evidence db 1 clause 4)))))
+      (testing "reaching the cap leaves the second interval unopened"
+        (let [query {:attr :score :range [[[:closed 1] [:closed 1]]
+                                          [[:closed 3] [:closed 3]]]}
+              seen  (atom nil)
+              view  (ev/with-acquisition-policy
+                      db :observe #(do (reset! seen (:native-quote %)) :count))
+              read! #(ev/scan-evidence view '?e query %)]
+          (is (= {:method :range-count :work {:range-requests 2}}
+                 (:quote (read! 1)) @seen))
+          (is (= 1 (get-in (read! 1) [:work :range-requests])))
+          (is (= 2 (get-in (read! 4) [:work :range-requests])))))
       (testing "only the live view can prove absence"
         (let [view (ev/with-estimator db :stale (constantly 400))
               fact (ev/scan-evidence view '?e {:attr :score :val 4} 10)]
@@ -770,6 +781,10 @@
       (is (nil? (ev/distinct-values db :rank :reverse-sample)))
       (is (nil? (ev/distinct-values view ledger :rank '?key)))
       (is (= :counter-only (:budget @request)))
+      (is (= {:method :counter :work {:cardinalities 1}}
+             (:native-quote @request)
+             (get-in @ledger [:observations 0 :quote])))
+      (is (= 1 (get-in @ledger [:work :cardinalities])))
       (is (= [:unknown :no-counter nil]
              ((juxt :kind :reason :value) (first (:observations @ledger)))))
       (is (= 300 (d/cardinality db :rank)))
