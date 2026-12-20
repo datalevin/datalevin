@@ -103,6 +103,52 @@
                        (or (:reason (first quotes)) :not-profitable)
                        :exhausted)))))
 
+(defn- mixture
+  "Expected price conditional on an observable signal."
+  [short long-cost ^double p]
+  (merge-with (fn [a b] (+ (* p (double a)) (* (- 1.0 p) (double b))))
+              short long-cost))
+
+(defn signal-prices
+  "Equal priors and a symmetric binary signal. The progress function
+  prices only work the indexed continuation can skip in that state."
+  [short long-cost accuracy signal progress]
+  (let [p      (case signal
+                 :short (double accuracy)
+                 :long (- 1.0 (double accuracy))
+                 0.5)
+        prices (mixture short long-cost p)]
+    (if progress
+      (update prices :indexed progress)
+      prices)))
+
+(defn signal-decision
+  "Minimize posterior costs for each observable outcome. Always price
+  immediate execution without progress. The two state prices bound
+  each affine continuation, including a resumable indexed plan."
+  [short long-cost accuracy progress offer]
+  (let [costs   #(signal-prices short long-cost accuracy % nil)
+        now     (costs nil)
+        high    (merge-with max short long-cost)
+        low     (merge-with min short long-cost)
+        ;; A trial can improve the incumbent itself. Include this option
+        ;; in the ceiling even when there is no change of join method.
+        low     (cond-> low
+                  progress (assoc :resume (progress (:indexed low))))
+        price   (fn [state] (case state :now now :low low :high high))
+        predict
+        (fn [_ incumbent]
+          (let [gain (fn [signal]
+                       (let [prices (costs signal)
+                             after  (cond-> prices
+                                      progress (update :indexed progress))]
+                         (- (double (incumbent prices))
+                            (double ((cheaper after) after)))))]
+            {:evaluations 2
+             :expected-saving
+             (* 0.5 (+ (double (gain :short)) (double (gain :long))))}))]
+    (decision price :now [:low :high] [(assoc offer :integrate predict)])))
+
 (defn- outcomes
   "Two-point approximation to the next updated mean. Use one prior
   position and geometric degree variance m(1+m), including misses.

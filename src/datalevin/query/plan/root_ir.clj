@@ -179,12 +179,41 @@
                   sink))
       {:kernel :grouped-reference :domain source})))
 
+(defn posting [method {:keys [columns key-slot attr value test need hidden]}]
+  {:input {:op :posting-input :columns columns}
+   :operators [{:op method :key-slot key-slot :attribute attr
+                :value value :test test}]
+   :sink {:op need :hidden hidden}})
+
+(defn- posting-input [{:keys [input operators sink]}]
+  (let [vars (:columns input)
+        {:keys [op key-slot attribute value test]} (first operators)]
+    (when (and (= 1 (count operators))
+               (#{:indexed :hash :empty} op)
+               (vector? vars)
+               (seq vars)
+               (every? symbol? vars)
+               (symbol? value)
+               (apply distinct? value vars)
+               (slot? (count vars) key-slot)
+               (keyword? attribute)
+               (vector? test)
+               (= 2 (count test))
+               (contains? '#{< <= > >=} (first test))
+               (int? (second test))
+               (or (= #{} (:hidden sink))
+                   (and (not= :existence (:op sink))
+                        (= #{value} (:hidden sink))))
+               (#{:existence :multiplicity :bindings} (:op sink)))
+      {:kernel :posting :method op})))
+
 (defn analyze [{:keys [input operators sink] :as program}]
   (when (vector? operators)
     (case (:op input)
       :empty (when (and (empty? operators)
                         (= {:op :empty-result} sink))
                {:kernel :empty})
+      :posting-input (posting-input program)
       :merged-datoms (merged-datoms program)
       :native-components (schedule program)
       :entity-rows (entity-rows program)

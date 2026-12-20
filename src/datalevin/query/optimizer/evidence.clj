@@ -689,6 +689,14 @@
           :switches (if (and after
                              (not= before after)) 1 0)}))
 
+(defn trace-posting! [decision]
+  (let [{:keys [trial winner incumbent]} decision
+        n (if trial 1 0)]
+    (trace-search! :posting n incumbent winner)
+    (record! (assoc decision :quantity :posting-trial :source :native
+                    :work {:posting-trials n
+                           :posting-visits (:visits trial 0)}))))
+
 (defn trace-unused-prefix! [work]
   (swap! *trace* update :work (partial merge-with +)
          (assoc work :prefix-declines 1)))

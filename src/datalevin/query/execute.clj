@@ -30,6 +30,9 @@
    [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.column-top-k :as column-top-k]
    [datalevin.query.execute.counts :as counts]
+   [datalevin.query.execute.posting :as posting]
+   [datalevin.query.optimizer.posting :as posting-plan]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
@@ -627,9 +630,11 @@
       reason (assoc :fused-aggregation-fallback reason))))
 
 (defn execute-plan [context]
-  (let [{:keys [kernel choice]} (:plan (qo/selected-alternative context))]
+  (let [{:keys [kernel choice] :as plan}
+        (:plan (qo/selected-alternative context))]
     (case (or kernel (when (:merged-datoms? context) :merged-datoms))
       :empty context
+      :posting (posting/execute context plan)
       :merged-datoms
       (binding [qu/*implicit-source*              (get (:sources context) '$)
                 qresolve/*singleton-domain-scan?* false]
@@ -1513,7 +1518,8 @@
                     (attach-access-plans access-plans)
                     (qresolve/resolve-ins inputs)
                     (existence/key-negations))]
-    (if (pending-inputs? inputs)
+    (u/cond+
+      (pending-inputs? inputs)
       ;; Native tuple plans and their statistics see only the store. Resolve
       ;; simulated changes through the DB's merged datoms instead.
       (let [context (rules/rewrite context)
@@ -1527,6 +1533,16 @@
                              :merged-datoms? true))]
         (plan-explain)
         (if execute? (execute-plan context) context))
+      :let [memo (when (and (:posting-trial pricing/*profile*)
+                            *specialize?*
+                            (nil? (::result-policy context)))
+                   (posting-plan/plan context))]
+      memo
+      (do (build-explain)
+          (plan-explain)
+          (cond-> (assoc context :property-memo memo)
+            execute? execute-plan))
+      :else
       (-> context
           (rewrite/share-independent-relations)
           (rewrite/materialize-independent-subqueries)

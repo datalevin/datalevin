@@ -743,7 +743,7 @@
     (:unique-lookup :bound-keys :ranked-relation :ordered-witnesses
      :ordered-index)
     (direct/analyze plan)
-    (:empty :merged-datoms :native-components
+    (:empty :merged-datoms :native-components :posting-input
      :entity-rows :edge-relations :neighbor-rows
      :reference-domain)
     (when (or (nil? (:columns plan))
