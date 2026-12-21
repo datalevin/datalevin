@@ -38,12 +38,14 @@
    :long-state {:visits 4 :first-hit 1 :matches 4}
    :accuracy 0.9 :positions 2 :budget 32})
 
+(def ^:private rates
+  {:unit 1 :cursor [0 2.5] :scalar [0 2.5] :batch [0 1 1]
+   :posting 1 :ranks 2 :plan 1 :flat 1})
+
 (defn- run [settings f]
   (pricing/call-with-prices
-    {:unit 1 :cursor [0 2.5] :scalar [0 2.5] :batch [0 1 1]
-     :posting 1 :ranks 2 :plan 1 :flat 1
-     :posting-trial (merge model settings)}
-    :shared f))
+    (assoc rates :posting-trial (merge model (dissoc settings :arm)))
+    (:arm settings :shared) f))
 
 (def ^:private schema
   (zipmap [:lang :unused]
@@ -102,13 +104,23 @@
             (is (= :posting-trial (:action buy)))
             (is (= :hash (:winner buy)))
             (is (zero? (:reused-positions buy)))
-            (is (zero? (:credit buy)))))
+            (is (zero? (:credit buy)))
+            (doseq [limit [{:retain-limit 0} {:budget 0} {:budget 3}]]
+              (let [opts   (merge {:positions 8 :reuse? true} limit)
+                    result (compare-results db q input opts)]
+                (is (= :execute (:action result)))
+                (is (nil? (:trial result)))
+                (is (zero? (:credit result)))))))
         (testing "only an exact required-branch zero proves emptiness"
           (let [query (assoc-in (first queries) [7 1] :unused)]
             (is (= :empty (:winner (compare-results db query input {}))))))
         (testing "an oversized expansion discards the partial segment"
+          ;; Only the short outcome fits. A free read still buys it.
           (let [result (compare-results db (second queries) input
-                                        {:reuse? true :budget 3})]
+                                        {:reuse? true :budget 3 :arm :free})]
+            (is (= 1 (get-in result [:offers 0 :evaluations])))
+            (is (< 11.60 (double (get-in result [:offers 0 :expected-saving]))
+                   11.62))
             (is (= :budget (get-in result [:trial :reason])))
             (is (= 3 (get-in result [:trial :visits])))
             (is (zero? (:reused-positions result)))
@@ -138,6 +150,55 @@
           (is (= 2 (:reused-positions result)))
           (is (= 1016 (:execution-visits result))))))))
 
+(deftest price-only-uncovered-positions
+  (with-open [conn (d/create-conn nil schema {:cache-limit 0})]
+    (let [query (second queries)
+          rows  (mapv (fn [[i]] [i 1]) input)]
+      (d/transact! conn [{:db/id 1 :lang [1]}])
+      (d/with-read-transaction [db conn]
+        (let [done (compare-results db query rows
+                                    {:positions 256 :budget 256
+                                     :reuse? true :arm :free})]
+          (is (= :indexed (:winner done)))
+          (is (zero? (get-in done [:prices :indexed])))
+          (is (= 256 (:reused-positions done)))
+          (is (zero? (:execution-visits done)))))
+      (d/transact! conn [{:db/id 1 :lang (vec (range 1 1001))}
+                         {:db/id 3 :lang (vec (range 1 101))}])
+      (d/with-read-transaction [db conn]
+        (let [opts {:budget 1000}
+              full (compare-results db query input opts)
+              part (compare-results db query input (assoc opts :reuse? true))
+              cost (double (get-in full [:prices :indexed]))]
+          (is (= 1000 (get-in part [:trial :visits])))
+          (is (== (* 254 (/ cost 256)) (get-in part [:prices :indexed])))
+          (is (= :hash (:winner part)))
+          (is (zero? (:credit part))))))))
+
+(deftest measured-posting-replay
+  (with-open [conn (d/create-conn nil schema {:cache-limit 0})]
+    (d/transact! conn [{:db/id 1 :lang [1 2 3 4]}])
+    (d/with-read-transaction [db conn]
+      (let [profile (assoc rates :posting-trial model :replay-id :fixture)
+            explain (fn [arm settings query rows]
+                      (pricing/call-with-prices
+                        settings arm
+                        #(:posting-acquisition (d/explain {} query db rows))))
+            query   (second queries)
+            shared  (explain :shared profile query input)
+            key     (get-in shared [:offers 0 :measurement-key])
+            priced  (assoc profile :measured {key 42})
+            replay  #(explain :measured priced %1 %2)]
+        (is (some? key))
+        (is (= 42.0 (get-in (replay query input) [:offers 0 :q])))
+        (doseq [[form rows] [[(first queries) input]
+                             [(conj (pop query) '[(> ?l 1)]) input]
+                             [query (assoc-in input [0 0] 99)]
+                             [query (vec (reverse input))]]]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                                #"Missing measured acquisition"
+                                (replay form rows))))))))
+
 (deftest prefix-validation
   (with-open [^Closeable conn (d/create-conn nil schema)]
     (d/transact! conn [{:db/id 1 :lang [-2 -1 1 2]}])
@@ -149,6 +210,16 @@
                      (is (= [[1 1 2] [2 1 2]] (:rows (resume db spec rows))))
                      (is (nil? (resume db spec [[2 1] [1 1]])))
                      (is (nil? (resume db spec [[1 1]])))
+                     (testing "retention is per output row across the prefix"
+                       (let [ids  (assoc spec :need :bindings)
+                             over (posting/trial db ids rows 8 3)
+                             fit  (posting/trial db ids rows 8 4)]
+                         (is (= :retention-limit (:fallback over)))
+                         (is (= 8 (:visits over)))
+                         (is (nil? (:resume over)))
+                         (is (= 4 (count (:rows ((:resume fit) db ids rows)))))
+                         (is (some? (:resume
+                                      (posting/trial db spec rows 8 2))))))
                      (doseq [change [{:need :existence} {:key-slot 0}
                                      {:attr :unused} {:test ['> 1]}]]
                        (is (nil? (resume db (merge spec change) rows))))

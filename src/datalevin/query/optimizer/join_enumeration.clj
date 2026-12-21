@@ -397,6 +397,7 @@
     (cond->
       {:source source :previous previous :ledger ledger :reprice reprice
        :size (:size previous) :limit limit :mode policy :ceiling bound
+       :index index
        :span! (when (and (= n limit)
                          (> n 1))
                 (fn []
@@ -409,7 +410,7 @@
        :prepare! (acq/degree-preparer ledger db sample index)
        :read! (acq/degree-reader ledger db attr index)}
       (:replay-id pricing/*profile*)
-      (assoc :index index :population
+      (assoc :population
              (population/describe
                {:source source :target (:tgt link) :attr attr
                 :prefix (mapv #(select-keys % [:attr :out :index :var])

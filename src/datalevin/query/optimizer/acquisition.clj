@@ -278,13 +278,14 @@
       (when context
         (let [{:keys [n probes matches]} summary]
           (observe! context
-                    (assoc summary :quantity :degrees :attr attr
+                    (assoc (dissoc summary :degrees)
+                           :quantity :degrees :attr attr
                            :kind :sample :source :index :method access
                            :scope {:side :producer :input :sample
                                    :purpose :visits :offset start
                                    :positions n})
                     (degree-work access n probes matches))))
-      (:sum summary))))
+      (if (:degrees summary) summary (:sum summary)))))
 
 (defn complete-total [context db cache rows attr index]
   (if context

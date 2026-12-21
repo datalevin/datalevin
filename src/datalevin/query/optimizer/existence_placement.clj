@@ -804,7 +804,8 @@
                         (join/subtract-rel survivors (:rejected result))))
                   kept)]
     {:check-site idx :sample-keys (or (:probes result) 0)
-     :check-input n :check-output kept :check-pass (pass-rate kept n)
+     :check-input n :check-output kept
+     :check-pass (when before? (pass-rate kept n))
      :conditional-input checked :conditional-output both
      :conditional-pass (pass-rate both checked)}))
 

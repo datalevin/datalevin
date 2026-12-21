@@ -1730,11 +1730,12 @@
                   (recur (inc i))))
               true)))))))
 
-(defn long-key-fanout-summary
+(defn long-key-fanout-summary-into
   "Read a sample's posting-list degrees using one AVE cursor. Consecutive
   occurrences of the same key share a lookup and each contribute a row.
-  Returns nil for keys that need the ordinary per-row lookup."
-  [^Store store attr ^List rows index]
+  Optionally fill one degree per position. Returns nil for keys that
+  need the ordinary per-row lookup."
+  [^Store store attr ^List rows index ^longs output]
   (let [props ((schema store) attr)
         vt    (:db/valueType props)
         aid   (:db/aid props)
@@ -1763,11 +1764,17 @@
                                (long (cpp/list-count-at
                                        rtx cur (b/indexable c/e0 aid k vt c/g0)
                                        :avg)))]
+                  (when output (aset output i degree))
                   (recur (inc i) k degree (if reuse? probes (inc probes))
                          (if (pos? degree) (inc hits) hits)
                          (+ sum degree)))))
             {:n n :sum sum :hits hits :probes probes}))
         (throw e)))))
+
+(defn long-key-fanout-summary
+  "Read the sample total without retaining individual degrees."
+  [store attr rows index]
+  (long-key-fanout-summary-into store attr rows index nil))
 
 (defn- check [store attr old new]
   (vld/validate-schema-mutation store (.-lmdb ^Store store) attr old new))

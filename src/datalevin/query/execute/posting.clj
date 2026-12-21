@@ -48,14 +48,24 @@
    :check! timeout/assert-time-left
    :visit-value! visit!})
 
-(defn indexed
+(defn- limited-contribution
+  "Reserve a row for every binding hit or the first hit of a reduced
+  group. Once full, keep just the hit flag for first-hit accounting."
+  [room need old value]
+  (when (and (not (neg? (long @room)))
+             (or (= need :bindings) (nil? old)))
+    (vswap! room #(dec (long %))))
+  (if (neg? (long @room)) true (contribute need old value)))
+
+(defn- scan-indexed
   "Read one key per position, retaining duplicate keys at different
   bindings. Presence can stop at the first hit during execution. The
   trial observes full lengths and admits each value before decoding."
-  [database {:keys [attr need key-slot test]} input budget]
+  [database {:keys [attr need key-slot test]} input budget retain-limit]
   (let [[op cutoff] test
         visits      (volatile! 0)
         matches     (volatile! nil)
+        room        (when retain-limit (volatile! retain-limit))
         past-hit    (volatile! 0)
         limit       (long (or budget Long/MAX_VALUE))
         visit!      (fn [raw _ _]
@@ -68,7 +78,10 @@
                         (vswap! past-hit #(inc (long %))))
                       (let [value (bits/avg->inline-value raw)]
                         (when (qualifies? op value cutoff)
-                          (vreset! matches (contribute need @matches value))
+                          (vreset! matches
+                            (if room
+                              (limited-contribution room need @matches value)
+                              (contribute need @matches value)))
                           (when (and (nil? budget)
                                      (= need :existence))
                             :datalevin/terminate-visit))))
@@ -80,14 +93,21 @@
                      (db/-lookup-tuples-controlled
                        database nil attr [(object-array [(binding key-slot)])]
                        true scan)
-                     (append out need binding @matches))
+                     (when-not (and room
+                                    (neg? (long @room)))
+                       (append out need binding @matches)))
                    [] input)]
-        {:visits @visits :positions (count input) :rows rows
-         :required-visits (- (long @visits) (long @past-hit))})
+        (cond-> {:visits @visits :positions (count input)
+                 :required-visits (- (long @visits) (long @past-hit))}
+          rows (assoc :rows rows)
+          (nil? rows) (assoc :fallback :retention-limit)))
       (catch clojure.lang.ExceptionInfo e
         (if (::cap (ex-data e))
           {:visits @visits :reason :budget}
           (throw e))))))
+
+(defn indexed [database spec input budget]
+  (scan-indexed database spec input budget nil))
 
 (defn- hashed
   "Build a table of requested keys. One complete AVE scan tests the
@@ -112,23 +132,26 @@
                    [] input)}))
 
 (defn trial
-  "Seal a completed [0,n) segment in an invocation-local reader. A
-  failed or truncated visit never provides a resumable result."
-  [database spec prefix budget]
-  (let [revision (evidence/revision database)
-        result   (indexed database spec prefix budget)
-        n        (count prefix)]
-    (cond-> (dissoc result :rows)
-      (and revision
-           (= n (:positions result)))
-      (assoc :resume
-             (fn [db layout input]
-               (when (and (identical? (:store database) (:store db))
-                          (= revision (evidence/revision db))
-                          (= spec layout)
-                          (<= n (count input))
-                          (= prefix (subvec input 0 n)))
-                 result))))))
+  "Seal a completed [0,n) segment in an invocation-local reader. An
+  output cap can discard progress while preserving the length signal."
+  ([database spec prefix budget]
+   (trial database spec prefix budget nil))
+  ([database spec prefix budget retain-limit]
+   (let [revision (evidence/revision database)
+         result   (scan-indexed database spec prefix budget retain-limit)
+         n        (count prefix)]
+     (cond-> (dissoc result :rows)
+       (and revision
+            (:rows result)
+            (= n (:positions result)))
+       (assoc :resume
+              (fn [db layout input]
+                (when (and (identical? (:store database) (:store db))
+                           (= revision (evidence/revision db))
+                           (= spec layout)
+                           (<= n (count input))
+                           (= prefix (subvec input 0 n)))
+                  result)))))))
 
 (defn execute
   [context {:keys [spec input method decision resume]}]

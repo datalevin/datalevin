@@ -111,63 +111,90 @@
                  (* (double visits) (long (:keys input))
                     (double c/magic-cost-pred)))}))
 
+(defn- forecast
+  "Use the two modeled lengths to screen each possible observation.
+  A visit cap can lose the signal. An output cap loses only progress."
+  [need batch {:keys [budget reuse? retain-limit]} state]
+  (let [n       (double batch)
+        visits  (* n (double (:visits state)))
+        hits    (double (:matches state))
+        rows    (* n (if (= need :bindings) hits (min 1.0 hits)))
+        cap     (long (or retain-limit Long/MAX_VALUE))
+        reads   (min (double budget) visits)
+        cells   (if (= need :bindings) (min reads rows cap) 0.0)
+        outcome (when (and (pos? (long budget))
+                           (<= visits (long budget)))
+                  (if (and reuse?
+                           (<= rows cap)) :resume :observe))]
+    {:outcome outcome :cost (indexed-work n reads cells)}))
+
+(defn- replay-offer [offer database spec prefix model]
+  (let [layout (select-keys spec [:attr :columns :key-slot :value
+                                  :test :need :hidden])
+        limits (select-keys model [:budget :retain-limit])]
+    (assoc offer
+           :population (assoc layout :revision (evidence/revision database))
+           :offset 0 :draw (into [] prefix)
+           :work (assoc limits :posting-seeks (count prefix)))))
+
+(defn- trial-offer [database spec prefix model]
+  (let [n       (count prefix)
+        need    (:need spec)
+        short   (forecast need n model (:short model))
+        longer  (forecast need n model (:long-state model))
+        signals (cond-> {}
+                  (:outcome short) (assoc :short (:outcome short))
+                  (:outcome longer) (assoc :long (:outcome longer)))]
+    (when (seq signals)
+      (let [offer {:method :posting-trial :positions n :signals signals}
+            offer (cond-> offer
+                    (:replay-id pricing/*profile*)
+                    (replay-offer database spec prefix model))
+            cost  (* 0.5 (+ (double (:cost short)) (double (:cost longer))))]
+        (pricing/quote offer cost 2 (count signals))))))
+
 (defn- choose
   [database spec input population]
   (let [{:keys [short long-state accuracy positions budget expansion? reuse?
-                retain-limit]}
+                retain-limit] :as model}
         (:posting-trial pricing/*profile*)
         n        (count input)
         batch    (min n (long positions))
-        share    (/ (double batch) n)
+        prefix   (subvec input 0 batch)
         need     (if expansion? :bindings (:need spec))
         shape    {:positions n
                   :keys (count (into #{} (map #(get % (:key-slot spec)))
                                      input))}
         low      (prices need shape population short)
         high     (prices need shape population long-state)
-        ;; Observe full posting lengths regardless of demand.
-        average  (fn [k]
-                   (* 0.5 batch (+ (double (k short)) (double (k long-state)))))
-        q        (indexed-work (double batch) (average :visits)
-                               (if (= (:need spec) :bindings)
-                                 (average :matches) 0.0))
-        offer    (pricing/quote {:method :posting-trial :positions batch}
-                                q 2 2)
-        progress (when reuse? #(* (- 1.0 share) (double %)))
+        offer    (trial-offer database spec prefix model)
+        ;; All indexed costs are per position. Apply the posterior rate
+        ;; only to the suffix, even if the observed prefix was skewed.
+        suffix   (fn [cost] (* (- n batch) (/ (double cost) n)))
+        progress (when (some #{:resume} (vals (:signals offer))) suffix)
         pick     (acquisition/signal-decision
                    low high accuracy progress offer)
         sample   (when (= :posting-trial (:action pick))
-                   (posting/trial database spec (subvec input 0 batch) budget))
+                   (posting/trial database spec prefix budget retain-limit))
         complete (when-let [resume (:resume sample)]
                    (resume database spec input))
-        signal   (when complete
+        signal   (when (= batch (:positions sample))
                    (let [cut (* 0.5 batch (+ (double (:visits short))
                                              (double (:visits long-state))))]
                      (if (< (double (:visits sample)) cut) :short :long)))
-        keep?    (and progress
-                      complete
-                      (<= (count (:rows complete))
-                          (long (or retain-limit Long/MAX_VALUE))))
-        costs    (acquisition/signal-prices low high accuracy signal nil)
-        ;; The forecast used a proportional prefix. Charge the remaining
-        ;; plan using only the work the verified rows actually replace.
+        keep?    (and reuse? complete)
+        priced   (acquisition/signal-prices low high accuracy signal
+                                            (when keep? suffix))
+        ;; Report verified work avoided separately from predicted costs.
         saved    (when keep?
                    (indexed-work
                      (double batch) (double (:required-visits complete))
                      (if (= :bindings (:need spec))
-                       (double (count (:rows complete))) 0.0)))
-        priced   (if keep?
-                   (update costs :indexed #(max 0.0 (- (double %)
-                                                       (double saved))))
-                   costs)]
+                       (double (count (:rows complete))) 0.0)))]
     (cond-> (assoc pick :prices priced)
       sample (assoc :trial (assoc (dissoc sample :resume) :signal signal))
-      keep? (assoc :resume (:resume sample)
-                   :credit (- (double (:indexed costs))
-                              (double (:indexed priced))))
-      (and progress
-           complete
-           (not keep?)) (assoc :fallback :retention-limit))))
+      keep? (assoc :resume (:resume sample) :credit saved)
+      (:fallback sample) (assoc :fallback (:fallback sample)))))
 
 (defn- properties [{:keys [columns need hidden value key-slot outputs]}]
   (if (= :multiplicity need)

@@ -9,6 +9,7 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan :as plan]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
@@ -128,6 +129,27 @@
     (is (= 3 (:site (run 0.45))))
     (is (= 150.0 (:cost (run 0.45))))))
 
+(deftest survivor-trials-do-not-identify-the-reverse-marginal
+  ;; Same P(A)=.5 and P(B|A)=.8. None or all of the rejected half
+  ;; pass B, so the check-first schedule costs 80 or 130.
+  (let [order {:fixed 100.0 :remaining 0.0 :late 3
+               :quote {:positions 32 :cost 0.1 :check? true}
+               :early [{:site 0 :fixed 0.0 :scalar-tail 0.0
+                        :check-tail 100.0 :joint-tail 100.0}
+                       {:site 1 :fixed 0.0 :scalar-tail 100.0
+                        :check-tail 0.0 :joint-tail 100.0}]}
+        run   (fn [marginal]
+                (acquisition/search-prefixes
+                  [order] (constantly {:pass 0.5 :check-pass marginal
+                                       :conditional-pass 0.8
+                                       :joint-pass 0.4})))]
+    (is (= 0 (:site (run 0.4))))
+    (is (= 80.0 (get-in (run 0.4) [:prices 0])))
+    (is (= 1 (:site (run 0.9))))
+    (is (= 130.0 (get-in (run 0.9) [:prices 0])))
+    (is (= 1 (:site (run nil))))
+    (is (nil? (get-in (run nil) [:prices 0])))))
+
 (deftest joint-prediction-matches-enumeration
   ;; The late plan costs 50. Each early plan costs 200 times the joint
   ;; pass fraction. A shared trial draws the scalar only once.
@@ -139,7 +161,7 @@
                 (map #(/ (double (inc (long %))) (+ n 2)) (range (inc n))))
         mean  (fn [xs] (/ (double (reduce + 0.0 xs)) (count xs)))]
     (doseq [[links trials shared?]
-            [[nil (constantly n) false] [[] identity false]
+            [[nil identity false] [[] identity false]
              [[2.0] #(min n (* 2 (long %))) false] [[] identity true]]]
       (let [offer  {:positions n :check? true :shared? shared? :cost 1.0}
             branch (cond-> (assoc order :quote offer)
@@ -153,12 +175,31 @@
               (for [[k p] (map-indexed vector (rates n))]
                 (mean
                   (for [q (rates (trials k))
-                        r (if shared? (rates n) [1.0])]
+                        r (if shared? (rates k) [1.0])]
                     (let [pass (min (double q) (double r))]
                       (max 0.0 (- 50.0 (* 200.0 (double p) pass))))))))]
         (is (= 66 (:evaluations quote)))
         (is (< (Math/abs (- (double oracle) (double (:expected-saving quote))))
                1e-9))))))
+
+(deftest whole-cohort-prices-overlap-among-survivors
+  (let [order {:fixed 30.0 :remaining 110.0 :late 3
+               :quote {:positions 32 :cost 2.85 :check? true}
+               :early [{:site 0 :fixed 55.0 :scalar-tail 0.0
+                        :check-tail 15.0 :joint-tail 100.0}
+                       {:site 1 :fixed 30.0 :scalar-tail 40.0
+                        :check-tail 0.0 :joint-tail 100.0}]}
+        result (acquisition/search-prefixes [order]
+                 (fn [_] (throw (AssertionError. "unprofitable trial"))))
+        choice (first (:choices result))
+        offer  (first (:offers choice))
+        ;; Exact enumeration over both counts and their overlap. Using
+        ;; the marginal in the joint term gives 2.92061 and buys.
+        exact  (double (/ 334971905432053 120015397293792))]
+    (is (= :execute (:action choice)))
+    (is (= 1 (:site result)))
+    (is (= 66 (:evaluations offer)))
+    (is (< (Math/abs (- exact (double (:expected-saving offer)))) 1e-9))))
 
 (deftest only-new-positions-are-bought
   (let [price (fn [v] {:indexed v :hash 100000})
@@ -305,6 +346,7 @@
           runs    (vec (mapcat #(repeat 8 %) [1 9 2 1]))]
       (doseq [[xs method expected]
               [[[9 9 9] :posting {:degree-lookups 1}]
+               [[1 1 1] :posting {:degree-lookups 1}]
                [[2 -1 0 1] :ranks {:boundary-ranks 2}]
                [[1 -1 1] :scalar {:degree-lookups 3}]
                [runs :cursor {:cursor-setups 1 :degree-lookups 4}]
@@ -317,6 +359,13 @@
               actual (read! (assoc offer :rows rows) 0)
               fact   (first (:observations @ledger))
               oracle (reduce + (map #(get {-1 1 1 2 2 1} % 0) xs))]
+          (let [sample (read! (assoc offer :rows rows :retain-degrees? true) 0)]
+            (if (= method :ranks)
+              (is (= actual sample))
+              (do (is (= actual (:sum sample)))
+                  (is (= (mapv #(get {-1 1 1 2 2 1} % 0) xs)
+                         (vec (:degrees sample))))))
+            (is (not (contains? (last (:observations @ledger)) :degrees))))
           (is (= method (:access offer) (:method fact)))
           (is (== (double oracle) (double actual)))
           (is (= (assoc expected :degree-draws (count xs)) (:work fact)))
@@ -423,6 +472,22 @@
                 c/magic-cost-hash-join-output-cell  0.0
                 u/*reservoir-sampling-seed*         396
                 q/*cache?*                         false]
+        (testing "the opt-in reference buys real evidence on this join"
+          (let [profile {:fanout-model :reference :seed 42 :plan 1 :unit 1
+                         :cursor [0 2.5] :scalar [0 1] :batch [0 1 1]
+                         :posting 1 :ranks 2 :flat 1}]
+            (binding [c/magic-cost-hash-join 0.6]
+              (pricing/call-with-prices profile :free
+                (fn []
+                  (let [plan   (d/explain {:evidence? true} form @conn)
+                        facts  (get-in plan [:evidence :observations])
+                        steps  (mapcat :decisions facts)
+                        offers (mapcat :offers steps)]
+                    (is (= :beta-negative-binomial (:model (first offers))))
+                    (is (= :degrees (:action (first steps))) (pr-str steps))
+                    (is (= :empirical (:model (second offers))))
+                    (is (= 32 (:retained (second offers))))
+                    (is (= oracle (set (d/q form @conn))))))))))
         (doseq [[cost mode draws] [[0.0 nil 0]
                                    [1.0 nil 0]
                                    [0.6 nil 32]

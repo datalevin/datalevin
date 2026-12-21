@@ -82,7 +82,7 @@
                        (inc repeats))))))))))
 
 (defn- sum-degrees
-  [store ^List rows attr index ^longs degrees]
+  [store ^List rows attr index ^longs degrees ^longs output]
   (let [n (.size rows)]
     (loop [i    0
            hits 0
@@ -92,6 +92,7 @@
                        (aget degrees i)
                        (let [^objects row (.get rows i)]
                          (long (av-size store attr (aget row index)))))]
+          (when output (aset output i degree))
           (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
                  (+ sum degree)))
         {:n n :sum sum :hits hits}))))
@@ -112,7 +113,7 @@
                               store attr rows index)]
             (when report! (report! :cursor (:probes result)))
             (dissoc result :probes)))
-        (let [result (sum-degrees store rows attr index degrees)]
+        (let [result (sum-degrees store rows attr index degrees nil)]
           (when report! (report! (if degrees :batch :scalar) n))
           result))))
 
@@ -232,15 +233,29 @@
   any fallback lookup. For tracing, report distinct matching batch groups."
   [^DB db attr index {:keys [access rows positions] :as offer} trace?]
   (timeout/assert-time-left)
-  (let [store (.-store db)]
+  (let [store   (.-store db)
+        retain? (:retain-degrees? offer)
+        output  (when (and retain?
+                           (#{:scalar :cursor} access))
+                  (long-array (int positions)))]
     (case access
-      (:posting :ranks)
+      :ranks
       {:n positions :sum (span-total db attr (assoc offer :method access))}
-      :scalar (sum-degrees store rows attr index nil)
-      :cursor (storage/long-key-fanout-summary store attr rows index)
+      :posting
+      (let [d (long (av-size store attr (:lo offer)))]
+        (cond-> {:n positions :sum (* (double positions) d)}
+          retain? (assoc :degrees (long-array (int positions) d))))
+      (:scalar :cursor)
+      (when-let [result
+                 (if (= access :scalar)
+                   (sum-degrees store rows attr index nil output)
+                   (storage/long-key-fanout-summary-into
+                     store attr rows index output))]
+        (cond-> result output (assoc :degrees output)))
       :batch
       (when-let [counts (storage/long-key-batch-counts store attr rows index)]
-        (cond-> (sum-degrees store rows attr index counts)
+        (cond-> (sum-degrees store rows attr index counts nil)
+          retain? (assoc :degrees counts)
           trace? (assoc :matches (matching-keys rows index counts)))))))
 
 (defn- stable-fanout?

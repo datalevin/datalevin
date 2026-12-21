@@ -12,6 +12,7 @@
   Only the selected action can touch the index."
   (:require
    [datalevin.constants :as c]
+   [datalevin.query.optimizer.prediction :as prediction]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates :as est]))
@@ -60,6 +61,22 @@
                (+ total (* (double p) (saving (price v) incumbent))))
              0.0 points)}))
 
+(defn- reference-quote
+  "Screen distinct hypothetical prices before calling the plan pricer."
+  [offer ceiling {:keys [points evaluate] :as model}]
+  (let [cost  (double (:cost offer))
+        e     (* (long points) (double (:r offer)))
+        quote (merge offer (dissoc model :evaluate) {:e e})
+        net   #(- (double %) cost)]
+    (if (<= (double ceiling) (+ cost e))
+      (assoc quote :reason :too-expensive)
+      (if-let [result (evaluate)]
+        (cond-> (merge quote result {:evaluations points
+                                     :net (net (:expected-saving result))})
+          (:saving-interval result)
+          (assoc :net-interval (mapv net (:saving-interval result))))
+        (assoc quote :reason :no-model)))))
+
 (defn decision
   "Price observations, including inconclusive outcomes, against keeping
   the incumbent under the same outcomes. Costs are monotone in visits,
@@ -72,12 +89,15 @@
                     (saving-limit price bounds incumbent now)
                     0.0)
         evaluate
-        (fn [{:keys [outcomes integrate cost] :as offer}]
-          (let [offer (dissoc offer :outcomes :integrate)]
+        (fn [{:keys [outcomes integrate predict cost] :as offer}]
+          (let [offer (dissoc offer :outcomes :integrate :predict)]
             (cond
               (<= ceiling 0.0) (assoc offer :reason :settled)
               (<= ceiling (+ (double cost) (double (:e offer 0.0))))
               (assoc offer :reason :too-expensive)
+              predict
+              (reference-quote offer ceiling
+                               (predict price incumbent now bounds ceiling))
               (not (or outcomes integrate)) (assoc offer :reason :no-model)
               :else
               (let [result (if integrate
@@ -124,10 +144,11 @@
 
 (defn signal-decision
   "Minimize posterior costs for each observable outcome. Always price
-  immediate execution without progress. The two state prices bound
-  each affine continuation, including a resumable indexed plan."
+  immediate execution without progress. A capped trial may yield only
+  information, or abort with zero gain. Keep its original probability."
   [short long-cost accuracy progress offer]
   (let [costs   #(signal-prices short long-cost accuracy % nil)
+        signals (:signals offer {:short :resume :long :resume})
         now     (costs nil)
         high    (merge-with max short long-cost)
         low     (merge-with min short long-cost)
@@ -138,16 +159,20 @@
         price   (fn [state] (case state :now now :low low :high high))
         predict
         (fn [_ incumbent]
-          (let [gain (fn [signal]
+          (let [gain (fn [[signal outcome]]
                        (let [prices (costs signal)
-                             after  (cond-> prices
-                                      progress (update :indexed progress))]
+                             after  (if (and progress
+                                             (= :resume outcome))
+                                      (update prices :indexed progress)
+                                      prices)]
                          (- (double (incumbent prices))
-                            (double ((cheaper after) after)))))]
-            {:evaluations 2
-             :expected-saving
-             (* 0.5 (+ (double (gain :short)) (double (gain :long))))}))]
-    (decision price :now [:low :high] [(assoc offer :integrate predict)])))
+                            (double ((cheaper after) after)))))
+                total (reduce + 0.0 (map gain signals))]
+            {:evaluations (count signals)
+             :expected-saving (* 0.5 (double total))}))]
+    (if offer
+      (decision price :now [:low :high] [(assoc offer :integrate predict)])
+      (assoc (decision price :now nil []) :reason :budget))))
 
 (defn- outcomes
   "Two-point approximation to the next updated mean. Use one prior
@@ -178,19 +203,32 @@
           [] points))
 
 (defn- quote-probe
-  [visits mean weight mode costs current offer]
-  (let [n      (long (:positions offer))
+  [visits mean weight order costs current offer]
+  (let [mode   (:mode order)
+        n      (long (:positions offer))
         access (or (:access offer) (:method offer))
         ;; Pure model callers may supply a batch without a storage provider.
         access (if (= access :degrees) :scalar access)
         work   (acq/degree-work access n (:runs offer) (:keys offer))]
     (if pricing/*profile*
-      (let [points (uncached-points current (outcomes visits mean weight n))]
-        (pricing/quote (assoc offer :work work :outcomes (constantly points))
-                       (pricing/degree-cost access work (:keys offer))
-                       (or (:plan-count (meta costs))
-                           (count (dissoc costs :rival)))
-                       (count points)))
+      (let [shared (pricing/degree-cost access work (:keys offer))
+            plans  (or (:plan-count (meta costs))
+                       (count (dissoc costs :rival)))
+            offer  (assoc offer :work work)
+            weights (:multiplicities offer)
+            offer  (dissoc offer :multiplicities)]
+        (if (and (= :reference (:fanout-model pricing/*profile*))
+                 (not (#{:skip :full} mode)))
+          ;; Defer drawing outcomes until q + r clears the first screen.
+          (let [seed    (long (:seed pricing/*profile* 42))
+                predict (prediction/predictor
+                          visits (:prior order) (:sum order) weight n
+                          weights (:history order) seed)]
+            (pricing/quote (assoc offer :predict predict) shared plans 0))
+          (let [points (uncached-points current
+                                        (outcomes visits mean weight n))]
+            (pricing/quote (assoc offer :outcomes (constantly points))
+                           shared plans (count points)))))
       (let [calls  (+ (long (:degree-lookups work 0))
                       (long (:boundary-ranks work 0))
                       (long (:cursor-setups work 0))
@@ -206,16 +244,33 @@
                        :outcomes #(outcomes visits mean weight n))
           (:access offer) (assoc :work work :method-cost (+ io cpu)))))))
 
-(defn- replay-offer
+(defn- profile-offer
   [{:keys [population index]} offset offer]
-  (if (:replay-id pricing/*profile*)
-    (let [draw (cond
-                 (:rows offer)
-                 (mapv #(aget ^objects % (int index)) (:rows offer))
-                 (some? (:lo offer)) [(:lo offer) (:hi offer)]
-                 :else (:draw offer))]
-      (assoc (dissoc offer :rows)
-             :population population :offset offset :draw draw))
+  (let [profile pricing/*profile*
+        replay? (:replay-id profile)
+        ref?    (= :reference (:fanout-model profile))
+        n       (:positions offer)
+        mixed?  (and ref?
+                     (:keys offer)
+                     (< 1 (long (:keys offer)) (long n)))
+        draw    (when (or replay? mixed?)
+                  (cond
+                    (:rows offer)
+                    (mapv #(aget ^objects % (int index)) (:rows offer))
+                    (some? (:lo offer)) [(:lo offer) (:hi offer)]
+                    :else (:draw offer)))]
+    (cond-> (dissoc offer :rows)
+      replay? (assoc :population population :offset offset :draw draw)
+      (and ref?
+           (or (= 1 (:keys offer))
+               (= :posting (or (:access offer) (:method offer)))))
+      (assoc :multiplicities (long-array [n]))
+      mixed? (assoc :multiplicities
+                    (long-array (sort (vals (frequencies draw))))))))
+
+(defn- prepare-offer [order n offer]
+  (if pricing/*profile*
+    (profile-offer order n offer)
     (dissoc offer :rows)))
 
 (defn- prepare
@@ -226,7 +281,7 @@
                   (let [v (est/estimate-round (* size mean))]
                     (if bound (min (long bound) v) v)))
         weight  (inc n)
-        mean    (/ (+ (double prior) sum) weight)
+        mean    (prediction/updated-mean (double prior) sum weight)
         current (visits mean)
         costs   (price current)
         batch   (min (- (long limit) n) (max initial-batch n))
@@ -237,12 +292,13 @@
                     (prepare! n batch)
                     {:method :degrees :positions batch}))
         offers  (cond-> []
-                  span (conj (replay-offer order n span))
-                  drawn (conj (replay-offer order n drawn)))]
-    (assoc order :draws n :sum sum :visits current
+                  span (conj (prepare-offer order n span))
+                  drawn (conj (prepare-offer order n drawn)))
+        order   (assoc order :draws n :sum sum :visits current)]
+    (assoc order
            :batch (:rows drawn)
            :costs costs :best ((cheaper costs) costs)
-           :quotes (mapv #(quote-probe visits mean weight (:mode order)
+           :quotes (mapv #(quote-probe visits mean weight order
                                        costs current %)
                          offers))))
 
@@ -292,13 +348,19 @@
               (fnil + 0) (inc (count early))))
     (reduce
       (fn [prices {:keys [site fixed scalar-tail check-tail joint-tail]}]
-        (let [q    (double (or (:check-pass rates) p))
-              both (double (or (:joint-pass rates) (* p q)))]
-          (assoc prices site
-                 (+ (double fixed)
-                    (* p (double scalar-tail))
-                    (* q (double check-tail))
-                    (* both (double joint-tail))))))
+        ;; A survivor trial identifies joint survival but cannot price
+        ;; work done by the check alone in the reverse order.
+        (if (and (:joint-pass rates)
+                 (nil? (:check-pass rates))
+                 (not (zero? (double check-tail))))
+          prices
+          (let [q    (double (or (:check-pass rates) p))
+                both (double (or (:joint-pass rates) (* p q)))]
+            (assoc prices site
+                   (+ (double fixed)
+                      (* p (double scalar-tail))
+                      (* q (double check-tail))
+                      (* both (double joint-tail)))))))
       {:prefix (+ (double fixed) (* p (double remaining)))} early)))
 
 (defn- scores
@@ -336,14 +398,14 @@
           (range cells))))
 
 (defn- check-trials
-  "A check before the comparison sees the original cohort. Otherwise
-  follow the survivors through each bounded expansion to the check."
+  "Without a marginal cost only the survivors matter. Follow them
+  through each bounded expansion to the check."
   ^long [order ^long n ^long passed]
   (if-some [links (:check-expansions order)]
     (long (reduce (fn [^long rows ratio]
                     (min n (Math/round (* rows (double ratio)))))
                   passed links))
-    (if (seq (:early order)) n 0)))
+    (if (seq (:early order)) passed 0)))
 
 (defn- check-costs
   "For a fixed scalar pass count each schedule is affine in the check
@@ -361,31 +423,89 @@
       nil low)
     costs))
 
+(defn- binomials ^doubles [^long n]
+  (let [row (double-array (inc n))]
+    (aset row 0 1.0)
+    (dotimes [i n]
+      (aset row (inc i) (/ (* (aget row i) (- n i)) (inc i))))
+    row))
+
+(defn- marginal-slopes [order i]
+  (when-not (:check-expansions order)
+    (let [margin (double (or (:margin order) 1.0))]
+      (into {} (keep (fn [{:keys [site check-tail]}]
+                       (when-not (zero? (double check-tail))
+                         [[i site] (* margin (double check-tail))])))
+            (:early order)))))
+
+(defn- cohort-costs
+  "The check hits j scalar survivors and r rejects. Given j+r hits,
+  their overlap with the k survivors is hypergeometric. The marginal
+  uses all hits, while joint survival uses only the j hits among k."
+  [low high branch slopes n k]
+  (let [n       (long n)
+        k       (long k)
+        width   (inc (- n k))
+        inside  (binomials k)
+        outside (binomials (- n k))
+        all     (binomials n)
+        size    (* (inc k) width)
+        mass    (double-array size)
+        costs   (double-array size Double/POSITIVE_INFINITY)]
+    (dotimes [j (inc k)]
+      (dotimes [r width]
+        (aset mass (+ (* j width) r)
+              (/ (* (aget inside j) (aget outside r))
+                 (* (inc n) (aget all (+ j r)))))))
+    (reduce-kv
+      (fn [_ key base]
+        (when (or (nil? branch) (= branch (first key)))
+          (let [base     (double base)
+                marginal (double (get slopes key 0.0))
+                joint    (- (double (high key)) base marginal)]
+            (dotimes [j (inc k)]
+              (let [fixed (+ base (* joint (/ (inc j) (+ k 2.0))))]
+                (dotimes [r width]
+                  (let [i (+ (* j width) r)
+                        q (/ (+ j r 1.0) (+ n 2.0))]
+                    (aset costs i (min (aget costs i)
+                                       (+ fixed (* marginal q)))))))))))
+      nil low)
+    [costs mass]))
+
+(defn- check-distribution [low high branch order slopes n k]
+  (if (seq slopes)
+    (cohort-costs low high branch slopes n k)
+    (let [trials (check-trials order n k)]
+      [(check-costs low high branch trials)
+       (double-array (inc trials) (/ 1.0 (inc trials)))])))
+
 (defn- mean-minimum
   "The branches share the scalar count and have independent checks
   conditional on it. Only compare already priced winners here."
-  ^double [^doubles a ^doubles b]
-  (let [n (alength a)
-        m (alength b)]
-    (loop [i 0
-           total 0.0]
-      (if (< i n)
-        (let [x          (aget a i)
-              next-total (loop [j 0
-                                sum total]
-                           (if (< j m)
-                             (recur (inc j) (+ sum (min x (aget b j))))
-                             sum))]
-          (recur (inc i) (double next-total)))
-        (/ total (* n m))))))
+  ^double [[^doubles a ^doubles wa] [^doubles b ^doubles wb]]
+  (loop [i 0
+         total 0.0]
+    (if (< i (alength a))
+      (let [x    (aget a i)
+            mean (loop [j 0
+                        sum 0.0]
+                   (if (< j (alength b))
+                     (recur (inc j) (+ sum (* (aget wb j)
+                                              (min x (aget b j)))))
+                     sum))]
+        (recur (inc i) (+ total (* (aget wa i) (double mean)))))
+      total)))
 
 (defn- joint-prediction
-  "Under uniform priors each scalar count k has mass 1/(n+1), then
-  each check count has mass 1/(trials(k)+1). Two price calls per k
-  suffice, including when the same scalar sample prices two orders."
-  [price incumbent order other]
-  (let [n     (long (get-in order [:quote :positions]))
-        fixed (double-array [Double/POSITIVE_INFINITY])
+  "Each scalar count k has mass 1/(n+1). Two prices per k give the
+  endpoints for each schedule. Subtract its known marginal slope to
+  recover the conditional slope, even for a shared scalar sample."
+  [price incumbent order other i]
+  (let [n      (long (get-in order [:quote :positions]))
+        left   (marginal-slopes order i)
+        right  (when other (marginal-slopes other 1))
+        fixed  [(double-array [Double/POSITIVE_INFINITY]) (double-array [1.0])]
         gain
         (loop [k 0
                total 0.0]
@@ -395,10 +515,10 @@
                   high (price {:pass p :check-pass 1.0})
                   keep (* 0.5 (+ (double (low incumbent))
                                  (double (high incumbent))))
-                  a    (check-costs low high (when other 0)
-                                    (check-trials order n k))
+                  a    (check-distribution low high (when other 0)
+                                           order left n k)
                   b    (if other
-                         (check-costs low high 1 (check-trials other n k))
+                         (check-distribution low high 1 other right n k)
                          fixed)]
               (recur (inc k) (+ total (- keep (mean-minimum a b)))))
             (/ total (inc n))))]
@@ -420,14 +540,14 @@
            (pass-cells n (inc n))))))
 
 (defn- prefix-offer
-  [{:keys [quote] :as order} other]
+  [{:keys [quote] :as order} other i]
   (let [{:keys [positions cost check? shared?]} quote
         n     (long positions)
         offer (cond-> {:method :sample-prefix :positions positions :cost cost}
                 (:work quote) (assoc :work (:work quote))
                 check? (assoc :integrate
                               #(joint-prediction %1 %2 order
-                                                 (when shared? other))))]
+                                                 (when shared? other) i)))]
     (if pricing/*profile*
       (let [points (when-not check? (scalar-points order n))
             plans  (+ (schedule-count order)
@@ -487,7 +607,7 @@
                                                     result)))]
                        (reduce-kv #(assoc %1 [j %2] %3) out prices)))
                    (array-map) states))
-        offers (if quote [(prefix-offer order (second states))] [])]
+        offers (if quote [(prefix-offer order (second states) i)] [])]
     (decision price (:rates order) bounds offers)))
 
 (defn- finish-prefixes [states trials choices]
@@ -544,6 +664,10 @@
               offer    (dissoc (selected-offer decision) :cost :expected-saving
                                :net :reason :evaluations)
               request  (cond-> offer
+                         (and (:model offer)
+                              (< (count (:history order))
+                                 prediction/history-limit))
+                         (assoc :retain-degrees? true)
                          (and batch
                               (= :degrees (:method offer))) (assoc :rows batch))
               result   (read! request draws)]
@@ -557,7 +681,12 @@
           (if (nil? result)
             (recur (assoc states i (assoc order :quotes [] :batch nil)))
             (let [n     (+ (long draws) (long (:positions offer)))
-                  total (+ (double sum) (double result))]
+                  total (+ (double sum) (double (if (map? result)
+                                                  (:sum result)
+                                                  result)))
+                  order (if-let [degrees (:degrees result)]
+                          (update order :history prediction/retain degrees)
+                          order)]
               (recur (assoc states i (prepare order n total))))))
         (do (run! (fn [[o d]] (report! o d)) (map vector states decisions))
             (mapv :visits states))))))
