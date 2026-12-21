@@ -473,9 +473,11 @@
                 u/*reservoir-sampling-seed*         396
                 q/*cache?*                         false]
         (testing "the opt-in reference buys real evidence on this join"
-          (let [profile {:fanout-model :reference :seed 42 :plan 1 :unit 1
-                         :cursor [0 2.5] :scalar [0 1] :batch [0 1 1]
-                         :posting 1 :ranks 2 :flat 1}]
+          (doseq [mode [nil :fixed :adaptive]
+                  :let [profile {:fanout-model :reference :refinement mode
+                                 :seed 42 :plan 1 :unit 1
+                                 :cursor [0 2.5] :scalar [0 1] :batch [0 1 1]
+                                 :posting 1 :ranks 2 :flat 1}]]
             (binding [c/magic-cost-hash-join 0.6]
               (pricing/call-with-prices profile :free
                 (fn []

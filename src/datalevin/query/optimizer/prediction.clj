@@ -336,6 +336,68 @@
           (recur (inc mid) hi)))
       hi)))
 
+(defn- add-mass [points v ^double p]
+  (cond
+    (zero? p) points
+    (= v (first (peek points)))
+    (conj (pop points) [v (+ (double (second (peek points))) p)])
+    :else (conj points [v p])))
+
+(defn- degree-cell
+  "The probability of a contiguous interval needs only its two survival
+  probabilities. A zero right survival includes the entire capped tail."
+  [updated b mu start end left right]
+  (let [lo    (long start)
+        hi    (long end)
+        mid   (+ lo (quot (- hi lo) 2))
+        split (when (< lo mid)
+                (fn []
+                  (let [p (survival (long b) 2 (double mu) mid)
+                        p (max (double right) (min p (double left)))]
+                    [(degree-cell updated b mu lo mid left p)
+                     (degree-cell updated b mu mid hi p right)])))]
+    {:lo (updated (double lo)) :hi (updated (double (dec hi)))
+     :mass (- (double left) (double right)) :children split}))
+
+(defn- batch-support
+  "Group only after rounding visits. A saturated tail has one exact
+  price. Otherwise retain the entire uncertainty of the omitted mass."
+  [updated b mu weights t settle ceiling mode]
+  (let [mu (double mu)
+        b  (long b)
+        t  (long t)
+        p0 (first-mass b mu)]
+    (when (and (Double/isFinite (* b mu))
+               (>= p0 Double/MIN_NORMAL)
+               (or settle (Double/isFinite (double ceiling))))
+      (let [mass (when weights (weighted-mass weights mu t))
+            rest (if mass (aget mass t) (double (:mass (tail b mu t))))
+            info {:tail-mass rest
+                  :residual (if settle 0.0 (* rest (double ceiling)))}]
+        (if (and (= mode :adaptive)
+                 (nil? weights))
+          (assoc info :root (degree-cell updated b mu 0 (if settle (inc t) t)
+                                         1.0 (if settle 0.0 rest)))
+          (let [out (loop [i   0
+                           p   p0
+                           out []]
+                      (if (< i t)
+                        (recur (inc i)
+                               (* p (/ (double (+ b i)) (inc i))
+                                  (/ (+ mu i) (+ 2.0 mu b i)))
+                               (add-mass out (updated (double i))
+                                         (if mass (aget mass i) p)))
+                        out))]
+            (assoc info :points
+                   (if settle
+                     (add-mass out (updated (double t)) rest)
+                     out))))))))
+
+(defn- sample-support [updated ^doubles sums]
+  (let [p (/ 1.0 (alength sums))]
+    {:points (areduce sums i out []
+               (add-mass out (updated (aget sums i)) p))}))
+
 (defn predictor
   "Each distinct key supplies one degree. Sorted multiplicities scale
   those degrees before updating the mean over producer positions. Nil
@@ -378,8 +440,7 @@
                     (fn [{:keys [mass]}]
                       (let [[_ gain] (values-at reprice incumbent cutoff)]
                         (* (double mass) (double gain)))))
-                  t (if (and mixed?
-                             settle)
+                  t (if settle
                       (cap-start updated (second bounds))
                       cutoff)
                   support (when (and mixed?
@@ -387,18 +448,23 @@
                             (weighted-support weights t settle))
                   size (cond zero-prior? 1
                              support (alength support)
-                             settle (inc cutoff)
+                             settle (inc t)
                              :else cutoff)]
               {:model :beta-negative-binomial
+               :settled-tail? (boolean (or settle zero-prior?))
+               :distribution #(batch-support updated b prior
+                                             (when mixed? weights)
+                                             t settle ceiling %)
                :points (price-count updated current size support)
                :evaluate (if support
                            #(weighted-first reprice incumbent prior weights
                                             support ceiling settle t)
-                           #(first-batch reprice incumbent b prior cutoff
+                           #(first-batch reprice incumbent b prior t
                                          ceiling settle))})
             (let [sums (bootstrap history b seed resamples
                                   (when mixed? weights))]
               (assoc (sample-info history b seed resamples)
+                     :distribution (fn [_] (sample-support updated sums))
                      :points (price-count updated current resamples sums)
                      :evaluate #(integrate-sample
                                   reprice incumbent (get now incumbent)
