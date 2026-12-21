@@ -67,7 +67,7 @@
   [offer ceiling {:keys [points evaluate] :as model}]
   (let [cost  (double (:cost offer))
         e     (* (long points) (double (:r offer)))
-        quote (merge offer (dissoc model :evaluate :distribution :settled-tail?)
+        quote (merge offer (dissoc model :evaluate :distribution)
                      {:e e})
         net   #(- (double %) cost)]
     (if (<= (double ceiling) (+ cost e))
@@ -85,13 +85,10 @@
 
 (defn- predict-quote
   [offer model price incumbent known ceiling mode]
-  (if (or (nil? mode)
-          (and (<= (long (:points model)) ref/point-limit)
-               (or (:settled-tail? model)
-                   (= :empirical (:model model)))))
+  (if (some? (:points model))
     (reference-quote offer ceiling model)
     (let [dist ((:distribution model) mode)
-          info (dissoc model :evaluate :distribution :settled-tail? :points)]
+          info (dissoc model :evaluate :distribution :points)]
       (ref/start (assoc (merge offer info)
                         :tail-mass (:tail-mass dist)
                         :omitted-saving-bound (:residual dist))
@@ -113,49 +110,64 @@
                             (vswap! known assoc v costs)
                             costs)))
                     price)
-        ceiling   (if (seq offers)
+        control   (:control pricing/*profile*)
+        ceiling   (if (and (seq offers)
+                           (or (nil? control)
+                               (= control :bounds-batch)))
                     (saving-limit endpoint bounds incumbent now)
                     0.0)
         evaluate
         (fn [{:keys [outcomes integrate predict cells cost] :as offer}]
-          (let [offer (dissoc offer :outcomes :integrate :predict :cells)]
+          (let [screened (when mode @known)
+                offer    (dissoc offer :outcomes :integrate :predict :cells)]
             (cond
               (<= ceiling 0.0) (assoc offer :reason :settled)
               (<= ceiling (+ (double cost) (double (:e offer 0.0))))
               (assoc offer :reason :too-expensive)
               cells
-              (ref/start offer price incumbent @known ceiling mode (cells))
+              (ref/start offer price incumbent screened ceiling mode (cells))
               predict
-              (predict-quote offer (predict price incumbent now bounds ceiling)
-                             price incumbent (when mode @known) ceiling mode)
+              (let [model (predict price incumbent now bounds ceiling
+                                   screened (when mode ref/point-limit))]
+                (predict-quote offer model price incumbent screened
+                               ceiling mode))
               (and mode
                    integrate
                    (> (* 2 (inc (long (:positions offer)))) ref/point-limit))
               (assoc offer :reason :point-limit)
               (not (or outcomes integrate)) (assoc offer :reason :no-model)
               :else
-              (let [result (if integrate
-                             (integrate price incumbent)
+              (let [result (cond
+                             integrate (integrate price incumbent)
+                             (and screened
+                                  (:points offer))
+                             (assoc (integrate-outcomes
+                                      #(or (get screened %) (price %))
+                                      incumbent outcomes)
+                                    :evaluations (:points offer))
+                             :else
                              (integrate-outcomes price incumbent outcomes))]
                 (assoc (merge offer result)
                        :net (- (double (:expected-saving result))
                                (double cost)))))))
-        quotes    (mapv evaluate offers)
+        quotes    (when-not control (mapv evaluate offers))
         best      (reduce
                     (fn [best quote]
                       (if (> (double (or (:net quote) 0.0))
                              (double (or (:net best) 0.0)))
                         quote best))
                     nil quotes)]
-    (cond-> {:incumbent incumbent :cost (get now incumbent) :costs now
-             :offers quotes :action (or (:method best) :execute)}
-      bounds (assoc :bounds bounds)
-      (and bounds
-           (seq offers)) (assoc :saving-limit (max 0.0 ceiling))
-      (nil? best)
-      (assoc :reason (if (seq offers)
-                       (or (:reason (first quotes)) :not-profitable)
-                       :exhausted)))))
+    (if control
+      (pricing/control-decision now incumbent offers ceiling bounds)
+      (cond-> {:incumbent incumbent :cost (get now incumbent) :costs now
+               :offers quotes :action (or (:method best) :execute)}
+        bounds (assoc :bounds bounds)
+        (and bounds
+             (seq offers)) (assoc :saving-limit (max 0.0 ceiling))
+        (nil? best)
+        (assoc :reason (if (seq offers)
+                         (or (:reason (first quotes)) :not-profitable)
+                         :exhausted))))))
 
 (defn decision
   "Price a standalone decision without cross-order refinement."
@@ -256,15 +268,18 @@
             offer  (assoc offer :work work)
             weights (:multiplicities offer)
             offer  (dissoc offer :multiplicities)]
-        (if (and (or (= :reference (:fanout-model pricing/*profile*))
-                     (refinement-mode))
-                 (not (#{:skip :full} mode)))
+        (cond
+          (:control pricing/*profile*) (pricing/quote offer shared plans 0)
+          (and (or (= :reference (:fanout-model pricing/*profile*))
+                   (refinement-mode))
+               (not (#{:skip :full} mode)))
           ;; Defer drawing outcomes until q + r clears the first screen.
           (let [seed    (long (:seed pricing/*profile* 42))
                 predict (prediction/predictor
                           visits (:prior order) (:sum order) weight n
                           weights (:history order) seed)]
             (pricing/quote (assoc offer :predict predict) shared plans 0))
+          :else
           (let [points (uncached-points current
                                         (outcomes visits mean weight n))]
             (pricing/quote (assoc offer :outcomes (constantly points))
@@ -321,18 +336,36 @@
                   (let [v (est/estimate-round (* size mean))]
                     (if bound (min (long bound) v) v)))
         weight  (inc n)
-        mean    (prediction/updated-mean (double prior) sum weight)
+        control (:control pricing/*profile*)
+        mean    (if (and (= :pre-deo control)
+                         (pos? n))
+                  (max (double prior) (/ sum n))
+                  (prediction/updated-mean (double prior) sum weight))
         current (visits mean)
         costs   (price current)
-        batch   (min (- (long limit) n) (max initial-batch n))
-        span    (when (zero? n)
+        limit   (if control (pricing/batch-limit limit) (long limit))
+        batch   (if control
+                  (- limit n)
+                  (min (- limit n) (max initial-batch n)))
+        span    (when (and (not control)
+                           (zero? n))
                   (if-let [span! (:span! order)] (span!) span))
         drawn   (when (pos? batch)
                   (if-let [prepare! (:prepare! order)]
                     (prepare! n batch)
                     {:method :degrees :positions batch}))
+        ;; A range scan cannot be priced as two ranks. The drawn
+        ;; positions remain available for ordinary point lookups.
+        plain?  (:uncounted? pricing/*profile*)
+        drawn   (if (and plain?
+                         (= :ranks (:access drawn)))
+                  (assoc drawn :access :scalar)
+                  drawn)
         offers  (cond-> []
-                  span (conj (prepare-offer order n span))
+                  (and span
+                       (not (and plain?
+                                 (= :ranks (:method span)))))
+                  (conj (prepare-offer order n span))
                   drawn (conj (prepare-offer order n drawn)))
         order   (assoc order :draws n :sum sum :visits current)]
     (assoc order
@@ -608,7 +641,7 @@
     (max (double lo) (min (double hi) p))
     p))
 
-(defn- scalar-points [{:keys [rates pass-bounds]} n]
+(defn- scalar-points [rates pass-bounds n]
   (let [n (long n)]
     (uncached-points
       rates
@@ -616,7 +649,7 @@
            (pass-cells n (inc n))))))
 
 (defn- prefix-offer
-  [{:keys [quote] :as order} other i]
+  [{:keys [quote] :as order} other i current bounds]
   (let [{:keys [positions cost check? shared?]} quote
         n     (long positions)
         offer (cond-> {:method :sample-prefix :positions positions :cost cost}
@@ -625,7 +658,8 @@
                               #(joint-prediction %1 %2 order
                                                  (when shared? other) i)))]
     (if pricing/*profile*
-      (let [points (when-not check? (scalar-points order n))
+      (let [points (when-not (or check? (:control pricing/*profile*))
+                     (scalar-points current bounds n))
             plans  (+ (schedule-count order)
                       (if shared? (schedule-count other) 0))
             ;; One scalar coordinate is affine only after clipping it
@@ -635,12 +669,22 @@
                              (and (empty? (:early other))
                                   (= (:pass-bounds order)
                                      (:pass-bounds other)))))
-            cells? (and (seq points)
-                        (refinement-mode)
+            mode    (refinement-mode)
+            ;; The scalar screen prices both cut endpoints. Keep their
+            ;; mass in the integral, but charge only the fresh prices.
+            fresh   (when (and mode
+                               points
+                               bounds)
+                      (count (remove (comp (set bounds) second) points)))
+            cells? (and mode
+                        (seq points)
                         (or (and affine?
                                  (:prefix-cells? pricing/*profile*))
-                            (> (count points) ref/point-limit)))
+                            (> (long (or fresh (count points)))
+                               ref/point-limit)))
             scoped (cond-> offer
+                     (and fresh
+                          (not cells?)) (assoc :points fresh)
                      cells?
                      (assoc :cells
                             (fn []
@@ -654,8 +698,10 @@
                      (assoc :population [(:population order)
                                          (when shared? (:population other))]))]
         (pricing/quote scoped cost plans
-                       (cond check? (* 2 (inc n))
+                       (cond (:control pricing/*profile*) 0
+                             check? (* 2 (inc n))
                              cells? 0
+                             fresh fresh
                              :else (count points))))
       (cond-> offer
         (not check?) (assoc :outcomes #(pass-cells n (inc n)))))))
@@ -690,23 +736,32 @@
 (defn- prefix-decision [states i]
   ;; Each independent trial updates one order. Reuse the actual prices
   ;; of all other orders, including when evaluating hypothetical outcomes.
-  (let [order  (states i)
-        quote  (:quote order)
-        bounds (or (:pass-bounds order) [0.0 1.0])
-        price  (fn [result]
-                 (reduce-kv
-                   (fn [out j state]
-                     (let [prices
-                           (if (or (= result (:rates order))
+  (let [order   (states i)
+        quote   (:quote order)
+        ;; A clipped rate can be unchanged here but move the other
+        ;; order. Keep the raw sample until each branch applies its cut.
+        raw?    (and (:shared? quote)
+                     (not= (:pass-bounds order)
+                           (:pass-bounds (second states))))
+        bounds  (when-not raw? (:pass-bounds order))
+        current (if raw? 0.5 (:rates order))
+        price
+        (fn [result]
+          (reduce-kv
+            (fn [out j state]
+              (let [prices (if (or (= result current)
                                    (not (or (= i j) (:shared? quote))))
                              (:scores state)
                              (scores state
                                      (restrict-pass (:pass-bounds state)
                                                     result)))]
-                       (reduce-kv #(assoc %1 [j %2] %3) out prices)))
-                   (array-map) states))
-        offers (if quote [(prefix-offer order (second states) i)] [])]
-    (price-offers price (:rates order) bounds offers (refinement-mode))))
+                (reduce-kv #(assoc %1 [j %2] %3) out prices)))
+            (array-map) states))
+        offers (if quote
+                 [(prefix-offer order (second states) i current bounds)]
+                 [])]
+    (price-offers price current (or bounds [0.0 1.0]) offers
+                  (refinement-mode))))
 
 (defn- finish-prefixes [states trials choices]
   (let [[i site] (:incumbent (first choices))

@@ -669,6 +669,14 @@
                                           (<= 2 (long c/plan-search-max)))
                                  (enumeration/competing-orders
                                    db initial-bases pairs))
+                 ;; A replay selects one of the two already priced
+                 ;; directions. Keep the ordinary edge and binding path.
+                 initial-bases
+                 (if (and choices
+                          (:replay-join pricing/*profile*)
+                          (= 1 (count choices)))
+                   (select-keys initial-bases [[(ffirst choices)]])
+                   initial-bases)
                  visit-edges   (frontier-reducer
                                  (if choices
                                    (mapv #(assoc % ::priced-choice

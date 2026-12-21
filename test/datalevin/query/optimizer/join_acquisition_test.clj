@@ -741,3 +741,36 @@
               (do (is (apply = (map :visits facts)))
                   (is (= 1000 (get-in report [:evidence :work
                                                :degree-draws])))))))))))
+
+(deftest replay-binds-only-offered-continuations
+  (let [schema {:a {:db/valueType :db.type/long}
+                :b {:db/valueType :db.type/long}}
+        rows   (mapv (fn [^long i] {:db/id i :a i :b (quot i 2)})
+                     (range 1 2401))
+        query  '[:find ?k :with ?a ?b :where [?a :a ?k] [?b :b ?k]]
+        paths  '[[?a :hash] [?a :indexed] [?b :hash] [?b :indexed]]
+        counts (frequencies (map (comp vector :b) (rest rows)))]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? false :cache-limit 0})]
+      (d/transact! conn rows)
+      (binding [c/hash-join-min-input-size  0
+                u/*reservoir-sampling-seed* 396
+                q/*cache?*                  false]
+        (let [run (fn [id events]
+                    (let [pick (fn [event value]
+                                 (swap! events conj [event value])
+                                 (when (= :offered event) id))]
+                      (pricing/call-with-prices
+                        {:unit 1 :cursor [3 2] :scalar [5 4] :batch [7 3 1]
+                         :posting 9 :ranks 10 :flat 3 :plan 1
+                         :replay-join pick}
+                        :shared
+                        #(d/explain {:run? true} query @conn))))]
+          (doseq [id paths]
+            (let [events (atom [])
+                  info   (run id events)]
+              (is (= [[:offered paths] [:bound id]] @events))
+              (is (= counts (frequencies (:result info))))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                                #"Unavailable join continuation"
+                                (run '[?a :semi] (atom [])))))))))

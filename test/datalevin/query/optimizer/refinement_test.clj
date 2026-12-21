@@ -234,3 +234,67 @@
         (is (= 2027 (:seed offer)))
         (is (<= (long (:evaluations offer)) ref/point-limit))
         (is (includes? (:net-interval offer) (:net full)))))))
+
+(deftest shared-scalar-clips-each-order-independently
+  ;; The cut fixes the first price at 250. The same raw observation
+  ;; still moves the other price below 250 on eight of 33 outcomes.
+  (doseq [mode [nil :fixed :adaptive]
+          n [32 256]]
+    (let [orders [{:fixed 250.0 :remaining 1000.0
+                   :counted-cut {:rows 10 :left 0 :right 10}
+                   :quote {:positions n :cost 1.0 :shared? true}}
+                  {:fixed 0.0 :remaining 1000.0}]
+          out    (pricing/call-with-prices
+                   (assoc profile :plan 0.0 :refinement mode) :shared
+                   #(join/search-prefixes
+                      orders (constantly {:pass 0.1 :other {:pass 0.1}})))
+          choice (get-in out [:trials 0 :choices 0])
+          offer  (first (:offers choice))
+          exact  (/ (reduce + (for [k (range (inc n))]
+                                (max 0 (- 250 (* 1000 (/ (inc k) (+ n 2)))))))
+                    (inc n))]
+      (is (= :sample-prefix (:action choice)))
+      (is (= 1 (:winner out)))
+      (when offer
+        (is (includes? (or (:saving-interval offer)
+                           (repeat 2 (:expected-saving offer))) exact))))))
+
+(deftest exact-fanout-reuses-screening-prices
+  (doseq [mode [:fixed :adaptive]]
+    (let [calls   (atom [])
+          reports (atom [])
+          order   {:size 33 :prior 1.0 :limit 32 :ceiling {:visits 40}
+                   :price (fn [v]
+                            (swap! calls conj v)
+                            {:indexed v :hash 35})
+                   :read! (constantly nil)
+                   :report! #(swap! reports conj %)}]
+      (pricing/call-with-prices (assoc profile :refinement mode) :free
+        #(join/search-orders [order]))
+      (let [offer (get-in @reports [0 :offers 0])]
+        ;; 1..40 excluding the current 33 and the screened high 40.
+        (is (= 38 (:evaluations offer)))
+        (is (= (* 38 (:r offer)) (:e offer)))
+        (is (= 41 (count @calls) (count (set @calls))))))))
+
+(deftest exact-prefix-reuses-screened-cut
+  (doseq [mode [:fixed :adaptive]]
+    (let [work   (volatile! {})
+          orders [{:fixed 0.0 :remaining 1000.0 :price-work work
+                   :counted-cut {:rows 4 :left 0 :right 1}
+                   :quote {:positions 32 :cost 0.1}}
+                  {:fixed 700.0 :remaining 0.0}]
+          out    (pricing/call-with-prices (assoc profile :refinement mode)
+                   :shared
+                   #(join/search-prefixes
+                      orders (constantly {:reason :sample-budget})))
+          offer  (get-in out [:trials 0 :choices 0 :offers 0])
+          exact  (/ (reduce + (for [k (range 33)]
+                                (max 0 (- (min 750 (* 1000 (/ (inc k) 34)))
+                                          700))))
+                    33)]
+      ;; The upper endpoint is a single screened price for eight outcomes.
+      (is (= 24 (:evaluations offer)))
+      (is (= 27 (:prefix-plan-prices @work)))
+      (is (= (* 24 (:r offer)) (:e offer)))
+      (is (includes? (repeat 2 (:expected-saving offer)) exact)))))

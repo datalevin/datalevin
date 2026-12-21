@@ -172,3 +172,60 @@
     (is (= 25.0 (:e offer)))
     (is (< (Math/abs (- (double expected) (double (:expected-saving offer))))
            1e-9))))
+
+(deftest online-controls
+  (let [run (fn [policy]
+              (let [seen (atom [])
+                    read (fn [offer offset]
+                           (swap! seen conj [offset (:positions offer)])
+                           (:positions offer))
+                    opts {:size 100 :limit 256 :prior 3.0}
+                    cost (fn [v] {:indexed v :hash 320})]
+                (pricing/call-with-prices
+                  (merge rates policy) :shared
+                  (fn []
+                    (let [visits (acquisition/search cost read opts nil)]
+                      [visits @seen])))))]
+    (is (= [300 []] (run {:control :none})))
+    (is (= [300 [[0 256]]] (run {:control :pre-deo})))
+    (is (= [107 [[0 32]]] (run {:control :fixed-batch :sample-size 32})))
+    (is (= [101 [[0 256]]] (run {:control :fixed-batch :sample-size 1000})))
+    (let [gate {:control :risk-batch :sample-size 32}]
+      (is (= [300 []] (run (assoc gate :threshold 0.05))))
+      (is (= [107 [[0 32]]] (run (assoc gate :threshold 0.1)))))
+    (doseq [policy [{:control :unknown}
+                    {:control :risk-batch :sample-size 32}
+                    {:control :fixed-batch :sample-size 0}
+                    {:control :none :refinement :adaptive}]]
+      (is (thrown? clojure.lang.ExceptionInfo (run policy))))))
+
+(deftest fixed-prefix-and-bounds
+  (let [run (fn [control]
+              (pricing/call-with-prices
+                (assoc rates :control control :sample-size 32) :shared
+                #(acquisition/search-prefixes
+                   [{:fixed 1.0 :remaining 0.0}
+                    {:fixed 2.0 :remaining 10.0
+                     :quote {:positions 32 :cost 1.0}}]
+                   (constantly {:pass 0.1}))))]
+    (is (empty? (:trials (run :bounds-batch))))
+    (is (empty? (:trials (run :pre-deo))))
+    (is (= 1 (count (:trials (run :fixed-batch)))))))
+
+(deftest uncounted-degree-quote
+  (doseq [[plain? method] [[true :scalar] [false :ranks]]]
+    (let [seen (atom [])
+          opts {:size 100 :limit 32 :prior 1.0
+                :prepare! (fn [_ n]
+                            {:method :degrees :positions n :access :ranks
+                             :keys n :runs n :rows [:draw]})}]
+      (pricing/call-with-prices
+        (assoc rates :uncounted? plain? :control :fixed-batch :sample-size 32)
+        :shared
+        #(acquisition/search
+           (fn [v] {:indexed v :hash 100})
+           (fn [offer _]
+             (swap! seen conj [(:access offer) (:rows offer)])
+             nil)
+           opts nil))
+      (is (= [[method [:draw]]] @seen)))))

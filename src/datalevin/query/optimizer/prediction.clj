@@ -283,15 +283,26 @@
       out)))
 
 (defn- price-count
-  "Count distinct uncached visit estimates before pricing any of them."
-  ^long [updated current ^long n ^doubles sums]
-  (loop [i    0
-         prev current
-         work 0]
-    (if (< i n)
-      (let [v (updated (if sums (aget sums i) (double i)))]
-        (recur (inc i) v (if (or (= prev v) (= v current)) work (inc work))))
-      work)))
+  "Count distinct uncached visits. Once exact evaluation is over
+  budget the partition determines its own work, so return nil."
+  [updated current n ^doubles sums screened limit]
+  (let [limit (long (or limit Long/MAX_VALUE))
+        n     (long n)]
+    (loop [i    0
+           prev current
+           work 0]
+      (cond
+        (> work limit) nil
+        (= i n) work
+        :else
+        (let [v (updated (if sums (aget sums i) (double i)))]
+          (recur (inc i) v
+                 (if (or (= prev v)
+                         (= v current)
+                         (and screened
+                              (contains? screened v)))
+                   work
+                   (inc work))))))))
 
 (defn- weighted-support
   "Reachable totals below the cutoff. Count prices before computing
@@ -420,7 +431,7 @@
         current (visits (updated-mean prior sum weight))]
     (when (and (or first? (seq history))
                (<= 1 b history-limit))
-      (fn [price incumbent now bounds ceiling]
+      (fn [price incumbent now bounds ceiling & [screened limit]]
         (let [last-v (volatile! current)
               last-p (volatile! now)
               reprice
@@ -429,8 +440,11 @@
                   (cond
                     (= v current) now
                     (= v @last-v) @last-p
-                    :else (do (vreset! last-v v)
-                              (vreset! last-p (price v))))))]
+                    :else
+                    (let [costs (or (when screened (get screened v))
+                                    (price v))]
+                      (vreset! last-v v)
+                      (vreset! last-p costs)))))]
           (if first?
             (let [zero-prior? (zero? prior)
                   settle
@@ -443,7 +457,9 @@
                   t (if settle
                       (cap-start updated (second bounds))
                       cutoff)
-                  support (when (and mixed?
+                  count?  (or (nil? limit) settle zero-prior?)
+                  support (when (and count?
+                                     mixed?
                                      (not zero-prior?))
                             (weighted-support weights t settle))
                   size (cond zero-prior? 1
@@ -451,11 +467,12 @@
                              settle (inc t)
                              :else cutoff)]
               {:model :beta-negative-binomial
-               :settled-tail? (boolean (or settle zero-prior?))
                :distribution #(batch-support updated b prior
                                              (when mixed? weights)
                                              t settle ceiling %)
-               :points (price-count updated current size support)
+               :points (when count?
+                         (price-count updated current size support
+                                      screened limit))
                :evaluate (if support
                            #(weighted-first reprice incumbent prior weights
                                             support ceiling settle t)
@@ -465,7 +482,8 @@
                                   (when mixed? weights))]
               (assoc (sample-info history b seed resamples)
                      :distribution (fn [_] (sample-support updated sums))
-                     :points (price-count updated current resamples sums)
+                     :points (price-count updated current resamples sums
+                                          screened limit)
                      :evaluate #(integrate-sample
                                   reprice incumbent (get now incumbent)
                                   sums)))))))))

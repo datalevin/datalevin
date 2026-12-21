@@ -657,12 +657,15 @@
   (let [root (first (:steps (first plan)))
         rows (or (:result root) (when-not (:pred root) (:sample root)))]
     (when (and (instance? List rows)
+               (not (#{:none :pre-deo} (:control pricing/*profile*)))
                (not (:know-e? root))
                (pos? (long *sample-size*)))
       (when *work*
         (vswap! *work* update :prefix-quote-calculations (fnil inc 0)))
       (let [n    (min (.size ^List rows) (long *sample-size*)
-                      acquisition/initial-batch)
+                      (if (:control pricing/*profile*)
+                        (pricing/batch-limit acquisition/initial-batch)
+                        (long acquisition/initial-batch)))
             work (when (or *work* pricing/*profile*)
                    (volatile! {:consumed-rows n :predicate-tests n
                                :check-keys (if early n 0)}))

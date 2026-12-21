@@ -31,6 +31,16 @@
   No reads or timing callbacks are allowed during pricing."
   [{:keys [unit cursor scalar batch posting ranks flat plan measured] :as rates}
    arm f]
+  (when-let [control (:control rates)]
+    (when-not (and (#{:none :pre-deo :fixed-batch :risk-batch :bounds-batch}
+                     control)
+                   (or (not (#{:fixed-batch :risk-batch} control))
+                       (and (int? (:sample-size rates))
+                            (<= 1 (long (:sample-size rates)) 1000)))
+                   (or (not= control :risk-batch)
+                       (valid-rate? (:threshold rates)))
+                   (nil? (:refinement rates)))
+      (throw (ex-info "Invalid acquisition control" {:control control}))))
   (when-not (and (#{:shared :flat :free :measured} arm)
                  (valid-rate? unit)
                  (pos? (double unit))
@@ -104,3 +114,42 @@
                    :affected-plans plans
                    :method-cost (+ (double shared-cost) r))
       key (assoc :measurement-key key))))
+
+(defn batch-limit
+  "Single purchase per population for the stage 7 controls. The old
+  fanout rule consumes the full producer sample."
+  ^long [^long available]
+  (case (:control *profile*)
+    :none 0
+    :bounds-batch (min available 32)
+    (:fixed-batch :risk-batch) (min available (long (:sample-size *profile*)))
+    available))
+
+(defn control-decision
+  "Online controls choose before predictive evaluation. Only bounds plus
+  fixed sampling screens the purchase by its deterministic saving ceiling."
+  [costs incumbent offers ceiling bounds]
+  (let [control (:control *profile*)
+        best    (double (get costs incumbent))
+        rival   (reduce-kv (fn [^double acc k cost]
+                             (if (= k incumbent) acc (min acc (double cost))))
+                           Double/POSITIVE_INFINITY costs)
+        margin  (double (get *profile* :threshold 0.0))
+        quotes  (mapv #(-> %
+                           (dissoc :outcomes :integrate :cells :predict)
+                           (assoc :e 0.0 :evaluations 0)) offers)
+        offer   (first quotes)
+        buy?    (and offer
+                     (case control
+                       :none false
+                       :pre-deo (= :degrees (:method offer))
+                       :fixed-batch true
+                       :bounds-batch (> (double ceiling) (double (:cost offer)))
+                       :risk-batch
+                       (<= (double rival) (* best (inc margin)))))]
+    (cond-> {:control control :cost best :costs costs :incumbent incumbent
+             :offers quotes :action (if buy? (:method offer) :execute)
+             :reason (if offer :policy :exhausted)}
+      bounds (assoc :bounds bounds)
+      (and offer
+           (= control :bounds-batch)) (assoc :saving-limit ceiling))))

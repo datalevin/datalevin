@@ -406,7 +406,11 @@
                                         %))]
                     (when-let [span (degree/sample-span sample index note)]
                       (assoc span :access (:method span))))))
-       :prior (visit-prior db base attr bound) :price prices :report! report
+       :prior (if (= :pre-deo (:control pricing/*profile*))
+                (max (double c/magic-link-ratio)
+                     (evidence/fanout-prior db ledger attr))
+                (visit-prior db base attr bound))
+       :price prices :report! report
        :prepare! (acq/degree-preparer ledger db sample index)
        :read! (acq/degree-reader ledger db attr index)}
       (:replay-id pricing/*profile*)
@@ -507,6 +511,23 @@
          :base base :attr attr :sample sample :reprice reprice}
         (exclude-order! :delivery)))))
 
+(defn- replay-orders
+  "Offer only retained implementations of this decision. A diagnostic
+  replay may select an existing identity, never supply a plan or cost.
+  Binding must still succeed before reporting the path as replayed."
+  [select! orders]
+  (let [options (into {}
+                      (for [[source best] orders
+                            choice [best (::fallback best)]
+                            :when choice]
+                        [[source (:kind choice)] choice]))
+        id      (select! :offered (vec (sort (keys options))))]
+    (if (nil? id)
+      orders
+      (if-let [choice (options id)]
+        {(first id) (assoc choice ::forced id)}
+        (throw (ex-info "Unavailable join continuation" {:id id}))))))
+
 (defn acquired-choice
   "One order without an independently priced competitor."
   [db source previous link index base live]
@@ -517,7 +538,9 @@
             best  (finish-order input
                                 (first (acquisition/search-orders [input])))]
         (when evidence/*trace* (trace-orders! input best nil nil))
-        best))))
+        (if-let [select! (:replay-join pricing/*profile*)]
+          (get (replay-orders select! {source best}) source)
+          best)))))
 
 (defn- sampled-edge [db bases {:keys [source target links live]}]
   (let [previous (bases [source])
@@ -623,11 +646,15 @@
           kind  #(-> % :links first :type)]
       (when (and (= (:source a) (:target b))
                  (= (:source b) (:target a)))
-        (case [(kind a) (kind b)]
-          [:_ref :ref] (reference-orders db bases a b)
-          [:ref :_ref] (reference-orders db bases b a)
-          [:val-eq :val-eq] (equality-orders db bases a b)
-          nil)))))
+        (let [orders (case [(kind a) (kind b)]
+                       [:_ref :ref] (reference-orders db bases a b)
+                       [:ref :_ref] (reference-orders db bases b a)
+                       [:val-eq :val-eq] (equality-orders db bases a b)
+                       nil)]
+          (if-let [select! (and orders
+                                (:replay-join pricing/*profile*))]
+            (replay-orders select! orders)
+            orders))))))
 
 (defn- keyed-candidates
   [_ {:keys [kind previous input]}]
@@ -709,6 +736,10 @@
   [db previous source output choice]
   (let [bound (memo/bind-plan
                 (->JoinBinding db previous source output choice nil) family)]
+    (when-let [id (::forced choice)]
+      (if bound
+        ((:replay-join pricing/*profile*) :bound id)
+        (throw (ex-info "Join replay failed binding" {:id id}))))
     (if bound
       (do (when evidence/*trace* (evidence/trace-join-binding!))
           bound)
