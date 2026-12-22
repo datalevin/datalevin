@@ -129,6 +129,19 @@
                        :argument arg})))
        args))))
 
+(defn search-arguments
+  "Return the supported search arguments for destructuring as three slots.
+  Missing trailing arguments bind to nil."
+  [args]
+  (when (<= 1 (count args) 3) args))
+
+(defn page-size
+  "Bound a cursor batch by the remaining physical candidate allowance."
+  ^long [^long batch-size max-candidates ^long scanned]
+  (if (some? max-candidates)
+    (min batch-size (max 0 (- (long max-candidates) scanned)))
+    batch-size))
+
 (defn access-expr
   "Create the logical access expression shared by concrete implementations of
   a compiled function access."

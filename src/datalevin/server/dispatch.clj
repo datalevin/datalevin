@@ -191,10 +191,6 @@
                (pos? (long term)))
       (long term))))
 
-(defn current-ha-txlog-term [deps server db-name]
-  (when db-name
-    (state-txlog-term (get ((:dbs-fn deps) server) db-name))))
-
 (declare dispatch-message)
 
 (defn- call-with-write-guards [deps server message f]

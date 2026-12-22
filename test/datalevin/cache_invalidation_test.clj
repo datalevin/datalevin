@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is testing]]
    [datalevin.datom :as d]
    [datalevin.db :as db]
+   [datalevin.db.cache-commit :as commit]
    [datalevin.db.cache-dependencies :as deps]
    [datalevin.db.read-cache :as cache]
    [datalevin.interface :as i]
@@ -290,6 +291,10 @@
             (deliver release true)
             (future-cancel writer)))))))
 
+(defn- commit-boundary [store pending]
+  (#'commit/->ReadCacheCommit (i/dir store) store #'cache/invalidate-local!
+                              (object-array pending)))
+
 (deftest native-commit-allows-cache-hits-and-suspends-publication
   (doseq [fail? [false true]]
     (with-shared-cache
@@ -299,8 +304,7 @@
               before   (db/cache-token store)
               entered  (promise)
               release  (promise)
-              boundary (#'cache/->ReadCacheCommit
-                         store (object-array [[(d/datom 1 :a "new")] 2 1 nil]))
+              boundary (commit-boundary store [[(d/datom 1 :a "new")] 2 1 nil])
               failure  (ex-info "commit failed" {})]
           (db/cache-put store affected :old)
           (db/cache-put store retained :unchanged)
@@ -345,8 +349,7 @@
     (fn [store]
       (let [^LRUCache old
             (cache/cache-for-store store)
-            boundary (#'cache/->ReadCacheCommit store
-                                                (object-array [nil 2 0 nil]))
+            boundary (commit-boundary store [nil 2 0 nil])
             entered  (promise)
             release  (promise)
             writer   (future

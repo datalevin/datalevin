@@ -29,10 +29,9 @@
           (d/write writer :fresh "common addition")
           (d/commit writer))
         ;; The writer publishes documents and terms in separate batches.
-        (is (= 4 (count @batches)))
+        (is (identical? (.-docs independent) (.-docs engine)))
+        (is (= 2 (count @batches)))
         (is (= 2 (count (filter #(identical? (.-docs engine) %) @batches))))
-        (is (= 2 (count (filter #(identical? (.-docs independent) %)
-                                @batches))))
         (doseq [view views]
           (is (= 2 (d/doc-count view)))
           (is (= #{:seed :fresh} (set (d/search view "common"))))))

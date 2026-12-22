@@ -747,8 +747,7 @@
       #(handler deps server skey message))))
 
 (defn- client-op-request
-  [{:keys [client-op-id client-op-hash client-op-response-kind type]
-    :as   message}]
+  [{:keys [client-op-id client-op-hash client-op-response-kind type]}]
   (let [present-keys (keep (fn [[k v]] (when (some? v) k))
                            [[:client-op-id client-op-id]
                             [:client-op-hash client-op-hash]
@@ -2726,47 +2725,28 @@
                  (ha-rejoin-unconfirmed-local-tail db-state txlog-watermarks
                                                    txlog-lsn)))))))
 
-(defn force-txlog-sync!
-  [deps server skey {:keys [args]}]
-  (let [db-name  (nth args 0)
-        kv-store ((:get-kv-store deps) server db-name)]
+(defn- run-kv-maintenance!
+  [deps server skey db-name operation]
+  (let [store ((:get-kv-store deps) server db-name)]
     (db-alter-permission!
       deps server skey db-name
       "Don't have permission to alter the database"
       (fn []
-        (write-result!
-          deps skey
-          (with-direct-db-transaction-slot
-            deps server db-name false
-            (fn [] (kv/force-txlog-sync! kv-store))))))))
+        (write-result! deps skey
+                       (with-direct-db-transaction-slot
+                         deps server db-name false #(operation store)))))))
+
+(defn force-txlog-sync!
+  [deps server skey {:keys [args]}]
+  (run-kv-maintenance! deps server skey (nth args 0) kv/force-txlog-sync!))
 
 (defn force-lmdb-sync!
   [deps server skey {:keys [args]}]
-  (let [db-name  (nth args 0)
-        kv-store ((:get-kv-store deps) server db-name)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps skey
-          (with-direct-db-transaction-slot
-            deps server db-name false
-            (fn [] (kv/force-lmdb-sync! kv-store))))))))
+  (run-kv-maintenance! deps server skey (nth args 0) kv/force-lmdb-sync!))
 
 (defn create-snapshot!
   [deps server skey {:keys [args]}]
-  (let [db-name  (nth args 0)
-        kv-store ((:get-kv-store deps) server db-name)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps skey
-          (with-direct-db-transaction-slot
-            deps server db-name false
-            (fn [] (kv/create-snapshot! kv-store))))))))
+  (run-kv-maintenance! deps server skey (nth args 0) kv/create-snapshot!))
 
 (defn gc-txlog-segments!
   [deps server skey {:keys [args] :as message}]
@@ -2794,161 +2774,70 @@
              deps server db-name false
              #(kv/gc-txlog-segments! kv-store floor opts))))))))
 
+(defn- change-retention-floor!
+  "Resolve the store inside each write attempt under runtime read access.
+  Only replica updates can skip a busy writer or a transient store error."
+  ([deps server skey db-name change]
+   (change-retention-floor! deps server skey db-name nil change))
+  ([deps server skey db-name replica-op change]
+   (let [apply! #(change ((:get-kv-store deps) server db-name))
+         run!   (fn []
+                  (if replica-op
+                    (with-transient-runtime-store-skip
+                      db-name replica-op
+                      #(with-best-effort-db-transaction-slot
+                         deps server db-name apply!))
+                    (with-direct-db-transaction-slot
+                      deps server db-name false apply!)))]
+     (db-alter-permission!
+       deps server skey db-name
+       "Don't have permission to alter the database"
+       #(write-result! deps skey
+                       (with-runtime-store-read-access
+                         deps server db-name run!))))))
+
 (defn txlog-update-snapshot-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name               (nth args 0)
-        snapshot-lsn          (nth args 1)
-        previous-snapshot-lsn (nth args 2 nil)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-direct-db-transaction-slot
-                deps server db-name false
-                (fn []
-                  (kv/txlog-update-snapshot-floor!
-                   ((:get-kv-store deps) server db-name)
-                   snapshot-lsn
-                   previous-snapshot-lsn))))))))))
+  (let [snapshot-lsn (nth args 1)
+        previous-lsn (nth args 2 nil)]
+    (change-retention-floor!
+      deps server skey (nth args 0)
+      #(kv/txlog-update-snapshot-floor! % snapshot-lsn previous-lsn))))
 
 (defn txlog-clear-snapshot-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name (nth args 0)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-direct-db-transaction-slot
-                deps server db-name false
-                (fn []
-                  (kv/txlog-clear-snapshot-floor!
-                   ((:get-kv-store deps) server db-name)))))))))))
+  (change-retention-floor!
+    deps server skey (nth args 0) kv/txlog-clear-snapshot-floor!))
 
 (defn txlog-update-replica-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name     (nth args 0)
-        replica-id  (nth args 1)
+  (let [replica-id  (nth args 1)
         applied-lsn (nth args 2)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-transient-runtime-store-skip
-                db-name
-                :txlog-update-replica-floor!
-                (fn []
-                  (with-best-effort-db-transaction-slot
-                    deps
-                    server
-                    db-name
-                    (fn []
-                      (kv/txlog-update-replica-floor!
-                       ((:get-kv-store deps) server db-name)
-                       replica-id
-                       applied-lsn))))))))))))
+    (change-retention-floor!
+      deps server skey (nth args 0) :txlog-update-replica-floor!
+      #(kv/txlog-update-replica-floor! % replica-id applied-lsn))))
 
 (defn txlog-clear-replica-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name    (nth args 0)
-        replica-id (nth args 1)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-transient-runtime-store-skip
-                db-name
-                :txlog-clear-replica-floor!
-                (fn []
-                  (with-best-effort-db-transaction-slot
-                    deps
-                    server
-                    db-name
-                    (fn []
-                      (kv/txlog-clear-replica-floor!
-                       ((:get-kv-store deps) server db-name)
-                       replica-id))))))))))))
+  (let [replica-id (nth args 1)]
+    (change-retention-floor!
+      deps server skey (nth args 0) :txlog-clear-replica-floor!
+      #(kv/txlog-clear-replica-floor! % replica-id))))
 
 (defn txlog-pin-backup-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name    (nth args 0)
-        pin-id     (nth args 1)
+  (let [pin-id     (nth args 1)
         floor-lsn  (nth args 2)
         expires-ms (nth args 3 nil)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-direct-db-transaction-slot
-                deps server db-name false
-                (fn []
-                  (kv/txlog-pin-backup-floor!
-                   ((:get-kv-store deps) server db-name)
-                   pin-id
-                   floor-lsn
-                   expires-ms))))))))))
+    (change-retention-floor!
+      deps server skey (nth args 0)
+      #(kv/txlog-pin-backup-floor! % pin-id floor-lsn expires-ms))))
 
 (defn txlog-unpin-backup-floor!
   [deps server skey {:keys [args]}]
-  (let [db-name (nth args 0)
-        pin-id  (nth args 1)]
-    (db-alter-permission!
-      deps server skey db-name
-      "Don't have permission to alter the database"
-      (fn []
-        (write-result!
-          deps
-          skey
-          (with-runtime-store-read-access
-            deps
-            server
-            db-name
-            (fn []
-              (with-direct-db-transaction-slot
-                deps server db-name false
-                (fn []
-                  (kv/txlog-unpin-backup-floor!
-                   ((:get-kv-store deps) server db-name)
-                   pin-id))))))))))
+  (let [pin-id (nth args 1)]
+    (change-retention-floor!
+      deps server skey (nth args 0) #(kv/txlog-unpin-backup-floor! % pin-id))))
 
 (defn transact-kv
   [deps server skey {:keys [mode args writing?] :as message}]

@@ -10,12 +10,9 @@
 (ns ^:no-doc datalevin.query.execute.shared-neighbor
   "Count witnesses for a self-join of a supplied edge relation."
   (:require
-   [clojure.set :as set]
-   [datalevin.constants :as c]
-   [datalevin.query.parallel :as parallel]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.optimizer.shared-neighbor :as neighbor]
+   [datalevin.query.parallel :as parallel])
   (:import
-   [datalevin.parser FindRel]
    [org.eclipse.collections.api.tuple.primitive LongLongPair]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap
@@ -23,101 +20,6 @@
    [org.eclipse.collections.impl.set.mutable.primitive IntHashSet LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
-
-(defn- position [terms term]
-  (let [index (.indexOf ^java.util.List terms term)]
-    (when-not (neg? index) index)))
-
-(defn- edge-shape
-  [source [left-id right-id [_ neighbor]] [patterns predicate anti]]
-  (let [[a b]       (mapv #(subvec % 1) patterns)
-        [left right] (if (some #{left-id} a) [a b] [b a])
-        unequal     (set (rest (first predicate)))
-        left-node   (some unequal left)
-        right-node  (some unequal right)
-        node-col    (position left left-node)
-        id-col      (position left left-id)
-        edge-col    (position left neighbor)
-        width       (count left)]
-    (when (and (<= 2 width 4)
-               (= width (count right))
-               (= width (count (set left)) (count (set right)))
-               (every? shape/binding-var? (concat left right))
-               node-col
-               id-col
-               edge-col
-               (not= node-col edge-col)
-               (not= id-col edge-col)
-               (= right-node (right node-col))
-               (= right-id (right id-col))
-               (= neighbor (right edge-col))
-               (= 2 (count unequal))
-               (not (contains? (set left) right-node))
-               (= unequal #{left-node right-node}))
-      (let [columns          (set [node-col id-col edge-col])
-            extra            (remove columns (range width))
-            shared           (into #{neighbor} (map left) extra)
-            [_ vars pattern] anti]
-        (when (and (<= (count extra) 1)
-                   (= shared (set/intersection (set left) (set right)))
-                   (every? #(= (left %) (right %)) extra)
-                   (vector? vars)
-                   (= 2 (count vars))
-                   (= unequal (set vars))
-                   (= pattern (into [source]
-                                    (assoc (vec (repeat width '_))
-                                           node-col right-node
-                                           edge-col left-node))))
-          {:width width :node-col node-col :id-col id-col :edge-col edge-col
-           :output-vars [left-id right-id neighbor]
-           :partition-col (first extra)})))))
-
-(defn- query-shape
-  [{:keys [qfind qorig-find qorig-where qwith qin]} source]
-  (let [[left right aggregate] qorig-find]
-    (when (and (instance? FindRel qfind)
-               (= 1 (count qin))
-               (empty? qwith)
-               (= 3 (count qorig-find))
-               (= 4 (count qorig-where))
-               (shape/binding-var? left)
-               (shape/binding-var? right)
-               (not= left right)
-               (sequential? aggregate)
-               (= 2 (count aggregate))
-               (= 'count (first aggregate))
-               (shape/binding-var? (second aggregate)))
-      (let [patterns (filterv #(and (vector? %)
-                                     (= source (first %)))
-                              qorig-where)
-            unequal  (some #(when (and (shape/predicate-clause? %)
-                                       (= 3 (count (first %)))
-                                       (= 'not= (ffirst %))) %)
-                           qorig-where)
-            anti     (some #(when (and (shape/list-clause? %)
-                                       (= 3 (count %))
-                                       (= 'not-join (first %))) %)
-                           qorig-where)]
-        (when (and (= 2 (count patterns))
-                   unequal
-                   anti)
-          (edge-shape source qorig-find [patterns unequal anti]))))))
-
-(defn plan [{:keys [parsed-q sources rels plan rules]}]
-  (when (and *enabled?*
-             (= 1 (count sources))
-             (empty? plan)
-             (empty? rules)
-             (empty? rels))
-    (let [[source rows] (first sources)]
-      (when (and (shape/source? source)
-                 (coll? rows)
-                 (counted? rows)
-                 (<= 256 (count rows)))
-        (when-let [layout (query-shape parsed-q source)]
-          (assoc layout :rows rows
-                 :summary {:operator :shared-neighbor-count
-                           :edge-count (count rows)}))))))
 
 (defn- pair-key ^long [^long a ^long b]
   (bit-or (bit-shift-left a 32) b))
@@ -207,23 +109,9 @@
           (not (.contains direct key)) (conj [idb ida n]))))
     (.keyValuesView counts)))
 
-(defn- memory-fit? [^long entries]
-  ;; Limit the primitive maps to a fraction of the heap. The conventional
-  ;; path remains available for relations that need spillable collections.
-  (<= (* 48.0 entries) (/ (.maxMemory (Runtime/getRuntime)) 8.0)))
-
-(defn- profitable? [^long edges ^long wedges]
-  ;; One counter update per unordered witness replaces two materialized
-  ;; join tuples and their projected cells. Index construction is linear.
-  (let [cell       (double c/magic-cost-hash-join-output-cell)
-        row        (double c/magic-cost-hash-join-output-tuple)
-        reduced    (+ (* 4.0 cell edges) (* 2.0 cell wedges))
-        material   (* 2.0 wedges (+ row (* 3.0 cell)))]
-    (< reduced material)))
-
 (defn execute [context {:keys [rows summary] :as choice}]
   (let [edge-count (count rows)]
-    (when (memory-fit? edge-count)
+    (when (neighbor/admit-build?)
       (when-let [{:keys [positions ^LongArrayList ids]} (candidates choice)]
         (let [{:keys [^LongObjectHashMap by-neighbor direct]}
               (adjacency choice positions)
@@ -233,8 +121,7 @@
                               (+ total (pairs (.size group))))
                             0 (.values by-neighbor)))
               pair-cap (min wedges (pairs (.size ids)))]
-          (when (and (profitable? edge-count wedges)
-                     (memory-fit? (+ edge-count pair-cap)))
+          (when (neighbor/count-pairs? edge-count wedges pair-cap)
             (let [counts (pair-counts by-neighbor)]
               (assoc context :rels [] :late-clauses []
                      :fused-aggregation

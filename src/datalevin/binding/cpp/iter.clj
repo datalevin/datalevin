@@ -109,19 +109,18 @@
         AutoCloseable
         (close [_] (DTLV/dtlv_key_iter_destroy iter))))))
 
-(deftype KeySampleIterable [lmdb
-                            db
+(deftype KeySampleIterable [db
                             ^longs indices
                             ^Cursor cur
                             rtx
-                            ^RangeContext ctx]
+                            ^RangeContext ctx
+                            ^BufVal k
+                            ^BufVal v]
   Iterable
   (iterator
     [_]
     (let [sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          k                (.iteratorKey cur)
-          v                (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_key_rank_sample_iter.)
           samples          (alength indices)]
@@ -179,19 +178,18 @@
         AutoCloseable
         (close [_] (DTLV/dtlv_list_iter_destroy iter))))))
 
-(deftype ListSampleIterable [lmdb
-                             db
+(deftype ListSampleIterable [db
                              ^longs indices
                              ^Cursor cur
                              rtx
-                             ^RangeContext ctx]
+                             ^RangeContext ctx
+                             ^BufVal k
+                             ^BufVal v]
   Iterable
   (iterator
     [_]
     (let [sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          k                (.iteratorKey cur)
-          v                (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_list_rank_sample_iter.)
           samples          (alength indices)]

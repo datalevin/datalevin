@@ -261,24 +261,3 @@
           (i/open-dbi kv-store dbi-name dbi-opts)
           (i/open-dbi kv-store dbi-name)))))
   store)
-
-(defn ha-class-name
-  [x]
-  (some-> x class .getName))
-
-(defn ha-retrieved-like?
-  [x]
-  (= "datalevin.bits.Retrieved" (ha-class-name x)))
-
-(defn ha-reflect-field
-  [x field-name]
-  (when x
-    (let [^Class cls (class x)
-          field      (.getDeclaredField cls field-name)]
-      (.setAccessible field true)
-      (.get field x))))
-
-(defn ha-seq-like?
-  [x]
-  (or (sequential? x)
-      (instance? java.util.List x)))

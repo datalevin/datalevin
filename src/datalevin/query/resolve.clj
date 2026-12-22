@@ -20,6 +20,9 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
+   [datalevin.query.optimizer.bound-domain :as domain
+    :refer [bound-value-expansion contiguous-entity-presence-clauses
+            singleton-domain-candidate-clause? singleton-domain-plan]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -29,9 +32,6 @@
    [datalevin.query.resolve.context :as context
     :refer [add-resolved-relation project-visible-distinct rel-prod-by-attrs
             rel-with-attr]]
-   [datalevin.query.resolve.domain :as domain
-    :refer [bound-value-expansion contiguous-entity-presence-clauses
-            singleton-domain-candidate-clause? singleton-domain-plan]]
    [datalevin.query.resolve.pattern :as pattern
     :refer [filter-bound-entity-presence lookup-pattern-domain-filtered-entity
             ;; Resolved here by query-not-test in the sibling test project.

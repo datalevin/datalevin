@@ -37,11 +37,22 @@
 (defn- reader-current? [lmdb]
   (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
 
+(defn committed-revision ^long [lmdb]
+  (cpp/committed-txn-id (kv/raw-lmdb lmdb)))
+
 (defn live-index?
   "Check under the index's read lock, before using shared mutable state."
   [lmdb]
   (and (nil? @(l/write-txn lmdb))
        (reader-current? lmdb)))
+
+(defn initialize-live-index
+  "The caller holds the writer monitor. Never publish an inherited older
+  revision as shared state. Queries still read their own pinned revision."
+  [lmdb load!]
+  (if (or (l/writing? lmdb) (reader-current? lmdb))
+    (load!)
+    (cpp/with-fresh-reader (kv/raw-lmdb lmdb) load!)))
 
 (defn cache-current?
   "Check after lookup and before publication. A cache can advance or be

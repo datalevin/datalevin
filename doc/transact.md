@@ -45,6 +45,12 @@ them. The snapshot starts on entry. A connection or DB binds a DB that you
 can pass directly to Datalog reads. Application KV tables in the same
 database share that snapshot.
 
+Every part of a read must agree with the pinned revision. This includes
+the schema, the table catalog, cached results and synchronous index state.
+Schema changes invalidate cached results at commit. When a reader predates
+a change, it can still read the old data without publishing those results
+into the live cache.
+
 Query planning uses the same snapshot as execution. The optimizer can
 reuse a join plan for the same input revisions. If a worker cannot open
 a matching reader, the calling thread handles that work. To inspect the
@@ -77,6 +83,9 @@ pages.
 ```
 
 For a standalone KV store, pass its handle. The binding is then a KV handle.
+Previously created tables are available on the first read after reopening
+the store. A single `d/sample-kv` call counts entries and reads the selected
+positions on one snapshot, even outside an explicit read transaction.
 
 ```clojure
 (d/with-read-transaction [view kv]

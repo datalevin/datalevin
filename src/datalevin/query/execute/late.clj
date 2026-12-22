@@ -20,6 +20,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.schedule :as schedule]
@@ -217,13 +218,6 @@
     0
     values))
 
-(defn- indexed-producer-cost
-  ^double [^long probe-count ^long output-count]
-  (+ (* (double probe-count) (double c/magic-cost-link-probe))
-     (* (double output-count) (double c/magic-cost-link-retrieval))
-     (* (+ (double probe-count) (double output-count))
-        (double c/magic-cost-hash-join))))
-
 (def ^:const ^:private ^long late-or-join-branch-probe-limit 100000)
 
 (def ^:const ^:private ^long late-or-join-exact-count-limit 8)
@@ -301,8 +295,7 @@
                       :probes     probes
                       :fanout     (long fanout)
                       :confidence confidence
-                      :cost       (indexed-producer-cost
-                                    probes (long fanout))})]
+                      :cost       (lookup/probe-cost probes (long fanout))})]
         (vswap! cache assoc key result)
         result))))
 
@@ -326,7 +319,7 @@
                                 (Math/ceil
                                   (* (double probes)
                                      (double c/magic-link-ratio))))]
-                   (indexed-producer-cost probes fanout)))))
+                   (lookup/probe-cost probes fanout)))))
       estimates)))
 
 (defn- late-branch-pattern-estimate
@@ -416,7 +409,7 @@
            (+ (double c/magic-cost-hash-join-output-tuple)
               (* (double new-width)
                  (double c/magic-cost-hash-join-output-cell))))
-        follow-up-cost (indexed-producer-cost fanout fanout)]
+        follow-up-cost (lookup/probe-cost fanout fanout)]
     (+ producer-cost projection-cost follow-up-cost)))
 
 (def ^:private no-range-bound (Object.))
@@ -548,7 +541,7 @@
         (* (double fanout)
            (+ (double c/magic-cost-hash-join-output-tuple)
               (double c/magic-cost-hash-join-output-cell)))
-        follow-up-cost (indexed-producer-cost fanout fanout)]
+        follow-up-cost (lookup/probe-cost fanout fanout)]
     (+ producer-cost materialization-cost follow-up-cost)))
 
 (defn- bound-pattern-producer
@@ -617,7 +610,7 @@
   (let [n      (long fanout)
         cost   (if (= kind :indexed-range)
                  (* (double n) (double c/magic-cost-init-scan-e))
-                 (indexed-producer-cost probe-count n))
+                 (lookup/probe-cost probe-count n))
         total  (case kind
                  :bound-pattern cost
                  :indexed-union

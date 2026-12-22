@@ -391,10 +391,6 @@
        (not (and (= (count vs) 2)
                  (contains? (:db.unique/identity (:rschema ctx)) (first vs))))))
 
-(defn maybe-wrap-multival
-  [db a vs]
-  (if (expand-multival? (coreprep/make-prepare-ctx db) a vs) vs [vs]))
-
 (defn contains-nested-map?
   "Whether explode will emit a nested entity map, without building operations.
    Opaque map values and maps inside lookup references remain ordinary values."

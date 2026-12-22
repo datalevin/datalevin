@@ -15,6 +15,7 @@
    [datalevin.constants :as c]
    [datalevin.custom-data :as custom]
    [datalevin.custom-datalog :as cd]
+   [datalevin.db.cache-commit :as cache]
    [datalevin.inline :refer [update assoc]]
    [datalevin.interface :as i :refer [transact-kv get-range]]
    [datalevin.lmdb :as lmdb]
@@ -165,14 +166,16 @@
   "Commit schema mutations together with their revision and freshness marker."
   [lmdb txs]
   (locking (lmdb/write-txn lmdb)
-    (let [commit! (fn [tx-lmdb]
-                    (transact-kv
-                      tx-lmdb
-                      (concat txs
-                              [(metadata/schema-revision-tx tx-lmdb)
-                               (lmdb/kv-tx :put c/meta :last-modified
-                                           (metadata/next-last-modified tx-lmdb)
-                                           :attr :long)])))]
+    (let [commit!
+          (fn [tx-lmdb]
+            (let [target (metadata/next-last-modified tx-lmdb)]
+              (cache/stage-schema! tx-lmdb target)
+              (transact-kv
+                tx-lmdb
+                (concat txs
+                        [(metadata/schema-revision-tx tx-lmdb)
+                         (lmdb/kv-tx :put c/meta :last-modified target
+                                     :attr :long)]))))]
       ;; Bulk loading owns a native writer while retaining its original Store
       ;; handle. Borrow that transaction without closing the owner's writer.
       (if @(lmdb/write-txn lmdb)

@@ -36,8 +36,7 @@
    [datalevin.search TermDictionary TermDictionary$Match TermDictionary$Budget
     TermDictionary$WorkLimitException]
    [java.util.function IntPredicate]
-   [java.util ArrayList List Map$Entry Arrays HashMap HashSet IdentityHashMap
-    WeakHashMap]
+   [java.util ArrayList List Map$Entry Arrays HashMap HashSet WeakHashMap]
    [java.util.concurrent.atomic AtomicInteger]
    [java.io Writer FileOutputStream FileInputStream DataOutputStream
     DataInputStream]
@@ -589,74 +588,30 @@
     (keyword? query) query
     :else            (raise "Invalid search query" {:query query})))
 
-(defn- required-clause-product
-  [clauses clauses2]
-  (persistent!
-    (reduce
-      (fn [acc clause]
-        (reduce (fn [acc clause2]
-                  (conj! acc (set/union clause clause2)))
-                acc clauses2))
-      (transient [])
-      clauses)))
-
-(defn- collect-required-clauses
-  [expr pos? tokens]
+(defn- collect-query-terms
+  [acc expr positive?]
   (cond
     (string? expr)
-    (do
-      (conj! tokens expr)
-      (if pos? [#{expr}] [#{}]))
+    (let [[required tokens] acc]
+      [(if positive? (conj required expr) required) (conj tokens expr)])
 
-    (keyword? expr) [#{}]
+    (keyword? expr) acc
 
     :else
     (let [[op & args] expr]
       (case op
-        :not (collect-required-clauses (first args) (not pos?) tokens)
-        :and (if pos?
-               (reduce (fn [clauses arg]
-                         (required-clause-product
-                           clauses
-                           (collect-required-clauses arg true tokens)))
-                       [#{}]
-                       args)
-               (persistent!
-                 (reduce (fn [acc arg]
-                           (reduce conj! acc
-                                   (collect-required-clauses arg false
-                                                             tokens)))
-                         (transient [])
-                         args)))
-        :or  (if pos?
-               (persistent!
-                 (reduce (fn [acc arg]
-                           (reduce conj! acc
-                                   (collect-required-clauses arg true tokens)))
-                         (transient [])
-                         args))
-               (reduce (fn [clauses arg]
-                         (required-clause-product
-                           clauses
-                           (collect-required-clauses arg false tokens)))
-                       [#{}]
-                       args))))))
+        :not (collect-query-terms acc (first args) (not positive?))
+        ;; Scoring needs the union of positive terms. The bitmap evaluator
+        ;; handles the distinction between conjunction and disjunction.
+        (:and :or)
+        (reduce #(collect-query-terms %1 %2 positive?) acc args)))))
 
 (defn required-terms
-  "Given a boolean expression of terms, select terms that are required.
-   Do not compute excluded terms, as it is complicated and expensive,
-   opt to remove thoses docs with bitmap ops"
+  "Collect positive scoring terms and preserve token order and multiplicity
+  for term frequencies, including negated terms and forbidden phrases."
   [{:keys [query phrases] :as context}]
-  (let [tokens      (transient [])
-        req-clauses (collect-required-clauses query true tokens)
-        req         (reduce set/union #{} req-clauses)
-        tokens      (reduce (fn [acc phrase]
-                              (reduce conj! acc phrase))
-                            tokens
-                            (:fbd phrases))]
-    (assoc context
-           :req req
-           :tokens (persistent! tokens))))
+  (let [[required tokens] (collect-query-terms [#{} []] query true)]
+    (assoc context :req required :tokens (reduce into tokens (:fbd phrases)))))
 
 (defn- term-bm
   [tmid bms term]
@@ -934,7 +889,7 @@
   (search [this query opts]
     (if sync?
       (snapshot/with-index-reader lmdb true
-        #(search-view this (l/read-context lmdb) query opts))
+        #(doall (search-view this (l/read-context lmdb) query opts)))
       (search* this query opts)))
 
   IAdmin
@@ -1091,8 +1046,9 @@
   [engine k v]
   ;; An enclosing reader can predate the shared cache generation.
   `(let [^LRUCache c# (.-cache ~engine)
-         local?#      (and (l/read-context (.-lmdb ~engine))
-                           (not (Thread/holdsLock (.-docs ~engine))))
+         local?#      (or (l/writing? (.-lmdb ~engine))
+                          (and (l/read-context (.-lmdb ~engine))
+                               (not (Thread/holdsLock (.-docs ~engine)))))
          k#           ~k
          generation#  (.generation c#)]
      (or (when-not local?# (.get c# k#))
@@ -1143,7 +1099,8 @@
   [^SearchEngine engine {:keys [query phrases matching-groups] :as context} top
    proximity-expansion proximity-max-dist]
   (wrap-cache
-    engine [:search-results query phrases matching-groups top
+    engine [:search-results (.-index-position? engine)
+            query phrases matching-groups top
             proximity-expansion
             proximity-max-dist]
     (raw-search-results engine context top proximity-expansion
@@ -1859,7 +1816,8 @@
                    [(doall (search* engine query opts))])))]
     (if live
       (first live)
-      (let [view (l/read-index scope docs
+      ;; Handles can share the domain but have different query analyzers.
+      (let [view (l/read-index scope engine
                    #(load-engine
                       lmdb (.-analyzer engine) (.-query-analyzer engine)
                       (.-terms-dbi engine) (.-docs-dbi engine)
@@ -1869,7 +1827,18 @@
                    (fn [^SearchEngine view]
                      (.empty ^SpillableMap (.-docs view))
                      (.empty ^SpillableMap (.-terms view))))]
-        (doall (search* view query opts))))))
+        (search* view query opts)))))
+
+(defn ^:no-doc cursor-results
+  "A query cursor consumes its stream within the enclosing reader. Only
+  the private index view can defer decoding past the document lock.
+  Standalone searches still finish before releasing their own reader."
+  [engine query opts]
+  (if-let [scope (when (and (instance? SearchEngine engine)
+                            (.-sync? ^SearchEngine engine))
+                   (l/read-context (.-lmdb ^SearchEngine engine)))]
+    (search-view engine scope query opts)
+    (if/search engine query opts)))
 
 (defn- restore-search-state!
   "Reload shared search metadata after rollback, without analyzing text or
@@ -1897,12 +1866,40 @@
   (locking open-engines (.put open-engines engine true))
   engine)
 
+(defn- domain-engine
+  "Find the live state for one environment and domain. The caller holds
+  the writer monitor through initial loading and registration."
+  ^SearchEngine [lmdb terms-dbi]
+  (let [owner (if/kv-info lmdb)]
+    (locking open-engines
+      (some (fn [^SearchEngine engine]
+              (when (and (= terms-dbi (.-terms-dbi engine))
+                         (if owner
+                           (identical? owner (if/kv-info (.-lmdb engine)))
+                           (identical? lmdb (.-lmdb engine))))
+                engine))
+            (.keySet open-engines)))))
+
+(defn- domain-view
+  "Keep options per handle. Every mutation updates the same document IDs,
+  dictionary, scores and cache under the domain's document lock."
+  [^SearchEngine old lmdb analyzer query-analyzer index-position?
+   include-text? sync? search-opts]
+  (->SearchEngine lmdb analyzer query-analyzer
+                  (.-terms-dbi old) (.-docs-dbi old)
+                  (.-positions-dbi old) (.-rawtext-dbi old)
+                  (.-terms old) (.-dictionary old) (.-docs old)
+                  (.-norms old) (.-cache old) (.-max-doc old)
+                  (.-max-term old) index-position? include-text?
+                  sync? search-opts))
+
 (defn- publish-writer-state!
-  [lmdb ^SearchEngine engine ^HashMap hit-terms ^List new-docs]
+  [lmdb ^SearchEngine engine txs ^HashMap hit-terms ^List new-docs]
   ;; A registered view can outlive its transaction. Use the committing
   ;; handle's write monitor for the shared state.
   (with-document-write-lock lmdb (.-docs engine) engine
-    (let [^SpillableMap terms        (.-terms engine)
+    (let [result                     (transact-kv lmdb txs)
+          ^SpillableMap terms        (.-terms engine)
           ^TermDictionary dictionary (.-dictionary engine)
           ^SpillableMap docs         (.-docs engine)
           ^IntShortHashMap norms     (.-norms engine)
@@ -1918,25 +1915,17 @@
         (.put docs id ref)
         (.put norms id norm)
         (.set max-doc (max (.get max-doc) (int id))))
-      (when hit-terms
-        (invalidate-cache! engine)))))
+      (invalidate-cache! engine)
+      result)))
 
-(defn- publish-writer-batch
-  [lmdb terms-dbi hit-terms new-docs]
-  (let [owner     (if/kv-info lmdb)
-        engines   (locking open-engines (vec (.keySet open-engines)))
-        published (when (< 1 (count engines)) (IdentityHashMap.))]
-    (doseq [^SearchEngine engine engines
-            :when (and (if owner
-                         (identical? owner (if/kv-info (.-lmdb engine)))
-                         (identical? lmdb (.-lmdb engine)))
-                       (= terms-dbi (.-terms-dbi engine)))]
-      ;; Transfer shares the metadata guarded by docs, including ID counters.
-      ;; Every view owns a separate cache and must see the committed terms.
-      (if (and published
-               (.put published (.-docs engine) true))
-        (when hit-terms (invalidate-cache! engine))
-        (publish-writer-state! lmdb engine hit-terms new-docs)))))
+(defn- commit-writer-batch
+  [lmdb terms-dbi txs hit-terms new-docs]
+  ;; A new handle must either load the committed rows or participate in
+  ;; publication. Readers verify their revision under the document lock.
+  (locking (l/write-txn lmdb)
+    (if-let [engine (domain-engine lmdb terms-dbi)]
+      (publish-writer-state! lmdb engine txs hit-terms new-docs)
+      (transact-kv lmdb txs))))
 
 (def default-opts {:analyzer        a/en-analyzer
                    :index-position? false
@@ -2046,11 +2035,19 @@
          (open-dbis lmdb terms-dbi docs-dbi positions-dbi rawtext-dbi)
          (doseq [dbi [terms-dbi docs-dbi positions-dbi rawtext-dbi]]
            (if/get-dbi lmdb dbi false)))
-       (register-engine
-         (load-engine lmdb analyzer (or query-analyzer analyzer)
-                      terms-dbi docs-dbi positions-dbi rawtext-dbi
-                      index-position? include-text? (si/sync-indexing? opts)
-                      search-opts))))))
+       (locking (l/write-txn lmdb)
+         (let [query-analyzer (or query-analyzer analyzer)
+               sync?          (si/sync-indexing? opts)]
+           (register-engine
+             (if-let [old (domain-engine lmdb terms-dbi)]
+               (domain-view old lmdb analyzer query-analyzer index-position?
+                            include-text? sync? search-opts)
+               (snapshot/initialize-live-index
+                 lmdb
+                 #(load-engine lmdb analyzer query-analyzer
+                               terms-dbi docs-dbi positions-dbi rawtext-dbi
+                               index-position? include-text? sync?
+                               search-opts))))))))))
 
 (defn ^:no-doc open-search-engine
   "Open existing search DBIs without creating them. Return nil when missing."
@@ -2070,26 +2067,9 @@
   different LMDB instance, e.g. result of `mark-write`"
   [^SearchEngine old lmdb]
   (register-engine
-    (->SearchEngine lmdb
-                    (.-analyzer old)
-                    (.-query-analyzer old)
-                    (.-terms-dbi old)
-                    (.-docs-dbi old)
-                    (.-positions-dbi old)
-                    (.-rawtext-dbi old)
-                    (.-terms old)
-                    (.-dictionary old)
-                    (.-docs old)
-                    (.-norms old)
-                    ;; A write view may have cached postings and result sets
-                    ;; from an aborted transaction. Never carry across views.
-                    (LRUCache. 10000)
-                    (.-max-doc old)
-                    (.-max-term old)
-                    (.-index-position? old)
-                    (.-include-text? old)
-                    (.-sync? old)
-                    (.-search-opts old))))
+    (domain-view old lmdb (.-analyzer old) (.-query-analyzer old)
+                 (.-index-position? old) (.-include-text? old)
+                 (.-sync? old) (.-search-opts old))))
 
 (defprotocol IIndexWriter
   (write [this doc-ref doc-text])
@@ -2148,22 +2128,19 @@
         ;; avoid rescanning the documents DBI when the import commits.
         (.add new-docs [doc-id doc-ref unique])
         (when (< ^long batch (.size txs))
-          (transact-kv lmdb txs)
-          (publish-writer-batch lmdb terms-dbi nil new-docs)
+          (commit-writer-batch lmdb terms-dbi txs nil new-docs)
           (.clear txs)
           (.clear new-docs)))))
 
   (commit [_]
-    (transact-kv lmdb txs)
-    (publish-writer-batch lmdb terms-dbi nil new-docs)
+    (commit-writer-batch lmdb terms-dbi txs nil new-docs)
     (.clear txs)
     (.clear new-docs)
     (doseq [^Map$Entry kv (.entrySet hit-terms)]
       (.add txs (l/kv-tx :put terms-dbi (.getKey kv)
                          (.getValue kv) :string :term-info)))
-    (let [result (transact-kv lmdb txs)]
+    (let [result (commit-writer-batch lmdb terms-dbi txs hit-terms nil)]
       (.clear txs)
-      (publish-writer-batch lmdb terms-dbi hit-terms nil)
       (.clear hit-terms)
       result)))
 
@@ -2178,12 +2155,7 @@
 (defn search-index-writer
   ([lmdb]
    (search-index-writer lmdb nil))
-  ([lmdb {:keys [domain analyzer index-position? include-text?]
-          :or   {domain          c/default-domain
-                 analyzer        a/en-analyzer
-                 index-position? false
-                 include-text?   false}
-          :as   opts}]
+  ([lmdb {:keys [domain] :or {domain c/default-domain} :as opts}]
    (let [opts          (resolve-analyzer-options (assoc opts :domain domain))
          {:keys [analyzer index-position? include-text?]
           :or   {analyzer        a/en-analyzer

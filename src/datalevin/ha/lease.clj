@@ -131,11 +131,6 @@
                        c/*ha-write-admission-lease-margin-ms*
                        0)))))
 
-(defn ha-write-admission-lease-margin-nanos
-  [m]
-  (.toNanos TimeUnit/MILLISECONDS
-            (ha-write-admission-lease-margin-ms m)))
-
 (defn ha-clock-skew-budget-ms
   ^long [m]
   (long (max 0

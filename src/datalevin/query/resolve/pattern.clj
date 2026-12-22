@@ -17,6 +17,7 @@
    [datalevin.db :as db]
    [datalevin.index :as index]
    [datalevin.inline :refer [assoc]]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.shape :as shape]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve.context :refer [rel-with-attr]]
@@ -118,11 +119,6 @@
         nil))
     entity-values))
 
-;; Guardrail against pathological per-key work. Within this limit, the cost
-;; comparison below chooses between indexed probes and a full scan.
-
-(def ^:const ^long multi-lookup-safety-limit 1000000)
-
 ;; Amortize cursor setup over medium and large entity domains. Smaller domains
 ;; still use point probes to avoid sorting and projecting an input batch.
 
@@ -132,36 +128,7 @@
   "Apply the bound value filter during a scan driven by an indexed range."
   true)
 
-(defn- estimate-multi-lookup-output
-  ^long [^long bound-count ^long scan-count]
-  (long
-    (min scan-count
-         (Math/ceil (* (double bound-count)
-                       (double c/magic-link-ratio))))))
-
-(defn- estimate-multi-lookup-cost
-  ^double [^long bound-count ^long output-count]
-  (let [bound  (double bound-count)
-        output (double output-count)]
-    (+ (* bound (double c/magic-cost-link-probe))
-       (* output (double c/magic-cost-link-retrieval))
-       (* (+ bound output) (double c/magic-cost-hash-join)))))
-
-(defn- estimate-full-lookup-cost
-  ^double [^long bound-count ^long scan-count]
-  (let [bound (double bound-count)
-        scan  (double scan-count)]
-    (+ (* scan (double c/magic-cost-init-scan-e))
-       (* (+ bound scan) (double c/magic-cost-hash-join)))))
-
-(defn multi-lookup-cheaper?
-  [^long bound-count ^long scan-count]
-  (and (pos? bound-count)
-       (<= bound-count multi-lookup-safety-limit)
-       (< (estimate-multi-lookup-cost
-            bound-count
-            (estimate-multi-lookup-output bound-count scan-count))
-          (estimate-full-lookup-cost bound-count scan-count))))
+(def multi-lookup-cheaper? lookup/multi-lookup-cheaper?)
 
 (defn lookup-pattern-multi-entity
   "Perform multiple point lookups for bound entity values.
@@ -331,50 +298,10 @@
               (conj (or (.get buckets resolved) []) original))))
     buckets))
 
-(defn- bounded-side-cost
-  "The lookup cost, or a lower bound already above the competing cost."
-  ^double [db patterns ^long probes ^double competing-cost]
-  (loop [remaining (seq patterns)
-         total     (long 0)]
-    (timeout/assert-time-left)
-    (let [cost (estimate-multi-lookup-cost probes total)]
-      (if (and remaining
-               (< total Long/MAX_VALUE)
-               (<= cost competing-cost))
-        (let [n (long (db/-count db (first remaining)))]
-          (recur (next remaining) (+ total (min n (- Long/MAX_VALUE total)))))
-        cost))))
-
-(defn- bounded-both-strategy
-  [db attr entity-pairs value-pairs]
-  (timeout/assert-time-left)
-  (let [entity-count  (long (count entity-pairs))
-        value-count   (long (count value-pairs))
-        scan-count    (long (db/-count db [nil attr nil]))
-        scan-cost     (estimate-full-lookup-cost
-                        (+ entity-count value-count) scan-count)
-        entity-cost
-        (when (<= entity-count multi-lookup-safety-limit)
-          (if (identical? :db.cardinality/many
-                          (get-in (db/-schema db) [attr :db/cardinality]))
-            (bounded-side-cost db
-                               (map (fn [[_ e]] [e attr nil]) entity-pairs)
-                               entity-count scan-cost)
-            ;; Cardinality-one EAV lookups emit at most one value per entity.
-            (estimate-multi-lookup-cost entity-count entity-count)))
-        entity-wins?  (and entity-cost (<= (double entity-cost) scan-cost))
-        best-cost     (if entity-wins? (double entity-cost) scan-cost)
-        value-cost
-        (when (<= value-count multi-lookup-safety-limit)
-          (bounded-side-cost db
-                             (map (fn [[_ v]] [nil attr v]) value-pairs)
-                             value-count best-cost))]
-    (timeout/assert-time-left)
-    ;; Keep the existing tie preference for value, then entity, then scan.
-    (cond
-      (and value-cost (<= (double value-cost) best-cost)) :value
-      entity-wins? :entity
-      :else :full)))
+;; The sibling regression suite also exercises the price bound directly.
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private bounded-side-cost lookup/bounded-side-cost)
+(def ^:private bounded-both-strategy lookup/bounded-both-strategy)
 
 (defn- pair-input-list
   [pairs]
@@ -578,7 +505,6 @@
                                        pattern)))
         bound-value       (when (shape/binding-var? v)
                             (substitute-constant context v))
-        scan-count        (delay (long (db/-count db @search-pattern)))
         entity-values     (when (and (shape/binding-var? e)
                                      (keyword? a))
                             (bound-values context e))
@@ -610,20 +536,7 @@
                                (identical? db (:source range-first))
                                (= pattern (:pattern range-first))
                                (<= merged-eav-lookup-threshold
-                                   (.size ^Set entity-values)))
-        use-entity-multi? (and (not use-bounded-both?)
-                               entity-values
-                               (not= e v)
-                               (or unindexed?
-                                   (multi-lookup-cheaper?
-                                     (long (.size ^Set entity-values))
-                                     @scan-count)))
-        use-value-multi?  (and (not use-bounded-both?)
-                               (not unindexed?)
-                               value-values
-                               (multi-lookup-cheaper?
-                                 (long (.size ^Set value-values))
-                                 @scan-count))]
+                                   (.size ^Set entity-values)))]
     (cond
       (some? bound-value)
       (lookup-bound-value
@@ -645,7 +558,9 @@
                       lookup-pattern-bounded-both)
                     db pattern entity-values value-values))
 
-      use-entity-multi?
+      (and entity-values
+           (or unindexed?
+               (lookup/probe? db @search-pattern (.size ^Set entity-values))))
       (let [resolved-pattern (resolve-pattern-lookup-refs db pattern)
             entity-pairs     (vec (resolve-entity-pairs db entity-values))
             v-resolved       (nth resolved-pattern 2 nil)
@@ -660,7 +575,9 @@
                      (lookup-pattern-multi-entity
                        db resolved-pattern entity-pairs v-is-var?)))
 
-      use-value-multi?
+      (and value-values
+           (not unindexed?)
+           (lookup/probe? db @search-pattern (.size ^Set value-values)))
       (let [e-is-var? (shape/binding-var? e)
             attrs     (if e-is-var?
                         {e 0, v 1}
@@ -711,9 +628,7 @@
                (> ^long bound-count 1)
                (integer-tuple-column? tuples eid-idx)
                (or (get-in (db/-schema db) [a :db/noindex])
-                   (multi-lookup-cheaper?
-                     (long bound-count)
-                     (long (db/-count db [nil a nil])))))
+                   (lookup/probe? db [nil a nil] (long bound-count))))
       (let [tuples   (db/-eav-filter-presence-list db tuples eid-idx a)
             filtered (assoc rel :tuples tuples)]
         (assoc context :rels

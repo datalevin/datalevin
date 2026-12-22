@@ -904,9 +904,8 @@
    (let [^DB db       (db conn)
          ^Store store (.-store db)
          result       (i/set-schema store schema-update del-attrs rename-map)]
-     ;; A value-type update can re-encode stored datoms without going through
-     ;; the normal Datalog transaction cache invalidation path.
-     (db/refresh-cache store)
+     ;; Embedded schema writes invalidate at native commit.
+     (when (db/remote-store? store) (db/refresh-cache store))
      result)))
 
 (defn update-schema-if-revision
@@ -925,7 +924,7 @@
    (let [store  (.-store ^DB (db conn))
          result (i/set-schema
                   store schema-update del-attrs rename-map (long revision))]
-     (db/refresh-cache store)
+     (when (db/remote-store? store) (db/refresh-cache store))
      result)))
 
 (defn index-attr
@@ -935,7 +934,7 @@
   (locking conn
     (let [store  (.-store ^DB (db conn))
           result (i/index-attr store attr)]
-      (db/refresh-cache store)
+      (when (db/remote-store? store) (db/refresh-cache store))
       result)))
 
 (defonce ^:private connections (atom {}))

@@ -170,12 +170,6 @@
     (i/visit-list-range lmdb vecs-dbi load [:all] :data [:all] :id)
     [@max-id vecs]))
 
-(defn- open-vec-blob-dbis
-  [lmdb]
-  (assert (not (i/closed-kv? lmdb)) "LMDB env is closed.")
-  (i/open-dbi lmdb c/vec-index-dbi)
-  (i/open-dbi lmdb c/vec-meta-dbi))
-
 (defn- vec-temp-dir
   [lmdb]
   (let [dir (File. (str (i/env-dir lmdb) u/+separator+ "tmp"))]
@@ -556,11 +550,14 @@
           (add index quantization id arr)
           (remove-id index id))))))
 
-(defn- clear-vec-blobs
-  [lmdb ^String domain]
+(defn- clear-domain!
+  [lmdb ^String domain vecs-dbi vecs]
   (when-let [meta-val (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
     (let [chunk-count (long (or (:chunk-count meta-val) 0))
           txs         (java.util.ArrayList.)]
+      ;; Publish the empty reference table and graph in the same commit.
+      (doseq [[_ ref] vecs]
+        (.add txs (l/kv-tx :del vecs-dbi ref :data)))
       (discard-changes! txs domain meta-val)
       (dotimes [i chunk-count]
         (.add txs (l/kv-tx :del c/vec-index-dbi [domain i] :data)))
@@ -627,30 +624,21 @@
                           :vec-filter accept-all?})
 
 (defn- search-refs
-  [^SpillableMap vecs ^longs keys vec-filter]
-  (let [n          (alength keys)
-        no-filter? (identical? vec-filter accept-all?)
-        res        (ArrayList. n)]
-    (loop [j 0]
-      (when (< j n)
-        (when-let [vec-ref (.get vecs (aget keys j))]
-          (when (or no-filter? (vec-filter vec-ref))
-            (.add res vec-ref)))
-        (recur (unchecked-inc-int j))))
+  [^SpillableMap vecs ^longs keys ^floats dists]
+  (let [n   (alength keys)
+        res (ArrayList. n)]
+    (dotimes [j n]
+      (when-let [ref (.get vecs (aget keys j))]
+        (.add res (if dists [ref (aget dists j)] ref))))
     res))
 
-(defn- search-refs+dists
-  [^SpillableMap vecs ^longs keys ^floats dists vec-filter]
-  (let [n          (alength keys)
-        no-filter? (identical? vec-filter accept-all?)
-        res        (ArrayList. n)]
-    (loop [j 0]
-      (when (< j n)
-        (when-let [vec-ref (.get vecs (aget keys j))]
-          (when (or no-filter? (vec-filter vec-ref))
-            (.add res [vec-ref (aget dists j)])))
-        (recur (unchecked-inc-int j))))
-    res))
+(defn- filter-refs [^ArrayList results display vec-filter]
+  (when-not (identical? vec-filter accept-all?)
+    (.removeIf results
+      (reify java.util.function.Predicate
+        (test [_ item]
+          (not (vec-filter (if (= display :refs) item (first item))))))))
+  results)
 
 (defn- legacy-giant-ref
   [vec-ref]
@@ -713,16 +701,28 @@
 (declare new-vector-index index-options restore-graph! read-graph write-changes!
          undo-changes! schedule-checkpoint!)
 
+(declare close-index! check-options!)
+
 (defn- with-graph-read
-  [lmdb sync? ^ReentrantReadWriteLock lock f]
-  (snapshot/with-index-reader lmdb sync?
-    (fn []
-      (let [rlock (.readLock lock)]
-        (.lock rlock)
-        (try (f) (finally (.unlock rlock)))))))
+  ([vi lmdb sync? lock f]
+   (with-graph-read vi lmdb sync? lock f identity))
+  ([vi lmdb sync? ^ReentrantReadWriteLock lock f finish]
+   ;; An existing snapshot survives a concurrent close. Don't acquire a
+   ;; new snapshot to resurrect a handle that was already closed.
+   (when (and (i/vec-closed? vi)
+              (not (l/read-context lmdb)))
+     (raise "Vector index is closed." {}))
+   (snapshot/with-index-reader lmdb sync?
+     (fn []
+       (let [rlock (.readLock lock)]
+         (.lock rlock)
+         ;; User filters may wait for a writer or issue another search.
+         (finish (try (f) (finally (.unlock rlock)))))))))
 
 (deftype VectorIndex [lmdb
                       closed?
+                      ^AtomicLong handles
+                      ^long loaded-at
                       ^DTLV$usearch_index_t index
                       ^String fname
                       ^String domain
@@ -754,7 +754,7 @@
       (.lock wlock)
       (try
         (observe-mutation! :vector-locked this)
-        (when @closed?
+        (when (.vec-closed? this)
           (raise "Vector index is closed." {:domain domain}))
         (let [id (.incrementAndGet max-vec)]
           (vreset! vec-id id)
@@ -792,7 +792,7 @@
       @vec-id))
 
   (get-vec [this vec-ref]
-    (with-graph-read lmdb sync? vec-lock
+    (with-graph-read this lmdb sync? vec-lock
       (fn []
         (let [ids   (i/get-list lmdb vecs-dbi vec-ref :data :id)
               graph (or (first (read-graph this)) index)]
@@ -806,7 +806,7 @@
       (.lock wlock)
       (try
         (observe-mutation! :vector-locked this)
-        (when @closed?
+        (when (.vec-closed? this)
           (raise "Vector index is closed." {:domain domain}))
         (let [[stored-ref ids] (stored-vec-entry lmdb vecs-dbi vec-ref)]
           (vreset! removed? (boolean (seq ids)))
@@ -853,7 +853,7 @@
     (let [lock (.readLock vec-lock)]
       (.lock lock)
       (try
-        (when-not @closed?
+        (when-not (.vec-closed? this)
           ;; A transferred writer can see its own uncommitted metadata.
           ;; Check the graph against the committed handle before saving.
           (when (or (l/writing? lmdb)
@@ -875,31 +875,17 @@
           (throw e))
         (finally (.unlock lock)))))
 
-  (close-vecs [this]
-    (l/assert-writable! lmdb)
-    (let [wlock (.writeLock vec-lock)]
-      (.lock wlock)
-      (try
-        (when-not (.vec-closed? this)
-          (.persist_vecs this)
-          (vreset! closed? true)
-          (swap! l/vector-indices dissoc fname)
-          (VecIdx/free index))
-        (finally
-          (.unlock wlock)))))
+  (close-vecs [this] (close-index! this false))
 
-  (vec-closed? [_] @closed?)
+  (vec-closed? [_]
+    (or (zero? (.get handles))
+        (boolean (and closed?
+                      @closed?))))
 
-  (clear-vecs [this]
-    (.close-vecs this)
-    (.empty vecs)
-    (i/clear-dbi lmdb vecs-dbi)
-    (clear-vec-blobs lmdb domain)
-    (when (u/file-exists fname)
-      (u/delete-files fname)))
+  (clear-vecs [this] (close-index! this true))
 
   (vecs-info [this]
-    (with-graph-read lmdb sync? vec-lock
+    (with-graph-read this lmdb sync? vec-lock
       (fn []
         (let [graph                  (or (first (read-graph this)) index)
               ^VecIdx$IndexInfo info (VecIdx/info graph)
@@ -920,7 +906,11 @@
            :checkpoint
            (checkpoint-state lmdb meta-val checkpoint-stats)}))))
 
-  (vec-indexed? [_ vec-ref] (i/get-value lmdb vecs-dbi vec-ref))
+  (vec-indexed? [this vec-ref]
+    (when (and (.vec-closed? this)
+               (not (l/read-context lmdb)))
+      (raise "Vector index is closed." {:domain domain}))
+    (i/get-value lmdb vecs-dbi vec-ref))
 
   (search-vec [this query-vec]
     (.search-vec this query-vec {}))
@@ -928,7 +918,7 @@
                                :or   {display    (:display search-opts)
                                       top        (:top search-opts)
                                       vec-filter (:vec-filter search-opts)}}]
-    (with-graph-read lmdb sync? vec-lock
+    (with-graph-read this lmdb sync? vec-lock
       (fn []
         (let [[graph refs]             (read-graph this)
               refs                     (or refs vecs)
@@ -937,10 +927,10 @@
               ^VecIdx$SearchResult res (search (or graph index) query
                                                quantization (int top))
               ^longs keys              (.getKeys res)]
-          (case display
-            :refs       (search-refs refs keys vec-filter)
-            :refs+dists (search-refs+dists refs keys (.getDists res)
-                                          vec-filter))))))
+          (search-refs refs keys (case display
+                                   :refs nil
+                                   :refs+dists (.getDists res)))))
+      #(filter-refs % display vec-filter)))
 
   IAdmin
   (re-index [this opts]
@@ -962,6 +952,39 @@
           new))
       (catch Exception e
         (raise "Unable to re-index vectors. " e {:dir (i/env-dir lmdb)})))))
+
+(defn- close-index! [^VectorIndex vi clear?]
+  (let [lmdb                (.-lmdb vi)
+        lock                (.writeLock ^ReentrantReadWriteLock (.-vec-lock vi))
+        ^AtomicLong handles (.-handles vi)
+        closed?             (.-closed? vi)
+        fname               (.-fname vi)]
+    (l/assert-writable! lmdb)
+    (.lock lock)
+    (try
+      (locking (l/write-txn lmdb)
+        (when-not (i/vec-closed? vi)
+          ;; The registry owns one reference. Environment shutdown and
+          ;; clear close the entire domain, even with other handles open.
+          (if (and closed?
+                   (not clear?)
+                   (> (.get handles) 2))
+            (do (vreset! closed? true)
+                (.decrementAndGet handles))
+            (do
+              (i/persist-vecs vi)
+              (when clear?
+                (clear-domain! lmdb (.-domain vi) (.-vecs-dbi vi)
+                               (.-vecs vi)))
+              (.set handles 0)
+              (swap! l/vector-indices dissoc fname)
+              (VecIdx/free (.-index vi))
+              (.empty ^SpillableMap (.-vecs vi))
+              (when (and clear?
+                         (u/file-exists fname))
+                (u/delete-files fname))))))
+      (finally (.unlock lock)))
+    nil))
 
 (defn- schedule-checkpoint! [^VectorIndex vi]
   ;; A transaction handle expires on commit. Run the asynchronous save
@@ -998,6 +1021,9 @@
                    (assoc :index-opts (index-options vi))
                    lsn (replay-floor-meta lsn))
         txs      (ArrayList. ^java.util.Collection rows)]
+    (when-not (== (graph-revision old) (.get ^AtomicLong (.-revision vi)))
+      (raise "Cannot modify a vector index from a stale snapshot"
+             {:domain domain :error :vector/stale-snapshot}))
     (when (l/writing? lmdb)
       (l/enlist-transaction-state! @(l/write-txn lmdb) (.-vec-lock vi) vi))
     (.add txs (l/kv-tx :put c/vec-index-dbi (change-key domain revision)
@@ -1059,7 +1085,7 @@
   predate the live graph when the public read transaction begins."
   [^VectorIndex vi]
   (let [lmdb    (.-lmdb vi)
-        closed? @(.-closed? vi)
+        closed? (i/vec-closed? vi)
         scope   (and (.-sync? vi)
                      (l/read-context lmdb))]
     (when (and closed?
@@ -1068,11 +1094,15 @@
     (when scope
       (let [domain   (.-domain vi)
             metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
+        ;; Clearing and recreating a domain can reuse revision numbers.
         (when (or closed?
+                  (and (not (l/writing? lmdb))
+                       (< (long (snapshot/revision lmdb)) (.-loaded-at vi)))
                   (not= (.get ^AtomicLong (.-revision vi))
                         (graph-revision metadata)))
           (l/read-index scope (.-vec-lock vi)
             (fn []
+              (check-options! (index-options vi) (:index-opts metadata))
               (let [graph (empty-graph vi)]
                 (try
                   (load-checkpoint! lmdb graph domain metadata)
@@ -1167,7 +1197,7 @@
                 txs       (ArrayList. (unchecked-inc-int n))]
             (.lock wlock)
             (try
-              (when @(.-closed? index)
+              (when (i/vec-closed? index)
                 (raise "Vector index is closed." {:domain domain}))
               (l/assert-writable! lmdb)
               (dotimes [idx n]
@@ -1218,116 +1248,123 @@
                    :expansion-search c/default-expansion-search
                    :search-opts      default-search-opts})
 
+(defn- domain-view
+  [^VectorIndex old lmdb closed? search-opts sync?]
+  (->VectorIndex lmdb closed? (.-handles old) (.-loaded-at old)
+                 (.-index old) (.-fname old) (.-domain old)
+                 (.-dimensions old) (.-metric-type old) (.-quantization old)
+                 (.-connectivity old) (.-expansion-add old)
+                 (.-expansion-search old) (.-vecs-dbi old)
+                 (.-vecs old) (.-max-vec old) search-opts
+                 (.-checkpoint-stats old) sync?
+                 (.-revision old) (.-vec-lock old)))
+
+(defn transfer [^VectorIndex old lmdb]
+  (domain-view old lmdb (.-closed? old) (.-search-opts old) (.-sync? old)))
+
+(defn- check-options! [opts stored]
+  (doseq [[k v] stored]
+    (when (and (contains? opts k)
+               (not= (get opts k) v))
+      (raise "Incompatible vector index option"
+             {:option k :requested (get opts k) :stored v}))))
+
+(defn- load-index
+  [lmdb opts vecs-dbi fname create?]
+  (let [domain   (:domain opts)
+        metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)
+        stored   (:index-opts metadata)
+        _        (check-options! opts stored)
+        {:keys [dimensions metric-type quantization connectivity
+                expansion-add expansion-search search-opts]}
+        (merge default-opts stored opts)
+        index    (create-index dimensions metric-type quantization
+                               connectivity expansion-add expansion-search)]
+    (try
+      (when (and (not (load-checkpoint! lmdb index domain metadata))
+                 create?
+                 (u/file-exists fname))
+        (VecIdx/load index fname)
+        (checkpoint-to-lmdb lmdb index domain)
+        (u/delete-files fname))
+      (replay-changes! lmdb index domain quantization metadata)
+      (let [[max-id vecs] (init-vecs lmdb vecs-dbi)
+            stats         (atom {:vec-checkpoint-count 0
+                                 :vec-checkpoint-duration-ms 0
+                                 :vec-checkpoint-bytes
+                                 (nonneg-long (or (:total-bytes metadata) 0))
+                                 :vec-checkpoint-failure-count 0})]
+        (->VectorIndex lmdb nil (AtomicLong. 1)
+                       (snapshot/committed-revision lmdb) index fname domain
+                       dimensions metric-type quantization connectivity
+                       expansion-add expansion-search vecs-dbi vecs
+                       (AtomicLong. max-id) search-opts stats
+                       (si/sync-indexing? opts)
+                       (AtomicLong. (graph-revision metadata))
+                       (ReentrantReadWriteLock.)))
+      (catch Throwable t
+        (VecIdx/free index)
+        (throw t)))))
+
+(defn- load-domain
+  [lmdb opts fname create?]
+  (let [domain   (:domain opts)
+        vecs-dbi (str domain "/" c/vec-refs)
+        dbis     [vecs-dbi c/vec-index-dbi c/vec-meta-dbi]
+        existing (set (i/list-dbis lmdb))]
+    (when (or create?
+              (and (every? existing dbis)
+                   (or (not (u/file-exists fname))
+                       (some? (i/get-value lmdb c/vec-meta-dbi domain
+                                           :string :data)))))
+      (doseq [dbi dbis]
+        (cond
+          (existing dbi) (i/get-dbi lmdb dbi false)
+          (= vecs-dbi dbi) (open-dbi lmdb dbi)
+          :else (i/open-dbi lmdb dbi)))
+      (let [index (snapshot/initialize-live-index
+                    lmdb #(load-index lmdb opts vecs-dbi fname create?))]
+        (swap! l/vector-indices assoc fname index)
+        index))))
+
 (defn new-vector-index*
-  ([lmdb opts]
-   (new-vector-index* lmdb opts true))
-  ([lmdb {:keys [domain metric-type quantization dimensions connectivity
-                expansion-add expansion-search search-opts]
-         :as   opts
-         :or   {metric-type      (default-opts :metric-type)
-                quantization     (default-opts :quantization)
-                connectivity     (default-opts :connectivity)
-                expansion-add    (default-opts :expansion-add)
-                expansion-search (default-opts :expansion-search)
-                search-opts      (default-opts :search-opts)
-                domain           c/default-domain}} create?]
-   (assert dimensions ":dimensions is required")
-   (let [vecs-dbi (str domain "/" c/vec-refs)
-         domain   (str domain)
-         fname    (index-fname lmdb domain)]
-     (when (or create?
-               (and (every? (set (i/list-dbis lmdb))
-                            [vecs-dbi c/vec-index-dbi c/vec-meta-dbi])
-                    (or (not (u/file-exists fname))
-                        (some? (i/get-value lmdb c/vec-meta-dbi domain
-                                            :string :data)))))
-       (if create?
-         (do (open-dbi lmdb vecs-dbi)
-             (open-vec-blob-dbis lmdb))
-         (doseq [dbi [vecs-dbi c/vec-index-dbi c/vec-meta-dbi]]
-           (i/get-dbi lmdb dbi false)))
-       (let [[max-vec-id vecs] (init-vecs lmdb vecs-dbi)
-             index             (create-index dimensions metric-type
-                                             quantization connectivity
-                                             expansion-add expansion-search)]
-         ;; Prefer LMDB blob. If absent, migrate from legacy .vid file.
-         (when-not (load-checkpoint! lmdb index domain
-                      (i/get-value lmdb c/vec-meta-dbi domain :string :data))
-           (when (and create?
-                      (u/file-exists fname))
-             (VecIdx/load index fname)
-             (checkpoint-to-lmdb lmdb index domain)
-             (u/delete-files fname)))
-         (let [meta-val (i/get-value lmdb c/vec-meta-dbi domain :string :data)
-               _ (replay-changes! lmdb index domain quantization meta-val)
-               checkpoint-stats
-               (atom {:vec-checkpoint-count 0
-                      :vec-checkpoint-duration-ms 0
-                      :vec-checkpoint-bytes
-                      (nonneg-long (or (:total-bytes meta-val) 0))
-                      :vec-checkpoint-failure-count 0})
-               vi       (->VectorIndex lmdb
-                                       (volatile! false)
-                                       index
-                                       fname
-                                       domain
-                                       dimensions
-                                       metric-type
-                                       quantization
-                                       connectivity
-                                       expansion-add
-                                       expansion-search
-                                       vecs-dbi
-                                       vecs
-                                       (AtomicLong. max-vec-id)
-                                       search-opts
-                                       checkpoint-stats
-                                       (si/sync-indexing? opts)
-                                       (AtomicLong. (graph-revision meta-val))
-                                       (ReentrantReadWriteLock.))]
-           (swap! l/vector-indices assoc fname vi)
-           vi))))))
+  ([lmdb opts] (new-vector-index* lmdb opts true))
+  ([lmdb opts create?]
+   (assert (:dimensions opts) ":dimensions is required")
+   (let [domain (str (get opts :domain c/default-domain))
+         opts   (assoc opts :domain domain)
+         fname  (index-fname lmdb domain)]
+     ;; Serialize opening with checkpoint and close. Every handle for a
+     ;; domain must use the same graph, revision and vector ID allocator.
+     (locking (l/write-txn lmdb)
+       (let [^VectorIndex old (get @l/vector-indices fname)]
+         (when-let [^VectorIndex owner
+                    (if (and old
+                             (identical? (i/kv-info lmdb)
+                                         (i/kv-info (.-lmdb old)))
+                             (not (i/vec-closed? old)))
+                      old
+                      (load-domain lmdb opts fname create?))]
+           (check-options! opts (index-options owner))
+           (if create?
+             (let [search-opts (merge default-search-opts (:search-opts opts))
+                   view        (domain-view owner lmdb (volatile! false)
+                                            search-opts
+                                            (si/sync-indexing? opts))]
+               (.incrementAndGet ^AtomicLong (.-handles owner))
+               view)
+             owner)))))))
 
 (defn ^:no-doc open-vector-index
-  "Reuse a live index or open existing vector storage without creating DBIs or
-  migrating a legacy file. Serialize initialization and publication with server
-  clients on the store monitor. Return nil when initialization requires a
-  write."
+  "Borrow a live domain or open existing storage without creating DBIs or
+  migrating a legacy file. Return nil when initialization requires a write."
   [lmdb opts]
-  (locking lmdb
-    (let [fname (index-fname lmdb (str (get opts :domain c/default-domain)))
-          index (get @l/vector-indices fname)]
-      (if (and index
-               (not (i/vec-closed? index)))
-        index
-        (new-vector-index* lmdb opts false)))))
+  (new-vector-index* lmdb opts false))
 
 (defn new-vector-index
   [lmdb opts]
   (if (inl/implements-protocol? i/IRemoteKV lmdb)
     (i/remote-new-vector-index lmdb opts)
     (new-vector-index* lmdb opts)))
-
-(defn transfer
-  [^VectorIndex old lmdb]
-  (->VectorIndex lmdb
-                 (.-closed? old)
-                 (.-index old)
-                 (.-fname old)
-                 (.-domain old)
-                 (.-dimensions old)
-                 (.-metric-type old)
-                 (.-quantization old)
-                 (.-connectivity old)
-                 (.-expansion-add old)
-                 (.-expansion-search old)
-                 (.-vecs-dbi old)
-                 (.-vecs old)
-                 (.-max-vec old)
-                 (.-search-opts old)
-                 (.-checkpoint-stats old)
-                 (.-sync? old)
-                 (.-revision old)
-                 (.-vec-lock old)))
 
 (defn attr-domain [attr] (s/replace (u/keyword->string attr) "/" "_"))

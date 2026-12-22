@@ -11,6 +11,9 @@
   "Select indexed vertex domains and budget temporary neighbor sets."
   (:require
    [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.shape :as shape]))
 
@@ -32,6 +35,18 @@
   "Test n <= factor * base for positive populations without overflow."
   [^long n ^long factor ^long base]
   (< (quot (dec n) factor) base))
+
+(defn index-sizes
+  "Admit the complete set of distinct edge counts on the index reader.
+  Repeated edges share the same observation. A refusal keeps binary joins."
+  [database attrs]
+  (when (admission/positions? database :cyclic-index
+                              {:attributes (vec attrs)} (count attrs))
+    (let [store (:store database)]
+      (into {} (map (fn [attr]
+                      (allowance/record! :cyclic-index :scan-count)
+                      [attr (i/a-size store attr)]))
+            attrs))))
 
 (defn choose-access
   "Limit search to balanced reference joins. Prefer a single scan for
@@ -82,8 +97,13 @@
           [e attr])))))
 
 (defn domain-fits? [database attr ^long rows]
-  (let [size (long (db/-count database [nil attr nil]))]
-    (<= 0 size (min rows (row-limit 128)))))
+  (when (admission/positions? database :cyclic-domain
+                              {:attribute attr :driver-rows rows} 1)
+    (allowance/record! :cyclic-domain :scan-count)
+    (let [size (long (db/-count database [nil attr nil]))
+          fits (<= 0 size (min rows (row-limit 128)))]
+      (allowance/record! :cyclic-domain (if fits :admitted :too-large))
+      fits)))
 
 (defn domain
   "Use a vertex domain where it can skip whole adjacency lists. On a

@@ -7,7 +7,7 @@
 ;; the terms of this license.
 ;; You must not remove this notice, or any other, from this software.
 ;;
-(ns ^:no-doc datalevin.query.resolve.domain
+(ns ^:no-doc datalevin.query.optimizer.bound-domain
   "Candidate planning for singleton-domain scans and bound-value presence
   fusion."
   (:refer-clojure :exclude [update assoc])
@@ -15,15 +15,17 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.inline :refer [update assoc]]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.resolve.context :refer [bound-vars rel-with-attr]]
-   [datalevin.query.resolve.pattern
-    :refer [multi-lookup-safety-limit resolve-entity-pairs]]
+   [datalevin.query.resolve.pattern :refer [resolve-entity-pairs]]
    [datalevin.util :as u])
   (:import
    [java.util List]
-   [datalevin.utl QueryKey QueryKey$KeySet]))
+   [datalevin.utl QueryKey]))
 
 (def ^:private ^:const ^long singleton-domain-min-consumer-size 64)
 
@@ -102,11 +104,14 @@
 (defn- relation-domain-shape
   "Classify one relation column as singleton or multiple without building its
   complete distinct-value set. Multiple columns normally stop after two rows."
-  [rel sym]
-  (let [idx          (long ((:attrs rel) sym))
+  [{:keys [entity-rel entity source attr]}]
+  (let [rel          entity-rel
+        idx          (long ((:attrs rel) entity))
         ^List tuples (:tuples rel)
         n            (.size tuples)]
-    (when (pos? n)
+    (when (and (pos? n)
+               (admission/positions? source :singleton-domain
+                                     {:attribute attr :rows n} n))
       (let [value (aget ^objects (.get tuples 0) idx)]
         (loop [i (long 1)]
           (cond
@@ -115,30 +120,38 @@
             (recur (u/long-inc i))
             :else {:kind :multiple}))))))
 
-(defn- singleton-domain-count
-  [{:keys [source attr entity-values]}]
-  (when-let [[_ owner] (first (resolve-entity-pairs source entity-values))]
-    (long (db/-count source [owner attr nil]))))
+(defn- selective-domain?
+  [^long cost ^long n]
+  (let [ratio (long c/sip-ratio-threshold)]
+    (and (<= cost (long c/sip-range-threshold))
+         (or (not (pos? ratio))
+             (<= cost (quot n ratio))))))
 
-(defn- cost-domain-pair [domain value consumer]
-  (let [domain (assoc domain :entity-count 1
-                      :entity-values (doto (QueryKey$KeySet.) (.add value)))]
-    (when-some [cost (singleton-domain-count domain)]
-      (let [cost (long cost)]
-        (when (<= cost (long c/sip-range-threshold))
-          (let [values (qu/relation-distinct-values (:entity-rel consumer)
-                                                    (:entity consumer))
-                n      (.size ^java.util.Set values)]
-            (when (and (<= singleton-domain-min-consumer-size n
-                           multi-lookup-safety-limit)
-                       (<= (* cost (long c/sip-ratio-threshold)) n))
-              {:domain domain
-               :consumer (assoc consumer :entity-values values :entity-count n)
-               :domain-cost cost})))))))
+(defn- cost-domain-pair
+  [{:keys [source attr] :as domain} value consumer]
+  (let [rel  (:entity-rel consumer)
+        rows (count (:tuples rel))]
+    ;; The row count bounds the distinct consumer size. Test it before
+    ;; resolving an owner or constructing the complete key set.
+    (when (and (<= singleton-domain-min-consumer-size rows)
+               (allowance/admit! :positions :singleton-domain
+                                 (if (integer? value) 1 2)))
+      (when-let [[_ owner] (first (resolve-entity-pairs source [value]))]
+        (allowance/record! :singleton-domain :degree-read)
+        (let [cost (long (db/-count source [owner attr nil]))]
+          (when (and (selective-domain? cost rows)
+                     (allowance/admit! :positions :singleton-domain rows))
+            (let [values (qu/relation-distinct-values rel (:entity consumer))
+                  n      (count values)]
+              (when (and (<= singleton-domain-min-consumer-size n
+                             lookup/multi-lookup-safety-limit)
+                         (selective-domain? cost n))
+                {:domain      domain
+                 :consumer    (assoc consumer :entity-values values)
+                 :domain-cost cost}))))))))
 
 (defn- singleton-domain-pair [selected selected-shape candidate]
-  (let [other (relation-domain-shape (:entity-rel candidate)
-                                     (:entity candidate))]
+  (when-let [other (relation-domain-shape candidate)]
     (cond
       (and (= :singleton (:kind selected-shape))
            (= :multiple (:kind other)))
@@ -153,8 +166,7 @@
     (when-let [selected (bound-value-scan-pattern context selected-idx clause
                                                   (indexed-clause-pattern
                                                     context clause))]
-      (let [shape (delay (relation-domain-shape (:entity-rel selected)
-                                                (:entity selected)))]
+      (let [shape (delay (relation-domain-shape selected))]
         (loop [clauses (seq pending)
                idx     0
                best    nil]
@@ -169,15 +181,20 @@
                                        (not= (:entity selected) entity))
                               (bound-value-scan-pattern context idx clause
                                                         indexed))
-                  pair      (when candidate (singleton-domain-pair
-                                              selected @shape candidate))]
+                  pair      (when (and candidate
+                                       @shape)
+                              (singleton-domain-pair selected @shape
+                                                     candidate))]
               (recur more (inc idx)
                      (if (and pair
                               (or (nil? best)
                                   (< (long (:domain-cost pair))
                                      (long (:domain-cost best)))))
                        pair best)))
-            best))))))
+            (do
+              (allowance/record! :singleton-domain
+                                 (if best :selected :ordinary))
+              best)))))))
 
 (defn bound-value-expansion
   [context clause]

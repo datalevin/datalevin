@@ -355,11 +355,6 @@
   [outer-rel fragment-rels plan]
   (keyed-sum-producers outer-rel fragment-rels plan))
 
-(defn keyed-sum-relation
-  "Reduce one materialized, already-distinct terminal fragment."
-  [outer-rel fragment-rel plan]
-  (keyed-sum-relations outer-rel [fragment-rel] plan))
-
 (defprotocol IContextResolve
   (-context-resolve [var context]))
 
@@ -722,10 +717,3 @@
        (if (= 1 (count predicates))
          (first predicates)
          (fn [row] (every? #(% row) predicates)))))))
-
-(defn apply-having
-  "Filter aggregated results by having predicates."
-  [having find-elements results]
-  (if-let [keep-group? (compile-having having find-elements)]
-    (filter keep-group? results)
-    results))

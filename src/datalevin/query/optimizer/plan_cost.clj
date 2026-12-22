@@ -12,14 +12,18 @@
   access sampling budgets."
   (:require
    [datalevin.constants :as c]
+   [datalevin.interface :as i]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-link-cost estimate-round
             estimate-row-evaluation-cost n-costly-preds sampled-link-ratio
             truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.optimizer.sampling
     :refer [estimated-late-input-size sampled-access-cardinality]]
+   [datalevin.query.plan.columns :as cols]
    [datalevin.util
     :refer [cond+]])
   (:import
@@ -30,6 +34,40 @@
   "Native index count for physical costing. Never use it to prove absence."
   ^long [db e clause ^long cap]
   (evidence/index-count db e clause cap))
+
+(defn- broad-range?
+  "A scalar column comparison contributes one interval. Price its inclusive
+  AVE span and both open endpoints together, or keep the indexed plan."
+  [database attr tests rows]
+  (let [interval #(ranges/constant-predicate-ranges
+                    (:comparison %) '?v (:bound %) true)
+        bounds   (apply ranges/intersect-ranges (map interval tests))]
+    (when (= 1 (count bounds))
+      (let [open (keep (fn [[edge v]] (when (= :open edge) v)) (first bounds))]
+        (when (evidence/admit-positions?
+                database :column-range {:attribute attr :bounds bounds}
+                (inc (count open)))
+          (allowance/record! :column-range :scan-count)
+          (let [total  (fast-clause-count database nil
+                                          {:attr attr :range bounds}
+                                          Long/MAX_VALUE)
+                visits (reduce (fn [^long n v]
+                                 (allowance/record! :column-range :degree-read)
+                                 (- n (long (i/av-size (:store database)
+                                                       attr v))))
+                               total open)]
+            (cols/broad-scan? rows visits)))))))
+
+(defn broad-column-scan?
+  "Use retained columns only when every restricted field justifies a scan."
+  [database {:keys [entity? attrs filters]} rows]
+  (let [fields (if entity? (cons nil attrs) attrs)
+        broad? (every? (fn [[pos tests]]
+                         (broad-range? database (nth fields pos) tests rows))
+                       (group-by :slot filters))]
+    (when (seq filters)
+      (allowance/record! :column-range (if broad? :column :index)))
+    broad?))
 
 (defn point-scan-value
   "Return the single value imposed by an index scan, when known."

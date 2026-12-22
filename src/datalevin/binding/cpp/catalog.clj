@@ -42,7 +42,7 @@
                         c/default-dbi-flags)
      validate-data? (or (get-in @info
                                 [:dbis dbi-name :validate-data?])
-                        false)} :as supplied}]
+                        false)} :as supplied} reader]
   (i/check-ready lmdb)
   (assert (< ^long key-size 512) "Key size cannot be greater than 511 bytes")
   (locking dbis
@@ -137,12 +137,22 @@
                                    (i/close-transact-kv lmdb))
                                  (.close native-dbi)
                                  (throw e)))))
-                         (if read-only?
+                         (cond
+                           ;; Persisted slots were registered at startup.
+                           ;; Wrap the slot on the active reader. Opening a
+                           ;; second transaction would violate LMDB TLS.
+                           (and reader existing-opts)
+                           (Dbi/open ^Txn (iter/rtx-txn reader) dbi-name
+                                     (buffer/kv-flags (disj flags :create)))
+
+                           read-only?
                            (with-open [txn (Txn/createReadOnly env)]
                              (let [dbi (Dbi/open txn dbi-name
                                                  (buffer/kv-flags flags))]
                                (.commit txn)
                                dbi))
+
+                           :else
                            (Dbi/create env dbi-name (buffer/kv-flags flags))))
               db       (buffer/->DBI
                          lmdb (when-not raw? k-comp)
@@ -220,7 +230,7 @@
         (.close txn)
         (throw e)))))
 
-(defn- join-reader-owner! [^Thread owner]
+(defn join-reader-owner! [^Thread owner]
   ;; Cancellation must not let environment teardown race a live reader or its
   ;; native TLS destructor. Restore interruption after the owner has exited.
   (loop [interrupted? false]

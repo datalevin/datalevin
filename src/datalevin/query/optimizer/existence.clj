@@ -12,9 +12,14 @@
   (:require
    [clojure.set :as set]
    [datalevin.db :as db]
+   [datalevin.interface :as i]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.requirements :as req]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.shape :as shape]
+   [datalevin.query-util :as qu]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.parser Constant Not Or Pattern Predicate]))
 
@@ -222,3 +227,52 @@
         (if (some #(instance? Predicate %) parsed) (rewrite-witness context)
           context))
       context)))
+
+(defn- anchor-cost
+  ^double [store attr keys]
+  (let [sample (take 16 keys)
+        fanout (reduce (fn [total key]
+                         (timeout/assert-time-left)
+                         (allowance/record! :witness-anchor :degree-read)
+                         (+ (double total)
+                            (double (i/av-size store attr key))))
+                       0.0 sample)]
+    (* (count keys) (+ 1.0 (/ (double fanout) (count sample))))))
+
+(defn- switch-anchor?
+  [database outer [_ attr var] [_ other-attr other-var]]
+  (let [n (count (:tuples outer))]
+    (when (admission/positions? database :witness-anchor
+                                {:attributes [attr other-attr] :rows n}
+                                (* 2 n))
+      (let [left  (qu/relation-distinct-values outer var)
+            right (qu/relation-distinct-values outer other-var)
+            store (:store database)]
+        ;; Admit both samples together. A one-sided price cannot switch.
+        (when (and (every? int? left)
+                   (every? int? right)
+                   (allowance/admit! :positions :witness-anchor
+                                     (+ (min 16 (count left))
+                                        (min 16 (count right)))))
+          (let [base (anchor-cost store attr left)
+                alt  (anchor-cost store other-attr right)]
+            (< alt (* 0.85 base))))))))
+
+(defn choose-pair-anchor
+  "Both indexed attributes must prove membership for the same outer pair.
+  Switch before partitioning only when the rival saves more than 15%."
+  [database outer vars {:keys [anchor patterns predicates schema] :as shape}]
+  (if (and (= 2 (count vars) (count patterns))
+           (empty? predicates)
+           (> (count (:tuples outer)) 1))
+    (let [[_ attr var :as other] (first (remove #{anchor} patterns))
+          props                  (get schema attr)]
+      (if (and (some #{var} vars)
+               (not= var (nth anchor 2))
+               (not (:db/noindex props))
+               (#{:db.type/long :db.type/ref} (:db/valueType props)))
+        (let [switch? (switch-anchor? database outer anchor other)]
+          (allowance/record! :witness-anchor (if switch? :switched :retained))
+          (if switch? (assoc shape :anchor other) shape))
+        shape))
+    shape))

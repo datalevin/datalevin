@@ -12,10 +12,10 @@
   (:require
    [clojure.walk :as w]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.degree :as degree]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.resolve :as qresolve]
@@ -111,18 +111,10 @@
   ^double [source attr ^long probe-count ^long output-count]
   (if (= 1 probe-count)
     (double (estimate-link-cost probe-count output-count))
-    (let [scan-count (long (db/-count source [nil attr nil]))
-          multi-cost (+ (* (double probe-count)
-                           (double c/magic-cost-link-probe))
-                        (* (double output-count)
-                           (double c/magic-cost-link-retrieval))
-                        (* (+ (double probe-count) (double output-count))
-                           (double c/magic-cost-hash-join)))
-          full-cost  (+ (* (double scan-count)
-                           (double c/magic-cost-init-scan-e))
-                        (* (+ (double probe-count) (double scan-count))
-                           (double c/magic-cost-hash-join)))]
-      (min multi-cost full-cost))))
+    (let [multi (lookup/probe-cost probe-count output-count)]
+      (if-some [n (lookup/scan-size source [nil attr nil] probe-count)]
+        (min multi (lookup/scan-cost probe-count (long n)))
+        multi))))
 
 (defn projected-pattern-materialization-cost
   ^double [source attr ^long probe-count ^long output-count]

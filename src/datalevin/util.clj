@@ -579,19 +579,6 @@
               [res (inc idx)])))
         [init 0] xs))))
 
-(defn distinct-by
-  [f coll]
-  (peek (reduce (fn [[seen ^FastList res :as acc] el]
-                  (let [key (f el)]
-                    (if (contains? seen key)
-                      acc
-                      (do (.add res el)
-                          [(conj! seen key) res]))))
-                [(transient #{}) (FastList.)]
-                coll)))
-
-(defn list-add [^FastList lst item] (.add lst item) lst)
-
 (defn map-fl
   [f coll]
   (let [res (FastList. (count coll))]
@@ -703,25 +690,6 @@
                (conj! result (first xs))))
       (persistent! result))))
 
-(defn min-key-comp
-  "Similar to min-key, but use compare, so it is not limited to numbers"
-  ([k x] x)
-  ([k x y] (if (< (compare (k x) (k y)) 0) x y))
-  ([k x y & more]
-   (let [kx     (k x)
-         ky     (k y)
-         [v kv] (if (< (compare kx ky) 0) [x kx] [y ky])]
-     (loop [v    v
-            kv   kv
-            more more]
-       (if more
-         (let [w  (first more)
-               kw (k w)]
-           (if (<= (compare kw kv) 0)
-             (recur w kw (next more))
-             (recur v kv (next more))))
-         v)))))
-
 (defn intersection
   [^IEditableCollection s1 ^IPersistentSet s2]
   (if (< (count s2) (count s1))
@@ -750,8 +718,6 @@
            (< y 0))
       (and (> x 0)
            (> y 0))))
-
-(defn n-bits-mask ^long [^long n] (dec (bit-shift-left 1 n)))
 
 (def hex [\0 \1 \2 \3 \4 \5 \6 \7 \8 \9 \A \B \C \D \E \F])
 
@@ -863,19 +829,6 @@
           (.put ^LRUCache sample-cache cache-key res)
           res))))
 
-(defn factorial
-  [^long n]
-  {:pre [(integer? n) (not (neg? n))]}
-  (loop [acc 1
-         n   n]
-    (if (zero? n) acc (recur (* acc n) (dec n)))))
-
-(defn n-permutations
-  [^long n ^long r]
-  {:pre [(<= r n)]}
-  (/ ^long (factorial n) ^long (factorial (- n r))))
-
-#_(def map+ map)
 (defn map+
   "parallel map using worker-thread-pool"
   ([f coll]

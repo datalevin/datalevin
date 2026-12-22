@@ -1,0 +1,145 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2.0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.lookup
+  "Price complete scan and probe alternatives on materialized domains."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.timeout :as timeout]))
+
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
+;; Guardrail against pathological per-key work. Within this limit, the cost
+;; comparison below chooses between indexed probes and a full scan.
+
+(def ^:const ^long multi-lookup-safety-limit 1000000)
+
+(defn- estimate-multi-lookup-output
+  ^long [^long bound-count ^long scan-count]
+  (long
+    (min scan-count
+         (Math/ceil (* (double bound-count)
+                       (double c/magic-link-ratio))))))
+
+(defn probe-cost
+  ^double [^long bound-count ^long output-count]
+  (let [bound  (double bound-count)
+        output (double output-count)]
+    (+ (* bound (double c/magic-cost-link-probe))
+       (* output (double c/magic-cost-link-retrieval))
+       (* (+ bound output) (double c/magic-cost-hash-join)))))
+
+(defn scan-cost
+  ^double [^long bound-count ^long scan-count]
+  (let [bound (double bound-count)
+        scan  (double scan-count)]
+    (+ (* scan (double c/magic-cost-init-scan-e))
+       (* (+ bound scan) (double c/magic-cost-hash-join)))))
+
+(defn multi-lookup-cheaper?
+  [^long bound-count ^long scan-count]
+  (and (pos? bound-count)
+       (<= bound-count multi-lookup-safety-limit)
+       (< (probe-cost bound-count
+                      (estimate-multi-lookup-output bound-count scan-count))
+          (scan-cost bound-count scan-count))))
+
+(defn scan-size
+  "An optional observation for comparing a scan with bound probes."
+  [database pattern ^long probes]
+  (when (admission/positions? database :bound-lookup
+                              {:attribute (second pattern) :probes probes} 1)
+    (allowance/record! :bound-lookup :scan-count)
+    (long (db/-count database pattern))))
+
+(defn probe?
+  "Only for a single bound side with a legal ordinary scan. Retain indexed
+  access on a decline within the per-key work limit."
+  [database pattern ^long probes]
+  (let [use? (and (<= 1 probes multi-lookup-safety-limit)
+                  (if-some [n (scan-size database pattern probes)]
+                    (multi-lookup-cheaper? probes (long n))
+                    true))]
+    (allowance/record! :bound-lookup (if use? :probe :full))
+    use?))
+
+(defn bounded-side-cost
+  "Stop when even the lower bound loses. A partially priced alternative
+  cannot win if the shared account refuses the next batch."
+  ^double [database patterns ^long probes ^double incumbent]
+  (loop [remaining (seq patterns)
+         i         0
+         total     (long 0)]
+    (timeout/assert-time-left)
+    (let [cost (probe-cost probes total)]
+      (cond
+        (or (nil? remaining)
+            (> cost incumbent)
+            (= total Long/MAX_VALUE))
+        cost
+
+        ;; Reserve at most 64 positions ahead of the current probe.
+        (and (zero? (bit-and i 63))
+             (not (allowance/admit! :positions :bound-lookup
+                                    (min (- probes i) 64))))
+        Double/POSITIVE_INFINITY
+
+        :else
+        (let [n (long (db/-count database (first remaining)))]
+          (allowance/record! :bound-lookup :degree-read)
+          (recur (next remaining) (inc i)
+                 (+ total (min n (- Long/MAX_VALUE total)))))))))
+
+(defn- entity-cost
+  ^double [database attr entities ^double scan]
+  (let [n (count entities)]
+    (cond
+      (> n multi-lookup-safety-limit) Double/POSITIVE_INFINITY
+      (db/multival? database attr)
+      (bounded-side-cost database (map (fn [[_ e]] [e attr nil]) entities)
+                         n scan)
+      ;; Cardinality one has a free upper bound.
+      :else (probe-cost n n))))
+
+(defn- choose-side
+  [database attr entities values]
+  (let [ne (count entities)
+        nv (count values)]
+    (cond
+      (zero? ne) :entity
+      (zero? nv) :value
+      (> (min ne nv) multi-lookup-safety-limit) :full
+      :else
+      (if-some [n (scan-size database [nil attr nil] (+ ne nv))]
+        (let [scan   (scan-cost (+ ne nv) (long n))
+              entity (entity-cost database attr entities scan)
+              best   (min entity scan)]
+          ;; Preserve the value, entity, scan tie order.
+          (cond
+            (and (<= nv multi-lookup-safety-limit)
+                 (<= (bounded-side-cost
+                       database (map (fn [[_ v]] [nil attr v]) values) nv best)
+                     best))
+            :value
+            (<= entity scan) :entity
+            :else :full))
+        ;; All three implementations restore both input aliases.
+        (if (<= nv ne) :value :entity)))))
+
+(defn bounded-both-strategy
+  [database attr entities values]
+  (timeout/assert-time-left)
+  (let [side (choose-side database attr entities values)]
+    (timeout/assert-time-left)
+    (allowance/record! :bound-lookup side)
+    side))

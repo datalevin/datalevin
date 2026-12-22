@@ -555,9 +555,9 @@
   (let [n       (long n)
         k       (long k)
         width   (inc (- n k))
-        inside  (binomials k)
-        outside (binomials (- n k))
-        all     (binomials n)
+        ^doubles inside  (binomials k)
+        ^doubles outside (binomials (- n k))
+        ^doubles all     (binomials n)
         size    (* (inc k) width)
         mass    (double-array size)
         costs   (double-array size Double/POSITIVE_INFINITY)]

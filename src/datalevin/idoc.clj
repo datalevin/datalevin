@@ -700,6 +700,61 @@
         res           (remove-docs-plan! index txs state-actions docs)]
     (commit-idoc-plan! index res txs state-actions)))
 
+(defn- plan-doc-change!
+  "Apply one path delta and reference change to the pending index writes.
+  Nil paths request a full diff. An empty patch touches no paths."
+  [^IdocIndex index ^FastList txs ^FastList state-actions
+   ^HashMap pending-paths ^HashMap pending-doc-ids
+   old-ref old-doc new-ref new-doc paths]
+  (if-let [[doc-id stored-old-ref]
+           (planned-doc-entry index old-ref pending-doc-ids)]
+    (if (and (= old-ref new-ref)
+             (= old-doc new-doc))
+      :doc-updated
+      (let [tx-count          (.size txs)
+            index-dbi         (.-doc-index-dbi index)
+            doc-ref-dbi       (.-doc-ref-dbi index)
+            doc-ids           [doc-id]
+            ^Set empty-set    (Collections/emptySet)
+            path-filter       (.-path-filter index)
+            [old-map new-map]
+            (if paths
+              [(path/patch-path-values-mutable old-doc paths path-filter)
+               (path/patch-path-values-mutable new-doc paths path-filter)]
+              (path/diff-path-values old-doc new-doc [] path-filter))]
+        (when-not (= old-ref new-ref)
+          (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
+          (.add txs (l/kv-tx :put doc-ref-dbi new-ref doc-id :data :int))
+          (when pending-doc-ids
+            (.remove pending-doc-ids old-ref)
+            (.remove pending-doc-ids stored-old-ref)
+            (.put pending-doc-ids new-ref doc-id))
+          (add-state-action! state-actions
+                             [index :update-doc-ref doc-id new-ref]))
+        (doseq [[path old-vals] old-map
+                :let            [^Set new-vals (or (.get ^HashMap new-map path)
+                                                   empty-set)]]
+          (when-let [pid (planned-path-id index path pending-paths)]
+            (doseq [v old-vals]
+              (when-not (.contains new-vals v)
+                (let [idx (indexable-key pid v)]
+                  (.add txs (l/kv-tx :del-list index-dbi idx doc-ids
+                                     :avg :int)))))))
+        (doseq [[path new-vals] new-map
+                :let            [^Set old-vals (or (.get ^HashMap old-map path)
+                                                   empty-set)]]
+          (let [pid (ensure-path-id index path txs state-actions
+                                    pending-paths)]
+            (doseq [v new-vals]
+              (when-not (.contains old-vals v)
+                (let [idx (indexable-key pid v)]
+                  (.add txs
+                        (l/kv-tx :put index-dbi idx doc-id :avg :int)))))))
+        (when (< tx-count (.size txs))
+          (add-state-action! state-actions [index :invalidate]))
+        :doc-updated))
+    :doc-missing))
+
 (defn update-doc-plan!
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     old-ref old-doc new-ref new-doc]
@@ -712,50 +767,8 @@
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     ^HashMap pending-paths ^HashMap pending-doc-ids
     old-ref old-doc new-ref new-doc]
-   (if-let [[doc-id stored-old-ref]
-            (planned-doc-entry index old-ref pending-doc-ids)]
-     (if (and (= old-ref new-ref)
-              (= old-doc new-doc))
-       :doc-updated
-       (let [tx-count          (.size txs)
-             index-dbi         (.-doc-index-dbi index)
-             doc-ref-dbi       (.-doc-ref-dbi index)
-             doc-ids           [doc-id]
-             ^Set empty-set    (Collections/emptySet)
-             [old-map new-map] (path/diff-path-values old-doc new-doc []
-                                                 (.-path-filter index))]
-         (when-not (= old-ref new-ref)
-           (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
-           (.add txs (l/kv-tx :put doc-ref-dbi new-ref doc-id :data :int))
-           (when pending-doc-ids
-             (.remove pending-doc-ids old-ref)
-             (.remove pending-doc-ids stored-old-ref)
-             (.put pending-doc-ids new-ref doc-id))
-           (add-state-action! state-actions
-                              [index :update-doc-ref doc-id new-ref]))
-         (doseq [[path old-vals] old-map
-                 :let            [^Set new-vals (or (.get ^HashMap new-map path)
-                                                    empty-set)]]
-           (when-let [pid (planned-path-id index path pending-paths)]
-             (doseq [v old-vals]
-               (when-not (.contains new-vals v)
-                 (let [idx (indexable-key pid v)]
-                   (.add txs (l/kv-tx :del-list index-dbi idx doc-ids
-                                      :avg :int)))))))
-         (doseq [[path new-vals] new-map
-                 :let            [^Set old-vals (or (.get ^HashMap old-map path)
-                                                    empty-set)]]
-           (let [pid (ensure-path-id index path txs state-actions
-                                     pending-paths)]
-             (doseq [v new-vals]
-               (when-not (.contains old-vals v)
-                 (let [idx (indexable-key pid v)]
-                   (.add txs
-                         (l/kv-tx :put index-dbi idx doc-id :avg :int)))))))
-         (when (< tx-count (.size txs))
-           (add-state-action! state-actions [index :invalidate]))
-         :doc-updated))
-     :doc-missing)))
+   (plan-doc-change! index txs state-actions pending-paths pending-doc-ids
+                     old-ref old-doc new-ref new-doc nil)))
 
 (defn update-doc
   [^IdocIndex index old-ref old-doc new-ref new-doc]
@@ -771,58 +784,14 @@
    (patch-doc-plan! index txs state-actions (HashMap.) (HashMap.)
                     old-ref old-doc new-ref new-doc patch))
   ([^IdocIndex index ^FastList txs ^FastList state-actions
-    ^HashMap pending-paths old-ref old-doc new-ref new-doc {:keys [paths]}]
+    ^HashMap pending-paths old-ref old-doc new-ref new-doc patch]
    (patch-doc-plan! index txs state-actions pending-paths nil
-                    old-ref old-doc new-ref new-doc {:paths paths}))
+                    old-ref old-doc new-ref new-doc patch))
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     ^HashMap pending-paths ^HashMap pending-doc-ids
     old-ref old-doc new-ref new-doc {:keys [paths]}]
-   (if-let [[doc-id stored-old-ref]
-            (planned-doc-entry index old-ref pending-doc-ids)]
-     (if (and (= old-ref new-ref)
-              (= old-doc new-doc))
-       :doc-updated
-       (let [tx-count       (.size txs)
-             index-dbi      (.-doc-index-dbi index)
-             doc-ref-dbi    (.-doc-ref-dbi index)
-             doc-ids        [doc-id]
-             ^Set empty-set (Collections/emptySet)
-             paths          (or paths [])
-             old-map        (path/patch-path-values-mutable
-                              old-doc paths (.-path-filter index))
-             new-map        (path/patch-path-values-mutable
-                              new-doc paths (.-path-filter index))]
-         (when-not (= old-ref new-ref)
-           (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
-           (.add txs (l/kv-tx :put doc-ref-dbi new-ref doc-id :data :int))
-           (when pending-doc-ids
-             (.remove pending-doc-ids old-ref)
-             (.remove pending-doc-ids stored-old-ref)
-             (.put pending-doc-ids new-ref doc-id))
-           (add-state-action! state-actions
-                              [index :update-doc-ref doc-id new-ref]))
-         (doseq [[path old-vals] old-map
-                 :let            [^Set new-vals (or (.get ^HashMap new-map path)
-                                                    empty-set)]]
-           (when-let [pid (planned-path-id index path pending-paths)]
-             (doseq [v old-vals]
-               (when-not (.contains new-vals v)
-                 (let [idx (indexable-key pid v)]
-                   (.add txs (l/kv-tx :del-list index-dbi idx doc-ids
-                                      :avg :int)))))))
-         (doseq [[path new-vals] new-map
-                 :let            [^Set old-vals (or (.get ^HashMap old-map path)
-                                                    empty-set)]]
-           (let [pid (ensure-path-id index path txs state-actions
-                                     pending-paths)]
-             (doseq [v new-vals]
-               (when-not (.contains old-vals v)
-                 (let [idx (indexable-key pid v)]
-                   (.add txs (l/kv-tx :put index-dbi idx doc-id :avg :int)))))))
-         (when (< tx-count (.size txs))
-           (add-state-action! state-actions [index :invalidate]))
-         :doc-updated))
-     :doc-missing)))
+   (plan-doc-change! index txs state-actions pending-paths pending-doc-ids
+                     old-ref old-doc new-ref new-doc (or paths []))))
 
 (defn patch-doc
   [^IdocIndex index old-ref old-doc new-ref new-doc patch]

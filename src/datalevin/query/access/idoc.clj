@@ -25,14 +25,6 @@
 
 (def ^:private ^:const ^long default-batch-size 512)
 
-(defn- argument-slots
-  [args]
-  (case (count args)
-    1 [(nth args 0) nil nil]
-    2 [(nth args 0) (nth args 1) nil]
-    3 [(nth args 0) (nth args 1) (nth args 2)]
-    nil))
-
 (defn- attr-domain
   [^Store store attr]
   (let [props ((schema store) attr)]
@@ -41,7 +33,7 @@
 
 (defn- planning-domains
   [^Store store indices args]
-  (when-let [[arg1 arg2 arg3] (argument-slots args)]
+  (when-let [[arg1 arg2 arg3] (function/search-arguments args)]
     (let [attr?    (keyword? arg1)
           domain   (when attr? (attr-domain store arg1))
           domains0 (if attr? [domain] (:domains arg2))
@@ -66,7 +58,7 @@
 (defn- open-match-cursor
   [^DB source spec resume]
   (let [[arg1 arg2 arg3]
-        (or (argument-slots (function/resolve-arguments spec))
+        (or (function/search-arguments (function/resolve-arguments spec))
             (raise "Invalid idoc access function arity"
                        {:function (:function spec)
                         :args     (:args spec)}))
@@ -81,16 +73,8 @@
   (-next-batch [_]
     (if @closed?
       (access/->AccessBatch (FastList.) nil true)
-      (let [{:keys [match-cursor scanned]} @state
-            scanned                        (long scanned)
-            remaining
-            (when (some? max-candidates)
-              (max 0 (- (long max-candidates) scanned)))
-            page-size
-            (long
-              (if (some? remaining)
-                (min batch-size (long remaining))
-                batch-size))]
+      (let [{:keys [match-cursor] prior :scanned} @state
+            page-size (function/page-size batch-size max-candidates prior)]
         (if (zero? page-size)
           (access/->AccessBatch (FastList.) nil false)
           (let [match-cursor
@@ -99,19 +83,18 @@
                 {:keys [tuples continuation exhausted? scanned]}
                 (built-ins/next-idoc-match-cursor-batch
                   match-cursor page-size)
-                scanned (long scanned)
                 frontier
                 (when continuation
                   (access/->AccessFrontier continuation nil))]
             (vreset! state
                      {:match-cursor match-cursor
-                      :scanned      (+ (long (:scanned @state)) scanned)})
+                      :scanned      (+ (long prior) (long scanned))})
             (when exhausted?
               (vreset! closed? true)
               (built-ins/close-idoc-match-cursor match-cursor))
             (assoc
               (access/->AccessBatch tuples frontier exhausted?)
-              :scanned scanned))))))
+              :scanned (long scanned)))))))
 
   (-close-cursor [_]
     (when-not @closed?

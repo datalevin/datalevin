@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
@@ -298,8 +299,8 @@
                 pool store (.-lmdb store) attrs false
                 (fn [_ _ rows _]
                   (when (and (worthwhile? database build rows)
-                             (scan/broad? database (assoc plan :filters tests)
-                                          rows))
+                             (cost/broad-column-scan?
+                               database (assoc plan :filters tests) rows))
                     (when-let [physical (ir/terminal-plan schema attrs false
                                                           tests build sink)]
                       {:database database :schema schema :physical-ir physical

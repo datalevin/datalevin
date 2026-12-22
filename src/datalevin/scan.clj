@@ -181,41 +181,25 @@
 
 (defn sample-kv
   [lmdb dbi-name n k-type v-type ignore-key?]
-  (let [total     (i/entries lmdb dbi-name)
-        indices   (u/reservoir-sampling total n)
-        list-dbi? (i/list-dbi? lmdb dbi-name)
-        sample
-        (fn [^Iterator iter]
-          (let [holder  (sp/new-spillable-vector
-                          nil (:spill-opts (l/read-env-opts lmdb)))
-                append! (sp/spill-vector-appender holder)]
-            (loop []
-              (if (.hasNext iter)
-                (let [kv (.next iter)
-                      v  (b/read-buffer (l/v kv) v-type)]
-                  (append! (if ignore-key?
-                             v
-                             [(b/read-buffer (l/k kv) k-type) v]))
-                  (recur))
-                holder))))]
-    (when indices
-      (if list-dbi?
-        (scan lmdb dbi-name
-          (with-open [^AutoCloseable iter
-                      (.iterator ^Iterable
-                                 (l/iterate-list-sample
-                                   dbi rtx cur indices [:all] k-type))]
-            (sample iter))
-          (raise "Fail to sample-kv: " e
-                 {:dbi dbi-name :n n :k-type k-type :v-type v-type}))
-        (scan lmdb dbi-name
-          (with-open [^AutoCloseable iter
-                      (.iterator ^Iterable
-                                 (l/iterate-key-sample
-                                   dbi rtx cur indices [:all] k-type))]
-            (sample iter))
-          (raise "Fail to sample-kv: " e
-                 {:dbi dbi-name :n n :k-type k-type :v-type v-type}))))))
+  ;; Count and fetch ranks on the same reader, even for standalone calls.
+  (scan lmdb dbi-name
+    (when-let [indices (u/reservoir-sampling (i/entries lmdb dbi-name) n)]
+      (let [items   (if (i/list-dbi? lmdb dbi-name)
+                      (l/iterate-list-sample dbi rtx cur indices [:all] k-type)
+                      (l/iterate-key-sample dbi rtx cur indices [:all] k-type))
+            holder  (sp/new-spillable-vector
+                      nil (:spill-opts (l/read-env-opts lmdb)))
+            append! (sp/spill-vector-appender holder)]
+        (with-open [^AutoCloseable iter (.iterator ^Iterable items)]
+          (while (.hasNext ^Iterator iter)
+            (let [kv (.next ^Iterator iter)
+                  v  (b/read-buffer (l/v kv) v-type)]
+              (append! (if ignore-key?
+                         v
+                         [(b/read-buffer (l/k kv) k-type) v])))))
+        holder))
+    (raise "Fail to sample-kv: " e
+           {:dbi dbi-name :n n :k-type k-type :v-type v-type})))
 
 (defn get-first
   [lmdb dbi-name k-range k-type v-type ignore-key?]

@@ -761,7 +761,8 @@
   (open-dbi
     [this dbi-name opts]
     (catalog/open-dbi! this env info dbis write-txn k-comp v-comp
-                       dbi-name opts))
+                       dbi-name opts
+                       (when (active-reader? tl-reader) (.get tl-reader))))
 
   (get-dbi
     [this dbi-name]
@@ -876,7 +877,8 @@
       (try
         (if (.-counted? dbi)
           (with-open [^LongPointer ptr (LongPointer. 1)]
-            (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr)
+            (Util/checkRc
+              (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr))
             (.get ptr))
           (let [^Stat stat (Stat/create txn db)
                 entries    (.ms_entries ^DTLV$MDB_stat (.get stat))]
@@ -1123,9 +1125,10 @@
                                 (if include-upper?
                                   (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
         (with-open [total (LongPointer. 1)]
-          (DTLV/mdb_range_count_keys
-            (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
-            (iter/dtlv-val lower) (iter/dtlv-val upper) flag total)
+          (Util/checkRc
+            (DTLV/mdb_range_count_keys
+              (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
+              (iter/dtlv-val lower) (iter/dtlv-val upper) flag total))
           (.get ^LongPointer total)))
       (raise "Fail to count key range: " e {:dbi dbi-name})))
 
@@ -1496,6 +1499,23 @@
           (.remove tl-reader)))))
   nil)
 
+(defn with-fresh-reader
+  "Run a read on a separate owner without inheriting this thread's pinned
+  revision. TLS environments require a distinct platform thread."
+  [lmdb f]
+  (let [result  (volatile! nil)
+        failure (volatile! nil)
+        owner   (Thread.
+                  (fn []
+                    (try
+                      (try (vreset! result (f))
+                           (finally (invalidate-thread-reader! lmdb)))
+                      (catch Throwable t (vreset! failure t))))
+                  "datalevin-live-index")]
+    (.start owner)
+    (catalog/join-reader-owner! owner)
+    (if-let [t @failure] (throw t) @result)))
+
 (defn- key-range-list-count-fast
   [lmdb dbi-name [range-type k1 k2] k-type]
   (scan/scan
@@ -1518,10 +1538,10 @@
                               (if include-upper?
                                 (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
       (with-open [ptr (LongPointer. 1)]
-        (DTLV/mdb_range_count_values
-          (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
-          (iter/dtlv-val lower) (iter/dtlv-val upper)
-          flag ptr)
+        (Util/checkRc
+          (DTLV/mdb_range_count_values
+            (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
+            (iter/dtlv-val lower) (iter/dtlv-val upper) flag ptr))
         (.get ^LongPointer ptr)))
     (raise "Fail to count list in key range: " e {:dbi dbi-name})))
 

@@ -1,11 +1,28 @@
 (ns datalevin.search.query-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [datalevin.search :as search]
    [datalevin.search.query :as query])
   (:import
    [clojure.lang ExceptionInfo]))
 
 (defn- analyzer [text] [[text 0 0]])
+
+(deftest scoring-terms-preserve-token-order-and-negation
+  (let [query   [:and "a" [:or :empty "b" "a"]
+                 [:not [:or "c" [:not "d"]]]]
+        context {:query query :phrases {:fbd [["e" "a"]]}}]
+    (is (= (assoc context :req #{"a" "b" "d"}
+                          :tokens ["a" "b" "a" "c" "d" "e" "a"])
+           (search/required-terms context)))))
+
+(deftest scoring-terms-do-not-expand-boolean-products
+  (let [terms (mapv str (range 64))
+        pairs (partition 2 terms)
+        query (into [:and] (map (fn [[a b]] [:or a b])) pairs)
+        found (search/required-terms {:query query})]
+    (is (= (set terms) (:req found)))
+    (is (= terms (:tokens found)))))
 
 (deftest invalid-expanded-leaves-identify-their-kind-and-value
   (doseq [kind [:fuzzy :prefix]
@@ -19,7 +36,7 @@
       (is (instance? ExceptionInfo error) (pr-str expression))
       (when error
         (is (= (str "Invalid " kind " search leaf: expected a string value")
-               (.getMessage error)))
+               (ex-message error)))
         (is (= {:query leaf :leaf kind :value value} (ex-data error))))))
   (testing "leaf validation precedes fuzzy option validation"
     (is (thrown-with-msg? ExceptionInfo #"Invalid :fuzzy search leaf"
@@ -63,7 +80,7 @@
     (let [error (try (parse) nil (catch ExceptionInfo e e))]
       (is (instance? ExceptionInfo error) (pr-str opts))
       (when error
-        (is (re-find #"Unknown fuzzy option keys:" (.getMessage error)))
+        (is (re-find #"Unknown fuzzy option keys:" (ex-message error)))
         (is (= unknown (:unknown-keys (ex-data error))))
         (is (= (set (keys query/default-fuzzy-options))
                (set (:allowed-keys (ex-data error))))))))

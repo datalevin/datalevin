@@ -21,6 +21,7 @@
    [datalevin.db :as db]
    [datalevin.datom :as dd]
    [datalevin.storage :as st]
+   [datalevin.search :as ft]
    [datalevin.idoc :as idoc]
    [datalevin.embedding :as emb]
    [datalevin.query.tuple :as qtuple]
@@ -257,7 +258,7 @@
                       :refs)
             emit    (qtuple/make-fulltext-emitter
                       lmdb aid->attr display needed)]
-        (map emit (search engine query opts))))
+        (map emit (ft/cursor-results engine query opts))))
     domains))
 
 (defn fulltext

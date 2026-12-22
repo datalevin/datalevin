@@ -16,7 +16,7 @@
    [datalevin.query.execute.counts :as counts]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
-   [datalevin.query.execute.shared-neighbor :as neighbor]
+   [datalevin.query.execute.shared-neighbor :as shared]
    [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.allowance :as allowance]
@@ -28,6 +28,7 @@
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.shared-neighbor :as neighbor]
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.root-ir :as ir])
   (:import
@@ -243,7 +244,9 @@
                            (when reduce? (fused/plan context))
                            (when reduce? (reference/plan context))
                            product
-                           (when reduce? (neighbor/plan context))
+                           (when (and reduce?
+                                      shared/*enabled?*)
+                             (neighbor/plan context))
                            (when (nil? (:result-set context))
                              (column/plan context))
                            (graph-choice (triangle/plan context))]))]

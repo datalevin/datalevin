@@ -19,6 +19,7 @@
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.sampling :as sampling]
@@ -488,7 +489,8 @@
         stores    (filter #(instance? Function %) scheduled)
         kinds     (if (:multi? join) types (assoc types (:payload join) :long))]
     (when (and (not-any? pattern-vars (keep clause-output stores))
-               (column-scan/broad? database {:attrs attrs :filters tests} rows))
+               (cost/broad-column-scan?
+                 database {:attrs attrs :filters tests} rows))
       (when-let [program (row-program scheduled columns context)]
         (when-let [aggregate (aggregate-plan parsed-q (:columns program)
                                              entity)]

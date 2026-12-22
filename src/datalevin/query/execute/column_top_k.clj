@@ -12,6 +12,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
@@ -163,7 +164,7 @@
             ;; Confirm the shape before any worker reads the projection.
             (when (and (< (long window) (long rows))
                        (or (nil? join) (join/worthwhile? database join rows))
-                       (scan/broad? database plan rows)
+                       (cost/broad-column-scan? database plan rows)
                        (= schema (:schema (i/schema-snapshot store))))
               (when-let [physical (ir/terminal-plan schema attrs entity?
                                                     (:filters plan) join

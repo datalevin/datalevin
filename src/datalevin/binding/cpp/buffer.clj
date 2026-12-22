@@ -452,7 +452,9 @@
   (iterate-key-sample
     [this rtx cur indices bounds k-type]
     (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
-      (iter/->KeySampleIterable lmdb this indices cur rtx ctx)))
+      (iter/->KeySampleIterable this indices cur rtx ctx
+                                (.iteratorKey ^Cursor cur)
+                                (.iteratorVal ^Cursor cur))))
   (iterate-list
     [this rtx cur ks k-type vs v-type]
     (let [ctx [(cursor-range cur 0 ks k-type key-codec (l/key-bf rtx))
@@ -461,7 +463,9 @@
   (iterate-list-sample
     [this rtx cur indices bounds k-type]
     (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
-      (iter/->ListSampleIterable lmdb this indices cur rtx ctx)))
+      (iter/->ListSampleIterable this indices cur rtx ctx
+                                 (.iteratorKey ^Cursor cur)
+                                 (.iteratorVal ^Cursor cur))))
   (iterate-list-key-range-val-full
     [this rtx cur bounds k-type]
     (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]

@@ -45,8 +45,7 @@
   (let [props (into {} (map #(vector % (ref-attr lmdb rtx %)))
                     (distinct attrs))]
     (when (every? some? (vals props))
-      (let [store (.-store database)
-            sizes (into {} (map #(vector % (i/a-size store %))) (keys props))]
+      (when-let [sizes (planner/index-sizes database (keys props))]
         (when-let [choice (choose props sizes)]
           (assoc choice
                  :lmdb lmdb

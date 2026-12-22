@@ -2,6 +2,8 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.db.read-cache :as cache]
+   [datalevin.lmdb :as l]
    [datalevin.protocol :as protocol]
    [datalevin.pull-api :as pull]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -10,6 +12,7 @@
   (:import
    [java.io Closeable]
    [java.lang AutoCloseable]
+   [java.lang.management ManagementFactory]
    [java.nio ByteBuffer]))
 
 (use-fixtures :each db-fixture)
@@ -20,6 +23,115 @@
    :name    {:db/unique :db.unique/identity}})
 
 (def balance '[:find ?v . :where [1 :balance ?v]])
+
+(defn- while-blocked
+  "Run check while work is waiting for this exact monitor. Release the
+  monitor before joining the worker, including on a failed assertion."
+  [monitor work check]
+  (let [started (promise)
+        bean    (ManagementFactory/getThreadMXBean)
+        job     (locking monitor
+                  (let [job (future
+                              (deliver started (.getId (Thread/currentThread)))
+                              (work))
+                        tid (long (deref started 10000 -1))]
+                    (loop [n 0]
+                      (let [info (.getThreadInfo bean tid)
+                            lock (some-> info .getLockInfo)]
+                        (cond
+                          (and lock
+                               (= (.getIdentityHashCode lock)
+                                  (System/identityHashCode monitor)))
+                          (check)
+                          (or (realized? job) (> n 5000))
+                          (is false "Worker did not reach the monitor")
+                          :else (do (Thread/sleep 1) (recur (inc n))))))
+                    job))]
+    (deref job 10000 ::timeout)))
+
+(deftest schema-publication-and-result-cache-agree
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? wal? :cache-limit 64})]
+      (d/transact! conn [{:db/id 1 :balance 70}])
+      (let [db     @conn
+            lookup (d/prepare-q db balance)
+            lock   (.publicationLock (cache/cache-for-store (:store db)))
+            check  (fn []
+                     (d/with-read-transaction [view conn]
+                       (is (contains? (d/schema conn) :balance))
+                       (let [plan (d/explain {:run? true} balance view)]
+                         (is (= 70 (lookup []) (d/q balance view)
+                                (:balance (d/pull view [:balance] 1))
+                                (:result plan))))))]
+        (is (= 70 (lookup [])))
+        (is (map? (while-blocked
+                    lock #(d/update-schema conn {} nil {:balance :renamed})
+                    check)))
+        (is (nil? (lookup [])))
+        (is (= {:renamed 70} (d/pull db [:renamed] 1)))))))
+
+(deftest first-read-after-reopening-the-kv-catalog
+  (doseq [wal? [false true]]
+    (let [dir (u/tmp-dir (str "read-catalog-" (random-uuid)))]
+      (try
+        (d/with-kv [kv dir {:wal? wal?}]
+          (doseq [table ["a" "b" "c"]] (d/open-dbi kv table))
+          (d/transact-kv kv [[:put "a" 1 10] [:put "b" 1 20] [:put "c" 1 30]]))
+        (doseq [flags [#{:notls} #{:rdonly-env}]]
+          (d/with-kv [kv dir {:wal? wal? :flags flags}]
+            (d/with-read-transaction [view kv]
+              (is (= 10 (d/get-value view "a" 1)))
+              (is (= 1 (d/entries view "b")))
+              (is (= [[1 30]] (d/get-range view "c" [:all]))))))
+        (finally (u/delete-files dir))))))
+
+(deftest synchronous-search-shares-the-domain-across-handles
+  (doseq [wal? [false true]]
+    (d/with-kv [kv nil {:wal? wal?}]
+      (let [a    (d/new-search-engine kv)
+            b    (d/new-search-engine kv)
+            hits #(vec (d/search % "blue"))]
+        (d/add-doc a :one "blue")
+        (d/with-read-transaction [_ kv]
+          (is (= [:one] (hits a) (hits b)))
+          (is (= :doc-added
+                 (deref (future (d/add-doc b :two "blue")) 10000 ::timeout)))
+          (is (= 1 (d/doc-count a) (d/doc-count b)))
+          (is (= [:one] (hits a) (hits b))))
+        (is (= #{:one :two} (set (hits a)) (set (hits b))))
+        (d/remove-doc a :one)
+        (is (= [:two] (hits b)))))))
+
+(deftest first-search-handle-does-not-publish-an-old-snapshot
+  (doseq [wal? [false true]]
+    (d/with-kv [kv nil {:wal? wal?}]
+      (let [writer (d/search-index-writer kv)
+            add!   (fn [ref]
+                     (d/write writer ref "blue")
+                     (d/commit writer))]
+        (add! :one)
+        (let [engine (d/with-read-transaction [_ kv]
+                       (is (= :transacted
+                              (deref (future (add! :two)) 10000 ::timeout)))
+                       (let [e (d/new-search-engine kv)]
+                         (is (= [:one] (vec (d/search e "blue"))))
+                         e))]
+          (is (= #{:one :two} (set (d/search engine "blue")))))))))
+
+(deftest standalone-sample-uses-one-reader
+  (doseq [wal? [false true]]
+    (d/with-kv [kv nil {:wal? wal?}]
+      (d/open-dbi kv "a")
+      (d/transact-kv kv "a" [[:put 1 :a] [:put 2 :b] [:put 3 :c]])
+      ;; Rank selection starts after counting, before reading any values.
+      (is (= [:a :b :c]
+             (while-blocked
+               u/sample-cache
+               #(d/sample-kv kv "a" 3)
+               #(d/transact-kv kv "a" [[:del 1] [:del 2] [:del 3]
+                                        [:put 4 :new]]))))
+      (is (nil? (d/sample-kv kv "a" 3))))))
 
 (defn- commit! [conn ^long n]
   (d/with-transaction [tx conn]
@@ -117,6 +229,23 @@
           (is (= {:balance 60 :friend {:balance 40}}
                  (d/pull db pattern 1))))))))
 
+(deftest private-index-cleanup-preserves-the-read-error
+  (d/with-kv [kv nil]
+    (let [primary  (Exception. "read")
+          released (atom #{})
+          failure  (try
+                     (d/with-read-transaction [_ kv]
+                       (doseq [id [:a :b]]
+                         (l/read-index (l/read-context kv) id (constantly id)
+                           (fn [index]
+                             (swap! released conj index)
+                             (throw (Exception. (name index))))))
+                       (throw primary))
+                     (catch Throwable t t))]
+      (is (identical? primary failure))
+      (is (= #{:a :b} @released))
+      (is (= #{"a" "b"} (set (map ex-message (.getSuppressed primary))))))))
+
 (deftest read-only-and-exception-cleanup
   (with-open [^Closeable conn (d/create-conn nil schema)]
     (d/open-dbi (d/datalog-kv conn) "app")
@@ -178,6 +307,7 @@
                      (d/transact-kv kv [[:put "a" 1 11] [:put "b" 1 21]]))]
         (is (= :transacted (deref writer 10000 ::timeout)))
         (is (= before (d/stat view)))
+        (is (thrown? Exception (d/entries view "new")))
         (is (= #{"a" "b"} (set (d/list-dbis view)))))
       (is (= 20 (d/get-value view "b" 1)))
       (is (thrown-with-msg? Exception #"read transaction"

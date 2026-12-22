@@ -753,7 +753,7 @@
       nil)))
 
 (defn abort-transact [{:keys [::conn]}]
-  (when-let [c (get @dl-conns conn)]
+  (when (get @dl-conns conn)
     (let [wc (get @wdl-conns conn)
           ws (.-store ^DB @wc)
           wl (.-lmdb ^Store ws)]
@@ -1099,19 +1099,19 @@
      (d/list-range-some d dbi-name pred k-range kt v-range vt raw-pred?))))
 
 (defn list-range-filter-count
-  ([this dbi-name pred k-range kt v-range vt]
+  ([db dbi-name pred k-range kt v-range vt]
    (when-let [d (get-kv db)]
      (d/list-range-filter-count d dbi-name pred k-range kt v-range vt)))
-  ([this dbi-name pred k-range kt v-range vt raw-pred?]
+  ([db dbi-name pred k-range kt v-range vt raw-pred?]
    (when-let [d (get-kv db)]
      (d/list-range-filter-count d dbi-name pred k-range kt v-range vt
                                 raw-pred?))))
 
 (defn visit-list-range
-  ([this dbi-name visitor k-range kt v-range vt]
+  ([db dbi-name visitor k-range kt v-range vt]
    (when-let [d (get-kv db)]
      (d/visit-list-range d dbi-name visitor k-range kt v-range vt)))
-  ([this dbi-name visitor k-range kt v-range vt raw-pred?]
+  ([db dbi-name visitor k-range kt v-range vt raw-pred?]
    (when-let [d (get-kv db)]
      (d/visit-list-range d dbi-name visitor k-range kt v-range vt raw-pred?))))
 

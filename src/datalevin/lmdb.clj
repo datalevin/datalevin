@@ -264,19 +264,36 @@
           (.put indexes key [index release])
           index)))))
 
+(defn- release-read-indexes! [indexes primary]
+  (let [failure
+        (reduce
+          (fn [^Throwable error [index release]]
+            (try
+              (release index)
+              error
+              (catch Throwable t
+                (when (and error
+                           (not (identical? error t)))
+                  (.addSuppressed error t))
+                (or error t))))
+          primary (.values ^IdentityHashMap @indexes))]
+    (when failure (throw failure))))
+
 (defn with-read-resources
   "Protect the catalog from DBI drops for the lifetime of the outer reader."
   [env f]
   (let [guard   (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
         indexes (delay (IdentityHashMap.))]
     (.lock guard)
-    (try
-      (f indexes)
-      (finally
-        (.unlock guard)
-        (when (realized? indexes)
-          (doseq [[index release] (.values ^IdentityHashMap @indexes)]
-            (release index)))))))
+    (let [result (try
+                   (try (f indexes) (finally (.unlock guard)))
+                   (catch Throwable t
+                     (when (realized? indexes)
+                       (release-read-indexes! indexes t))
+                     (throw t)))]
+      (when (realized? indexes)
+        (release-read-indexes! indexes nil))
+      result)))
 
 (defn assert-writable! [kv]
   (when (some #(and (.-explicit? ^ReadContext %)

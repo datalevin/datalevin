@@ -4218,13 +4218,6 @@
                            (merge-missing-idoc-indices
                              index-lmdb idoc-indices schema* opts*)
                            idoc-indices)]
-    ;; Writer wrappers have private search caches. Refresh the shared readers
-    ;; for domains used by the writer once its native scope has closed.
-    (when-not writing?
-      (when-let [^ConcurrentHashMap views (some-> writer-indexes deref)]
-        (doseq [engine (vals engines)
-                :when (.containsKey views engine)]
-          (search/invalidate-cache! engine))))
     (make-store
       {:lmdb lmdb
        :index-lmdb index-lmdb

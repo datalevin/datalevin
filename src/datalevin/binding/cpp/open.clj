@@ -28,7 +28,7 @@
    [datalevin.util :as u :refer [raise]]
    [datalevin.validate :as vld])
   (:import
-   [datalevin.cpp Env]
+   [datalevin.cpp Dbi Env Txn]
    [java.io File]
    [java.nio ByteBuffer]
    [java.nio.charset StandardCharsets]
@@ -343,6 +343,19 @@
         (protocol/downgrade-compat-lease! lease dir))
       wrapped)))
 
+(defn- restore-dbi-handles!
+  "LMDB fixes the visible DBI slots when a reader starts. Register existing
+  slots together before exposing the environment. Their Java buffers and
+  codecs can still be allocated lazily on first use."
+  [^Env env dbis]
+  (when (seq dbis)
+    (with-open [txn (Txn/createReadOnly env)]
+      (doseq [[dbi {:keys [flags]}] dbis]
+        (with-open [_ (Dbi/open txn dbi (buffer/kv-flags
+                                         (disj (set flags) :create)))]
+          nil))
+      (.commit txn))))
+
 (defn- open-kv*
   [new-lmdb dir dir-file ^File db-file
    {:keys [mapsize max-readers flags max-dbs temp? key-compress val-compress]
@@ -519,6 +532,7 @@
                                       :consensus-lease]]))
                 (when-not (or disabled? (:compression loaded-info))
                   (transact-kv lmdb [[:put c/kv-info :compression manifest]]))))
+            (restore-dbi-handles! env (:dbis @info-ref))
             (lifecycle/register-shutdown-hook!
               dir (Thread. #(lifecycle/run-shutdown-close! dir lmdb)))
             (when-not (some #{:rdonly-env} flags)

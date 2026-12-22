@@ -14,11 +14,11 @@
    [datalevin.datom :as dd]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.acquisition :as acq :refer [cardinality]]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.population :as pop]
-   [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as storage]
    [datalevin.storage.scan :as scans]
    [datalevin.validate :as validate])
@@ -55,11 +55,7 @@
 
 (defn estimator [database] (db/runtime-opt database ::estimator))
 
-(defn revision [^DB database]
-  (let [store (.-store database)]
-    (when (and (instance? Store store)
-               (not (db/pending-tx-cache? database)))
-      (snapshot/revision (.-lmdb ^Store store)))))
+(def revision admission/revision)
 
 (def ^:dynamic *trace* nil)
 
@@ -104,16 +100,10 @@
   "Offer optional work on the current reader. A veto cannot suppress
   required execution. Describe the scope only for an installed policy."
   [database quantity scope]
-  (or (not (instance? DB database))
-      (nil? (acq/policy database))
-      (let [request {:quantity quantity :scope (pop/describe scope)
-                     :revision (revision database)}
-            choice  (acq/decide database request :sample #{:sample :skip})]
-        (when (and *trace*
-                   (= :skip choice))
-          (record! (assoc request :acquisition :skipped :kind :unknown
-                          :work {})))
-        (= :sample choice))))
+  (admission/admit-sample?
+    database quantity scope
+    (when *trace*
+      #(record! (assoc % :acquisition :skipped :kind :unknown :work {})))))
 
 (defn admit-positions?
   "Offer the method before reserving its maximum input positions.

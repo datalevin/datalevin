@@ -493,12 +493,6 @@
         (pd/close conn)
         (u/delete-files dir)))))
 
-;; (def sum (volatile! 0))
-
-;; (pd/defpodfn visitor [kv]
-;;   (let [^long v (b/read-buffer (l/v kv) :long)]
-;;     (vswap! sum #(+ ^long %1 ^long %2) v)))
-
 (deftest list-basic-ops-test
   (let [dir  (u/tmp-dir (str "list-test-" (UUID/randomUUID)))
         lmdb (pd/open-kv dir)]
@@ -559,10 +553,10 @@
     (is (pd/in-list? lmdb "list" "b" 7 :string :long))
 
     (is (= (pd/get-list lmdb "list" "a" :string :long) [1 2 3 4]))
-    (is (= (pd/get-list lmdb "list" "a" :string :long) [1 2 3 4]))
-
-    ;; (pd/visit-list lmdb "list" visitor "a" :string)
-    ;; (is (= @sum 10))
+    ;; A map is a serializable two-argument predicate on decoded keys.
+    (is (= 7 (pd/list-range-filter-count
+               lmdb "list" {"a" true "b" false "c" true}
+               [:all] :string [:all] :long false)))
 
     (pd/del-list-items lmdb "list" "a" :string)
 

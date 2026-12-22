@@ -11,6 +11,7 @@
   "Optional planning work on a database view. Neither callback can
   authorize a semantic shortcut or change the rows read by execution."
   (:require
+   [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -32,25 +33,13 @@
     database (assoc (db/runtime-opts database) role {:id id :invoke f})))
 
 (defn provider [database] (db/runtime-opt database ::provider))
-(defn policy [database] (db/runtime-opt database ::policy))
+(def policy admission/policy)
 
 (defn configured? [database]
   (let [opts (db/runtime-opts database)]
     (or (::provider opts) (::policy opts))))
 
-(defn decide
-  "Ask only about optional work. The caller specifies the legal choices
-  for this scope, including the default if the policy declines."
-  [database request default choices]
-  (if-let [{:keys [id invoke]} (policy database)]
-    (let [answer (invoke (assoc request :default default :choices choices))]
-      (cond
-        (nil? answer) default
-        (contains? choices answer) answer
-        :else (throw (ex-info "Invalid evidence acquisition decision"
-                              {:policy id :quantity (:quantity request)
-                               :decision answer :choices choices}))))
-    default))
+(def decide admission/decide)
 
 (defn supply
   "Keep the cost of an invocation even when its answer delegates to native

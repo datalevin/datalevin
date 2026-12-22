@@ -1252,18 +1252,23 @@
 
 (deftype EavScanDimensions [^int attr-count ^int value-count ^int entity-index])
 
-(defn read-entity-values
-  "Read and filter one entity's scalar attributes in aid order. Returns a values
-  array, :skip when no values are requested, :reject when a predicate or fidx
-  check fails, or nil when a required attribute is missing."
+(defn- read-scalar-attributes
+  "Fill the scalar columns after an optional input prefix. A missing
+  attribute returns nil, a failed check returns :reject, and a successful
+  presence check without projected columns returns :skip."
   [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips]
-  (let [na          (.-attr-count dimensions)
-        nvs         (.-value-count dimensions)
-        ^objects vs (when (pos? nvs) (Array/newInstance Object nvs))]
+   ^objects preds ^objects fidxs ^booleans skips include-input?]
+  (let [na           (.-attr-count dimensions)
+        nvs          (.-value-count dimensions)
+        base         (long (if include-input? (alength tuple) 0))
+        ^objects res (when (pos? nvs)
+                       (Array/newInstance Object (int (+ base nvs))))]
+    (when (and res
+               include-input?)
+      (System/arraycopy tuple 0 res 0 base))
     (loop [next? (lmdb/seek-key iter eid :id)
            ai    0
-           vi    0]
+           vi    base]
       (if (and next?
                (< ai na))
         (let [vb ^ByteBuffer (lmdb/next-val iter)
@@ -1288,7 +1293,7 @@
                       (recur (and (< (inc ai) na)
                                   (lmdb/has-next-val iter))
                              (u/long-inc ai) vi)
-                      (do (aset vs (int vi) v)
+                      (do (aset res (int vi) v)
                           ;; Stop moving the cursor after the final match.
                           (recur (and (< (inc ai) na)
                                       (lmdb/has-next-val iter))
@@ -1299,7 +1304,7 @@
             ;; Past a required attribute: it is missing, so stop walking.
             :else nil))
         (when (== ai na)
-          (if (zero? nvs) :skip vs))))))
+          (if (zero? nvs) :skip res))))))
 
 (defn filter-projected-reference
   "Read a scalar projection once, decoding its payload only for references
@@ -1349,59 +1354,6 @@
                             (.add out (aclone row)))))))))))))
       (throw e))
     out))
-
-(defn read-entity-joined
-  "Read one entity's scalar attributes directly into a new tuple prefixed by the
-  input tuple. Returns the tuple, :skip when no values are requested, :reject on
-  a failed predicate/fidx check, or nil when a required attribute is missing.
-  Avoids a separate values array when the entity is not repeated."
-  [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips]
-  (let [na           (.-attr-count dimensions)
-        nvs          (.-value-count dimensions)
-        base         (alength tuple)
-        ^objects res (when (pos? nvs)
-                       (Array/newInstance Object (int (+ base nvs))))]
-    (when res (System/arraycopy tuple 0 res 0 base))
-    (loop [next? (lmdb/seek-key iter eid :id)
-           ai    0
-           vi    0]
-      (if (and next?
-               (< ai na))
-        (let [vb ^ByteBuffer (lmdb/next-val iter)
-              a  (.getInt vb 0)]
-          (cond
-            (== ^int a ^int (aget aids ai))
-            (let [pred (aget preds ai)
-                  fidx (aget fidxs ai)
-                  skip (aget skips ai)]
-              (if (and skip
-                       (nil? pred)
-                       (nil? fidx))
-                ;; Presence-only attribute: the value is never needed.
-                (recur (and (< (inc ai) na)
-                            (lmdb/has-next-val iter))
-                       (u/long-inc ai) vi)
-                (let [v (idx/avg-buffer->v lmdb vb)]
-                  (if (and (or (nil? pred) (pred v))
-                           (or (nil? fidx)
-                               (QueryKey/equiv v (aget tuple (int fidx)))))
-                    (if skip
-                      (recur (and (< (inc ai) na)
-                                  (lmdb/has-next-val iter))
-                             (u/long-inc ai) vi)
-                      (do (aset res (+ base vi) v)
-                          ;; Stop moving the cursor after the final match.
-                          (recur (and (< (inc ai) na)
-                                      (lmdb/has-next-val iter))
-                                 (u/long-inc ai) (u/long-inc vi))))
-                    :reject))))
-            (< ^int a ^int (aget aids ai))
-            (recur (lmdb/has-next-val iter) ai vi)
-            ;; Past a required attribute: it is missing, so stop walking.
-            :else nil))
-        (when (== ai na)
-          (if (zero? nvs) :skip res))))))
 
 (defn read-entity-many-values
   "Read and group one entity's multi-valued attributes. Returns the many-tuples
@@ -1459,8 +1411,8 @@
       (if (identical? ts :skip)
         (.add out tuple)
         (.add out (r/join-tuples tuple ts)))
-      (let [x (read-entity-values lmdb iter dimensions tuple eid aids preds
-                                  fidxs skips)]
+      (let [x (read-scalar-attributes lmdb iter dimensions tuple eid aids
+                                      preds fidxs skips false)]
         (cond
           (identical? x :reject) nil
           (nil? x) nil
@@ -1636,9 +1588,9 @@
                   x       (cond
                             hit? (aget ^objects last-val 0)
                             repeat?
-                            (let [x (read-entity-values
+                            (let [x (read-scalar-attributes
                                       lmdb iter dimensions tuple eid aids preds
-                                      fidxs skips)]
+                                      fidxs skips false)]
                               (when (and cached?
                                          (or reuse-failure?
                                              (identical? x :skip)
@@ -1649,9 +1601,9 @@
                                 (aset ^booleans cached? 0 true))
                               x)
                             :else
-                            (read-entity-joined
+                            (read-scalar-attributes
                               lmdb iter dimensions tuple eid aids preds fidxs
-                              skips))]
+                              skips true))]
               (cond
                 (identical? x :reject) nil
                 (nil? x) nil
