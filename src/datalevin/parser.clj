@@ -950,12 +950,13 @@
 
 (defn explicit-input
   [parsed]
-  (let [source (:source parsed)]
-    (if (instance? Pattern parsed)
-      source
-      (when (some? source)
-        (when (not (instance? DefaultSrc source))
-          source)))))
+  ;; collect also visits literals. Probing a sorted set with :source
+  ;; can invoke its comparator with a value outside its domain.
+  (when (record? parsed)
+    (let [source (:source parsed)]
+      (when (or (instance? Pattern parsed)
+                (not (instance? DefaultSrc source)))
+        source))))
 
 (defn default-in
   [qwhere]

@@ -318,6 +318,13 @@
         (reduced [i opts])))
     nil attrs-v))
 
+(defn- restrict-ranges [existing domain]
+  ;; A nil range requests the whole attribute. Preserve an empty intersection.
+  (cond
+    (= :empty-range existing) []
+    existing (or (qor/intersect-ranges existing domain) [])
+    :else domain))
+
 (defn- modify-init-step-for-sip
   "Modify InitStep with SIP optimization - either ranges or bitmap pred"
   [init-step bm]
@@ -326,9 +333,7 @@
       (let [values     (b/bitmap64->longs bm)
             new-ranges (values->ranges values)
             old-range  (:range init-step)]
-        (assoc init-step :range (if old-range
-                                  (qor/intersect-ranges old-range new-ranges)
-                                  new-ranges)))
+        (assoc init-step :range (restrict-ranges old-range new-ranges)))
       (let [min-v     (b/bitmap64-min bm)
             max-v     (b/bitmap64-max bm)
             new-range [[[:closed min-v] [:closed max-v]]]
@@ -337,9 +342,11 @@
                         (fn [v] (b/bitmap64-contains? bm v)))
             old-pred  (:pred init-step)]
         (assoc init-step
-               :range (if old-range
-                        (qor/intersect-ranges old-range new-range)
-                        new-range)
+               ;; Roaring orders keys unsigned. For mixed signs the two
+               ;; extrema give no signed interval. Keep the bitmap filter.
+               :range (if (> min-v max-v)
+                        old-range
+                        (restrict-ranges old-range new-range))
                :pred (compose-pred old-pred bm-pred))))))
 
 (defn- modify-merge-scan-step-for-sip

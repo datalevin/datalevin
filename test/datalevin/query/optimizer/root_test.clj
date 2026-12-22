@@ -17,6 +17,7 @@
    [datalevin.query :as query]
    [datalevin.query.access :as access]
    [datalevin.query.access.ave :as ave]
+   [datalevin.query.access.function :as function]
    [datalevin.query.execute :as execute]
    [datalevin.query.execute.column-top-k :as column]
    [datalevin.query.execute.fused-aggregate :as fused]
@@ -267,6 +268,26 @@
                      (apply d/q query inputs)))))
           (when (identical? db (first inputs))
             (is (= expected ((d/prepare-q db query) (subvec inputs 1))))))))))
+
+(deftest access-requires-a-static-call
+  (let [query  '[:find ?n :in $ >= :where [?e :n ?n] [(>= ?n 8)]
+                 :order-by [?n :asc] :limit 2]
+        parsed (dp/parse-query query)
+        schema {:n {:db/valueType :db.type/long}}]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv #(hash-map :n %) (range 1 12)))
+      (let [db     @conn
+            reader (d/prepare-q db query)]
+        (is (empty? (ave/discover-plans {:parsed-q parsed :inputs [db <]})))
+        (is (nil? (ordered/prepared-executor parsed)))
+        (doseq [[op expected] [[< [[1] [2]]] [> [[9] [10]]]]]
+          (is (= expected (reader [op]) (d/q query db op)
+                 (:result (d/explain {:run? true} query db op))))))))
+  (let [query '[:find ?e :in $ fulltext
+                :where [(fulltext $ "red") [[?e _ _]]]]]
+    (is (nil? (function/compile-function-access
+                {:parsed-q (dp/parse-query query) :inputs [nil identity]}
+                0 #{'fulltext})))))
 
 (deftest ordered-pages-require-compatible-index-order
   ;; UTF-16 puts the surrogate pair first. UTF-8 puts the BMP value first.

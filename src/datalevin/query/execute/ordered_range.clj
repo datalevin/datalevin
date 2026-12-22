@@ -78,7 +78,8 @@
                                             {'< true '<= false})]
       (when (and (instance? Variable key-term)
                  (= order-var (:symbol key-term)))
-        (when-some [strict? (get operators (get-in pred [:fn :symbol]))]
+        (when-some [strict? (get operators (access/static-call-name
+                                             indexes pred))]
           (when-let [start (input-reader indexes bound)]
             {:start start :strict? strict?}))))))
 

@@ -1,11 +1,13 @@
 (ns datalevin.query.optimizer.hash-probe-test
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.hash-probe :as probe]
+   [datalevin.query.plan.hash-join :as hash-join]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -25,6 +27,17 @@
     (binding [c/sip-ratio-threshold 0]
       (is (probe/late-sip? link Long/MAX_VALUE 1))
       (is (not (probe/late-sip? link Long/MAX_VALUE 0))))))
+
+(deftest sip-ranges-preserve-the-target-restriction
+  (let [step   {:range [[[:closed -5] [:closed 5]]]}
+        narrow #(#'hash-join/modify-init-step-for-sip step (bits/bitmap64 %))]
+    (is (= [] (:range (narrow [8 9]))))
+    (binding [c/sip-range-threshold 1]
+      (is (= [] (:range (narrow [8 9]))))
+      (let [{:keys [range pred]} (narrow [-3 2])]
+        (is (= (:range step) range))
+        (is (every? pred [-3 2]))
+        (is (not (pred 0)))))))
 
 (deftest probe-requires-a-complete-domain
   (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]

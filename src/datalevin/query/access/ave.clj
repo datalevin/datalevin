@@ -264,7 +264,7 @@
   (some
     (fn [clause]
       (when (instance? Predicate clause)
-        (let [op   (get-in clause [:fn :symbol])
+        (let [op   (access/static-call-name values clause)
               args (:args ^Predicate clause)
               lhs  (first args)
               rhs  (second args)

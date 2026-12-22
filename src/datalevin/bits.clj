@@ -596,7 +596,7 @@
     :else              (with-serialized-bf [bb x] (.remaining bb))))
 
 (def ^:private ^bytes min-indexed-bytes
-  ;; Indexed byte values are followed by a separator and a giant-value flag.
+  ;; Variable-width keys end with a separator and a giant-value flag.
   ;; The lower bound must sort before legal values beginning with 0x00 bytes.
   (byte-array c/+val-bytes-wo-hdr+))
 
@@ -619,7 +619,7 @@
 (defn- string-bytes
   [^String v]
   (wrap-extrema
-    v c/min-bytes c/max-bytes (.getBytes v StandardCharsets/UTF_8)))
+    v min-indexed-bytes c/max-bytes (.getBytes v StandardCharsets/UTF_8)))
 
 (defn- key-sym-bytes
   [x]
@@ -641,13 +641,13 @@
 (defn- keyword-bytes
   [x]
   (case x
-    :db.value/sysMin c/min-bytes
+    :db.value/sysMin min-indexed-bytes
     :db.value/sysMax c/max-bytes
     (key-sym-bytes x)))
 
 (defn- symbol-bytes
   [x]
-  (wrap-extrema x c/min-bytes c/max-bytes (key-sym-bytes x)))
+  (wrap-extrema x min-indexed-bytes c/max-bytes (key-sym-bytes x)))
 
 (defn- data-bytes
   [v]

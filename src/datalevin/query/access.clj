@@ -15,7 +15,7 @@
    [datalevin.query-util :as qu]
    [datalevin.util :refer [raise]])
   (:import
-   [datalevin.parser BindScalar DefaultSrc SrcVar]))
+   [datalevin.parser BindScalar DefaultSrc PlainSymbol SrcVar]))
 
 (defrecord AccessExpr
     [method covers requires produces join-vars cols source])
@@ -172,6 +172,15 @@
     (instance? clojure.lang.Delay input-values) @input-values
     (some? input-values)                        input-values
     :else (scalar-input-values parsed-q inputs)))
+
+(defn static-call-name
+  "Access discovery precedes input substitution. A plain :in symbol can
+  shadow a built-in, so its name alone cannot justify a physical operator."
+  [bindings clause]
+  (let [head (:fn clause)]
+    (when (and (instance? PlainSymbol head)
+               (not (contains? bindings (:symbol head))))
+      (:symbol head))))
 
 (defn resolve-source
   "Resolve an access expression's source identity against query inputs."

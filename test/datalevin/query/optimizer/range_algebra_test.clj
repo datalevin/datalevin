@@ -1,0 +1,101 @@
+(ns datalevin.query.optimizer.range-algebra-test
+  (:require
+   [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.range :as ranges]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
+
+(use-fixtures :each db-fixture)
+
+(defn- member? [spans x]
+  (boolean
+    (some (fn [[[left lo] [right hi]]]
+            (and ((if (= left :open) < <=) lo x)
+                 ((if (= right :open) < <=) x hi)))
+          spans)))
+
+(deftest interval-intersections-preserve-membership
+  (let [edges [:open :closed]
+        spans (for [lo (range 3)
+                    hi (range lo 3)
+                    left edges
+                    right edges]
+                [[left lo] [right hi]])
+        point #(vector [:closed %] [:closed %])
+        sets  (into [[(point 2) (point 0) (point 1)]
+                     [[[:open 0] [:closed 2]] [[:closed 0] [:open 1]]]]
+                    (map vector) spans)]
+    (doseq [a sets
+            b sets]
+      (let [result (ranges/intersect-ranges a b)]
+        (is (every? (fn [x]
+                      (= (and (member? a x)
+                              (member? b x))
+                         (member? result x)))
+                    [-1 0 0.5 1 1.5 2 3])
+            (pr-str [a b result]))))))
+
+(deftest scans-with-multiple-restrictions
+  (with-open [^Closeable conn
+              (d/create-conn nil {:n {:db/valueType :db.type/long}})]
+    (d/transact! conn (mapv #(hash-map :n %) (range 1 7)))
+    (doseq [clauses ['[[(in ?n [1 3 4 6])] [(< 2 ?n 5)]]
+                     '[[(< 2 ?n 5)] [(in ?n [1 3 4 6])]]]]
+      (let [query (into '[:find ?n :where [?e :n ?n]] clauses)]
+        (is (= #{[3] [4]} (d/q query @conn)
+               ((d/prepare-q @conn query) [])))))))
+
+(deftest prefix-membership-respects-the-set-comparator
+  (let [choices (sorted-set-by String/CASE_INSENSITIVE_ORDER "a")
+        query   {:find '[?e]
+                 :where ['[?e :v ?v]
+                         '[(subs ?v 0 (min 1 (count ?v))) ?p]
+                         [(list 'in '?p choices)]]}
+        rows    [[1 :v "Ada"] [2 :v "al"] [3 :v "Bo"]]]
+    (with-open [^Closeable conn
+                (d/create-conn nil {:v {:db/valueType :db.type/string}})]
+      (d/transact! conn (mapv #(into [:db/add] %) rows))
+      (is (= #{[1] [2]} (d/q query rows) (d/q query @conn)
+             ((d/prepare-q @conn query) []))))))
+
+(deftest lower-sentinel-covers-leading-nul-bytes
+  (let [schema {:v {:db/valueType :db.type/string}
+                :k {:db/valueType :db.type/keyword}
+                :s {:db/valueType :db.type/symbol}}
+        values (mapv #(.repeat "\u0000" (int %)) [1 2 3 496 497 498])]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(hash-map :v % :k (keyword %) :s (symbol %))
+                              values))
+      (doseq [attr (keys schema)]
+        (let [fact  (evidence/scan-evidence @conn '?e {:attr attr} 100)
+              query [:find '?e :where ['?e attr '?v]]]
+          (is (= (count values) (evidence/exact-count fact)
+                 (count (d/q query @conn)))))))))
+
+(deftest prefix-scans-cover-all-matching-keys
+  (let [values ["" "\u0000" "\u0000\u0000" "a" "a\u0000" "a\u0000\u0000"
+                "abc" "b\u0000\u0000" "😀" "😀\u0000" "\uE000\u0000"]
+        rows   (mapv #(vector %1 :v %2) (iterate inc 1) values)]
+    (doseq [props [{} {:db/valueType :db.type/string}]]
+      (with-open [^Closeable conn (d/create-conn nil {:v props})]
+        (d/transact! conn (mapv #(into [:db/add] %) rows))
+        (let [db @conn]
+          (is (= (count rows)
+                 (evidence/exact-count
+                   (evidence/scan-evidence db '?e {:attr :v} 100))))
+          (doseq [clauses
+                  ['[[(like ?v "a%")]]
+                   '[[(like ?v "\u0000%")]]
+                   '[[(like ?v "😀%")]]
+                   '[[(like ?v "a%")] [(in ?v ["" "a" "abc"])]]
+                   '[[(subs ?v 0 (min 2 (count ?v))) ?p]
+                     [(in ?p ["😀" "\uE000\u0000"])]]
+                   '[[(subs ?v 0 (min 3 (count ?v))) ?p]
+                     [(in ?p ["a\u0000" "b\u0000\u0000"])]]]]
+            (let [query (into '[:find ?e :where [?e :v ?v]] clauses)]
+              (is (= (d/q query rows) (d/q query db)
+                     (:result (d/explain {:run? true} query db)))
+                  (pr-str [props clauses])))))))))

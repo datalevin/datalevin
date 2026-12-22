@@ -14,8 +14,7 @@
    [datalevin.query.access :as access]
    [datalevin.query.tuple :as qtuple])
   (:import
-   [datalevin.parser BindColl BindTuple Constant Function PlainSymbol SrcVar
-    Variable]))
+   [datalevin.parser BindColl BindTuple Constant Function SrcVar Variable]))
 
 (defrecord FunctionAccessSpec
     [function backend clause-idx clause original-clause source source-value
@@ -42,12 +41,11 @@
   collection-of-tuples result binding. Returns nil when the clause is not an
   applicable access-function shape. Scalar query inputs are captured in
   `input-values`; remaining argument variables become correlated requirements."
-  [{:keys [parsed-q inputs input-values]} clause-idx supported]
+  [{:keys [parsed-q] :as context} clause-idx supported]
   (let [clause (nth (:qwhere parsed-q) clause-idx nil)]
     (when (instance? Function clause)
-      (let [fn-form    (:fn ^Function clause)
-            function   (when (instance? PlainSymbol fn-form)
-                         (:symbol ^PlainSymbol fn-form))
+      (let [values     (access/planning-input-values context)
+            function   (access/static-call-name values clause)
             source-arg (first (:args ^Function clause))
             binding    (:binding ^Function clause)
             tuple-bind (when (and (instance? BindColl binding)
@@ -61,10 +59,6 @@
                    (instance? SrcVar source-arg)
                    projection)
           (let [source       (:symbol ^SrcVar source-arg)
-                input-values (access/planning-input-values
-                               {:parsed-q parsed-q
-                                :inputs inputs
-                                :input-values input-values})
                 args         (vec (next (:args ^Function clause)))
                 arg-vars     (into #{}
                                    (keep (fn [arg]
@@ -72,7 +66,7 @@
                                              (:symbol ^Variable arg))))
                                    args)
                 requires     (into #{}
-                                   (remove #(contains? input-values %))
+                                   (remove #(contains? values %))
                                    arg-vars)
                 cols         (:cols projection)]
             (->FunctionAccessSpec
@@ -82,9 +76,9 @@
               clause
               (nth (:qorig-where parsed-q) clause-idx)
               source
-              (get input-values source)
+              (get values source)
               args
-              (select-keys input-values arg-vars)
+              (select-keys values arg-vars)
               requires
               (set cols)
               cols

@@ -62,64 +62,48 @@
             (update-in g path #(f (first path) %)))
           graph paths))
 
-(defn- range-compare
-  ([r1 r2]
-   (range-compare r1 r2 true))
-  ([[p i] [q j] from?]
-   (case i
-     :db.value/sysMin -1
-     :db.value/sysMax 1
-     (case j
-       :db.value/sysMax -1
-       :db.value/sysMin 1
-       (let [res (compare i j)]
-         (if (zero? res)
-           (if from?
-             (cond
-               (identical? p q)       0
-               (identical? p :closed) -1
-               :else                  1)
-             (cond
-               (identical? p q)     0
-               (identical? p :open) -1
-               :else                1))
-           res))))))
+(defn- value-order ^long [x y]
+  (cond
+    (identical? x y) 0
+    (or (= x c/v0) (= y c/vmax)) -1
+    (or (= x c/vmax) (= y c/v0)) 1
+    :else (compare x y)))
 
-(def ^:private range-compare-to #(range-compare %1 %2 false))
+(defn- endpoint-order
+  "Closed starts precede open starts. Open ends precede closed ends."
+  ^long [[p x] [q y] first-edge]
+  (let [order (value-order x y)]
+    (cond
+      (not (zero? order)) order
+      (= p q)             0
+      (= p first-edge)    -1
+      :else               1)))
 
-(defn- combine-ranges*
-  [ranges]
-  (let [orig-from (sort range-compare (map first ranges))]
-    (loop [intervals (transient [])
-           from      (rest orig-from)
-           to        (sort range-compare-to (map peek ranges))
-           thread    (transient [(first orig-from)])]
-      (if (seq to)
-        (let [fc (first from)
-              tc (first to)]
-          (if (= (count from) (count to))
-            (recur (conj! intervals (persistent! thread))
-                   (rest from)
-                   to
-                   (transient [fc]))
-            (if fc
-              (if (< ^long (range-compare fc tc) 0)
-                (recur intervals (rest from) to (conj! thread fc))
-                (recur intervals from (rest to) (conj! thread tc)))
-              (recur intervals from (rest to) (conj! thread tc)))))
-        (mapv (fn [t] [(first t) (peek t)])
-              (persistent! (conj! intervals (persistent! thread))))))))
+(defn- nonempty-span? [[left lo] [right hi]]
+  (let [order (value-order lo hi)]
+    (or (neg? order)
+        (and (zero? order)
+             (= :closed left right)))))
 
 (defn combine-ranges
+  "Normalize a union into sorted, disjoint intervals. Touching intervals
+  can merge if at least one includes their shared endpoint."
   [ranges]
   (reduce
-   (fn [vs [[cl l] [cr r] :as n]]
-     (let [[[pcl pl] [pcr pr]] (peek vs)]
-       (if (and (= pr l)
-                (not (= pcr cl :open)))
-         (conj (pop vs) [[pcl pl] [cr r]])
-         (conj vs n))))
-   [] (combine-ranges* ranges)))
+    (fn [out [[left lo :as start] end :as span]]
+      (if (nonempty-span? start end)
+        (if-let [[prev [right hi :as finish]] (peek out)]
+          (let [order (value-order lo hi)]
+            (if (or (pos? order)
+                    (and (zero? order)
+                         (= :open left right)))
+              (conj out span)
+              (if (pos? (endpoint-order end finish :open))
+                (conj (pop out) [prev end])
+                out)))
+          [span])
+        out))
+    [] (sort-by first #(endpoint-order %1 %2 :closed) ranges)))
 
 (defn- flip [c]
   (if (identical? c :open) :closed :open))
@@ -138,42 +122,39 @@
      (assoc-in vs [(dec (count vs)) (count (peek vs))]
                [:closed vmax]))))
 
+(defn- intersect-pair [left right]
+  ;; Retain the longer span for the next overlap, even if this pair
+  ;; missed. A range can cross any number of points in an IN predicate.
+  (loop [xs  (seq left)
+         ys  (seq right)
+         out []]
+    (if (and xs
+             ys)
+      (let [[a b] (first xs)
+            [c d] (first ys)
+            ends  (endpoint-order b d :open)
+            start (if (neg? (endpoint-order a c :closed)) c a)
+            end   (if (pos? ends) d b)]
+        (recur (if (pos? ends) xs (next xs))
+               (if (neg? ends) ys (next ys))
+               (if (nonempty-span? start end) (conj out [start end]) out)))
+      out)))
+
 (defn intersect-ranges
+  "Intersect unions independently. Only a point closed on both sides
+  survives when the lower and upper bounds coincide."
   [& ranges]
-  (let [n         (count ranges)
-        ranges    (apply u/concatv ranges)
-        orig-from (sort range-compare (map first ranges))
-        res
-        (loop [res  []
-               from (rest orig-from)
-               fp   (first orig-from)
-               to   (sort range-compare-to (map peek ranges))
-               i    1
-               j    0]
-          (let [tc (first to)]
-            (if (seq from)
-              (let [fc (first from)]
-                (if (<= 0 ^long (range-compare fc tc))
-                  (if (= i (+ j n))
-                    (recur (conj res [fp tc]) (rest from) fc
-                           (drop n to) (inc i) i)
-                    (recur res (rest from) fc to (inc i) j))
-                  (recur res (rest from) fc to (inc i) j)))
-              (if (and (<= ^long (range-compare fp tc) 0)
-                       (= i (+ j n)))
-                (conj res [fp tc])
-                res))))]
-    (when (seq res) res)))
+  (when (seq ranges)
+    (let [result (reduce intersect-pair (map combine-ranges ranges))]
+      (when (seq result) result))))
 
 (defn- add-range
   [m & rs]
-  (let [old-range (:range m)]
-    (assoc m :range
-           (cond
-             (= old-range :empty-range) :empty-range
-             old-range                  (or (intersect-ranges old-range rs)
-                                            :empty-range)
-             :else                      (combine-ranges rs)))))
+  (let [old (:range m)]
+    (if (= old :empty-range)
+      m
+      (let [ranges (if old (intersect-ranges old rs) (combine-ranges rs))]
+        (assoc m :range (if (seq ranges) ranges :empty-range))))))
 
 (defn- prefix-successor
   "An exclusive upper bound for a string prefix in both UTF-8 index order and
@@ -252,6 +233,21 @@
                                                     (second (first %2)))
                                               encoded))))))))))
 
+(defn- prefix-lower-bound
+  "NUL suffixes can precede the bare prefix in AVE. Step back at the last
+  nonzero code point, staying below the prefix in both UTF-8 and UTF-16."
+  [^String prefix]
+  (loop [end (.length prefix)]
+    (if (zero? end)
+      [:closed c/v0]
+      (let [cp    (.codePointBefore prefix end)
+            start (- end (Character/charCount cp))]
+        (if (zero? cp)
+          (recur start)
+          (let [prev (case cp (0xE000 0x10000) 0xD7FF (dec cp))]
+            [:open (str (.substring prefix 0 start)
+                        (String. (Character/toChars (int prev))))]))))))
+
 (defn- literal-prefix-range
   [^String prefix]
   (when (and (pos? (.length prefix))
@@ -259,7 +255,8 @@
              (inline-string-bound? prefix))
     (let [upper (prefix-successor prefix)]
       (when (or (nil? upper) (inline-string-bound? upper))
-        [[:closed prefix] (if upper [:open upper] [:closed c/vmax])]))))
+        [(prefix-lower-bound prefix)
+         (if upper [:open upper] [:closed c/vmax])]))))
 
 (defn- like-convert-range
   "Restrict scans only where the literal pattern proves a safe bound.
@@ -383,7 +380,7 @@
     false))
 
 (defn- optimize-like
-  [helpers m pred [input pattern {:keys [escape]}] v not?]
+  [helpers source m pred [input pattern {:keys [escape]}] v not?]
   ;; Validate constant patterns before choosing a range. An empty scan may
   ;; never invoke the residual matcher that would otherwise reject them.
   (when (and (= input v)
@@ -395,7 +392,10 @@
     ;; Keep negation as a residual filter, including alongside other ranges.
     (if (and (not not?)
              (= input v)
-             (string? pattern))
+             (string? pattern)
+             (:attr-value-type helpers)
+             (#{:string :db.type/string}
+              ((:attr-value-type helpers) source (:attr m))))
       (like-convert-range m' pattern escape)
       m')))
 
@@ -558,12 +558,7 @@
 
 (defn- guarded-prefix-range
   [^String prefix]
-  ;; NUL suffixes can sort before the bare prefix in the AVE encoding.
-  ;; Widen the lower end and let the residual check the decoded string.
-  (let [last-index (dec (.length prefix))
-        lower      (str (.substring prefix 0 last-index)
-                        (char (dec (int (.charAt prefix last-index)))))]
-    [[:open lower] [:open (prefix-successor prefix)]]))
+  [(prefix-lower-bound prefix) [:open (prefix-successor prefix)]])
 
 (defn- like-union-ranges
   "An OR can restrict a string scan only if every arm supplies a bound."
@@ -600,7 +595,7 @@
                           (every? (fn [ch] (<= 32 (int ch) 126)) %)))
                 args)
     (let [[[lo hi]] (:range (inequality->range {} op args v))]
-      [(if (= c/v0 (second lo)) lo (first (guarded-prefix-range (second lo))))
+      [(if (= c/v0 (second lo)) lo (prefix-lower-bound (second lo)))
        hi])))
 
 (defn- apply-scan-predicate
@@ -633,8 +628,8 @@
         (or (when-some [value (equality-constant v args)]
               (point-ranges helpers source m [value] false))
             (push-residual m pred (activate-var-pred helpers v pred)))
-        like     (optimize-like helpers m pred args v false)
-        not-like (optimize-like helpers m pred args v true)
+        like     (optimize-like helpers source m pred args v false)
+        not-like (optimize-like helpers source m pred args v true)
         (in not-in)
         (let [[input values] args]
           (or (when (and (= 2 (count args))
@@ -822,6 +817,8 @@
                           (= var (first args))
                           (coll? (second args))
                           (not (map? (second args)))
+                          ;; A sorted set can use a different equality.
+                          (not (sorted? (second args)))
                           (or (not complete?)
                               (vector? (second args)) (set? (second args)))
                           (<= (count (second args)) max-prefix-alternatives)
@@ -837,6 +834,10 @@
                             (every? some? domains))
                    (bounded (reduce set/union domains))))
            nil))))))
+
+(defn- unsafe-prefix-order? [[_ value]]
+  (and (string? value)
+       (some #(or (zero? (int %)) (<= 0xD800 (int %))) value)))
 
 (defn- prefix-output-ranges
   [^long length values]
@@ -860,7 +861,13 @@
           :else
           (when-let [range (literal-prefix-range value)]
             (recur (next values) (conj ranges range)))))
-      (if (seq ranges) (combine-ranges ranges) :empty-range))))
+      (cond
+        (empty? ranges) :empty-range
+        ;; A point inside a JVM interval may lie outside its AVE span
+        ;; across the surrogate boundary or at a NUL suffix.
+        (and (< 1 (count ranges))
+             (some #(some unsafe-prefix-order? %) ranges)) nil
+        :else (combine-ranges ranges)))))
 
 (defn- ascii-prefix-domain?
   [^long length values]
