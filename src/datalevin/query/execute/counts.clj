@@ -19,7 +19,7 @@
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
-   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.aggregate :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.index-ir :as index]
@@ -88,30 +88,6 @@
            :groups (mapv slots groups) :distinct distinct
            :tests tests})))))
 
-(defn- access
-  "For few groups, seek once per AVE key. A wide domain can cost more
-  seeks than a single scan of warm columns. Fixed-width distinct keys
-  need only one range count."
-  [database schema {:keys [attrs groups tests]} estimate]
-  (let [store ^Store (:store database)
-        attr (first attrs)
-        pool (.-column-pool store)]
-    (cond
-      (and (= 1 (count attrs))
-           (empty? tests)
-           (or (and (empty? groups)
-                    (not= :db.type/string (:db/valueType (schema attr))))
-               (when-some [keys (evidence/distinct-values
-                                  database attr :grouped-count)]
-                 (<= (long keys) (min 4096 (quot (long estimate) 256))))))
-      :ave
-
-      (and (columns/available? pool (.-lmdb store) attrs 1.0)
-           (some #(and (every? (:slots %) attrs)
-                       (cols/broad-scan? (:rows %) estimate))
-                 (:entries @pool)))
-      :columns)))
-
 (defn- count-program
   [schema {:keys [attrs groups distinct tests]} path]
   (let [keys    (mapv #(vector :key %) groups)
@@ -121,26 +97,28 @@
       (index/counts schema (first attrs) sink)
       (ir/terminal-plan schema attrs false tests nil sink))))
 
-(defn- scalar-plan [database schema parsed elements estimate]
-  (let [store ^Store (:store database)]
-    (when-let [p (shape parsed (vec elements) schema)]
-      (when-let [path (access database schema p estimate)]
-        (let [snapshot (i/schema-snapshot store)
-              base     {:database database :schema schema
-                        :revision (:revision snapshot) :attrs (:attrs p)
-                        :entity (:entity p) :slot-vars (:slot-vars p)
-                        :summary {:operator :counts :access path
-                                  :attributes (:attrs p)
-                                  :estimated-input estimate}}]
-          (when (= schema (:schema snapshot))
-            (when-let [physical (count-program schema p path)]
-              (let [report {:physical-ir physical}]
-                (assoc base :physical-ir physical
-                       :summary (merge (:summary base)
+(defn- scalar-plans [database schema parsed elements estimate]
+  (when-let [p (shape parsed (vec elements) schema)]
+    (let [paths    (planner/count-accesses database schema p estimate)
+          snapshot (when (seq paths) (i/schema-snapshot (:store database)))]
+      (when (= schema (:schema snapshot))
+        (into []
+              (keep
+                (fn [path]
+                  (when-let [ir (count-program schema p path)]
+                    (let [report {:physical-ir ir}]
+                      {:database database :schema schema
+                       :revision (:revision snapshot) :attrs (:attrs p)
+                       :entity (:entity p) :slot-vars (:slot-vars p)
+                       :physical-ir ir
+                       :summary (merge {:operator :counts :access path
+                                        :attributes (:attrs p)
+                                        :estimated-input estimate}
                                        (if (= path :ave)
-                                         report {:columnar report})))))))))))
+                                         report {:columnar report}))}))))
+              paths)))))
 
-(defn plan
+(defn plans
   [{:keys [sources parsed-q rules rels access-plans plan prepare-call]}]
   (let [{:keys [qfind qin qwith]} parsed-q
         database (get sources '$)
@@ -167,12 +145,14 @@
         (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
               estimate (:mcount anchor)
               schema   (db/-schema database)]
-          (or (when (instance? FindRel qfind)
-                (join/count-plan database schema parsed-q elements
-                                 *max-entries*))
-              (when (and (number? estimate)
-                         (<= 4096 (double estimate)))
-                (scalar-plan database schema parsed-q elements estimate))))))))
+          (if (planner/single-entity? parsed-q)
+            (when (and (number? estimate)
+                       (<= 4096 (double estimate)))
+              (scalar-plans database schema parsed-q elements estimate))
+            (when (instance? FindRel qfind)
+              (when-let [choice (join/count-plan database schema parsed-q
+                                                 elements *max-entries*)]
+                [choice]))))))))
 
 (defn- projected
   [^Store store lmdb {:keys [attrs revision summary physical-ir]}]
@@ -207,14 +187,14 @@
       (fn [^Retrieved k]
         (parallel/check!)
         (if (and (= c/normal (.-g k))
-                 (< (.size keys) 4096))
+                 (< (.size keys) planner/count-key-limit))
           (.add keys (.-v k))
           (do (vreset! valid? false) :datalevin/terminate-visit)))
       bounds :avg false)
     (when @valid? keys)))
 
 (defn- indexed
-  [store lmdb {:keys [physical-ir revision schema]}]
+  [store lmdb {:keys [database physical-ir revision schema]}]
   (let [rtx (i/get-rtx lmdb)]
     (try
       (when (= revision (metadata/schema-revision lmdb))
@@ -223,7 +203,10 @@
           (let [distinct (= :distinct-keys kernel)
                 fixed?   (and distinct
                               (not= :string type))
-                keys     (when-not fixed? (small-keys lmdb schema attribute))]
+                keys     (when (and (not fixed?)
+                                    (planner/admit-count-keys?
+                                      database attribute))
+                           (small-keys lmdb schema attribute))]
             (when (or fixed? keys)
               (let [n    (long (i/a-size store attribute))
                     rows (cond

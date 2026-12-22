@@ -18,13 +18,15 @@
    [datalevin.query.access :as access]
    [datalevin.query.access.dependency :as dependency]
    [datalevin.query.plan :as plan]
-   [datalevin.query.source.contract :as contract]
+   [datalevin.query.shape :as shape]
+   [datalevin.query.source.contract :as contract :refer [by-variable columns!]]
    [datalevin.query.source.envelope :as envelope]
    [datalevin.query.source.join-cost :as join-cost]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]))
+   [datalevin.query.source.value :as value
+    :refer [fail! nonnegative-long?]]))
 
 (def ^:private kind-rank
   {:entity-lookup 0 :join 0 :value-lookup 1 :attribute-enumeration 2})
@@ -32,27 +34,8 @@
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
-(defn- nonnegative-id? [x] (and (integer? x)
-                                (<= 0 x Long/MAX_VALUE)))
-
-(defn- variable? [x] (and (symbol? x)
-                          (.startsWith (name x) "?")))
-
-(defn- source-symbol? [x] (and (symbol? x)
-                               (.startsWith (name x) "$")))
-
 (defn- alternative-id? [x] (or (keyword? x) (and (string? x)
                                                  (seq x))))
-
-(defn- columns!
-  [columns check!]
-  (ensure! (vector? columns))
-  (when (seq columns) (contract/binding-columns! columns check!))
-  columns)
-
-(defn- column-map
-  [columns]
-  (into {} (map (juxt :variable identity)) columns))
 
 (def ^:private supplies? dependency/supplies?)
 
@@ -120,8 +103,8 @@
   (let [{:keys [source-symbol region-id scope-id clauses bindings
                 available-inputs required-vars max-alternatives demand]}
         request]
-    (ensure! (and (source-symbol? source-symbol)
-                  (nonnegative-id? region-id)
+    (ensure! (and (shape/source? source-symbol)
+                  (nonnegative-long? region-id)
                   (string? scope-id)
                   (seq scope-id)
                   (integer? max-alternatives)
@@ -131,13 +114,13 @@
     (ensure! (and (vector? clauses)
                   (value/plain-map? bindings)
                   (set? required-vars)
-                  (every? variable? (keys bindings))
-                  (every? variable? required-vars)))
+                  (every? shape/free-var? (keys bindings))
+                  (every? shape/free-var? required-vars)))
     (columns! available-inputs check!)
     (reduce (fn [by-id {:keys [id kind terms] :as clause}]
               (check!)
               (ensure! (and (value/plain-map? clause)
-                            (nonnegative-id? id)
+                            (nonnegative-long? id)
                             (not (contains? by-id id))
                             (#{:pattern :predicate} kind)))
               (when (= :pattern kind)
@@ -185,8 +168,8 @@
                   (= :none (:blocking-state properties))))
     (let [anchor-clause    (get by-id anchor)
           covered-patterns (covered-patterns! by-id covers prefilters anchor)
-          required         (column-map (columns! requires check!))
-          output           (column-map (columns! columns check!))
+          required         (by-variable (columns! requires check!))
+          output           (by-variable (columns! columns check!))
           provided         (into (into bound-vars (keys required))
                                  (keys output))
           covered-vars     (into #{}
@@ -291,7 +274,7 @@
         check! #(control/check-active! ctl)
         by-id  (index-request-clauses! request check!)]
     {:request request :check! check! :by-id by-id
-     :available (column-map (:available-inputs request))
+     :available (by-variable (:available-inputs request))
      :bound-vars (set (keys (:bindings request)))}))
 
 (defn candidate!
@@ -452,8 +435,8 @@
         token  (rt/charge-metadata!
                  runtime [region-id id requires columns after] :planning)]
     (try
-      (ensure! (and (nonnegative-id? region-id)
-                    (nonnegative-id? id)
+      (ensure! (and (nonnegative-long? region-id)
+                    (nonnegative-long? id)
                     (set? after)
                     (or (inl/implements-protocol? plan/IStep step)
                         (inl/implements-protocol? plan/IStepFactory step))))
@@ -619,7 +602,7 @@
              (vswap! charges conj token)))]
      (try
        (ensure!
-         (and (nonnegative-id? region-id)
+         (and (nonnegative-long? region-id)
               (vector? requests)
               (vector? plans)
               (vector? operators)

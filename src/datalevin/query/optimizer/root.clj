@@ -20,6 +20,7 @@
    [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.cyclic :as cyclic]
    [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.grouped-reference :as reference]
@@ -110,7 +111,9 @@
   [{:keys [kind payload]} demand {:keys [context scan-rows group-estimate]}]
   (let [summary (:summary payload)
         plan    (cond-> {:kind kind :choice payload}
-                  (nil? payload) (assoc :context context))
+                  (nil? payload) (assoc :context context)
+                  (#{:counts :fused-aggregate} kind)
+                  (assoc :mode (or (:access summary) (:aggregation summary))))
         rows    (long (estimates/estimated-plan-size context))
         scans   (long (or scan-rows 0))
         size    (if (and (:reduction demand)
@@ -201,11 +204,14 @@
       (memo/optimize (props/logical-plan-key (:graph context))
                      demand evidence family))))
 
-(defn- graph-choice [choice]
-  (when (or agg/*unique-group-aggregation?*
-            (#{:triangle-join :generic-join}
-              (get-in choice [:summary :operator])))
-    choice))
+(defn- graph-choice [generate context]
+  (when triangle/*enabled?*
+    (when-let [choice (generate (assoc context ::cyclic/push-domains?
+                                      triangle/*push-domains?*))]
+      (when (or agg/*unique-group-aggregation?*
+                (#{:triangle-join :generic-join}
+                  (get-in choice [:summary :operator])))
+        choice))))
 
 (defn filtered-product
   "Consider independent products before a selective lookup replaces the
@@ -226,7 +232,7 @@
 (defn indexed-graph
   "An indexed graph may avoid enumerating the binary join orders."
   [context demand]
-  (when-let [choice (graph-choice (triangle/indexed-plan context))]
+  (when-let [choice (graph-choice cyclic/indexed-plan context)]
     (let [rows (when (empty? (:plan context))
                  (reduce + 0 (vals (:sizes choice))))
           memo (optimize context demand nil [choice] rows)]
@@ -239,17 +245,18 @@
                      (seq (:aggregates demand)))
         product (when reduce? (factored/plan context))
         choices (when specialize?
-                  (remove nil?
-                          [(when reduce? (counts/plan context))
-                           (when reduce? (fused/plan context))
-                           (when reduce? (reference/plan context))
-                           product
-                           (when (and reduce?
-                                      shared/*enabled?*)
-                             (neighbor/plan context))
-                           (when (nil? (:result-set context))
-                             (column/plan context))
-                           (graph-choice (triangle/plan context))]))]
+                  (concat
+                    (when reduce? (counts/plans context))
+                    (when reduce? (fused/plans context))
+                    (remove nil?
+                            [(when reduce? (reference/plan context))
+                             product
+                             (when (and reduce?
+                                        shared/*enabled?*)
+                               (neighbor/plan context))
+                             (when (nil? (:result-set context))
+                               (column/plan context))
+                             (graph-choice cyclic/plan context)])))]
     (optimize context demand product choices nil)))
 
 (defn extend-access

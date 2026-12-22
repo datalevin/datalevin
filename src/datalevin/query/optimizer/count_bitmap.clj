@@ -16,6 +16,7 @@
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.query.optimizer.count-anchor :as anchor]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as plan]
@@ -73,7 +74,9 @@
                  (nil? (:pred options))
                  (nil? (:fidx options))
                  (#{:db.type/long :db.type/ref} (:db/valueType props))
-                 (not (:db/noindex props)))
+                 (not (:db/noindex props))
+                 (evidence/admit-positions?
+                   database :count-presence presence 1))
         (assoc access
                :postings (select-keys (schema attr) [:db/aid :db/valueType])
                :presence (select-keys props [:db/aid :db/valueType])

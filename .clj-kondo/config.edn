@@ -4,11 +4,11 @@
    datalevin.protocol.context/with-compression hooks.datalevin/with-binding
    datalevin.search/candidate-array hooks.datalevin/candidate-array
    datalevin.util/cond+ hooks.datalevin/cond-plus
-   datalevin.util/defcomp hooks.datalevin/defcomp
+   datalevin.util/defcomp hooks.datalevin/defn-like
    datalevin.util/deftype+ hooks.datalevin/deftype-plus
    datalevin.util/import-macro hooks.datalevin/import-macro
    datalevin.interpret/inter-fn hooks.datalevin/inter-fn
-   datalevin.interpret/definterfn hooks.datalevin/definterfn
+   datalevin.interpret/definterfn hooks.datalevin/defn-like
    datalevin.conn/with-conn hooks.datalevin/with-binding
    datalevin.conn/with-kv hooks.datalevin/with-binding
    datalevin.conn/with-transaction hooks.datalevin/with-binding
@@ -22,7 +22,7 @@
    datalevin.lmdb/with-compatibility-transaction-kv hooks.datalevin/with-binding
    datalevin.compression-test/with-kv hooks.datalevin/with-binding
    datalevin.compression-test/with-directory hooks.datalevin/with-binding
-   pod.huahaiy.datalevin/defpodfn hooks.datalevin/defpodfn
+   pod.huahaiy.datalevin/defpodfn hooks.datalevin/defn-like
    datalevin.test-adapter.client/with-transaction hooks.datalevin/with-binding
    datalevin.test-adapter.client/with-transaction-kv hooks.datalevin/with-binding
    pod.huahaiy.datalevin/with-transaction hooks.datalevin/with-binding

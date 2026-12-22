@@ -24,11 +24,8 @@
    [clojure.set :as set]
    [clojure.walk :as walk]
    [datalevin.parser :as parser]
-   [datalevin.query.shape :as shape]
+   [datalevin.query.shape :as shape :refer [free-var? source?]]
    [datalevin.rules.clause :as rule]))
-
-(defn- lvar? [x] (and (symbol? x) (.startsWith (name x) "?")))
-(defn- src? [x] (and (symbol? x) (.startsWith (name x) "$")))
 
 (defn- clause-sources
   "Collect sources from clauses and all reachable rule bodies. Visit each
@@ -38,9 +35,9 @@
          unseen  (group-by ffirst rules)
          sources #{}]
     (let [forms   (tree-seq coll? seq clauses)
-          sources (cond-> (into sources (filter src?) forms)
+          sources (cond-> (into sources (filter source?) forms)
                     (some #(not (and (sequential? %)
-                                     (src? (first %)))) clauses)
+                                     (source? (first %)))) clauses)
                     (conj '$))
           calls   (when (seq unseen)
                     (into #{}
@@ -56,7 +53,7 @@
         sources))))
 
 (defn- vars [form]
-  (into #{} (filter lvar?) (tree-seq coll? seq form)))
+  (into #{} (filter free-var?) (tree-seq coll? seq form)))
 
 (defn query-map
   "The map form of a query, or nil for syntax this rewrite leaves alone."
@@ -76,7 +73,7 @@
   (when (and (seq? element)
              (#{'count 'sum} (first element))
              (= 2 (count element))
-             (lvar? (second element)))
+             (free-var? (second element)))
     [(first element) (second element)]))
 
 (defn candidate
@@ -85,7 +82,7 @@
   (when-let [qm (query-map form)]
     (when (and (vector? (:find qm))
                (some aggregate (:find qm))
-               (next (filter src? (:in qm))))
+               (next (filter source? (:in qm))))
       qm)))
 
 (defn- pattern
@@ -93,7 +90,7 @@
   [clause]
   (when (and (vector? clause)
              (= 4 (count clause))
-             (src? (nth clause 0))
+             (source? (nth clause 0))
              (keyword? (nth clause 2))
              (not (coll? (nth clause 3))))
     {:source (nth clause 0) :e (nth clause 1) :a (nth clause 2)
@@ -124,10 +121,10 @@
              (= (count in) (count arguments)))
     (reduce (fn [m [binding argument]]
               (cond
-                (src? binding)  (assoc-in m [:sources binding] argument)
-                (lvar? binding) (assoc-in m [:scalars binding] argument)
-                (= '% binding)  (assoc m :rules argument)
-                :else           m))
+                (source? binding)   (assoc-in m [:sources binding] argument)
+                (free-var? binding) (assoc-in m [:scalars binding] argument)
+                (= '% binding)      (assoc m :rules argument)
+                :else               m))
             {} (map vector in arguments))))
 
 (defn- fresh
@@ -145,7 +142,7 @@
                              d        (get descriptors src)]
                        :when (and d
                                   (= 1 (count entities))
-                                  (lvar? (first entities))
+                                  (free-var? (first entities))
                                   (set/subset?
                                     aggregated
                                     (into entities (map :v) ps)))]
@@ -160,7 +157,9 @@
     :value-type  (get-in descriptor [:pattern-contract :attributes a k])))
 
 (defn- rule-call? [clause]
-  (and (seq? clause) (symbol? (first clause)) (not (src? (first clause)))
+  (and (seq? clause)
+       (symbol? (first clause))
+       (not (source? (first clause)))
        (not ('#{not not-join or or-join and} (first clause)))))
 
 (defn- single-rules
@@ -172,7 +171,7 @@
                   (let [[[head & body]] branches]
                     (when (and (= 1 (count branches))
                                (seq? head)
-                               (every? lvar? (rest head))
+                               (every? free-var? (rest head))
                                (not-any? #(or (rule-call? %)
                                               (some rule-call?
                                                     (when (seq? %) %)))
@@ -238,7 +237,7 @@
     (when (and qm
                (nil? *math-context*)
                (vector? (:find qm))
-               (every? #(or (lvar? %) (aggregate %)) (:find qm))
+               (every? #(or (free-var? %) (aggregate %)) (:find qm))
                (some aggregate (:find qm))
                (vector? (:where qm))
                (every? #(#{:find :with :in :where :having :timeout
@@ -249,7 +248,7 @@
       (let [in         (or (:in qm) '[$])
             {:keys [sources scalars rules]} (inputs in arguments)
             elements   (:find qm)
-            groups     (filterv lvar? elements)
+            groups     (filterv free-var? elements)
             aggregates (keep aggregate elements)
             aggregated (set (map second aggregates))
             with       (set (:with qm))
@@ -304,7 +303,7 @@
                        ;; grouping. Bindings of rest variables stay outside.
                        (empty? (set/intersection
                                  a-vars
-                                 (vars (remove #(or (src? %) (lvar? %)
+                                 (vars (remove #(or (source? %) (free-var? %)
                                                     (= '% %))
                                                in))))
                        (seq reach)
@@ -396,7 +395,7 @@
                         n     (count (rest (first heads)))]
                     (when (and (< 1 (count branches))
                                (every? #(and (seq? %)
-                                             (every? lvar? (rest %))
+                                             (every? free-var? (rest %))
                                              (= n (count (rest %))))
                                        heads)
                                (not-any? #(or (rule-call? %)
@@ -482,7 +481,7 @@
     (when (and qm
                (every? #{:find :in :where :timeout :query-source} (keys qm))
                (vector? (:find qm))
-               (every? lvar? (:find qm))
+               (every? free-var? (:find qm))
                (vector? (:where qm)))
       (let [in    (or (:in qm) '[$])
             rules (:rules (inputs in arguments))
@@ -516,10 +515,10 @@
           patterns (keep pattern where)]
       (and (vector? find)
            (vector? where)
-           (every? lvar? find)
+           (every? free-var? find)
            (every? #(or (pattern %) (predicate? %)) where)
            (= 1 (count (into #{} (map :source) patterns)))
-           (some #(and (lvar? (:e %))
+           (some #(and (free-var? (:e %))
                        (not (contains? out (:e %))))
                  patterns)))))
 
@@ -531,14 +530,14 @@
   return only those groups. Decline if the remaining clauses still need
   a column supplied only by the partial rows."
   [{:keys [inner outer]}]
-  (let [grouping  (filterv lvar? (:find inner))
+  (let [grouping  (filterv free-var? (:find inner))
         [joined]  (peek (:in outer))
         where     (:where outer)
         bound     (into #{}
                         (comp (filter #(and (vector? %)
                                             (not (seq? (first %)))))
                               (mapcat identity)
-                              (filter lvar?))
+                              (filter free-var?))
                         where)
         keys      (filterv bound grouping)
         ;; Split excludes grouping keys bound by other inputs. Only keys
@@ -562,7 +561,8 @@
   [m a b]
   (cond
     (nil? m) nil
-    (and (lvar? a) (lvar? b))
+    (and (free-var? a)
+         (free-var? b))
     (if-let [to (get m b)]
       (when (= to a) m)
       (when-not (contains? (set (vals m)) a)
@@ -605,13 +605,13 @@
                                  (= source (:source p) (:source d))
                                  (= entity (:e p) (:e d))
                                  (= (:a p) (:a d))
-                                 (lvar? (:v p)))))
+                                 (free-var? (:v p)))))
                         (range (count wa)))]
         (when (= 1 (count at))
           (let [k     (first at)
                 v     (:v (pattern (wa k)))
                 fixed (into {} (map (juxt identity identity))
-                            (cons entity (filter lvar? (:in qa))))
+                            (cons entity (filter free-var? (:in qa))))
                 m     (reduce (fn [m i]
                                 (if (= i k)
                                   m

@@ -6,7 +6,7 @@
    [datalevin.relation :as relation]
    [datalevin.rules.relation :as rule-relation]
    [datalevin.query.source.access :as access]
-   [datalevin.query.source.contract :as contract]
+   [datalevin.query.source.contract :refer [by-variable columns!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [fail!]])
@@ -22,12 +22,6 @@
 
 (defn- unsupported! [] (fail! :query-source/unsupported :planning))
 
-(defn- columns! [columns check!]
-  (ensure! (vector? columns))
-  (when (seq columns) (contract/binding-columns! columns check!))
-  columns)
-
-(defn- by-variable [columns] (into {} (map (juxt :variable identity)) columns))
 (defn- clean [columns] (mapv #(select-keys % [:variable :type :nullable?])
                              columns))
 

@@ -236,6 +236,16 @@
     (*' factor (long charge))
     (.multiply (BigInt/valueOf factor) ^BigInt (bigint charge))))
 
+(defn nonnegative-long?
+  "True for integer counts, limits and IDs representable as a nonnegative long."
+  [x]
+  (and (integer? x)
+       (<= 0 x Long/MAX_VALUE)))
+
+(defn positive-long? [x]
+  (and (nonnegative-long? x)
+       (pos? (long x))))
+
 (defn at-most?
   "Compare against a long bound, preserving exact charges and deadlines beyond
   it."

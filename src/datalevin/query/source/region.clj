@@ -5,6 +5,7 @@
   (:require
    [clojure.set :as set]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.expression :as expression]
@@ -18,10 +19,6 @@
 
 (defn- ensure! [ok]
   (when-not ok (fail! :query-source/invalid :planning)))
-
-(defn- variable? [x]
-  (and (symbol? x)
-       (.startsWith (name x) "?")))
 
 (defn- vars [node check! reserve!]
   ;; Scope analysis inspects syntax, not nested constant data.
@@ -209,7 +206,7 @@
                       (every? #(instance? Rule %) rules)
                       (value/plain-map? bindings)
                       (set? input-vars)))
-        (ensure! (and (every? variable? input-vars)
+        (ensure! (and (every? shape/free-var? input-vars)
                       (reduce-kv (fn [_ v _] (if (contains? input-vars v) true
                                                (reduced false)))
                                  true bindings)))
@@ -234,8 +231,7 @@
                   entry (entries-by-source default-source)]
               (ensure! (and (every? #{:default-source :rule-relations
                                       :literal-vars} (keys compiler-context))
-                            (symbol? default-source)
-                            (.startsWith (name default-source) "$")
+                            (shape/source? default-source)
                             (or (nil? entry) (:native entry))
                             (value/plain-map? rule-relations)))
               (when (some? literal-vars)
@@ -247,8 +243,7 @@
                                     header))))
           (doseq [entry entries]
             (own! (rt/charge-metadata! runtime (:symbol entry) :inputs))
-            (ensure! (and (symbol? (:symbol entry))
-                          (.startsWith (name (:symbol entry)) "$"))))
+            (ensure! (shape/source? (:symbol entry))))
           (letfn [(external? [node inherited seen depth]
                     (check!)
                     (when (> (long depth) 128)

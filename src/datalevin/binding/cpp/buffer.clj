@@ -94,13 +94,6 @@
       (bf/release-buffer! buffer)
       (catch Throwable _))))
 
-(defn close-cursor-quiet!
-  [^Cursor cur]
-  (when cur
-    (try
-      (.close cur)
-      (catch Throwable _))))
-
 (defn- flag-value
   "flag key to int value, cover all flags"
   [k]

@@ -108,7 +108,8 @@
     (when (and attr
                (nil? range)
                (nil? val)
-               (not (:db/noindex (schema attr))))
+               (not (:db/noindex (schema attr)))
+               (evidence/admit-positions? database :count-key attr 1))
       (let [rows (long (db/-count database [nil attr nil]))]
         (when (<= 1 rows scan-row-limit)
           ;; Compile the same entity checks with the join attribute as the

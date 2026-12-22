@@ -34,7 +34,7 @@
     (when-not (neg? (.-version view))
       (.-version view))))
 
-(defn- reader-current? [lmdb]
+(defn reader-current? [lmdb]
   (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
 
 (defn committed-revision ^long [lmdb]

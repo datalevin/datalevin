@@ -783,25 +783,29 @@
   (let [cap (long cap)]
     (if (:exact? group)
       (bounded-pattern-output-count context source pattern cap)
-      (let [[_ attr value] pattern
-            input-rows     (long (:rows group))
-            scan-rows      (long (db/-count source [nil attr nil]))
-            cardinality-many?
-            (= :db.cardinality/many
-               (get-in (db/-schema source) [attr :db/cardinality]))
-            value-var?     (shape/binding-var? value)
-            existence?     (or (= value '_) (shape/placeholder? value))
-            estimated
-            (if (and entity-bound?
-                     (or existence?
-                         (not value-var?)
-                         (not cardinality-many?)))
-              (min input-rows scan-rows)
-              (long
-                (min (double scan-rows)
-                     (Math/ceil (* (double input-rows)
-                                   (double c/magic-link-ratio))))))]
-        (cap-output-count estimated cap)))))
+      (if (evidence/admit-positions?
+            source :bound-population (second pattern) 1)
+        (let [[_ attr value] pattern
+              input-rows     (long (:rows group))
+              scan-rows      (long (db/-count source [nil attr nil]))
+              cardinality-many?
+              (= :db.cardinality/many
+                 (get-in (db/-schema source) [attr :db/cardinality]))
+              value-var?     (shape/binding-var? value)
+              existence?     (or (= value '_) (shape/placeholder? value))
+              estimated
+              (if (and entity-bound?
+                       (or existence?
+                           (not value-var?)
+                           (not cardinality-many?)))
+                (min input-rows scan-rows)
+                (long
+                  (min (double scan-rows)
+                       (Math/ceil (* (double input-rows)
+                                     (double c/magic-link-ratio))))))]
+          (cap-output-count estimated cap))
+        ;; The missing input bound cannot certify an affordable expansion.
+        (unchecked-inc cap)))))
 
 (defn project-bound-patterns-with-cost
   "Project a complete propagation chain without reading its output tuples.

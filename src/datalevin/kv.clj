@@ -835,6 +835,14 @@
     (.-db ^KVLMDB db)
     db))
 
+(defn ^:no-doc environment-view
+  "Borrow the environment for shared indexes. Its lifetime extends past
+  any individual transaction or client handle."
+  [db]
+  (let [raw  (raw-lmdb db)
+        base (if (l/writing? raw) (cpp/committed-view raw) raw)]
+    (if (instance? KVLMDB db) (->KVLMDB base nil) base)))
+
 (defn read-value-result
   "A synchronous encoded point-read result for negotiated remote reads.
   Declared custom DBIs retain their logical codec and native receiver behavior."

@@ -237,10 +237,6 @@
    (let [owner (identity-owner db resolution)]
      [(if owner (dissoc entity (.-attr resolution)) entity) owner])))
 
-(defn validate-upserts
-  [entity upserts]
-  (vld/validate-upserts entity upserts tempid?))
-
 (def builtin-fn?
   #{:db.fn/call
     :db.fn/cas

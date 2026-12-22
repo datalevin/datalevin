@@ -76,7 +76,8 @@
       (vswap! state update :aborted-transaction-closes dissoc db-name)
       true)))
 
-(defn- message-db-name
+(defn message-db-name
+  "Resolve the database name used for runtime access and replica checks."
   [{:keys [args db-name]}]
   (when-let [db-name (or db-name (nth args 0 nil))]
     (if (string? db-name)

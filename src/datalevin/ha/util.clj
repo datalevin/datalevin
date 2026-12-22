@@ -16,6 +16,51 @@
   (:import
    [java.util.concurrent ExecutorService TimeUnit]))
 
+(defn- run-command-with-timeout
+  "Run a fencing or clock-skew hook and capture its combined output."
+  [cmd env timeout-ms]
+  (try
+    (let [builder (ProcessBuilder. ^java.util.List (mapv str cmd))
+          env-map (.environment builder)]
+      (doseq [[k v] env]
+        (.put env-map (str k) (str v)))
+      (.redirectErrorStream builder true)
+      (let [process (.start builder)]
+        (if (.waitFor process (long timeout-ms) TimeUnit/MILLISECONDS)
+          (let [exit (.exitValue process)]
+            {:ok?    (zero? exit)
+             :exit   exit
+             :output (try
+                       (slurp (.getInputStream process) :encoding "UTF-8")
+                       (catch Exception _ ""))})
+          (do
+            (.destroy process)
+            (when-not (.waitFor process 200 TimeUnit/MILLISECONDS)
+              (.destroyForcibly process))
+            {:ok? false :reason :timeout :timeout-ms timeout-ms}))))
+    (catch Exception e
+      {:ok? false :reason :exception :message (ex-message e)})))
+
+(defn run-hook
+  "Run a configured HA hook. When supplied, parse-output validates successful
+  command output before deciding whether to retry."
+  [{:keys [cmd timeout-ms retries retry-delay-ms]} env parse-output]
+  (let [max-attempts   (inc (long (or retries 0)))
+        timeout-ms     (long (or timeout-ms 3000))
+        retry-delay-ms (long (or retry-delay-ms 1000))]
+    (loop [attempt 1]
+      (let [result (run-command-with-timeout cmd env timeout-ms)
+            result (if (and (:ok? result)
+                            parse-output)
+                     (merge result (parse-output (:output result)))
+                     result)]
+        (if (and (not (:ok? result))
+                 (< attempt max-attempts))
+          (do
+            (Thread/sleep retry-delay-ms)
+            (recur (inc attempt)))
+          (assoc result :attempt attempt))))))
+
 (defn ha-now-ms [] (System/currentTimeMillis))
 
 (defn ha-now-nanos [] (System/nanoTime))

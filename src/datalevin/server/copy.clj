@@ -50,48 +50,44 @@
         {:keys [read-bf write-bf wire-opts]} @state
         ^SocketChannel ch                    (.channel skey)
         buffer-v                             (volatile! read-bf)
-        data                                 (transient [])
         decode-error                         (volatile! nil)
         reader                               nv/*wire-reader*
-        read-native                          (fn [type-name payload]
-                                               (if @decode-error
-                                                 (UUID/randomUUID)
-                                                 (try
-                                                   (reader type-name payload)
-                                                   (catch Exception e
-                                                     (vreset! decode-error e)
-                                                     (UUID/randomUUID)))))]
+        read-native
+        (fn [type-name payload]
+          (if @decode-error
+            (UUID/randomUUID)
+            (try
+              (reader type-name payload)
+              (catch Exception e
+                (vreset! decode-error e)
+                (UUID/randomUUID)))))]
     (connection/write-message skey write-bf {:type :copy-in-response} wire-opts)
     ;; The connection owner has compacted the opening request.
     ;; Any coalesced copy batches already in read-bf belong to this transfer.
-    (loop []
+    (loop [data (transient [])]
       (connection/begin-read! skey)
       (let [msg (try
                   (binding [nv/*wire-reader* read-native]
                     (p/receive-ch! ch buffer-v wire-opts nil nil))
                   (finally
-                     (vswap! state assoc :read-bf @buffer-v)
-                     (connection/end-read! skey)))]
+                    (vswap! state assoc :read-bf @buffer-v)
+                    (connection/end-read! skey)))]
         (if (map? msg)
-          (let [{:keys [type]} msg]
-            (case type
-              :copy-done :break
-              :copy-fail (raise "Client error while loading data" {})
-              (raise "Receive unexpected message while loading data"
-                       {:msg msg})))
-          (do
-            (when-not @decode-error
-              (doseq [d msg] (conj! data d)))
-            (recur)))))
-    ;; Drain through :copy-done before reporting a decode failure so the next
-    ;; request starts at a message boundary and no partial transaction runs.
-    (when-let [e @decode-error] (throw e))
-    (let [txs (persistent! data)]
-      (log/debug "Copied in" (count txs) "data items")
-      txs)))
+          (case (:type msg)
+            :copy-done
+            (do
+              ;; Drain through :copy-done before reporting a decode failure.
+              ;; The next request must start at a message boundary.
+              (when-let [e @decode-error] (throw e))
+              (let [txs (persistent! data)]
+                (log/debug "Copied in" (count txs) "data items")
+                txs))
+            :copy-fail (raise "Client error while loading data" {})
+            (raise "Receive unexpected message while loading data" {:msg msg}))
+          (recur (if @decode-error data (reduce conj! data msg))))))))
 
 (defn copy-out
-  "Continiously write data out to client in batches"
+  "Continuously write data out to client in batches"
   ([deps ^SelectionKey skey data batch-size]
    (copy-out deps skey data batch-size nil nil))
   ([deps ^SelectionKey skey data batch-size copy-meta]

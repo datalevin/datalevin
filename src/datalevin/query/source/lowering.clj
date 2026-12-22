@@ -11,6 +11,7 @@
   "Finite attribute lowering for an owned logical EAV occurrence. Descriptors
   are already captured/validated; this compiler helper never calls a source."
   (:require
+   [datalevin.query.shape :as shape]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
@@ -19,9 +20,6 @@
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :clauses)))
 
-(defn- variable? [x] (and (symbol? x)
-                          (.startsWith (name x) "?")))
-
 (defn- term!
   [term]
   (ensure!
@@ -29,7 +27,7 @@
          (case (first term)
            :ignore (= 1 (count term))
            :var    (and (= 2 (count term))
-                        (variable? (second term)))
+                        (shape/free-var? (second term)))
            :const  (= 2 (count term))
            false))))
 
@@ -146,9 +144,9 @@
              (= 3 (count (:terms clause)))))
       (ensure!
         (and (value/plain-map? bindings)
-             (every? variable? (keys bindings))
+             (every? shape/free-var? (keys bindings))
              (set? available-vars)
-             (every? variable? available-vars)))
+             (every? shape/free-var? available-vars)))
       (doseq [term (:terms clause)]
         (term! term))
       (let [attributes (get-in descriptor [:pattern-contract :attributes])]

@@ -317,6 +317,23 @@
     (d/drop-dbi kv "a")
     (is (= #{"b" "new"} (set (d/list-dbis kv))))))
 
+(deftest range-counts-respect-direction-and-multiplicity
+  (d/with-kv [kv nil]
+    (d/open-list-dbi kv "items")
+    (doseq [k [1 2 3]]
+      (d/put-list-items kv "items" k (vec (range k)) :long :long))
+    (d/with-read-transaction [view kv]
+      (doseq [[bounds keys values] [[[:all] 3 6]
+                                    [[:closed-open 1 3] 2 3]
+                                    [[:open-closed-back 3 1] 2 3]
+                                    [[:open-closed 1 3] 2 5]
+                                    [[:closed-open-back 3 1] 2 5]
+                                    [[:greater-than 3] 0 0]]]
+        (testing (str bounds)
+          (is (= keys (d/key-range-count view "items" bounds :long)))
+          (is (= values (d/key-range-list-count view "items" bounds :long)))
+          (is (= values (d/list-range-count view "items" bounds :long))))))))
+
 (deftest nested-scans-retain-their-bounds
   (d/with-kv [kv nil]
     (d/open-dbi kv "a")

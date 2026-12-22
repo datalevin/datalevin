@@ -211,14 +211,17 @@
   "Building requires a separate EAV scan. At SF1 it cost roughly as
   much as the savings on two populations of qualifying rows. Require
   that much prior work on this snapshot before paying for the scan."
-  [^Store store attrs schema population fraction]
-  (let [population (long population)
+  [^DB database attrs schema population fraction]
+  (let [^Store store (.-store database)
+        population (long population)
         fields     (vec (sort-by #(:db/aid (schema %)) attrs))
         layout     (columns/layout schema fields nil true)
         workers    (parallel/participants
                      population parallel/*scan-rows-per-worker*)
         limit      (long (get @(.-column-pool store) :limit 0))]
     (when (and (<= (columns/full-bytes layout population workers) limit)
+               (evidence/admit-positions?
+                 database :grouped-column (last attrs) 1)
                (>= (long (i/a-size store (last attrs))) population))
       {:attrs attrs :workers workers :column-layout layout
        :observation-weight (* 0.5 (double fraction))
@@ -262,7 +265,7 @@
                    (>= (long refs) population)
                    (pos? (long (get @pool :limit 0)))
                    (EavProjection/selectiveAvailable))
-              (build-plan store attrs schema population fraction))]
+              (build-plan database attrs schema population fraction))]
         (when plan
           (assoc plan :physical-ir (column-program schema attrs window)))))))
 
@@ -335,7 +338,10 @@
           (let [store (.-store ^DB database)
                 {:keys [schema revision]} (i/schema-snapshot store)]
             (when-let [shape (query-shape parsed-q (get graph '$) schema)]
-              (when-let [choice (price-plan database shape (peek plans)
-                                            schema)]
-                (assoc choice :database database :lmdb lmdb
-                       :schema schema :schema-revision revision)))))))))
+              (when (evidence/admit-positions?
+                      database :grouped-population
+                      (select-keys shape [:date-attr :window :ref-attr]) 3)
+                (when-let [choice (price-plan database shape (peek plans)
+                                              schema)]
+                  (assoc choice :database database :lmdb lmdb
+                         :schema schema :schema-revision revision))))))))))

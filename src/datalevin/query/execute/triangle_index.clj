@@ -66,27 +66,6 @@
             (plan-at database lmdb rtx attrs choose)
             (finally (i/return-rtx lmdb rtx))))))))
 
-(defn plan [database attrs cycle? columns]
-  (reference-plan
-    database attrs
-    (fn [props sizes]
-      ;; Rotate a directed cycle to start with the smallest relation.
-      ;; At equal sizes prefer a single-valued driver to avoid repeat seeks.
-      (let [rank   (fn [i]
-                     (let [attr (attrs i)]
-                       [(sizes attr)
-                        (= :db.cardinality/many (:db/cardinality (props attr)))
-                        attr]))
-            offset (if cycle? (long (first (sort-by rank (range 3)))) 0)
-            attrs  (mapv #(attrs (mod (+ (long %) offset) 3)) (range 3))]
-        (when-let [access (planner/choose-access props sizes attrs cycle?
-                                                 *access*)]
-          {:attrs   attrs
-           :columns (mapv #(mod (- (long %) offset) 3) columns)
-           :access  access
-           :summary {:attributes attrs :access access
-                     :input-rows (mapv sizes attrs)}})))))
-
 (defn on-snapshot
   "Retry the ordinary plan if attribute IDs changed since planning."
   [{:keys [lmdb revision]} run]

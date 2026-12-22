@@ -8,14 +8,20 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.aggregate
-  "Prove when collection already supplies distinct aggregate inputs."
+  "Prove aggregate input identity and choose bounded group and count paths."
   (:require
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query.optimizer.requirements :as req])
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.plan.columns :as cols]
+   [datalevin.storage.columns :as columns]
+   [datalevin.storage.scan :as scan])
   (:import
-   [datalevin.parser Pattern PlainSymbol Variable]))
+   [datalevin.parser Pattern PlainSymbol Variable]
+   [datalevin.storage Store]))
 
 (def exact-count-types
   ;; Query tuple keys and count-distinct use different equality for decimal
@@ -128,3 +134,84 @@
                           (assoc :from 'count-distinct :to 'count
                                  :proof :distinct-find-input))
                      selected)}))
+
+(defn group-domain-fits?
+  "Bound the group product for scans and column builds. Reserve the
+  overflow key too. A declined field cannot certify a small domain."
+  [database schema groups fields binary limit]
+  (loop [[group & more] groups
+         left           (long limit)]
+    (if group
+      (when (pos? left)
+        (let [attr (get fields group)
+              n    (cond
+                     attr
+                     (when (and (< left Long/MAX_VALUE)
+                                (evidence/admit-positions?
+                                  database :aggregate-domain
+                                  {:attribute attr :limit left} (inc left)))
+                       (let [lmdb (.-lmdb ^Store (:store database))]
+                         (allowance/record! :aggregate-domain :domain-count)
+                         (scan/bounded-attribute-cardinality
+                           lmdb schema attr left)))
+                     (contains? binary group) 2)]
+          (and n
+               (<= 1 (long n) left)
+               (recur more (quot left (long n))))))
+      true)))
+
+(def ^:const count-key-limit 4096)
+
+(defn single-entity?
+  "Scalar scans require a single entity variable. Both lookup chains and
+  pair expansions require at least two. Each generator still validates
+  every field against the schema."
+  [parsed]
+  (let [entities (into #{}
+                       (comp (filter #(instance? Pattern %))
+                             (map #(get-in % [:pattern 0 :symbol])))
+                       (:qwhere parsed))]
+    (= 1 (count entities))))
+
+(defn scan-choices
+  "The domain proof and the order sample are independent. Share the
+  immutable row program, keeping partitioning local to the ordered plan."
+  [small? ordered base]
+  (cond-> []
+    small? (conj base)
+    (and ordered
+         (#{:full :selective} (get-in base [:materialization :mode])))
+    (conj (-> base
+              (assoc :ordered-aggregation ordered :parallel? true)
+              (assoc-in [:summary :aggregation] :ordered)))))
+
+(defn count-accesses
+  "For few groups, seek once per AVE key. A wide domain can cost more
+  seeks than a single scan of warm columns. Fixed-width distinct keys
+  need only one range count."
+  [database schema {:keys [attrs groups tests]} estimate]
+  (let [^Store store (:store database)
+        attr         (first attrs)
+        pool         (.-column-pool store)]
+    (cond-> []
+      (and (= 1 (count attrs))
+           (empty? tests)
+           (or (and (empty? groups)
+                    (not= :db.type/string (:db/valueType (schema attr))))
+               (when-some [keys (evidence/distinct-values
+                                  database attr :grouped-count)]
+                 (<= (long keys)
+                     (min count-key-limit (quot (long estimate) 256))))))
+      (conj :ave)
+
+      (and (columns/available? pool (.-lmdb store) attrs 1.0)
+           (some #(and (every? (:slots %) attrs)
+                       (cols/broad-scan? (:rows %) estimate))
+                 (:entries @pool)))
+      (conj :columns))))
+
+(defn admit-count-keys?
+  "A predicted key count can select AVE but cannot prove completeness.
+  Reserve the entire live check including the first excess key."
+  [database attr]
+  (evidence/admit-positions? database :count-keys attr (inc count-key-limit)))

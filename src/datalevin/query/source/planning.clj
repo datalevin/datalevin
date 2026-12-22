@@ -12,6 +12,7 @@
   compiler supplies actual typed region interfaces before acquisition."
   (:require
    [datalevin.parser :as parser]
+   [datalevin.query.shape :as shape]
    [datalevin.query.source :as source]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.binding :as binding]
@@ -181,8 +182,7 @@
                                               :source
                                               :native)}
                                   (set (keys entry)))
-                               (symbol? (:symbol entry))
-                               (.startsWith (name (:symbol entry)) "$"))))
+                               (shape/source? (:symbol entry)))))
 
              entries  (collection/capture-entries! child entries)
              seen     (or (::descriptors runtime) (IdentityHashMap.))

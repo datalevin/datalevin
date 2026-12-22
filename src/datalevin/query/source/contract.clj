@@ -8,9 +8,14 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.contract
-  "Pure v2 type/pattern helpers and captured cursor request construction."
+  "Shared v2 request fields and type, column and pattern validation."
   (:require
+   [datalevin.query.shape :as shape]
    [datalevin.query.source.value :as v :refer [fail!]]))
+
+(def context-keys
+  [:spi-version :features :query-id :authorization :consistency :control
+   :limits])
 
 (defn- ensure! [ok phase]
   (when-not ok (fail! :query-source/invalid phase)))
@@ -27,22 +32,6 @@
 
 (defn- nonempty-string? [x] (and (string? x)
                                  (pos? (count x))))
-
-(defn- variable? [x] (and (symbol? x)
-                          (.startsWith (name x) "?")))
-
-(defn cursor-request
-  "Build the v2 open envelope from captured context and a selected plan.
-  Planning inputs belong to the session's handle, not the cursor request."
-  [context source-symbol definition-fingerprint alternative]
-  (assoc (select-keys context [:spi-version :features :query-id :authorization
-                               :consistency :control :limits])
-         :source-symbol source-symbol
-         :definition-fingerprint definition-fingerprint
-         :scope-id (:scope-id alternative)
-         :region-id (:region-id context)
-         :alternative-id (:id alternative)
-         :plan (:plan alternative)))
 
 (defn type!
   ([t] (type! t nil))
@@ -75,7 +64,7 @@
   (fields! column #{:type :nullable? :variable} #{} :descriptor)
   (type! (:type column) check!)
   (ensure! (and (boolean? (:nullable? column))
-                (variable? (:variable column)))
+                (shape/free-var? (:variable column)))
            :descriptor))
 
 (defn binding-columns!
@@ -91,6 +80,16 @@
    (ensure! (= (count columns) (count (set (map :variable columns))))
             :batch)
    columns))
+
+(defn columns!
+  "Planning allows an empty layout. Dependent bindings must be nonempty."
+  [columns check!]
+  (ensure! (vector? columns) :planning)
+  (when (seq columns) (binding-columns! columns check!))
+  columns)
+
+(defn by-variable [columns]
+  (into {} (map (juxt :variable identity)) columns))
 
 (defn pattern-contract!
   ([contract] (pattern-contract! contract nil))
@@ -115,7 +114,7 @@
     (and (vector? term)
          (case (first term)
            :var    (and (= 2 (count term))
-                        (variable? (second term)))
+                        (shape/free-var? (second term)))
            :const  (and (= 2 (count term))
                         (try (v/value-charge
                                (second term)

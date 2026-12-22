@@ -70,6 +70,34 @@
             ExceptionInfo #"Server query cannot call unregistered function"
             (d/q q rows host))))))
 
+(deftest function-inputs-in-join-branches
+  (let [rows [[1 :selected true] [2 :selected true] [3 :selected false]
+              [1 :value 1] [2 :value 2] [3 :value 3]]
+        q    '[:find ?e ?out :in $ ?pred ?f
+               :where [?e :selected true]
+               (or-join [?e ?out]
+                 (and [?e :value ?v] [(?pred ?v)] [(?f ?v) ?out]))]]
+    (is (= #{[1 2]} (d/q q rows odd? inc)))
+    (is (= #{[2 1]} (d/q q rows even? dec)))
+    (is (= #{[2]}
+           (d/q '[:find ?e :in $ ?pred
+                  :where [?e :selected true]
+                  (not-join [?e] [?e :value ?v] [(?pred ?v)])]
+                rows odd?)))
+    (testing "an explicitly declared predicate remains a join binding"
+      (is (= #{[1]}
+             (d/q '[:find ?e :in $ ?pred
+                    :where [?e :selected true]
+                    (or-join [?e ?pred]
+                      (and [?e :value ?v] [(?pred ?v)]))]
+                  rows odd?))))
+    (testing "a local binding can share the input function's name"
+      (is (= #{[1] [2]}
+             (d/q '[:find ?e :in $ ?f
+                    :where [?e :selected true]
+                    (or-join [?e] [(identity ?e) ?f])]
+                  rows inc))))))
+
 (deftest equality-checks-all-arguments
   (with-open [^Closeable conn
               (database {:flag {:db/valueType :db.type/boolean}}

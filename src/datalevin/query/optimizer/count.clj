@@ -267,24 +267,29 @@
 (defn- priced-plan
   [database estimates prefix branches]
   (when-let [{:keys [size cost]} (estimates (:out (peek prefix)))]
-    (let [factored? (< 1 (count branches))
-          branches
-          (mapv
-            (fn [{:keys [access target-rows] :as branch}]
-              (if (= :hash access)
-                (assoc branch :cost
-                       (+ (* (double size) (double c/magic-cost-link-probe))
-                          ;; The streamed hash join can read its target
-                          ;; while the prefix runs. Factoring builds a
-                          ;; full frequency table before it counts a batch.
-                          (if factored?
-                            (* (long target-rows)
-                               (double c/magic-cost-hash-join))
-                            0.0)))
-                (posting-cost database branch (long size))))
-            branches)]
-      {:prefix prefix :branches branches :size size
-       :cost   (+ (double cost) (double (reduce + (map :cost branches))))})))
+    (let [attrs (mapv :attr (remove #(= :hash (:access %)) branches))]
+      (when (or (empty? attrs)
+                (evidence/admit-positions?
+                  database :count-targets attrs (count attrs)))
+        (let [factored? (< 1 (count branches))
+              branches
+              (mapv
+                (fn [{:keys [access target-rows] :as branch}]
+                  (if (= :hash access)
+                    (assoc branch :cost
+                           (+ (* (double size) (double c/magic-cost-link-probe))
+                              ;; The streamed hash join can read its target
+                              ;; while the prefix runs. Factoring builds a
+                              ;; full frequency table before it counts a batch.
+                              (if factored?
+                                (* (long target-rows)
+                                   (double c/magic-cost-hash-join))
+                                0.0)))
+                    (posting-cost database branch (long size))))
+                branches)]
+          {:prefix prefix :branches branches :size size
+           :cost   (+ (double cost)
+                      (double (reduce + (map :cost branches))))})))))
 
 (defn choose-plan
   "Keep the cheapest exact count over a suffix of independently bound joins.

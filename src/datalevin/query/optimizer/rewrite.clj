@@ -105,13 +105,28 @@
               (map-indexed vector pattern))))
         (dp/collect #(instance? Pattern %) (:qwhere parsed-q))))))
 
+(defn- join-value-use?
+  "An input function can replace a call head inside a join. Protect the
+  symbol if it also occurs in a declaration, binding or argument. An empty
+  call map leaves heads out of the variable visitor, including nested calls."
+  [clause sym]
+  (let [found? (volatile! false)]
+    (clause/substitute-parsed-vars
+      (fn [v]
+        (when (= v sym) (vreset! found? true))
+        v)
+      {} (:source (meta clause)) clause)
+    @found?))
+
 (defn- join-input?
   "Substitution across a logical clause can erase a correlation or
   capture a private variable with the same name."
-  [parsed-q sym]
+  [parsed-q sym value]
   (some (fn [clause]
           (and (or (instance? Not clause) (instance? Or clause))
-               (contains? (shape/collect-vars clause) sym)))
+               (contains? (shape/collect-vars clause) sym)
+               (or (not (fn? value))
+                   (join-value-use? clause sym))))
         (:qwhere parsed-q)))
 
 (defn- collection-input-candidate
@@ -122,7 +137,7 @@
         (when (and (= 1 (count values))
                    (substitutable-input? parsed-q inputs sym (first values))
                    (not (contains? (req/basis parsed-q) sym))
-                   (not (join-input? parsed-q sym))
+                   (not (join-input? parsed-q sym (first values)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -171,7 +186,7 @@
                                  (not (sequential? val))
                                  (substitutable-input? parsed-q inputs s val)
                                  (not (some #(= s %) finds))
-                                 (not (join-input? parsed-q s)))
+                                 (not (join-input? parsed-q s val)))
                         [i s])))
                   qins)
         rm-idxs (into #{} (map first) to-rm)

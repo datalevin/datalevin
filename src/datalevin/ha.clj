@@ -25,7 +25,7 @@
    [datalevin.ha.snapshot :as snap]
    [datalevin.ha.util :as hu]
    [datalevin.interface :as i]
-   [datalevin.util :as u :refer [raise]]
+   [datalevin.util :refer [raise]]
    [datalevin.validate :as vld]
    [taoensso.timbre :as log])
   (:import
@@ -211,48 +211,13 @@
   ([m timeout-ms]
    (auth/observe-authority-state m timeout-ms)))
 
-(defn- run-command-with-timeout
-  [cmd env timeout-ms]
-  (try
-    (let [process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))
-          env-map         (.environment process-builder)
-
-          _               (doseq [[k v] env]
-                            (.put env-map (str k) (str v)))
-          _               (.redirectErrorStream process-builder true)
-
-          process         (.start process-builder)
-          finished?       (.waitFor process
-                                    (long timeout-ms)
-                                    TimeUnit/MILLISECONDS)]
-      (if finished?
-        (let [exit   (.exitValue process)
-              output (try
-                       (slurp (.getInputStream process) :encoding "UTF-8")
-                       (catch Exception _
-                         ""))]
-          {:ok?    (zero? exit)
-           :exit   exit
-           :output output})
-        (do
-          (.destroy process)
-          (when-not (.waitFor process 200 TimeUnit/MILLISECONDS)
-            (.destroyForcibly process))
-          {:ok?        false
-           :reason     :timeout
-           :timeout-ms timeout-ms})))
-    (catch Exception e
-      {:ok?     false
-       :reason  :exception
-       :message (ex-message e)})))
-
 (defn ^:redef run-ha-fencing-hook
   [db-name m observed-lease]
   (if (bootstrap-empty-lease? observed-lease)
     {:ok?      true
      :skipped? true
      :reason   :bootstrap-empty-lease}
-    (let [{:keys [cmd timeout-ms retries retry-delay-ms]} (:ha-fencing-hook m)]
+    (let [{:keys [cmd] :as hook} (:ha-fencing-hook m)]
       (if-not (and (vector? cmd)
                    (seq cmd))
         {:ok?    false
@@ -273,25 +238,10 @@
                                   "DTLV_TERM_CANDIDATE"     (str candidate-term)
                                   "DTLV_TERM_OBSERVED"      (str observed-term)
                                   "DTLV_FENCE_OP_ID"        fence-op-id
-                                  "DTLV_FENCE_SHARED_OP_ID" fence-shared-op-id}
-              max-attempts       (inc (long (or retries 0)))
-              timeout-ms         (long (or timeout-ms 3000))
-              retry-delay-ms     (long (or retry-delay-ms 1000))]
-          (loop [attempt 1]
-            (let [result (run-command-with-timeout cmd env timeout-ms)]
-              (if (:ok? result)
-                (assoc result
-                       :attempt attempt
-                       :fence-op-id fence-op-id
-                       :fence-shared-op-id fence-shared-op-id)
-                (if (< attempt max-attempts)
-                  (do
-                    (Thread/sleep retry-delay-ms)
-                    (recur (u/long-inc attempt)))
-                  (assoc result
-                         :attempt attempt
-                         :fence-op-id fence-op-id
-                         :fence-shared-op-id fence-shared-op-id))))))))))
+                                  "DTLV_FENCE_SHARED_OP_ID" fence-shared-op-id}]
+          (assoc (hu/run-hook hook env nil)
+                 :fence-op-id fence-op-id
+                 :fence-shared-op-id fence-shared-op-id))))))
 
 (defn- release-ha-leader-lease!
   [db-name m]

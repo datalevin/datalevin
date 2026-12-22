@@ -11,9 +11,10 @@
   "Build matching keys with an indexed join or an independent scan."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
    [datalevin.pipe :as p]
    [datalevin.query.execute.pipeline :as kernel]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.column-access :as access]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.plan.pipeline :as pipeline]
@@ -153,11 +154,12 @@
          (columns/with-input
            pool store (.-lmdb store) refs false
            (fn [parts slots rows _]
-             (when (= 1 (i/av-size store attr val))
-               (when-let [owner (i/av-first-e store attr val)]
-                 (let [visits (i/av-size store (first refs) owner)]
-                   (when (cols/broad-scan? rows visits)
-                     (matching-keys parts slots refs owner explain))))))))))))
+             (let [owner (access/witness-owner database attr val
+                                                (first refs) rows)
+                   keys  (when owner
+                           (matching-keys parts slots refs owner explain))]
+               (allowance/record! :column-witness (if keys :column :scan))
+               keys))))))))
 
 (defn scan-semi-join-execute-into
   [db steps input-index target-index src ^Collection sink step-execute-pipe

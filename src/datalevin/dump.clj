@@ -21,6 +21,7 @@
    [datalevin.db :as db]
    [datalevin.datom :as dd]
    [datalevin.lmdb :as l]
+   [datalevin.storage.options :as options]
    [datalevin.interface :as i :refer [dir]])
   (:import
    [datalevin.db DB]
@@ -205,39 +206,38 @@
       ((requiring-resolve 'datalevin.custom-kv-dump/restore!) kv bundle nil)
       (finally (i/close-kv kv)))))
 
+(defn- print-datalog
+  [conn schema opts]
+  (p/pprint opts)
+  (p/pprint schema)
+  (doseq [^Datom datom (db/-datoms @conn :eav nil nil nil)]
+    (prn (datom-dump-row schema datom))))
+
 (defn dump-datalog
-  ([conn]
-   (if-let [kv (custom-datalog-kv conn)]
-     (dump-custom-datalog kv nil)
-     (binding [u/*datalevin-print* true]
-       (let [schema (conn/schema conn)]
-         (p/pprint (conn/opts conn))
-         (p/pprint schema)
-         (doseq [^Datom datom (db/-datoms @conn :eav nil nil nil)]
-           (prn (datom-dump-row schema datom)))))))
+  ([conn] (dump-datalog conn nil))
   ([conn data-output]
    (if-let [kv (custom-datalog-kv conn)]
      (dump-custom-datalog kv data-output)
-     (if data-output
-       (let [schema (conn/schema conn)]
+     (let [schema (conn/schema conn)
+           opts   (conn/opts conn)]
+       (if data-output
          (nippy/freeze-to-out!
            data-output
-           [(conn/opts conn)
-            schema
+           [opts schema
             (map (fn [^Datom datom] (datom-dump-row schema datom))
-                 (db/-datoms @conn :eav nil nil nil))]))
-       (dump-datalog conn)))))
+                 (db/-datoms @conn :eav nil nil nil))])
+         (binding [u/*datalevin-print* true]
+           (print-datalog conn schema opts)))))))
 
 (defn- dump-datalog-section
   [conn]
   (binding [u/*datalevin-print* true]
-    (let [schema (conn/schema conn)]
+    (let [schema (conn/schema conn)
+          opts   (conn/opts conn)]
       (p/pprint {section-key :datalog})
-      (p/pprint (conn/opts conn))
-      (p/pprint schema)
-      (doseq [^Datom datom (db/-datoms @conn :eav nil nil nil)]
-        (prn (datom-dump-row schema datom)))
-      (p/pprint {section-end-key :datalog}))))
+      (print-datalog conn schema opts)
+      (p/pprint {section-end-key :datalog})
+      [schema opts])))
 
 (defn dump-auto
   ([src-dir]
@@ -261,10 +261,7 @@
          (let [[schema opts]
                (let [conn (conn/create-conn src-dir)]
                  (try
-                   (let [schema (conn/schema conn)
-                         opts   (conn/opts conn)]
-                     (dump-datalog-section conn)
-                     [schema opts])
+                   (dump-datalog-section conn)
                    (finally
                      (conn/close conn))))
                lmdb (l/open-kv src-dir)]
@@ -279,57 +276,38 @@
            (finally
              (i/close-kv lmdb))))))))
 
-(def ^:private nippy-meta-protocol-key
-  :taoensso.nippy/meta-protocol-key)
-
-(def ^:private legacy-ha-nil-sentinel-keys
-  [:ha-mode
-   :ha-control-plane
-   :ha-members
-   :ha-fencing-hook
-   :ha-clock-skew-hook
-   :ha-membership-hash])
-
-(defn- normalize-legacy-ha-nil-sentinels
-  [opts]
-  (reduce
-    (fn [m k]
-      (if (= nippy-meta-protocol-key (get m k))
-        (assoc m k nil)
-        m))
-    (or opts {})
-    legacy-ha-nil-sentinel-keys))
-
 (defn- restore-schema
   "Preserve stored AVE participation when rebuilding existing attributes."
   [old-schema schema]
-  (reduce-kv
-    (fn [result attr props]
-      (if (and (contains? old-schema attr)
-               (#{:db.type/idoc :db.type/vec} (:db/valueType props))
-               (not (contains? props :db/noindex)))
-        ;; Older schemas and index-attr represent an enabled AVE index by
-        ;; absence. Make that choice explicit before creating the new store.
-        (assoc result attr
-               (assoc props :db/noindex
-                      (true? (get-in old-schema [attr :db/noindex]))))
-        result))
-    (merge old-schema schema) (merge old-schema schema)))
+  (let [merged (merge old-schema schema)]
+    (reduce-kv
+      (fn [result attr props]
+        (if (and (contains? old-schema attr)
+                 (#{:db.type/idoc :db.type/vec} (:db/valueType props))
+                 (not (contains? props :db/noindex)))
+          ;; Older schemas and index-attr omit :db/noindex for enabled AVE.
+          ;; Make that choice explicit before creating the new store.
+          (assoc result attr
+                 (assoc props :db/noindex
+                        (true? (get-in old-schema [attr :db/noindex]))))
+          result))
+      merged merged)))
+
+(defn- restore-datalog
+  [dir old-schema schema opts rows]
+  (let [schema (restore-schema old-schema schema)
+        datoms (map #(load-datom schema %) rows)]
+    (db/close-db (db/init-db datoms dir schema opts))))
 
 (defn- load-datalog-from-first*
   [dir read-form first-form schema opts stop?]
-  (let [read-maps             #(if (:db/ident first-form)
-                                 [nil first-form]
-                                 [first-form (read-form)])
-        [old-opts old-schema] (read-maps)
-        new-opts              (merge old-opts opts)
-        new-schema            (restore-schema old-schema schema)
-        datoms                (->> (repeatedly read-form)
-                                   (take-while #(and (not= ::EOF %)
-                                                     (not (stop? %))))
-                                   (map #(load-datom new-schema %)))
-        db                    (db/init-db datoms dir new-schema new-opts)]
-    (db/close-db db)))
+  (let [[old-opts old-schema] (if (:db/ident first-form)
+                                [nil first-form]
+                                [first-form (read-form)])
+        rows                  (take-while #(and (not= ::EOF %)
+                                                (not (stop? %)))
+                                          (repeatedly read-form))]
+    (restore-datalog dir old-schema schema (merge old-opts opts) rows)))
 
 (defn- load-datalog-from-first
   [dir read-form first-form schema opts]
@@ -340,7 +318,8 @@
   [dir read-form schema opts]
   (load-datalog-from-first*
     dir read-form (read-form) schema opts
-    #(and (map? %) (= :datalog (get % section-end-key)))))
+    #(and (map? %)
+          (= :datalog (get % section-end-key)))))
 
 (defn- load-mixed
   [dir read-form schema opts]
@@ -400,10 +379,8 @@
 
 (defn- dump
   [conn ^String dumpfile]
-  (let [d (DataOutputStream. (FileOutputStream. dumpfile))]
-    (dump-datalog conn d)
-    (.flush d)
-    (.close d)))
+  (with-open [out (DataOutputStream. (FileOutputStream. dumpfile))]
+    (dump-datalog conn out)))
 
 (defn load-datalog
   ([dir in schema opts nippy?]
@@ -412,16 +389,11 @@
        (let [data (nippy/thaw-from-in! in)]
          (if (:datalevin/custom-kv-dump data)
            (restore-custom-datalog dir data schema opts)
-           (let [[old-opts old-schema datoms] data
-                 old-opts                     (normalize-legacy-ha-nil-sentinels
-                                                old-opts)
-                 new-opts                     (merge old-opts opts)
-                 new-schema                   (restore-schema old-schema schema)
-                 db                           (db/init-db
-                                                (for [d datoms]
-                                                  (load-datom new-schema d))
-                                                dir new-schema new-opts)]
-             (db/close-db db))))
+           (let [[stored old-schema rows] data
+                 old-opts
+                 (options/normalize-legacy-ha-nil-sentinels stored)]
+             (restore-datalog
+               dir old-schema schema (merge old-opts opts) rows))))
        (catch Exception e
          (raise "Error loading nippy file into Datalog DB: " e {})))
      (load-datalog dir in schema opts)))
@@ -436,19 +408,7 @@
              ((requiring-resolve 'datalevin.custom-kv-dump/read-bundle)
               first-form read-form)
              schema opts)
-           (let [read-maps
-                 #(if (:db/ident first-form)
-                    [nil first-form] [first-form (read-form)])
-                 [old-opts old-schema] (read-maps)
-                 new-opts              (merge old-opts opts)
-                 new-schema            (restore-schema old-schema schema)
-                 datoms
-                 (->> (repeatedly read-form)
-                      (take-while #(not= ::EOF %))
-                      (map #(load-datom new-schema %)))
-                 db
-                 (db/init-db datoms dir new-schema new-opts)]
-             (db/close-db db)))))
+           (load-datalog-from-first dir read-form first-form schema opts))))
      (catch IOException e
        (raise "IO error while loading Datalog data: " e {}))
      (catch RuntimeException e
@@ -458,10 +418,8 @@
 
 (defn- load
   [dir schema opts ^String dumpfile]
-  (let [f  (FileInputStream. dumpfile)
-        in (DataInputStream. f)]
-    (load-datalog dir in schema opts true)
-    (.close f)))
+  (with-open [in (DataInputStream. (FileInputStream. dumpfile))]
+    (load-datalog dir in schema opts true)))
 
 (defn re-index-datalog
   [conn schema opts]

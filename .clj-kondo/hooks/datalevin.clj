@@ -19,13 +19,7 @@
 
 (declare node-sexpr)
 
-(defn defcomp
-  [{:keys [node]}]
-  (let [[_ sym args & body] (:children node)]
-    {:node (api/list-node
-             (list* (token 'defn) sym args body))}))
-
-(defn defpodfn
+(defn defn-like
   [{:keys [node]}]
   (let [[_ sym args & body] (:children node)]
     {:node (api/list-node
@@ -47,12 +41,6 @@
     {:node (api/list-node
              (list* (token 'fn) args body))}))
 
-(defn definterfn
-  [{:keys [node]}]
-  (let [[_ sym args & body] (:children node)]
-    {:node (api/list-node
-             (list* (token 'defn) sym args body))}))
-
 (defn with-binding
   [{:keys [node]}]
   (let [[_ binding & body] (:children node)
@@ -71,7 +59,12 @@
                       (token 'cur) (nil-node)
                       (token 'e) (api/list-node [(token 'Throwable.)])
                       (token '_) lmdb
-                      (token '_) dbi-name]
+                      (token '_) dbi-name
+                      ;; The macro releases the cursor even when the scan
+                      ;; body only needs the transaction or the DBI.
+                      (token '_) (api/list-node
+                                   [(token 'datalevin.lmdb/return-cursor)
+                                    (token 'dbi) (token 'cur)])]
                      body)}))
 
 (defn candidate-array

@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.access :as qaccess]
    [datalevin.query.plan :as qplan]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost estimate-round materialized-output-cost
             relation-size]]
@@ -25,13 +26,15 @@
    [java.nio ByteBuffer]
    [datalevin.parser Function Variable Predicate]))
 
+(def ^:private ^:const entity-sample-limit 256)
+
 (defn estimated-entity-count
   "Estimate EAV keys with at most 256 rank probes, independent of ID density.
   Sampling datoms weights wide entities more heavily, so each sampled datom
   contributes the inverse of its entity's value count. No rows are decoded."
   ^long [lmdb]
   (let [total (long (i/entries lmdb c/eav))
-        n     (min total 256)]
+        n     (min total entity-sample-limit)]
     (if (zero? n)
       0
       (let [entities (volatile! [])]
@@ -48,6 +51,14 @@
                    (fn [^double sum width]
                      (+ sum (/ 1.0 (max 1 (long width)))))
                    0.0 (storage/entity-widths lmdb @entities))))))))))
+
+(defn admit-aggregate-population?
+  "Reserve one anchor size. A grouped scan also estimates the entity
+  count from one EAV population and at most 256 ranks and widths."
+  [database attr scalar?]
+  (evidence/admit-positions?
+    database :aggregate-population {:attribute attr :scalar? scalar?}
+    (if scalar? 1 (+ 2 (* 2 entity-sample-limit)))))
 
 (defn -sample [step db source] (qplan/step-sample step db source))
 

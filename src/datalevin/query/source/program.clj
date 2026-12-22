@@ -27,6 +27,7 @@
    [datalevin.query.source.access :as access]
    [datalevin.query.source.arithmetic :as arithmetic]
    [datalevin.query.source.collection :as collection]
+   [datalevin.query.source.contract :refer [by-variable]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.cursor :as cursor]
    [datalevin.query.source.context :as context]
@@ -80,8 +81,6 @@
       (catch Throwable secondary
         (.addSuppressed ^Throwable error secondary)))
     (throw error)))
-
-(defn- columns-map [columns] (into {} (map (juxt :variable identity)) columns))
 
 (defn- child-id [branch] (if (map? branch) (:region-id branch) branch))
 
@@ -559,7 +558,7 @@
     (fn [schemas r]
       (let [id       (:region-id r)
             initial  (if (= id (:root-region compiled))
-                       (columns-map root-columns)
+                       (by-variable root-columns)
                          (into {} (map #(vector % (column % :data true)))
                                (:input-vars r)))
             fact-columns
@@ -646,7 +645,7 @@
           ;; Bound all retained proof maps/queues before iterative propagation.
           (retain! workspace (containers! workspace (inc (count nodes))
                                           (+ width (count nodes))))
-          (loop [known   (columns-map inputs)
+          (loop [known   (by-variable inputs)
                  pending nodes]
             (check!)
             (let [[columns pending progressed?]
@@ -764,7 +763,7 @@
 
 (defn- scope-parent-columns [site schema known-inputs child-schemas
                              region-inputs check!]
-  (let [actual   (columns-map known-inputs)
+  (let [actual   (by-variable known-inputs)
         required (scope-required-vars site region-inputs)
         needed
         (if (= :rule (:kind site))
@@ -902,8 +901,8 @@
                                         inputs)
                     parent (scope-parent-columns site schema seeds all-schemas
                                                  region-inputs check!)
-                    parent (vals (merge (columns-map selected)
-                                        (columns-map parent)))
+                    parent (vals (merge (by-variable selected)
+                                        (by-variable parent)))
                     b
                     (scope/interfaces! runtime compiled index
                       (vec (sort #(access/compare-keys (:variable %1)
@@ -1042,7 +1041,7 @@
 (defn- input! [runtime check! compiled input-columns input-tuples]
   (let [root       (:root-region compiled)
         constants  (get-in compiled [:regions root :bindings])
-        supplied   (columns-map input-columns)
+        supplied   (by-variable input-columns)
         columns
         (into input-columns
           (map (fn [v] (column v (value/inferred-type (get constants v))

@@ -12,7 +12,6 @@
   (:require
    [datalevin.query.execute.result :as result]
    [datalevin.query.execute.triangle-index :as index]
-   [datalevin.query.optimizer.cyclic :as cyclic]
    [datalevin.query.optimizer.generic-join :as generic]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
@@ -31,15 +30,6 @@
 (def ^:dynamic *enabled?* true)
 
 (def ^:dynamic *push-domains?* true)
-
-(defn indexed-plan [context]
-  (when *enabled?*
-    (cyclic/indexed-plan (assoc context ::cyclic/push-domains?
-                                *push-domains?*))))
-
-(defn plan [context]
-  (when *enabled?*
-    (cyclic/plan (assoc context ::cyclic/push-domains? *push-domains?*))))
 
 (def ^:private objects-class (class (object-array 0)))
 

@@ -12,12 +12,10 @@
   (:require
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]))
+   [datalevin.query.source.value :as value
+    :refer [fail! nonnegative-long?]]))
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :batch)))
-
-(defn- nonnegative? [x] (and (integer? x)
-                             (<= 0 x Long/MAX_VALUE)))
 
 (defn- limit!
   [category actual maximum]
@@ -51,11 +49,11 @@
             rows      (:rows batch)
             row-count (:row-count batch)]
         (ensure! (and (vector? rows)
-                      (nonnegative? row-count)
+                      (nonnegative-long? row-count)
                       (= row-count (count rows))
                       (boolean? (:exhausted? batch))
                       (or (pos? (long row-count)) (:exhausted? batch))))
-        (ensure! (and (nonnegative? (:byte-count batch))
+        (ensure! (and (nonnegative-long? (:byte-count batch))
                       (vector? (:columns batch))
                       (= columns (:columns batch))))
         ;; Reject oversized envelopes before walking any rows or annotations.

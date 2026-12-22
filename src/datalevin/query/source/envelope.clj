@@ -13,21 +13,19 @@
   (:require
    [clojure.set :as set]
    [datalevin.query.access.dependency :as dependency]
-   [datalevin.query.source.contract :as contract]
+   [datalevin.query.shape :as shape]
+   [datalevin.query.source.contract :as contract :refer [by-variable columns!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.descriptor :as descriptor]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value
+    :refer [fail! nonnegative-long? positive-long?]])
   (:import
    [datalevin.utl QueryKey]))
 
-(def ^:private common-fields
-  #{:spi-version :features :query-id :authorization :consistency :control
-    :limits})
-
 (def ^:private request-fields
-  (into common-fields
+  (into (set contract/context-keys)
         [:source-symbol :source-descriptor :region-id :scope-id :clauses
          :bindings :available-inputs :required-vars :demand
          :max-alternatives]))
@@ -50,26 +48,9 @@
          (every? #(or (required %) (optional %) (qualified-keyword? %))
                  (keys m)))))
 
-(defn- variable? [x] (and (symbol? x)
-                          (.startsWith (name x) "?")))
-
 (defn- id? [x] (or (and (keyword? x)
                         (seq (name x))) (and (string? x)
                                              (seq x))))
-
-(defn- nonnegative? [x] (and (integer? x)
-                             (<= 0 x Long/MAX_VALUE)))
-
-(defn- positive? [x] (and (nonnegative? x)
-                          (pos? (long x))))
-
-(defn- columns!
-  [columns check!]
-  (ensure! (vector? columns))
-  (when (seq columns) (contract/binding-columns! columns check!))
-  columns)
-
-(defn- by-variable [columns] (into {} (map (juxt :variable identity)) columns))
 
 (defn- pattern-types
   [request clauses check!]
@@ -97,9 +78,6 @@
         types))
     {} clauses))
 
-(defn- source-symbol? [x] (and (symbol? x)
-                               (.startsWith (name x) "$")))
-
 (defn- region-descriptors!
   [sources source-symbol primary descriptor! check!]
   (ensure! (and (vector? sources)
@@ -109,7 +87,7 @@
           (fn [by-symbol {:keys [symbol descriptor] :as entry}]
             (check!)
             (fields! entry #{:symbol :descriptor} #{})
-            (ensure! (and (source-symbol? symbol)
+            (ensure! (and (shape/source? symbol)
                           (not (contains? by-symbol symbol))))
             (when-not (identical? descriptor primary)
               (descriptor! descriptor check!)
@@ -167,7 +145,7 @@
                     (= 2 (count term))))
       (let [[tag x] term]
         (case tag
-          :var   (do (ensure! (variable? x)) (conj needed x))
+          :var   (do (ensure! (shape/free-var? x)) (conj needed x))
           :const (do (value/value-charge x (fn [_] (check!))) needed)
           (fail! :query-source/invalid :planning))))
     needed args))
@@ -185,7 +163,7 @@
       (let [clause (nth clauses i)
             id     (:id clause)]
         (check!)
-        (ensure! (and (nonnegative? id)
+        (ensure! (and (nonnegative-long? id)
                       (not (contains? by-id id))))
         (let [by-id (assoc by-id id clause)]
           (case (:kind clause)
@@ -228,10 +206,10 @@
            (set? features)
            (every? keyword? features)))
     (ensure!
-      (and (source-symbol? source-symbol)
-           (nonnegative? (:region-id request))
+      (and (shape/source? source-symbol)
+           (nonnegative-long? (:region-id request))
            (= (:scope-id request) (get-in source-descriptor [:scope :id]))
-           (positive? (:max-alternatives request))
+           (positive-long? (:max-alternatives request))
            (= {:quality :exact :ordering [] :offset 0 :limit nil}
               (:demand request))))
     (ensure! (and (vector? clauses)
@@ -307,7 +285,7 @@
         (and (#{:exact :statistics :heuristic :unknown} (:kind provenance))
              (or (nil? (:id provenance)) (string? (:id provenance)))
              (every?
-               #(or (nil? %) (nonnegative? %))
+               #(or (nil? %) (nonnegative-long? %))
                [(:observed-at-ms provenance) (:valid-for-ms provenance)]))))
     estimate))
 
@@ -341,7 +319,7 @@
     (fields! constraints #{:max-binding-rows :max-binding-bytes
                            :max-request-binding-rows} #{})
     (ensure!
-      (every? positive?
+      (every? positive-long?
               (map constraints [:max-binding-rows :max-binding-bytes
                                 :max-request-binding-rows])))
     (fields! access #{:kind :anchor-clause} #{})

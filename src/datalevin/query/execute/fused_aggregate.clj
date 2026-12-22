@@ -19,6 +19,7 @@
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
    [datalevin.query.optimizer.requirements :as req]
@@ -276,21 +277,9 @@
                                    (clause-output clause))))
                          (:qwhere parsed))
         groups     (filter #(instance? Variable %)
-                           (parser/find-elements (:qfind parsed)))
-        lmdb       (.-lmdb ^Store (.-store ^DB database))]
-    (loop [groups  (seq groups)
-           product (long 1)]
-      (if-let [group (first groups)]
-        (let [v      (:symbol group)
-              budget (quot (long *max-groups*) product)
-              n      (if-let [attr (attributes v)]
-                       (scan/bounded-attribute-cardinality
-                         lmdb schema attr budget)
-                       (if (choices v) 2 0))]
-          (when (and (pos? n)
-                     (<= n budget))
-            (recur (next groups) (* product n))))
-        true))))
+                           (parser/find-elements (:qfind parsed)))]
+    (aggregate-plan/group-domain-fits?
+      database schema (map :symbol groups) attributes choices *max-groups*)))
 
 (defn- numeric-type
   [types expression]
@@ -370,7 +359,9 @@
                                         [(:entity (first fields))] input-vars))
                (apply distinct? (map :attr fields))
                (every? #(and (= 1 (count (:tuples %)))
-                             (every? input-set (keys (:attrs %)))) rels))
+                             (every? input-set (keys (:attrs %)))) rels)
+               (sampling/admit-aggregate-population?
+                 database (:attr anchor) scalar))
       (let [population-size (long (i/a-size store (:attr anchor)))
             size            (if scalar population-size estimate)
             min-coverage    (when scalar
@@ -407,8 +398,7 @@
                                    parsed-q (:columns program) entity)]
               (let [small?  (small-group-domain?
                               parsed-q fields database schema)
-                    ordered (when (and (not small?)
-                                       (total-row-program? clauses))
+                    ordered (when (total-row-program? clauses)
                               (ordered-plan/plan
                                 parsed-q fields database schema size))]
                 (when (or small? ordered)
@@ -430,15 +420,13 @@
                                     store attr
                                     #(scan/string-value-cache-capacity
                                        (.-lmdb ^Store store) schema attr)))))]
-                        (when (or (nil? ordered)
-                                  (#{:full :selective}
-                                    (:mode materialization)))
+                        (aggregate-plan/scan-choices
+                          small? ordered
                           (merge
                             aggregate program
                             {:database                database
                              :schema                  schema
                              :aids                    (int-array aids)
-                             :ordered-aggregation     ordered
                              :materialization         materialization
                              :string-cache-capacities (:capacities string-cache)
                              :column-layout
@@ -461,12 +449,11 @@
                              :program-types           types
                              :parallel?
                              (and (#{:full :selective} (:mode materialization))
-                                  (or ordered
-                                      (parallel-aggregates?
-                                        parsed-q types clauses)))
+                                  (parallel-aggregates?
+                                    parsed-q types clauses))
                              :summary
                              {:operator              :fused-aggregate :scan :eav
-                              :aggregation           (if ordered :ordered :hash)
+                              :aggregation           :hash
                               :attributes            (mapv :attr fields)
                               :eav-materialization   materialization
                               :string-value-cache    (:summary string-cache)
@@ -520,24 +507,17 @@
 (defn- join-groups?
   "Limit the product of key domains before allocating aggregate state.
   Build entity IDs have no attribute cardinality bound here."
-  [lmdb schema groups {:keys [join attrs vars]}]
+  [database schema groups {:keys [join attrs vars]}]
   (let [{:keys [outputs path payload]} join
         fields (into (zipmap (rest vars) attrs)
                      (if outputs
                        (map vector (map first (rest outputs)) (rest path))
                        [[payload (peek path)]]))]
     (and (<= (count groups) 2)
-         (loop [[group & more] groups
-                budget         (long *max-groups*)]
-           (if group
-             (when-let [attr (fields group)]
-               (let [n (scan/bounded-attribute-cardinality
-                         lmdb schema attr budget)]
-                 (and (<= 1 n budget)
-                      (recur more (quot budget n)))))
-             true)))))
+         (aggregate-plan/group-domain-fits?
+           database schema groups fields #{} *max-groups*))))
 
-(defn- plan-join
+(defn- plan-joins
   "Use a unique lookup path or expand a proven-distinct pair of entities."
   [{:keys [parsed-q rels prepare-call] :as context} database ^Store store
    elements]
@@ -557,20 +537,22 @@
           groups (mapv :symbol (filter #(instance? Variable %) elements))
           path   (join/input parsed-q schema)
           inputs (if path [path] (join/expansions parsed-q schema))]
-      (some
-        (fn [{:keys [attrs join] :as input}]
-          (columns/with-input
-            (.-column-pool store) store lmdb attrs false
-            (fn [_ _ ^long rows _]
-              (when (and (<= (long *min-input*) rows)
-                         (<= (long *compile-min-input*) rows)
-                         (join/worthwhile? database join rows)
-                         (join-groups? lmdb schema groups input))
-                (join-program context database schema input rows)))))
+      (into
+        []
+        (keep
+          (fn [{:keys [attrs join] :as input}]
+            (columns/with-input
+              (.-column-pool store) store lmdb attrs false
+              (fn [_ _ ^long rows _]
+                (when (and (<= (long *min-input*) rows)
+                           (<= (long *compile-min-input*) rows)
+                           (join/worthwhile? database join rows)
+                           (join-groups? database schema groups input))
+                  (join-program context database schema input rows))))))
         inputs))))
 
-(defn plan
-  "Admit a broad scan or a column join feeding a reduction."
+(defn plans
+  "Offer all legal reductions for a scalar scan or a column join."
   [{:keys [parsed-q sources rules access-plans] :as context}]
   (let [find-spec (:qfind parsed-q)
         scalar    (instance? FindScalar find-spec)]
@@ -605,11 +587,12 @@
                                    (next inputs))
                            (not (db/pending-tx-cache? database))
                            (not (lmdb/writing? (.-lmdb ^Store store))))
-                  (or (when (and (number? size)
-                                 (<= (double *min-input*) (double size))
-                                 (or (not scalar) (:attr anchor)))
-                        (plan-scan context database store anchor size))
-                      (plan-join context database store elements)))))))))))
+                  (if (aggregate-plan/single-entity? parsed-q)
+                    (when (and (number? size)
+                               (<= (double *min-input*) (double size))
+                               (or (not scalar) (:attr anchor)))
+                      (plan-scan context database store anchor size))
+                    (plan-joins context database store elements)))))))))))
 
 (defn- fold-range
   [{:keys [database aids scan-columns schema-revision entity-value?
@@ -721,7 +704,7 @@
       ;; Metadata reads share the coordinator's pinned thread-local snapshot.
       (when (= schema-revision (metadata/schema-revision lmdb))
         (if-let [ranges (ordered-plan/partitions
-                          lmdb ordered-aggregation participants)]
+                          database lmdb ordered-aggregation participants)]
           (let [store    (.-store ^DB database)
                 snapshot (parallel/snapshot-id rtx)
                 run      (fn [projection]

@@ -3106,6 +3106,10 @@ options.
   also stored in LMDB (DBIs `datalevin/vec-index` and `datalevin/vec-meta`).
   Legacy `.vid` files are migrated automatically when present.
 
+  Local handles for one domain share the graph. They can have different
+  search options. Close each handle when finished. Clearing the domain
+  invalidates all its handles.
+
   `opts` is a map that may contain these keys:
 
    * `:dimensions` is the number of dimensions of the vectors. Required.
@@ -3150,7 +3154,7 @@ options.
   new-vector-index v/new-vector-index)
 
 (def ^{:arglists '([index])
-       :doc      "Close the vector index and free memory"}
+       :doc      "Close this handle. The last local close frees the graph."}
   close-vector-index i/close-vecs)
 
 (def ^{:arglists '([index])

@@ -16,6 +16,8 @@
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.column-access :as access]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.optimizer.requirements :as req]
@@ -152,10 +154,9 @@
 
 (defn worthwhile?
   "Keep small or selective scans and large build relations on index plans."
-  [database {:keys [path] :as build} ^long rows]
+  [database build ^long rows]
   (and (<= (long *min-rows*) rows)
-       (runtime/column-build?
-         rows (long (i/a-size (:store database) (first path))) build)))
+       (access/worthwhile? database build rows)))
 
 (defn- build-rows [database path rows many?]
   (cond
@@ -198,11 +199,11 @@
 (defn- with-numeric-input
   "Keep borrowed blocks leased through the last probe. Index builds use
   only invocation-local storage and verify the snapshot after reading."
-  [^Store store version schema attrs entity? limit consume]
+  [^Store store version schema attrs sizes entity? limit consume]
   (let [lmdb   (.-lmdb store)
         pool   (.-column-pool store)
         types  (columns/layout schema attrs nil true)
-        n      (long (i/a-size store (first attrs)))]
+        n      (long (first sizes))]
     (when (and types
                (<= n (long limit)))
       (or
@@ -219,8 +220,7 @@
                     (consume input :columns)))))))
         ;; Prefer indexed entity lookups over scanning a much wider payload.
         (when (*build-sources* :ave)
-          (let [sizes (into [n] (map #(i/a-size store %)) (rest attrs))
-                jobs  (workers/participants n workers/*scan-rows-per-worker*)]
+          (let [jobs (workers/participants n workers/*scan-rows-per-worker*)]
             (when (runtime/numeric-scan? sizes)
               (when-let [input (storage/numeric-build
                                  lmdb version (mapv schema attrs)
@@ -232,43 +232,44 @@
                     (finally (i/return-rtx lmdb rtx))))))))))))
 
 (defn- direct-build
-  [^Store store version schema {:keys [path limit op entity?]} consume]
-  (if (#{:multi-hash-build :frequency-hash-build} op)
-    (let [expand? (= op :multi-hash-build)]
-      (with-numeric-input
-        store version schema path entity? limit
-        (fn [^ColumnBuild input mode]
-          (consume (if expand?
-                     (.expand input parallel/check!)
-                     (.lookup input nil true parallel/check!))
-                   mode))))
-    ;; Only invert a reference chain if its suffix is also a small build.
-    (let [n (long (i/a-size store (first path)))]
-      (when (runtime/fits? n (map #(i/a-size store %) (rest path)))
-        (loop [attrs  (rseq path)
+  [database version schema {:keys [path limit op entity?] :as join} consume]
+  (when-let [sizes (access/direct-sizes database join)]
+    (let [store (:store database)]
+      (if (#{:multi-hash-build :frequency-hash-build} op)
+        (with-numeric-input
+          store version schema path sizes entity? limit
+          (fn [^ColumnBuild input mode]
+            (consume (if (= op :multi-hash-build)
+                       (.expand input parallel/check!)
+                       (.lookup input nil true parallel/check!))
+                     mode)))
+        (loop [idx    (dec (count path))
                suffix nil
                source nil]
-          (if-let [attr (first attrs)]
+          (if (neg? idx)
+            (consume suffix source)
             (when-let [[index mode]
                        (with-numeric-input
-                         store version schema [attr] true limit
+                         store version schema [(nth path idx)] [(nth sizes idx)]
+                         true limit
                          (fn [^ColumnBuild input mode]
                            (when-let [table (.lookup input suffix false
                                                      parallel/check!)]
                              [table mode])))]
-              (recur (next attrs) index
-                     (if (or (nil? source) (= source mode)) mode :mixed)))
-            (consume suffix source)))))))
+              (recur (dec idx) index
+                     (if (or (nil? source) (= source mode)) mode :mixed)))))))))
 
 (defn with-hash
   "Consume the hash within the lease, including any borrowed payloads.
   A declined consumer must not retry a different build after probing."
   [database version schema join consume]
   (let [run (fn [lookup mode]
+              (allowance/record! :column-build mode)
               (let [result (consume lookup mode)]
                 (parallel/check!)
                 [result]))]
-    (first (or (direct-build (:store database) version schema join run)
+    (first (or (when (seq *build-sources*)
+                 (direct-build database version schema join run))
                (when-let [lookup (tuple-build database version join)]
                  (run lookup :tuples))))))
 

@@ -316,17 +316,14 @@
                       (if v v true)
                       [(b/read-buffer (l/k kv) k-type) v]))))
         fetch (fn [^long k]
-                (let [holder (transient [])]
-                  (loop [i 0]
-                    (if (.hasNext ^Iterator iter)
-                      (let [kv (.next ^Iterator iter)]
-                        (conj! holder (item kv))
-                        (if (< i k)
-                          (recur (inc i))
-                          {:batch  (persistent! holder)
-                           :next-k k}))
-                      {:batch  (persistent! holder)
-                       :next-k nil}))))]
+                (loop [i      0
+                       holder (transient [])]
+                  (if (.hasNext ^Iterator iter)
+                    (let [holder (conj! holder (item (.next ^Iterator iter)))]
+                      (if (< i k)
+                        (recur (inc i) holder)
+                        {:batch (persistent! holder) :next-k k}))
+                    {:batch (persistent! holder) :next-k nil})))]
     (reify
       Seqable
       (seq [_]

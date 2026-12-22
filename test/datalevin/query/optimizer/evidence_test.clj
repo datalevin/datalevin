@@ -796,12 +796,17 @@
                      (anchor/key-access
                        view schema '{?e {:free [{:attr :rank :var ?r}]}}
                        '?e '?r))
+            no-domain
+            (ev/with-acquisition-policy
+              supplied :no-domain
+              #(when (= :distinct-values (:quantity %)) :skip))
             priced (ev/with-estimator
                      supplied :model
                      #(when (= :distinct-values (:quantity %)) 2))]
         (is (= [4 9] ((juxt :rows :domain) (access supplied))))
         (is (= [4 2] ((juxt :rows :domain) (access priced))))
-        (is (= [4 4] ((juxt :rows :domain) (access skip)))))
+        (is (= [4 4] ((juxt :rows :domain) (access no-domain))))
+        (is (nil? (access skip))))
       (let [bad (ev/with-provider db :bad
                                  (constantly {:kind :exact :value -1}))]
         (is (thrown? clojure.lang.ExceptionInfo (result bad))))

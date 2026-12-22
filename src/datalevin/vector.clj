@@ -11,6 +11,7 @@
   "Vector indexing and search"
   (:require
    [datalevin.inline :as inl]
+   [datalevin.kv :as kv]
    [datalevin.lmdb :as l]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.secondary-index :as si]
@@ -698,20 +699,22 @@
   (combine [_] first)
   (callback [_] nil))
 
-(declare new-vector-index index-options restore-graph! read-graph write-changes!
-         undo-changes! schedule-checkpoint!)
+(defn- check-current-reader! [lmdb domain]
+  ;; An inherited KV cursor may even predate a checkpoint of the same
+  ;; graph revision. Reusing its metadata would lose the new replay floor.
+  (when-not (or (l/writing? lmdb) (snapshot/reader-current? lmdb))
+    (raise "Cannot modify a vector index from a stale snapshot"
+           {:domain domain :error :vector/stale-snapshot})))
 
-(declare close-index! check-options!)
+(declare new-vector-index index-options restore-graph! read-graph write-changes!
+         undo-changes! schedule-checkpoint! close-index! check-options!
+         check-readable!)
 
 (defn- with-graph-read
   ([vi lmdb sync? lock f]
    (with-graph-read vi lmdb sync? lock f identity))
   ([vi lmdb sync? ^ReentrantReadWriteLock lock f finish]
-   ;; An existing snapshot survives a concurrent close. Don't acquire a
-   ;; new snapshot to resurrect a handle that was already closed.
-   (when (and (i/vec-closed? vi)
-              (not (l/read-context lmdb)))
-     (raise "Vector index is closed." {}))
+   (check-readable! vi)
    (snapshot/with-index-reader lmdb sync?
      (fn []
        (let [rlock (.readLock lock)]
@@ -723,6 +726,7 @@
                       closed?
                       ^AtomicLong handles
                       ^long loaded-at
+                      closed-at
                       ^DTLV$usearch_index_t index
                       ^String fname
                       ^String domain
@@ -854,6 +858,7 @@
       (.lock lock)
       (try
         (when-not (.vec-closed? this)
+          (check-current-reader! lmdb domain)
           ;; A transferred writer can see its own uncommitted metadata.
           ;; Check the graph against the committed handle before saving.
           (when (or (l/writing? lmdb)
@@ -878,7 +883,7 @@
   (close-vecs [this] (close-index! this false))
 
   (vec-closed? [_]
-    (or (zero? (.get handles))
+    (or (some? @closed-at)
         (boolean (and closed?
                       @closed?))))
 
@@ -907,9 +912,7 @@
            (checkpoint-state lmdb meta-val checkpoint-stats)}))))
 
   (vec-indexed? [this vec-ref]
-    (when (and (.vec-closed? this)
-               (not (l/read-context lmdb)))
-      (raise "Vector index is closed." {:domain domain}))
+    (check-readable! this)
     (i/get-value lmdb vecs-dbi vec-ref))
 
   (search-vec [this query-vec]
@@ -934,6 +937,9 @@
 
   IAdmin
   (re-index [this opts]
+    (l/assert-writable! lmdb)
+    (when (.vec-closed? this)
+      (raise "Vector index is closed." {:domain domain}))
     (try
       (let [dfname (str fname ".dump")
             dos    (DataOutputStream. (FileOutputStream. ^String dfname))]
@@ -952,6 +958,19 @@
           new))
       (catch Exception e
         (raise "Unable to re-index vectors. " e {:dir (i/env-dir lmdb)})))))
+
+(defn- check-readable! [^VectorIndex vi]
+  ;; Only snapshots predating a domain close can still use its old rows.
+  (when (i/vec-closed? vi)
+    (let [revision (snapshot/revision (.-lmdb vi))
+          closed   @(.-closed-at vi)
+          local    (.-closed? vi)]
+      (when-not (and (.-sync? vi)
+                     (not (some-> local deref))
+                     revision
+                     closed
+                     (< (long revision) (long closed)))
+        (raise "Vector index is closed." {:domain (.-domain vi)})))))
 
 (defn- close-index! [^VectorIndex vi clear?]
   (let [lmdb                (.-lmdb vi)
@@ -976,7 +995,7 @@
               (when clear?
                 (clear-domain! lmdb (.-domain vi) (.-vecs-dbi vi)
                                (.-vecs vi)))
-              (.set handles 0)
+              (vreset! (.-closed-at vi) (snapshot/committed-revision lmdb))
               (swap! l/vector-indices dissoc fname)
               (VecIdx/free (.-index vi))
               (.empty ^SpillableMap (.-vecs vi))
@@ -1021,6 +1040,7 @@
                    (assoc :index-opts (index-options vi))
                    lsn (replay-floor-meta lsn))
         txs      (ArrayList. ^java.util.Collection rows)]
+    (check-current-reader! lmdb domain)
     (when-not (== (graph-revision old) (.get ^AtomicLong (.-revision vi)))
       (raise "Cannot modify a vector index from a stale snapshot"
              {:domain domain :error :vector/stale-snapshot}))
@@ -1088,9 +1108,7 @@
         closed? (i/vec-closed? vi)
         scope   (and (.-sync? vi)
                      (l/read-context lmdb))]
-    (when (and closed?
-               (not scope))
-      (raise "Vector index is closed." {:domain (.-domain vi)}))
+    (when closed? (check-readable! vi))
     (when scope
       (let [domain   (.-domain vi)
             metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
@@ -1251,6 +1269,7 @@
 (defn- domain-view
   [^VectorIndex old lmdb closed? search-opts sync?]
   (->VectorIndex lmdb closed? (.-handles old) (.-loaded-at old)
+                 (.-closed-at old)
                  (.-index old) (.-fname old) (.-domain old)
                  (.-dimensions old) (.-metric-type old) (.-quantization old)
                  (.-connectivity old) (.-expansion-add old)
@@ -1294,8 +1313,9 @@
                                  :vec-checkpoint-bytes
                                  (nonneg-long (or (:total-bytes metadata) 0))
                                  :vec-checkpoint-failure-count 0})]
-        (->VectorIndex lmdb nil (AtomicLong. 1)
-                       (snapshot/committed-revision lmdb) index fname domain
+        (->VectorIndex (kv/environment-view lmdb) nil (AtomicLong. 1)
+                       (snapshot/committed-revision lmdb) (volatile! nil)
+                       index fname domain
                        dimensions metric-type quantization connectivity
                        expansion-add expansion-search vecs-dbi vecs
                        (AtomicLong. max-id) search-opts stats
@@ -1322,6 +1342,11 @@
           (existing dbi) (i/get-dbi lmdb dbi false)
           (= vecs-dbi dbi) (open-dbi lmdb dbi)
           :else (i/open-dbi lmdb dbi)))
+      ;; A legacy file needs a checkpoint on the writer's own thread.
+      (when (and create?
+                 (u/file-exists fname))
+        (l/assert-writable! lmdb)
+        (check-current-reader! lmdb domain))
       (let [index (snapshot/initialize-live-index
                     lmdb #(load-index lmdb opts vecs-dbi fname create?))]
         (swap! l/vector-indices assoc fname index)
@@ -1347,11 +1372,13 @@
                       (load-domain lmdb opts fname create?))]
            (check-options! opts (index-options owner))
            (if create?
-             (let [search-opts (merge default-search-opts (:search-opts opts))
-                   view        (domain-view owner lmdb (volatile! false)
-                                            search-opts
+             (let [closed?     (when-not (l/writing? lmdb) (volatile! false))
+                   search-opts (merge default-search-opts (:search-opts opts))
+                   view        (domain-view owner lmdb closed? search-opts
                                             (si/sync-indexing? opts))]
-               (.incrementAndGet ^AtomicLong (.-handles owner))
+               ;; A writer borrows the graph only until commit or abort.
+               (when closed?
+                 (.incrementAndGet ^AtomicLong (.-handles owner)))
                view)
              owner)))))))
 

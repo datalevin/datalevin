@@ -15,9 +15,15 @@
    [datalevin.interface :as i]
    [datalevin.query.aggregate :as aggregate]
    [datalevin.query.execute.column-join :as join]
+   [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.group-reduction :as groups]
+   [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.column-access :as access]
+   [datalevin.query.optimizer.count :as counts]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.grouped-reference :as grouped]
+   [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.optimizer.terminal-probe :as terminal]
@@ -230,3 +236,197 @@
           (is (= calls @reads))
           (is (zero? (long (get-in (allowance/report)
                                    [:remaining :positions])))))))))
+
+(defn- control [database quantity]
+  (evidence/with-acquisition-policy
+    database :decline
+    (fn [request]
+      (when (= quantity (:quantity request)) :skip))))
+
+(defn- positions [n]
+  (binding [allowance/*limits* {:positions n}]
+    (allowance/account true)))
+
+(deftest leased-witness-needs-one-live-owner
+  (with-open [conn (d/create-conn nil {:tag {:db/valueType :db.type/long}
+                                      :ref {:db/valueType :db.type/ref}})]
+    (d/transact! conn [{:db/id 1 :tag 9} {:db/id 2 :ref 1}])
+    (let [owner #(access/witness-owner % :tag 9 :ref 20)]
+      (binding [allowance/*account* (positions 2)]
+        (is (nil? (owner @conn)))
+        (is (= {:declined 1}
+               (get-in (allowance/report) [:charges :column-witness]))))
+      (binding [allowance/*account* (positions 3)]
+        (is (nil? (owner (control @conn :column-witness))))
+        (is (= 1 (owner @conn)))
+        (is (= 2 (get-in (allowance/report)
+                         [:decisions :column-witness :degree-read]))))
+      (d/transact! conn [{:db/id 3 :tag 9}])
+      (is (nil? (owner @conn))))))
+
+(deftest partial-column-build-prices-retain-the-tuple-path
+  (with-open [conn (d/create-conn nil {:parent {:db/valueType :db.type/ref}
+                                      :code   {:db/valueType :db.type/long}})]
+    (d/transact! conn [{:db/id 1 :parent 2} {:db/id 2 :code 10}])
+    (let [db    @conn
+          build {:path [:parent :code] :limit 16}
+          probe (fn [source]
+                  (join/with-hash
+                    source (version source) (db/-schema source) build
+                    (fn [^ColumnLookupJoin table mode]
+                      [mode (.lookup table 1)])))]
+      (binding [join/*build-sources* #{:ave}
+                allowance/*account* (positions 1)]
+        (is (= [:tuples 10] (probe db)))
+        (is (= {:declined 1}
+               (get-in (allowance/report) [:charges :column-build]))))
+      (binding [join/*build-sources* #{:ave}
+                allowance/*account* (positions 2)]
+        (is (= [:tuples 10] (probe (control db :column-build))))
+        (is (= [:ave 10] (probe db)))
+        (is (= 2 (get-in (allowance/report)
+                         [:decisions :column-build :scan-count])))))))
+
+(deftest cyclic-index-and-selector-can-decline-independently
+  (let [schema {:edge  {:db/valueType :db.type/ref
+                        :db/cardinality :db.cardinality/many}
+                :group {:db/valueType :db.type/long}}
+        query  '[:find ?c ?a ?b :where
+                 [?a :edge ?b] [?b :edge ?c] [?c :edge ?a] [?b :group 1]]
+        result (set (for [i (range 1 301 2)] [i i i]))]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv (fn [i]
+                                {:db/id i :edge [i (inc (mod i 300))]
+                                 :group (mod i 2)})
+                              (range 1 301)))
+      (doseq [veto [nil :cyclic-index :cyclic-domain]]
+        (let [db   (if veto (control @conn veto) @conn)
+              plan (d/explain {:run? true :evidence? true} query db)
+              work (get-in plan [:evidence :allowance :decisions])]
+          (is (= result (set (:result plan))))
+          (is (= (when-not veto '?b) (get-in plan [:plan :domain-variable])))
+          (is (= (when-not (= veto :cyclic-index) 1)
+                 (get-in work [:cyclic-index :scan-count])))
+          (when veto (is (= 1 (get-in work [veto :skipped])))))))))
+
+(deftest terminal-merge-survives-a-declined-composition
+  (let [ids    (vec (range 1 65))
+        many   {:db/valueType :db.type/ref
+                :db/cardinality :db.cardinality/many}
+        query  '[:find ?x ?y :in $ % :where (path ?x ?y)]
+        rules  '[[(path ?x ?y) [?x :left ?z] [?z :right ?y]]]
+        result (set (for [x ids y ids] [x y]))]
+    (with-open [conn (d/create-conn nil {:left many :right many})]
+      (d/transact! conn (mapv #(hash-map :db/id % :left ids :right ids) ids))
+      (doseq [[db trials outcome] [[@conn 64 :dense]
+                                   [@conn 0 :declined]
+                                   [(control @conn :terminal-composition)
+                                    64 :skipped]]]
+        (binding [allowance/*limits* {:trials trials}]
+          (let [plan (d/explain {:run? true :evidence? true} query db rules)
+                work (get-in plan [:evidence :allowance])
+                key  (if (= outcome :declined) :charges :decisions)]
+            (is (= result (set (:result plan))))
+            (is (= 1 (get-in work [key :terminal-composition outcome])))
+            (is (= (when (= :dense outcome) 1)
+                   (get-in work [:decisions :terminal-composition
+                                 :scan-count])))))))))
+
+(deftest bounded-domain-reserves-the-overflow-key
+  (let [schema {:g {:db/valueType :db.type/long}}]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:g 1} {:g 2}])
+      (let [db    @conn
+            fits? #(aggregate-plan/group-domain-fits?
+                     db (db/-schema db) '[?g] '{?g :g} #{} 2)]
+        (binding [allowance/*account* (positions 2)]
+          (is (not (fits?)))
+          (is (nil? (get-in (allowance/report)
+                            [:decisions :aggregate-domain :domain-count]))))
+        (binding [allowance/*account* (positions 3)]
+          (is (fits?))
+          (is (= 1 (get-in (allowance/report)
+                           [:decisions :aggregate-domain :domain-count]))))))))
+
+(deftest grouped-scans-can-decline-each-evidence-request
+  (let [schema {:g {:db/valueType :db.type/long}
+                :v {:db/valueType :db.type/long}}
+        query  '[:find ?g (sum ?v) (avg ?v) (count ?e)
+                 :having [(> (count ?e) 0)] :order-by [0 :asc]
+                 :where [?e :g ?g] [?e :v ?v]]
+        result (set (for [g (range 300)] [g 6 2.0 3]))]
+    (binding [fused/*min-input* 0
+              fused/*min-scan-fraction* 0
+              fused/*max-groups* 1
+              workers/*max-workers* 4
+              workers/*scan-rows-per-worker* 1]
+      (with-open [conn (d/create-conn nil schema)]
+        (d/transact! conn (for [g (range 300) j (range 3)]
+                            {:db/id (+ 10 (* 10 (+ (* g 3) j)))
+                             :g g :v (inc j)}))
+        (doseq [veto [:aggregate-population :aggregate-domain
+                      :group-order :group-partitions]]
+          (let [db   (control @conn veto)
+                plan (d/explain {:run? true :evidence? true} query db)
+                work (get-in plan [:evidence :allowance :decisions])]
+            (is (= result (set (:result plan))) veto)
+            (is (pos? (get-in work [veto :skipped] 0)) veto)
+            (when (= veto :group-partitions)
+              (is (= :ordered (get-in plan [:fused-aggregation :aggregation])))
+              (is (= 1 (get-in plan [:fused-aggregation :partitions])))
+              (is (nil? (get-in work [veto :rank-read]))))))))))
+
+(deftest count-target-pricing-can-decline-before-the-domain
+  (let [schema {:ref {:db/valueType :db.type/ref}
+                :day {:db/valueType :db.type/long}}
+        steps  [(plan/map->InitStep {:cols '[?k] :out #{'?k}})
+                (plan/map->LinkStep {:type :_ref :index 0 :attr :ref
+                                     :var '?e :cols '[?k ?e]})
+                (plan/map->MergeScanStep
+                  {:index 1 :cols '[?k ?e] :attrs-v [[:day {:skip? true}]]})]
+        prices {#{'?k} {:size 500 :cost 1}}
+        choose #(counts/choose-plan % steps prices plan/step-type)]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:ref 1 :day 5} {:ref 2 :day 5}])
+      (binding [allowance/*account* (positions 8)]
+        (is (nil? (choose (control @conn :count-targets))))
+        (is (empty? (:charges (allowance/report))))
+        (is (= :dense (get-in (choose @conn) [:branches 0 :access])))))))
+
+(deftest grouped-reference-window-can-decline-before-pricing
+  (let [schema {:ref   {:db/valueType :db.type/ref}
+                :owner {:db/valueType :db.type/ref}
+                :day   {:db/valueType :db.type/long}}
+        query  '[:find ?o (count-distinct ?r) (count ?f)
+                 :in $ ?lo ?hi
+                 :where [?f :ref ?r] [?f :day ?d]
+                 [(<= ?lo ?d)] [(<= ?d ?hi)]
+                 [?r :day ?s] [(<= ?lo ?s)] [(<= ?s ?hi)]
+                 [?r :owner ?o]]]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 10 :day 5 :owner 1}
+                         {:db/id 11 :day 7 :owner 1}
+                         {:ref 10 :day 6} {:ref 10 :day 7}
+                         {:ref 11 :day 7} {:ref 11 :day 8}])
+      (let [db   (control @conn :grouped-population)
+            plan (d/explain {:run? true :evidence? true} query db 5 7)
+            work (get-in plan [:evidence :allowance :decisions])]
+        (is (= #{[1 2 3]} (set (:result plan))))
+        (is (= 1 (get-in work [:grouped-population :skipped])))
+        (is (nil? (:grouped-column work)))))))
+
+(deftest fixed-width-distinct-needs-no-count-key-walk
+  (with-open [conn (d/create-conn nil {:n {:db/valueType :db.type/long}})]
+    (d/transact! conn (mapv #(hash-map :n (mod % 2)) (range 4096)))
+    (let [db       (control @conn :count-keys)
+          grouped  '[:find ?n (count ?e) :where [?e :n ?n]]
+          distinct '[:find (count-distinct ?n) . :where [?e :n ?n]]
+          run      #(d/explain {:run? true :evidence? true} % db)
+          fallback (run grouped)
+          direct   (run distinct)
+          skipped  [:evidence :allowance :decisions :count-keys :skipped]]
+      (is (= #{[0 2048] [1 2048]} (set (:result fallback))))
+      (is (= 1 (get-in fallback skipped)))
+      (is (= 2 (:result direct)))
+      (is (nil? (get-in direct skipped)))
+      (is (= :ave (get-in direct [:fused-aggregation :access]))))))

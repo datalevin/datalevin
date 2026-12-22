@@ -15,7 +15,7 @@
 ;; compiler or runtime error
 ;;
 (defrecord-updatable HashBeef [x]
-  clojure.lang.IHashEq (hasheq [hb] 0xBEEF))
+  clojure.lang.IHashEq (hasheq [_] 0xBEEF))
 
 (deftest test-defrecord-updatable
   (is (= 0xBEEF (-> (map->HashBeef {:x :ignored}) hash))))

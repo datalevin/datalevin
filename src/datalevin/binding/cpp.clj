@@ -372,7 +372,40 @@
 (def ^:private read-transaction-acquisition-error
   reader/read-transaction-acquisition-error)
 
-(declare key-range-list-count-fast)
+(defn- count-key-range
+  "Count distinct keys or all values using ascending native bounds. Reverse
+  scans swap both the endpoints and their inclusion flags."
+  [lmdb dbi-name [range-type k1 k2] k-type mode]
+  (scan/scan
+    lmdb dbi-name
+    (let [^RangeContext ctx
+          (buffer/key-range-info* (.-key-codec ^DBI dbi) rtx
+                                  range-type k1 k2 k-type)
+          forward?       (.-forward? ctx)
+          lower          (if forward? (.-start-bf ctx) (.-stop-bf ctx))
+          upper          (if forward? (.-stop-bf ctx) (.-start-bf ctx))
+          include-lower? (if forward?
+                           (.-include-start? ctx) (.-include-stop? ctx))
+          include-upper? (if forward?
+                           (.-include-stop? ctx) (.-include-start? ctx))
+          flags          (BitOps/intOr
+                           (if include-lower?
+                             (int DTLV/MDB_COUNT_LOWER_INCL) 0)
+                           (if include-upper?
+                             (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
+      (with-open [total (LongPointer. 1)]
+        (let [txn (.get ^Txn (.-txn ^Rtx rtx))
+              db  (.get ^Dbi (.-db ^DBI dbi))
+              lo  (iter/dtlv-val lower)
+              hi  (iter/dtlv-val upper)]
+          (Util/checkRc
+            (case mode
+              :keys   (DTLV/mdb_range_count_keys txn db lo hi flags total)
+              :values (DTLV/mdb_range_count_values txn db lo hi flags total)))
+          (.get ^LongPointer total))))
+    (if (= mode :keys)
+      (raise "Fail to count key range: " e {:dbi dbi-name})
+      (raise "Fail to count list in key range: " e {:dbi dbi-name}))))
 
 (defn- assert-native-write-owner!
   [^Rtx rtx]
@@ -1104,33 +1137,8 @@
     [lmdb dbi-name k-range]
     (.key-range-count lmdb dbi-name k-range :data))
   (key-range-count
-    [lmdb dbi-name [range-type k1 k2] k-type]
-    (scan/scan
-      lmdb dbi-name
-      (let [^RangeContext ctx (buffer/key-range-info* (.-key-codec ^DBI dbi) rtx
-                                                      range-type k1 k2 k-type)
-
-            forward?          (.-forward? ctx)
-            lower             (if forward? (.-start-bf ctx) (.-stop-bf ctx))
-            upper             (if forward? (.-stop-bf ctx) (.-start-bf ctx))
-            include-lower?    (if forward?
-                                (.-include-start? ctx)
-                                (.-include-stop? ctx))
-            include-upper?    (if forward?
-                                (.-include-stop? ctx)
-                                (.-include-start? ctx))
-            flag              (BitOps/intOr
-                                (if include-lower?
-                                  (int DTLV/MDB_COUNT_LOWER_INCL) 0)
-                                (if include-upper?
-                                  (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
-        (with-open [total (LongPointer. 1)]
-          (Util/checkRc
-            (DTLV/mdb_range_count_keys
-              (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
-              (iter/dtlv-val lower) (iter/dtlv-val upper) flag total))
-          (.get ^LongPointer total)))
-      (raise "Fail to count key range: " e {:dbi dbi-name})))
+    [lmdb dbi-name k-range k-type]
+    (count-key-range lmdb dbi-name k-range k-type :keys))
 
   (range-seq
     [this dbi-name k-range]
@@ -1331,7 +1339,7 @@
 
   (key-range-list-count
     [lmdb dbi-name k-range k-type]
-    (key-range-list-count-fast lmdb dbi-name k-range k-type))
+    (count-key-range lmdb dbi-name k-range k-type :values))
 
   (list-range
     [this dbi-name k-range kt v-range vt]
@@ -1339,7 +1347,7 @@
 
   (list-range-count
     [lmdb dbi-name k-range k-type]
-    (key-range-list-count-fast lmdb dbi-name k-range k-type))
+    (count-key-range lmdb dbi-name k-range k-type :values))
 
   (list-range-first
     [this dbi-name k-range kt v-range vt]
@@ -1410,19 +1418,27 @@
   IAdmin
   (re-index [this opts] (l/re-index* this opts)))
 
+(defn committed-view
+  "Share the environment without retaining an expiring writer context."
+  ([^CppLMDB db]
+   (l/write-txn db)
+   (committed-view db (.-tl-reader db) (.-reader-registry db)))
+  ([^CppLMDB db local readers]
+   (->CppLMDB
+     (.-env db) (.-info db) local readers
+     (.-dbis db) (.-scheduled-sync db)
+     (.-kp-w db) (.-vp-w db) (.-start-kp-w db) (.-stop-kp-w db)
+     (.-start-vp-w db) (.-stop-vp-w db) (.-k-comp-bf-w db)
+     (.-write-txn db) false (key-compressor db) (val-compressor db)
+     nil (meta db))))
+
 (defn- restore-rollback-states!
   [^CppLMDB db ^IdentityHashMap states]
   ;; Recovery needs a fresh committed snapshot, even when the caller has a
   ;; public reader pinned. Keep that reader and its buffers untouched.
   (let [readers (ConcurrentHashMap.)
         local   (ThreadLocal.)
-        view    (->CppLMDB
-                  (.-env db) (.-info db) local readers
-                  (.-dbis db) (.-scheduled-sync db)
-                  (.-kp-w db) (.-vp-w db) (.-start-kp-w db) (.-stop-kp-w db)
-                  (.-start-vp-w db) (.-stop-vp-w db) (.-k-comp-bf-w db)
-                  (.-write-txn db) false (key-compressor db) (val-compressor db)
-                  nil (meta db))
+        view    (committed-view db local readers)
         failure (volatile! nil)]
     (try
       (doseq [state (.values states)]
@@ -1515,35 +1531,6 @@
     (.start owner)
     (catalog/join-reader-owner! owner)
     (if-let [t @failure] (throw t) @result)))
-
-(defn- key-range-list-count-fast
-  [lmdb dbi-name [range-type k1 k2] k-type]
-  (scan/scan
-    lmdb dbi-name
-    (let [^RangeContext ctx (buffer/key-range-info* (.-key-codec ^DBI dbi) rtx
-                                                    range-type k1 k2 k-type)
-          forward?          (.-forward? ctx)
-          ;; mdb_range_count_values expects (lower, upper) in ascending order.
-          ;; For forward ranges: start-bf=lower, stop-bf=upper.
-          ;; For backward ranges: start-bf=upper, stop-bf=lower, so swap.
-          lower             (if forward? (.-start-bf ctx) (.-stop-bf ctx))
-          upper             (if forward? (.-stop-bf ctx) (.-start-bf ctx))
-          include-lower?    (if forward?
-                              (.-include-start? ctx) (.-include-stop? ctx))
-          include-upper?    (if forward?
-                              (.-include-stop? ctx) (.-include-start? ctx))
-          flag              (BitOps/intOr
-                              (if include-lower?
-                                (int DTLV/MDB_COUNT_LOWER_INCL) 0)
-                              (if include-upper?
-                                (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
-      (with-open [ptr (LongPointer. 1)]
-        (Util/checkRc
-          (DTLV/mdb_range_count_values
-            (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
-            (iter/dtlv-val lower) (iter/dtlv-val upper) flag ptr))
-        (.get ^LongPointer ptr)))
-    (raise "Fail to count list in key range: " e {:dbi dbi-name})))
 
 (defn resolution-value-reader
   "Prepare scalar lookups for one callback on an owned writer. Reuse the

@@ -198,7 +198,8 @@
                             (metadata/next-last-modified raw-db) :attr
                             :long)))))))
 
-(defn- normalize-legacy-ha-nil-sentinels
+(defn normalize-legacy-ha-nil-sentinels
+  "Decode legacy HA options from the options DBI or a Nippy dump."
   [opts]
   (reduce
     (fn [m k]
