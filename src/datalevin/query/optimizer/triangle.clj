@@ -48,9 +48,9 @@
                       [attr (i/a-size store attr)]))
             attrs))))
 
-(defn choose-access
-  "Limit search to balanced reference joins. Prefer a single scan for
-  a many-valued driver. A forced method still has to fit in memory."
+(defn accesses
+  "Offer both balanced reference traversals within their own memory limits.
+  Retain the old driver preference on a cost tie, including forced runs."
   [props sizes [ab bc ac :as attrs] cycle? forced]
   (let [n       (long (sizes ab))
         largest (long (apply max (vals sizes)))
@@ -58,17 +58,18 @@
     (when (and (<= min-driver-rows n)
                (within-factor? n 4 (long (apply min (vals sizes))))
                (some many? attrs))
-      (cond
-        (and (or (= forced :hash)
-                 (and (nil? forced)
-                      (many? ab)))
-             (within-factor? largest 8 n)
-             (hash-fits? sizes attrs cycle?))
-        :hash
-
-        (and (not= forced :hash)
-             (runtime/fits? (row-limit 16) [(sizes bc) (sizes ac)]))
-        :postings))))
+      (let [order (cond
+                    forced     [forced]
+                    (many? ab) [:hash :postings]
+                    :else      [:postings :hash])]
+        (filterv
+          (fn [access]
+            (case access
+              :hash (and (within-factor? largest 8 n)
+                         (hash-fits? sizes attrs cycle?))
+              :postings (runtime/fits? (row-limit 16) [(sizes bc) (sizes ac)])
+              false))
+          order)))))
 
 (defn selector
   "Only consume a standalone constant or an unprojected numeric leaf.
@@ -105,37 +106,48 @@
       (allowance/record! :cyclic-domain (if fits :admitted :too-large))
       fits)))
 
-(defn domain
-  "Use a vertex domain where it can skip whole adjacency lists. On a
-  single-relation cycle the outer vertex of a hash traversal is arbitrary."
-  [database {:keys [attrs access summary residual columns symbols] :as choice}
-   output]
-  (let [vars (set symbols)]
-    (when (and output
-               (= vars (set (:symbols output))))
-      (when-let [[vertex attr] (selector database residual vars)]
-        (let [cols    (zipmap symbols columns)
-              pos     (cols vertex)
-              rotate? (and (= :hash access)
-                           (= :cycle (:orientation summary))
-                           (apply = attrs))]
-          (when (and (or rotate?
-                         (and (= :hash access)
-                              (= 0 pos))
-                         (and (= :postings access)
-                              (= 1 pos)))
-                     (domain-fits? database attr (first (:input-rows summary))))
-            (let [order  (:symbols output)
-                  offset (if rotate? (long pos) 0)]
-              (-> choice
-                  (dissoc :residual)
-                  (assoc :selector residual :symbols order
-                         :columns (mapv #(mod (- (long (cols %)) offset) 3)
-                                        order))
-                  (update :summary dissoc :residual-clauses)
-                  (update :summary assoc :domain-variable vertex
-                          :operator (:operator output)
-                          :domain-clauses (vec residual))))))))))
+(defn- push-domain
+  "A hash traversal filters its first vertex, postings their middle one.
+  The same edge repeated around a cycle allows a hash rotation."
+  [{:keys [attrs access summary residual columns] :as choice}
+   vertex {:keys [symbols operator]}]
+  (let [cols    (zipmap (:symbols choice) columns)
+        pos     (cols vertex)
+        rotate? (and (= :hash access)
+                     (= :cycle (:orientation summary))
+                     (apply = attrs))]
+    (when (or rotate?
+              (= pos (if (= access :hash) 0 1)))
+      (let [offset (if rotate? (long pos) 0)]
+        (-> choice
+            (dissoc :residual)
+            (assoc :selector residual :symbols symbols
+                   :columns (mapv #(mod (- (long (cols %)) offset) 3)
+                                  symbols))
+            (update :summary dissoc :residual-clauses)
+            (update :summary assoc :domain-variable vertex
+                    :operator operator :domain-clauses (vec residual)))))))
+
+(defn plans
+  "Keep residual evaluation available alongside domain pushdown. All
+  methods share one observation of the same selector on the same driver."
+  [database {:keys [accesses residual symbols summary] :as choice} output]
+  (let [base    (dissoc choice :accesses)
+        methods (mapv #(-> base
+                           (assoc :access %)
+                           (assoc-in [:summary :access] %))
+                      accesses)
+        vars    (set symbols)
+        [vertex attr]
+        (when (and output
+                   (seq residual)
+                   (= vars (set (:symbols output))))
+          (selector database residual vars))
+        pushed  (when vertex (mapv #(push-domain % vertex output) methods))]
+    (if (and (some some? pushed)
+             (domain-fits? database attr (first (:input-rows summary))))
+      (into [] (comp cat (remove nil?)) (map vector pushed methods))
+      methods)))
 
 (defn fits?
   "Check the combined heap budget for distinct adjacency indexes."

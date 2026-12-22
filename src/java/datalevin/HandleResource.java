@@ -144,7 +144,15 @@ abstract class HandleResource implements AutoCloseable {
                 ClojureRuntime.jsonApi("unregister!", jsonSession, handleToUnregister);
             }
         } finally {
-            closer.close(current);
+            try {
+                closer.close(current);
+            } catch (DatalevinException e) {
+                // A read-only rejection happens before native teardown.
+                if (":transaction/read-only".equals(e.getErrorType())) {
+                    resource.compareAndSet(null, current);
+                }
+                throw e;
+            }
         }
     }
 }

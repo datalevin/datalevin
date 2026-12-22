@@ -136,6 +136,37 @@
                     (not [(string? ?i)]) [(odd? ?i)]]
                   db))))))
 
+(deftest predicates-guard-other-columns-of-the-same-row
+  (let [schema {:i    {:db/valueType :db.type/long}
+                :flag {:db/valueType :db.type/boolean}}
+        rows   [[1 :i 0] [2 :i 1] [3 :i 2]
+                [1 :flag false] [2 :flag true] [3 :flag true]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn (mapv #(into [:db/add] %) rows))
+      (doseq [guard ['[(not= ?e 1)] '[(true? ?flag)] '[(= ?flag true)]]
+              [call expected] [['[(= (/ 10 ?i) 10)] #{[1]}]
+                               ['[(/ 10 ?i) ?v] #{[1] [2]}]]]
+        (let [q (conj '[:find ?i :where [?e :i ?i] [?e :flag ?flag]]
+                      guard call)]
+          (is (= expected (d/q q rows) (d/q q @conn)
+                 ((d/prepare-q @conn q) [])
+                 (:result (d/explain {:run? true} q @conn)))
+              (pr-str q))))
+      (testing "a forward reference waits for the intervening zero check"
+        (doseq [checks ['[[(true? ?flag)] [(/ 10 ?i) ?v]]
+                        '[[(true? ?ok)] [(/ 10 ?i) ?v]
+                          [(identity ?flag) ?ok]]]]
+          (let [q (into '[:find ?i :where [?e :i ?i] [?e :flag ?flag]
+                          [(pos? ?v)]] checks)]
+            (is (= #{[1] [2]} (d/q q rows) (d/q q @conn)
+                   ((d/prepare-q @conn q) [])
+                   (:result (d/explain {:run? true} q @conn)))))))
+      (testing "a surviving zero still raises the arithmetic error"
+        (is (thrown? ArithmeticException
+              (d/q '[:find ?i :where [?e :i ?i] [?e :flag ?flag]
+                     [(false? ?flag)] [(= (/ 10 ?i) 10)]]
+                   @conn)))))))
+
 (deftest disjunction-waits-for-required-inputs
   (let [schema {:parent {:db/valueType :db.type/ref}}
         rules  '[[(label ?e ?x) [?e :name ?x]]

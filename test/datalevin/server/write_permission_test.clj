@@ -31,6 +31,15 @@
                                                   auth/database-obj
                                                 :permission/tgt
                                                   {:db/id other}}]})}]
+      (testing "database alter permission cannot change server options"
+        (let [deps (assoc deps :store (constantly nil))]
+          (doseq [[op args] [[:assoc-opt ["other" :ha-mode nil]]
+                             [:assoc-opts ["other" {:cache-limit 8
+                                                   :ha-mode nil}]]]
+                  writing? [false true]]
+            (is (thrown-with-msg? Exception #"Server control permission"
+                  ((handlers/handler-map op) deps nil key
+                   {:args args :writing? writing?}))))))
       ;; No storage callbacks or operation payloads: denial must precede either.
       (doseq [op [:clear-dbi :drop-dbi :del-attr :rename-attr :swap-attr
                   :set-env-flags]

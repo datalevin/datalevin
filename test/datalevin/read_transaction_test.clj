@@ -24,6 +24,194 @@
 
 (def balance '[:find ?v . :where [1 :balance ?v]])
 
+(defn- error-code [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+
+(deftest read-callback-validates-the-source-before-entry
+  (doseq [source [nil :invalid {} (atom nil)]]
+    (is (= :transaction/unsupported-read-source
+           (error-code #(d/with-read-transaction-fn source identity)))))
+  (let [kv (d/open-kv nil)]
+    (d/close-kv kv)
+    (is (thrown? Exception (d/with-read-transaction [_ kv] ::entered)))))
+
+(deftest read-scopes-are-local-to-the-thread-and-environment
+  (d/with-kv [a nil]
+    (d/with-kv [b nil]
+      (let [put! #(d/transact-kv %1 "t" [[:put :v %2]])
+            read #(d/get-value % "t" :v)]
+        (doseq [kv [a b]]
+          (d/open-dbi kv "t")
+          (put! kv 1))
+        (let [returned
+              (d/with-read-transaction-fn
+                a
+                (fn [outer]
+                  (put! b 2)
+                  (is (thrown-with-msg? Exception #"inner"
+                        (d/with-read-transaction [inner b]
+                          (is (= :transacted
+                                 (deref (future (put! a 3) (put! b 4))
+                                        10000 ::timeout)))
+                          (is (= [1 2] [(read outer) (read inner)]))
+                          (d/with-read-transaction [_ a]
+                            (is (= 1 (read a)))
+                            (throw (ex-info "inner" {}))))))
+                  (is (= 4 (read b)))
+                  (put! b 5)
+                  (is (= :transaction/read-only (error-code #(put! a 6))))
+                  (is (= 1 (read a)))
+                  outer))]
+          (is (= [3 5] [(read returned) (read b)])))))))
+
+(deftest connection-aliases-share-both-the-snapshot-and-write-guard
+  (let [dir (u/tmp-dir (str "read-alias-" (random-uuid)))]
+    (try
+      (let [kv
+            (with-open [^Closeable a (d/create-conn dir schema)
+                        ^Closeable b (d/create-conn dir)]
+              (d/transact! a [{:db/id 1 :balance 70}])
+              (d/with-read-transaction [_ a]
+                (let [writer (future
+                               (d/transact! b [{:db/id 1 :balance 60}])
+                               (d/q balance @b))]
+                  (is (= 60 (deref writer 10000 ::timeout))))
+                (is (= 70 (d/q balance @b)))
+                (is (= :transaction/read-only
+                       (error-code #(d/transact! b [{:db/id 1 :balance 0}]))))
+                (is (= :transaction/read-only
+                       (error-code #(d/create-conn dir {:new {}})))))
+              (is (= 60 (d/q balance @a)))
+              (is (not (contains? (d/schema b) :new)))
+              (d/datalog-kv a))]
+        ;; A failed schema-bearing open must not retain a third reference.
+        (is (d/closed-kv? kv)))
+      (finally (u/delete-files dir)))))
+
+(deftest direct-index-reads-follow-the-pinned-revision
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
+      (d/transact! conn [{:db/id 1 :name "a" :balance 70 :friend 2}
+                         {:db/id 2 :balance 30}])
+      (let [read-ids
+            (fn [db]
+              [(d/max-eid db)
+               (d/entid db [:name "a"])
+               (d/cardinality db :balance)
+               (d/count-datoms db 1 :balance 70)
+               (mapv :e (d/search-datoms db nil :balance 70))
+               (mapv :v (d/index-range db :balance 0 100))
+               (mapv :e (d/seek-datoms db :ave :balance 50 nil 1))
+               (mapv :e (d/rseek-datoms db :ave :balance 50 nil 1))
+               (set (map :db/id (:_friend (d/entity db 2))))])
+            before [2 1 2 1 [1] [30 70] [1] [2] #{1}]
+            after  [3 3 3 0 [3] [30 40 70] [3] [1] #{3}]
+            writer (fn []
+                     (d/transact! conn [[:db/retract 1 :name "a"]
+                                        [:db/retract 1 :friend 2]
+                                        {:db/id 1 :balance 40}
+                                        {:db/id 3 :name "a" :balance 70
+                                         :friend 2}])
+                     (read-ids @conn))]
+        (d/with-read-transaction [view conn]
+          (is (= after (deref (future (writer)) 10000 ::timeout)))
+          (is (= before (read-ids view) (read-ids @conn))))
+        (is (= after (read-ids @conn)))))))
+
+(deftest rank-list-and-prepared-reads-use-the-same-snapshot
+  (doseq [wal? [false true]]
+    (d/with-kv [kv nil {:wal? wal?}]
+      (d/open-dbi kv "t")
+      (d/open-list-dbi kv "l")
+      (d/transact-kv kv "t" [[:put 2 20] [:put 3 30]] :long :long)
+      (d/put-list-items kv "l" 1 [2 3] :long :long)
+      (let [lookup (d/prepare-get-value kv "t" :long :long)
+            read-all
+            (fn [view]
+              [(lookup 2)
+               (d/execute-prepared lookup view 2)
+               (d/get-rank view "t" 2 :long)
+               (d/get-by-rank view "t" 0 :long :long false)
+               (d/range-count view "t" [:all] :long)
+               (vec (d/key-range view "t" [:all] :long))
+               (d/list-count view "l" 1 :long)
+               (vec (d/get-list view "l" 1 :long :long))
+               (boolean (d/in-list? view "l" 1 2 :long :long))
+               (d/list-range-first view "l" [:all] :long [:all] :long)])
+            before [20 20 0 [2 20] 2 [2 3] 2 [2 3] true [1 2]]
+            after  [25 25 1 [1 10] 3 [1 2 3] 1 [3] false [1 3]]]
+        (d/with-read-transaction [view kv]
+          (is (= :transacted
+                 (deref (future
+                          (d/transact-kv kv "t" [[:put 1 10] [:put 2 25]]
+                                         :long :long)
+                          (d/del-list-items kv "l" 1 [2] :long :long))
+                        10000 ::timeout)))
+          (is (= before (read-all view))))
+        (is (= after (read-all kv)))))))
+
+(deftest rejected-bulk-writes-cannot-leak-into-a-later-commit
+  (d/with-kv [kv nil]
+    (let [writer (d/search-index-writer kv)]
+      (d/write writer :before "blue")
+      (d/with-read-transaction [_ kv]
+        (is (= :transaction/read-only
+               (error-code #(d/search-index-writer kv))))
+        (is (= :transaction/read-only
+               (error-code #(d/write writer :rejected "blue"))))
+        (is (= :transaction/read-only (error-code #(d/commit writer)))))
+      (d/commit writer)
+      (is (= [:before] (vec (d/search (d/new-search-engine kv) "blue")))))))
+
+(deftest read-only-checks-precede-administration-and-write-submission
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
+      (let [kv     (d/datalog-kv conn)
+            tx     (d/prepare-tx conn [[:db/add 1 :balance (d/tx-param :n)]])
+            called (atom false)]
+        (d/open-dbi kv "app")
+        (d/transact! conn [{:db/id 1 :balance 70}])
+        (d/transact-kv kv "app" [[:put :balance 70]])
+        (let [update! (d/prepare-update-kv
+                        kv "app" (fn [v] (reset! called true) v))]
+          (d/with-read-transaction [view kv]
+            (doseq [[op run]
+                    [[:reset #(d/reset-conn! conn @conn)]
+                     [:fill #(d/fill-db @conn [(d/datom 1 :balance 0)])]
+                     [:re-index #(d/re-index conn {})]
+                     [:re-index-kv #(d/re-index view {})]
+                     [:schema #(d/update-schema conn {:other {}})]
+                     [:jobs #(d/process-secondary-index-jobs! conn)]
+                     [:wait #(d/wait-for-secondary-index conn {:process? true})]
+                     [:snapshot #(d/create-snapshot! view)]
+                     [:gc #(d/gc-txlog-segments! view)]
+                     [:prepared #(tx {:n 0})]
+                     [:prepared-kv #(update! :balance)]
+                     [:async #(d/transact-async conn [{:db/id 1 :balance 0}])]
+                     [:async-kv #(d/transact-kv-async
+                                   view [[:put "app" :balance 0]])]]]
+              (testing (name op)
+                (is (= :transaction/read-only (error-code run)))))
+            (is (false? @called))
+            (let [report (d/gc-txlog-segments! view {:dry-run? true})]
+              (is (true? (:dry-run? report))))))
+        (is (= 70 (d/q balance @conn) (d/get-value kv "app" :balance)))))))
+
+(deftest read-only-checks-preserve-staged-writes
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
+      (d/with-transaction [tx conn]
+        (d/transact! tx [{:db/id 1 :balance 70}])
+        (d/transact! tx [{:db/id 1 :balance 60}])
+        (d/with-read-transaction [db tx]
+          (is (= 60 (d/q balance db)))
+          (is (= :transaction/read-only
+                 (error-code #(d/transact! tx [{:db/id 1 :balance 0}]))))
+          (is (= 60 (d/q balance db))))
+        (d/transact! tx [{:db/id 1 :balance 50}]))
+      (is (= 50 (d/q balance @conn))))))
+
 (defn- while-blocked
   "Run check while work is waiting for this exact monitor. Release the
   monitor before joining the worker, including on a failed assertion."
@@ -387,9 +575,14 @@
   (with-open [^Closeable conn (d/create-conn nil schema)]
     (d/transact! conn [{:db/id 1 :name "a" :balance 70}])
     (d/with-read-transaction [kv (d/datalog-kv conn)]
-      (let [rename (future
-                     (d/update-schema conn {} nil {:balance :renamed}))]
-        (is (map? (deref rename 10000 ::timeout))))
+      (let [before (d/schema-snapshot conn)
+            rename (future
+                     (d/update-schema conn {} nil {:balance :renamed})
+                     (d/schema-snapshot conn))
+            after  (deref rename 10000 ::timeout)]
+        (is (contains? (:schema after) :renamed))
+        (is (not= (:revision before) (:revision after)))
+        (is (= before (d/schema-snapshot conn))))
       (is (contains? (d/schema conn) :balance))
       (d/with-read-transaction [db conn]
         (is (identical? kv (d/datalog-kv db)))

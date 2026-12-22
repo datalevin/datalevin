@@ -23,6 +23,7 @@
    [datalevin.query.optimizer.cyclic :as cyclic]
    [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates :as estimates]
+   [datalevin.query.optimizer.factored :as factored-plan]
    [datalevin.query.optimizer.grouped-reference :as reference]
    [datalevin.query.optimizer.live-projection :as projection]
    [datalevin.query.optimizer.memo :as memo]
@@ -112,7 +113,8 @@
   (let [summary (:summary payload)
         plan    (cond-> {:kind kind :choice payload}
                   (nil? payload) (assoc :context context)
-                  (#{:counts :fused-aggregate} kind)
+                  (#{:counts :fused-aggregate :triangle-count :triangle-join}
+                    kind)
                   (assoc :mode (or (:access summary) (:aggregation summary))))
         rows    (long (estimates/estimated-plan-size context))
         scans   (long (or scan-rows 0))
@@ -162,8 +164,12 @@
           :factored-aggregate
           (props/bind-aggregate
             (assoc choice :physical-ir physical-ir) analysis)
-          :graph (cond-> (assoc choice :symbols symbols)
-                   columns (assoc :columns columns))
+          :graph
+          (when (and (= (:access analysis) (:access choice))
+                     (= (:domain-variable analysis)
+                        (get-in choice [:summary :domain-variable])))
+            (cond-> (assoc choice :symbols symbols)
+              columns (assoc :columns columns)))
           :shared-neighbor-count (merge choice layout)
           :grouped-reference choice
           :fused-aggregate
@@ -204,24 +210,29 @@
       (memo/optimize (props/logical-plan-key (:graph context))
                      demand evidence family))))
 
-(defn- graph-choice [generate context]
+(defn- graph-choices [context early?]
   (when triangle/*enabled?*
-    (when-let [choice (generate (assoc context ::cyclic/push-domains?
-                                      triangle/*push-domains?*))]
-      (when (or agg/*unique-group-aggregation?*
-                (#{:triangle-join :generic-join}
-                  (get-in choice [:summary :operator])))
-        choice))))
+    (let [ctx     (assoc context ::cyclic/push-domains?
+                         triangle/*push-domains?*)
+          choices (if early?
+                    (when-let [choice (cyclic/indexed-plan ctx)] [choice])
+                    (cyclic/plans ctx))]
+      (if agg/*unique-group-aggregation?*
+        choices
+        (filter #(#{:triangle-join :generic-join}
+                   (get-in % [:summary :operator]))
+                choices)))))
 
 (defn filtered-product
   "Consider independent products before a selective lookup replaces the
   original patterns with a relation and hides the witness structure."
   [context demand]
   (when (and agg/*unique-group-aggregation?*
+             factored/*enabled?*
              (seq (:aggregates demand))
              (some #(contains? (get-in % [:pattern 2]) :value)
                    (get-in context [:parsed-q :qwhere])))
-    (when-let [choice (factored/plan context)]
+    (when-let [choice (factored-plan/plan context)]
       (when (:selector choice)
         (let [product (assoc choice :early? true)
               rows    (max 1 (long (:selector-rows choice)))
@@ -232,7 +243,7 @@
 (defn indexed-graph
   "An indexed graph may avoid enumerating the binary join orders."
   [context demand]
-  (when-let [choice (graph-choice cyclic/indexed-plan context)]
+  (when-let [choice (first (graph-choices context true))]
     (let [rows (when (empty? (:plan context))
                  (reduce + 0 (vals (:sizes choice))))
           memo (optimize context demand nil [choice] rows)]
@@ -243,7 +254,9 @@
   (let [reduce? (and specialize?
                      agg/*unique-group-aggregation?*
                      (seq (:aggregates demand)))
-        product (when reduce? (factored/plan context))
+        product (when (and reduce?
+                           factored/*enabled?*)
+                  (factored-plan/plan context))
         choices (when specialize?
                   (concat
                     (when reduce? (counts/plans context))
@@ -255,8 +268,8 @@
                                         shared/*enabled?*)
                                (neighbor/plan context))
                              (when (nil? (:result-set context))
-                               (column/plan context))
-                             (graph-choice cyclic/plan context)])))]
+                               (column/plan context))])
+                    (graph-choices context false)))]
     (optimize context demand product choices nil)))
 
 (defn extend-access

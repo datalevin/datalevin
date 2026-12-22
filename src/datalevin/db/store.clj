@@ -83,6 +83,7 @@
 (defn- quick-fill-local
   [^Store store datoms]
   (let [lmdb (.-lmdb store)]
+    (l/assert-writable! lmdb)
     ;; Own the shared writer before taking either settings snapshot. Another
     ;; load must not save temporary WAL/:nosync values as its restore target.
     ;; The existing guard also keeps runtime administration in lock order.

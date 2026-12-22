@@ -66,9 +66,7 @@
    [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.access-plan :as access-plan]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
-   [datalevin.query.optimizer.count-anchor :as count-anchor]
-   [datalevin.query.optimizer.count-bitmap :as count-bitmap]
-   [datalevin.query.optimizer.count-bridge :as count-bridge]
+   [datalevin.query.optimizer.offline-count :as offline-count]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.root :as root]
@@ -601,15 +599,11 @@
              :result-set (if tuples? (indexed-unique-result-set rows) rows)))))
 
 (defn- retry-root
-  "Discard partial results. A stale schema proof also invalidates the
-  ordinary join plan. Rebuild it once without admitting another shortcut."
+  "A bound database plan can carry materialized rows from an older reader.
+  Rebuild once without shortcuts. Relation inputs can replay in place."
   [context kernel choice reason]
   (allowance/record! :root-retry kernel)
-  (let [fresh? (and (:database choice)
-                    (not (#{:graph :project} kernel))
-                    (not (and (= :factored-aggregate kernel)
-                              reason)))
-        retry  (if fresh?
+  (let [retry  (if (:database choice)
                  (binding [*specialize?* false]
                    (prepare-context (:parsed-q context)
                                     (into [(:database choice)]
@@ -1963,15 +1957,29 @@
                           (long (.size ^java.util.List (:tuples rel)))))
     1 rels))
 
+(defn count-component
+  "A refused build has no partial result. Zero is a complete count."
+  [source {:keys [selected fallback]}]
+  (letfn [(run [{:keys [kind plan]}]
+            (case kind
+              :steps (qplan/count-steps source (:steps plan))
+              :suffix (plan-count/execute source plan qplan/execute-steps
+                                          qplan/step-execute-pipe)
+              :bitmap (plan-count-bitmap/execute source plan qplan/step-execute)
+              :bridge (plan-count/execute-bridge source plan qplan/step-execute)
+              :anchor (plan-count/execute-anchored
+                        source plan qplan/step-execute)))]
+    (or (run selected) (run fallback))))
+
 (defn count-plan*
   "Count tuples produced by the optimized where-clause plan without retaining
   its final output. Late clauses are applied to bounded batches so generated
   cardinality probes do not retain the complete intermediate relation."
   [parsed-q inputs]
-  ;; This probe consumes the binary steps directly.
-  (binding [live-projection/*enabled?* false
-            triangle/*enabled?*        false
-            allowance/*account* (allowance/account)
+  ;; A result-producing root can bypass the binary steps entirely.
+  (binding [*specialize?*             false
+            live-projection/*enabled?* false
+            allowance/*account*        (allowance/account)
             placement/*budget*         (placement/query-budget)
             probe/*budget*             (probe/query-budget inputs)
             timeout/*deadline*         (timeout/effective-deadline
@@ -1980,7 +1988,8 @@
       (binding [built-ins/*udf-db* udf-db]
         (let [{:keys [plan graph sources late-clauses rels result-set]
                :as   context}
-              (plan-resolved-context parsed-q inputs)
+              (plan-resolved-context (offline-count/assignment-query parsed-q)
+                                     inputs)
               component-plans
               (vec
                 (for [[src components] plan
@@ -2029,18 +2038,6 @@
                                              [(:out (peek steps))
                                               {:size size :cost cost}]))
                                       stages)
-                      anchor    (count-anchor/choose-plan source nodes steps
-                                                          estimates)
-                      bitmap    (count-bitmap/choose-plan source nodes steps
-                                                          estimates anchor)
-                      bridge    (count-bridge/choose-plan source nodes steps
-                                                          estimates anchor)]
-                  (or (when bitmap (plan-count-bitmap/execute
-                                     source bitmap qplan/step-execute))
-                      (cond
-                        bridge (plan-count/execute-bridge source bridge
-                                                          qplan/step-execute)
-                        anchor (plan-count/execute-anchored
-                                 source anchor qplan/step-execute)
-                        :else (qplan/count-steps source steps
-                                                 estimates))))))))))))
+                      choice    (offline-count/plan source nodes steps
+                                                    estimates)]
+                  (count-component source choice))))))))))

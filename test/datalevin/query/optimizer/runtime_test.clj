@@ -13,7 +13,9 @@
    [datalevin.core :as d]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query :as query]
    [datalevin.query.aggregate :as aggregate]
+   [datalevin.query.execute :as execute]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.group-reduction :as groups]
@@ -23,6 +25,7 @@
    [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.grouped-reference :as grouped]
+   [datalevin.query.optimizer.offline-count :as offline]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.runtime :as runtime]
@@ -30,6 +33,7 @@
    [datalevin.query.optimizer.triangle :as triangle]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as plan]
+   [datalevin.query.plan.root-ir :as root-ir]
    [datalevin.relation :as r]
    [datalevin.test.core :refer [db-fixture]])
   (:import
@@ -48,11 +52,11 @@
         props {:a {:db/cardinality :db.cardinality/many}}
         small (zipmap attrs (repeat 256))
         huge  (zipmap attrs (repeat Long/MAX_VALUE))
-        pick  #(triangle/choose-access props %1 attrs true %2)]
-    (is (= :hash (pick small nil)))
-    (is (= :postings (pick small :postings)))
+        pick  #(triangle/accesses props %1 attrs true %2)]
+    (is (= [:hash :postings] (pick small nil)))
+    (is (= [:postings] (pick small :postings)))
     (doseq [forced [nil :hash :postings]]
-      (is (nil? (pick huge forced))))
+      (is (empty? (pick huge forced))))
     (is (not (triangle/fits? huge [[:a :forward] [:b :reverse]])))
     (is (not (triangle/hash-fits? huge [:a :a :a] true)))))
 
@@ -302,9 +306,29 @@
       (doseq [veto [nil :cyclic-index :cyclic-domain]]
         (let [db   (if veto (control @conn veto) @conn)
               plan (d/explain {:run? true :evidence? true} query db)
-              work (get-in plan [:evidence :allowance :decisions])]
+              work (get-in plan [:evidence :allowance :decisions])
+              methods (into #{}
+                            (comp (filter #(= :triangle-join (:kind %)))
+                                  (map (juxt :mode :domain-variable)))
+                            (:physical-plan-alternatives plan))]
           (is (= result (set (:result plan))))
           (is (= (when-not veto '?b) (get-in plan [:plan :domain-variable])))
+          (is (= (case veto
+                   :cyclic-index #{}
+                   :cyclic-domain #{[:hash nil] [:postings nil]}
+                   #{[:hash nil] [:postings nil]
+                     [:hash '?b] [:postings '?b]})
+                 methods))
+          (when-not veto
+            (let [ir (get-in plan [:selected-plan-alternative :physical-ir])]
+              (is (= 1 (get-in work [:cyclic-domain :scan-count])))
+              (is (= [:hash '?b]
+                     ((juxt :access :domain-variable) (root-ir/analyze ir))))
+              (is (nil? (root-ir/analyze (assoc-in ir [:input :access] :bad))))
+              (is (nil? (root-ir/analyze
+                          (assoc-in ir [:input :access] :postings))))
+              (is (nil? (root-ir/analyze
+                          (assoc-in ir [:input :domain-variable] '?absent))))))
           (is (= (when-not (= veto :cyclic-index) 1)
                  (get-in work [:cyclic-index :scan-count])))
           (when veto (is (= 1 (get-in work [veto :skipped])))))))))
@@ -376,14 +400,32 @@
               (is (= 1 (get-in plan [:fused-aggregation :partitions])))
               (is (nil? (get-in work [veto :rank-read]))))))))))
 
+(deftest offline-count-preserves-hidden-assignments
+  (let [many   {:db/valueType :db.type/long
+                :db/cardinality :db.cardinality/many}
+        schema {:a many :b many :tag {:db/valueType :db.type/long}}
+        where  '[:where [?e :a ?a] [?e :b ?b] [?e :tag 9]]]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :a [1 2 3] :b [1 2] :tag 9}])
+      (is (= #{[1]} (d/q (into '[:find ?e] where) @conn)))
+      (doseq [head ['[:find ?e ?a ?b]
+                    '[:find ?e]
+                    '[:find ?e (count ?a) :with ?b]
+                    '[:find ?e ?a :limit 1]]]
+        (is (= 6 (query/count-plan (into head where) @conn)) (str head)))
+      (is (= 6 (query/count-plan
+                 '[:find ?e ?f :where [?e :a ?a] [?f :b ?b]] @conn))))))
+
 (deftest count-target-pricing-can-decline-before-the-domain
   (let [schema {:ref {:db/valueType :db.type/ref}
                 :day {:db/valueType :db.type/long}}
-        steps  [(plan/map->InitStep {:cols '[?k] :out #{'?k}})
+        steps  [(plan/map->InitStep {:cols '[?k] :out #{'?k}
+                                     :result (mapv object-array [[1] [1] [2]])})
                 (plan/map->LinkStep {:type :_ref :index 0 :attr :ref
                                      :var '?e :cols '[?k ?e]})
                 (plan/map->MergeScanStep
-                  {:index 1 :cols '[?k ?e] :attrs-v [[:day {:skip? true}]]})]
+                  {:index 1 :cols '[?k ?e] :out '#{?k ?e}
+                   :attrs-v [[:day {:skip? true}]]})]
         prices {#{'?k} {:size 500 :cost 1}}
         choose #(counts/choose-plan % steps prices plan/step-type)]
     (with-open [conn (d/create-conn nil schema)]
@@ -391,7 +433,33 @@
       (binding [allowance/*account* (positions 8)]
         (is (nil? (choose (control @conn :count-targets))))
         (is (empty? (:charges (allowance/report))))
-        (is (= :dense (get-in (choose @conn) [:branches 0 :access])))))))
+        (is (= :dense (get-in (choose @conn) [:branches 0 :access]))))
+      (doseq [[budget kind charge] [[0 :steps {:declined 1}]
+                                    [1 :suffix {:positions 1}]]]
+        (binding [allowance/*account* (positions budget)]
+          (let [decision (offline/plan @conn {} steps prices)]
+            (is (= kind (get-in decision [:selected :kind])))
+            (is (= 3 (execute/count-component @conn decision)))
+            (is (= charge (get-in (allowance/report)
+                                  [:charges :count-targets])))))))))
+
+(deftest bridge-count-prices-both-directions-together
+  (let [ref    {:db/valueType :db.type/ref}
+        paths  [{:attr :a :rows 3 :domain 1 :posting-cost 1.0}
+                {:attr :b :rows 4 :domain 1 :posting-cost 1.0}]
+        keys   [[(object-array [1])] [(object-array [2])]]]
+    (with-open [conn (d/create-conn nil {:a ref :b ref})]
+      (d/transact! conn [{:a 1 :b 2} {:a 1 :b 3} {:a 1 :b 3} {:b 3}])
+      (doseq [[budget direction charge] [[1 0 {:declined 1}]
+                                         [2 1 {:positions 2}]]]
+        (binding [allowance/*account* (positions budget)]
+          (is (= direction (counts/bridge-direction @conn paths keys)))
+          (is (= charge (get-in (allowance/report)
+                                [:charges :count-postings])))))
+      (binding [allowance/*account* (positions 2)]
+        (is (zero? (counts/bridge-direction
+                     (control @conn :count-postings) paths keys)))
+        (is (empty? (:charges (allowance/report))))))))
 
 (deftest grouped-reference-window-can-decline-before-pricing
   (let [schema {:ref   {:db/valueType :db.type/ref}

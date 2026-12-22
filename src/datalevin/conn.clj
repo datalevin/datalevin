@@ -784,6 +784,7 @@
 (defn reset-conn!
   ([conn db] (reset-conn! conn db nil))
   ([conn db tx-meta]
+   (assert-writable! conn)
    (let [report (db/map->TxReport
                   {:db-before @conn
                    :db-after  db

@@ -69,7 +69,7 @@
   "Every callback `datalevin.server` must inject for the handlers in this
   namespace. Validated when the server dependency map is built."
   {:callbacks
-   #{:add-store :apply-assoc-opt! :apply-assoc-opts! :authenticate
+   #{:add-store :apply-assoc-opts! :authenticate
      :cleanup-copy-tmp-dir! :client-display :clients
      :copy-in :copy-out :copy-options
      :copy-server-file-out! :current-runtime-opts :db-dir :db-exists?
@@ -146,17 +146,6 @@
 (defn- privileged-server-option-key?
   [k]
   (contains? privileged-server-option-keys (c/canonical-wal-option-key k)))
-
-(defn- with-privileged-server-option-permission!
-  [deps server skey k f]
-  (if (privileged-server-option-key? k)
-    (with-permission!
-      deps server skey control-act server-obj nil
-      (clojure.core/str
-        "Server control permission is required to configure consensus HA or "
-        "server-local options")
-      f)
-    (f)))
 
 (defn- with-privileged-server-options-permission!
   [deps server skey ks f]
@@ -1257,27 +1246,6 @@
                   true)]
     (write-result! deps skey res)))
 
-(defn assoc-opt
-  [deps server skey {:keys [args writing?]}]
-  (let [db-name (nth args 0)
-        store   (dt-store deps server skey db-name writing?)
-        [k v]   (rest args)]
-    (db-alter-permission!
-     deps server skey db-name
-     "Don't have permission to alter the database"
-     (fn []
-       (with-privileged-server-option-permission!
-         deps server skey k
-         (fn []
-           (write-result!
-            deps
-            skey
-            (with-direct-db-transaction-slot
-              deps server db-name writing?
-              (fn []
-                ((:apply-assoc-opt! deps)
-                 server db-name store writing? k v))))))))))
-
 (defn assoc-opts
   [deps server skey {:keys [args writing?]}]
   (let [db-name (nth args 0)
@@ -1303,6 +1271,11 @@
               (fn []
                 ((:apply-assoc-opts! deps)
                  server db-name store writing? kvs))))))))))
+
+(defn assoc-opt
+  [deps server skey {:keys [args] :as message}]
+  (let [[db-name k v] args]
+    (assoc-opts deps server skey (assoc message :args [db-name {k v}]))))
 
 (def ^:private ha-membership-update-spec-keys
   #{:ha-members
@@ -2078,11 +2051,6 @@
               (d/register-type
                 (kv-store deps server skey db-name writing?)
                 type-name (b/deserialize definition)))))))))
-
-(defn close-kv
-  [deps server skey {:keys [args]}]
-  ((:detach-client-store! deps) server skey (nth args 0))
-  (write-complete! deps skey))
 
 (defn open-dbi
   [deps server ^SelectionKey skey {:keys [args writing?]}]
@@ -3287,7 +3255,7 @@
    :slice-filter (deserialized-copying-dt-handler 2 i/slice-filter)
    :rslice-filter (deserialized-copying-dt-handler 2 i/rslice-filter)
    :open-kv open-kv
-   :close-kv close-kv
+   :close-kv close
    :closed-kv? (normal-kv-handler i/closed-kv?)
    :open-dbi open-dbi
    :register-type register-type

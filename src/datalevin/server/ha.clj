@@ -295,9 +295,6 @@
    :ha-clock-skew-hook
    :ha-control-plane])
 
-(def ha-runtime-option-key-set
-  (set ha-runtime-option-keys))
-
 (defn sanitize-ha-path-segment
   [x]
   (-> x

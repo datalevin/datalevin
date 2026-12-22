@@ -48,7 +48,9 @@
       (when-let [sizes (planner/index-sizes database (keys props))]
         (when-let [choice (choose props sizes)]
           (assoc choice
+                 :database database
                  :lmdb lmdb
+                 :snapshot (parallel/snapshot-id rtx)
                  :revision (metadata/schema-revision lmdb)
                  :aids (update-vals props :db/aid)))))))
 
@@ -67,11 +69,13 @@
             (finally (i/return-rtx lmdb rtx))))))))
 
 (defn on-snapshot
-  "Retry the ordinary plan if attribute IDs changed since planning."
-  [{:keys [lmdb revision]} run]
+  "The memory bounds on adjacency sets and selectors belong to the
+  reader that supplied their counts. Retry on a different revision."
+  [{:keys [lmdb revision snapshot]} run]
   (let [rtx (i/get-rtx lmdb)]
     (try
-      (when (= (long revision) (metadata/schema-revision lmdb))
+      (when (and (= (long snapshot) (parallel/snapshot-id rtx))
+                 (= (long revision) (metadata/schema-revision lmdb)))
         (run))
       (finally (i/return-rtx lmdb rtx)))))
 

@@ -11,6 +11,7 @@
   "Text embedding providers"
   (:require
    [datalevin.inline :as inl]
+   [datalevin.provider :as provider :refer [compact-metadata ensure-max-tokens]]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.string :as s]
@@ -150,16 +151,6 @@
     (raise "Embedding provider does not support token counting"
            {:provider provider})))
 
-(defn- ensure-max-tokens
-  [max-tokens]
-  (when-not (integer? max-tokens)
-    (raise "max-tokens must be an integer"
-           {:max-tokens max-tokens}))
-  (when (neg? (long max-tokens))
-    (raise "max-tokens must be non-negative"
-           {:max-tokens max-tokens}))
-  (long max-tokens))
-
 (defn- truncate-item-result
   [item prefix truncated]
   (let [text (if (and (string? prefix)
@@ -176,23 +167,6 @@
     (if (map? item)
       (assoc item :text text)
       text)))
-
-(defn- remove-nil-vals
-  [m]
-  (reduce-kv
-    (fn [acc k v]
-      (if (nil? v) acc (assoc acc k v)))
-    {}
-    (or m {})))
-
-(defn- compact-metadata
-  [metadata]
-  (reduce-kv
-    (fn [acc k v]
-      (let [v (if (map? v) (not-empty (remove-nil-vals v)) v)]
-        (if (nil? v) acc (assoc acc k v))))
-    {}
-    (or metadata {})))
 
 (defn- coerce-long
   [label value]
@@ -351,17 +325,9 @@
 
 (defn- spec-output-metadata
   [spec dimensions]
-  (cond-> {:dimensions dimensions}
-    (contains? spec :pooling)
-    (assoc :pooling (:pooling spec))
-    (contains? spec :normalize?)
-    (assoc :normalize? (:normalize? spec))
-    (contains? spec :query-prefix)
-    (assoc :query-prefix (:query-prefix spec))
-    (contains? spec :document-prefix)
-    (assoc :document-prefix (:document-prefix spec))
-    (contains? spec :max-tokens)
-    (assoc :max-tokens (:max-tokens spec))))
+  (assoc (select-keys spec [:pooling :normalize? :query-prefix
+                            :document-prefix :max-tokens])
+         :dimensions dimensions))
 
 (defn- provider-model-id
   [spec model-path]
@@ -471,16 +437,6 @@
     :else
     nil))
 
-(defn- openai-compatible-output-metadata
-  [spec dimensions]
-  (cond-> {:dimensions dimensions}
-    (contains? spec :query-prefix)
-    (assoc :query-prefix (:query-prefix spec))
-    (contains? spec :document-prefix)
-    (assoc :document-prefix (:document-prefix spec))
-    (contains? spec :max-tokens)
-    (assoc :max-tokens (:max-tokens spec))))
-
 (defn- openai-compatible-base-metadata
   [spec dimensions]
   (let [metadata
@@ -495,42 +451,20 @@
                (contains? spec :endpoint)
                (assoc :endpoint (:endpoint spec)))
              :embedding/output
-             (openai-compatible-output-metadata spec dimensions)}
+             (assoc (select-keys spec [:query-prefix :document-prefix
+                                       :max-tokens])
+                    :dimensions dimensions)}
             (merge-metadata (some-> (:embedding-metadata spec)
                                     validate-metadata-shape))
             compact-metadata
             validate-metadata-shape)]
     (validate-metadata-dimensions metadata dimensions)))
 
-(defn- openai-compatible-explicit-metadata
+(defn- explicit-dimensions
   [spec]
-  (let [dimensions (or (:dimensions spec)
-                       (get-in spec [:embedding/output :dimensions])
-                       (get-in spec [:embedding-metadata
-                                     :embedding/output
-                                     :dimensions]))]
-    (when (some? dimensions)
-      (openai-compatible-base-metadata spec dimensions))))
-
-(defn- openai-compatible-request-dimensions
-  [spec]
-  (or (:request-dimensions spec)
-      (:dimensions spec)))
-
-(defn- openai-compatible-configured-dimensions
-  [spec]
-  (or (openai-compatible-request-dimensions spec)
+  (or (:dimensions spec)
       (get-in spec [:embedding/output :dimensions])
       (get-in spec [:embedding-metadata :embedding/output :dimensions])))
-
-(defn- openai-compatible-shaping-metadata
-  [spec]
-  {:embedding/output
-   (cond-> {}
-     (contains? spec :query-prefix)
-     (assoc :query-prefix (:query-prefix spec))
-     (contains? spec :document-prefix)
-     (assoc :document-prefix (:document-prefix spec)))})
 
 (defn- float-vector
   [values]
@@ -605,13 +539,12 @@
 
 (defn- openai-compatible-request-body
   [spec items]
-  (cond-> {"model" (openai-compatible-model-id spec)
-           "input" (mapv #(shaped-item-text (openai-compatible-shaping-metadata
-                                              spec)
-                               %)
-                         items)}
-    (some? (openai-compatible-request-dimensions spec))
-    (assoc "dimensions" (openai-compatible-request-dimensions spec))))
+  (let [dims     (or (:request-dimensions spec) (:dimensions spec))
+        prefixes (select-keys spec [:query-prefix :document-prefix])
+        metadata {:embedding/output prefixes}]
+    (cond-> {"model" (openai-compatible-model-id spec)
+             "input" (mapv #(shaped-item-text metadata %) items)}
+      (some? dims) (assoc "dimensions" dims))))
 
 (defn- parse-openai-json-response
   [body]
@@ -664,53 +597,26 @@
     (raise "Embedding provider is closed"
            {:provider-spec provider-spec})))
 
-(defn- openai-compatible-space
-  ([spec metadata* dimensions*]
-   (openai-compatible-space spec metadata* dimensions* nil))
-  ([spec metadata* dimensions* http-client]
-   (or (when-let [dimensions @dimensions*]
-         {:dimensions dimensions
-          :metadata   (or @metadata*
-                          (reset! metadata* (openai-compatible-base-metadata
-                                              spec dimensions)))})
-       (locking dimensions*
-         (or (when-let [dimensions @dimensions*]
-               {:dimensions dimensions
-                :metadata   (or @metadata*
-                                (reset! metadata*
-                                        (openai-compatible-base-metadata
-                                          spec dimensions)))})
-             (let [vectors (openai-compatible-response-vectors
-                             (perform-openai-compatible-request
-                               spec
-                               [openai-compatible-default-probe-text]
-                               http-client))
+(defn- probe-dimensions
+  [spec http-client]
+  (let [vectors (openai-compatible-response-vectors
+                  (perform-openai-compatible-request
+                    spec [openai-compatible-default-probe-text] http-client))]
+    (when-not (= 1 (count vectors))
+      (raise "OpenAI-compatible embedding probe returned the "
+             "wrong number of vectors"
+             {:vectors (count vectors)}))
+    (alength ^floats (first vectors))))
 
-                   _       (when-not (= 1 (count vectors))
-                             (raise
-                               "OpenAI-compatible embedding probe returned the "
-                               "wrong number of vectors"
-                               {:vectors (count vectors)}))
-
-                   dims    (alength ^floats (first vectors))
-
-                   _
-                   (when-let [expected
-                              (openai-compatible-configured-dimensions spec)]
-                     (when-not (= (long expected) (long dims))
-                       (raise
-                         "Embedding dimensions do not match the "
-                         "configured OpenAI-compatible provider dimensions"
-                         {:expected-dimensions expected
-                          :provider-dimensions dims
-                          :provider-spec       spec})))
-
-                   metadata
-                   (openai-compatible-base-metadata spec dims)]
-               (reset! dimensions* dims)
-               (reset! metadata* metadata)
-               {:dimensions dims
-                :metadata   metadata}))))))
+(defn- establish-dimensions!
+  "The first embedding or probe establishes the space. Publish dimensions
+  last so readers can rely on the corresponding metadata being ready."
+  [spec dimensions* metadata* find-dimensions]
+  (locking dimensions*
+    (or @dimensions*
+        (let [dims (find-dimensions)]
+          (reset! metadata* (openai-compatible-base-metadata spec dims))
+          (reset! dimensions* dims)))))
 
 (defn- validate-openai-compatible-vectors
   [spec dimensions* metadata* items vectors]
@@ -732,19 +638,16 @@
            :expected-dimensions dims
            :actual-dimensions   (alength ^floats vector)})))
     (when dims
-      (when-let [expected (or @dimensions*
-                              (openai-compatible-configured-dimensions spec))]
+      (let [expected (or @dimensions*
+                         (establish-dimensions!
+                           spec dimensions* metadata* (constantly dims)))]
         (when-not (= (long expected) (long dims))
           (raise
             "Embedding dimensions do not match the OpenAI-compatible "
             "provider output"
             {:expected-dimensions expected
              :provider-dimensions dims
-             :provider-spec       spec})))
-      (when-not @dimensions*
-        (reset! dimensions* dims))
-      (when-not @metadata*
-        (reset! metadata* (openai-compatible-base-metadata spec dims)))))
+             :provider-spec       spec})))))
   vectors)
 
 (deftype OpenAICompatibleProvider [provider-spec metadata* dimensions* closed?
@@ -757,16 +660,14 @@
                       provider-spec items http-client))]
       (validate-openai-compatible-vectors
         provider-spec dimensions* metadata* items vectors)))
-  (embedding-metadata [_]
-    (ensure-provider-open closed? provider-spec)
-    (or @metadata*
-        (:metadata (openai-compatible-space
-                     provider-spec metadata* dimensions* http-client))))
+  (embedding-metadata [this]
+    (embedding-dimensions this)
+    @metadata*)
   (embedding-dimensions [_]
     (ensure-provider-open closed? provider-spec)
     (or @dimensions*
-        (:dimensions (openai-compatible-space
-                       provider-spec metadata* dimensions* http-client))))
+        (establish-dimensions! provider-spec dimensions* metadata*
+                               #(probe-dimensions provider-spec http-client))))
   (close-provider [_]
     (reset! closed? true))
 
@@ -827,25 +728,21 @@
   send-json-request)
 
 (defn- perform-openai-compatible-request
-  ([spec items]
-   (perform-openai-compatible-request spec items nil))
-  ([spec items http-client]
-   (let [resp (*openai-compatible-request!*
-                (cond-> {:url        (openai-compatible-endpoint spec)
-                         :headers    (openai-compatible-headers spec)
-                         :body       (openai-compatible-request-body spec items)
-                         :timeout-ms (http-request-timeout spec)}
-                  http-client
-                  (assoc :client http-client)))
-         status
-         (:status resp)
-         body (parse-openai-json-response (:body resp))]
+  [spec items http-client]
+  (let [resp   (*openai-compatible-request!*
+                 {:url        (openai-compatible-endpoint spec)
+                  :headers    (openai-compatible-headers spec)
+                  :body       (openai-compatible-request-body spec items)
+                  :timeout-ms (http-request-timeout spec)
+                  :client     http-client})
+        status (:status resp)
+        body   (parse-openai-json-response (:body resp))]
     (when-not (= 200 status)
       (raise "OpenAI-compatible embedding request failed"
              {:status status
               :error  (openai-compatible-response-error body)
               :body   body}))
-    body)))
+    body))
 
 (defn- move-file!
   [^Path source ^Path target]
@@ -936,10 +833,10 @@
 
 (defn- create-openai-compatible-provider
   [spec]
-  (let [dimensions (openai-compatible-configured-dimensions spec)
-        metadata   (or (openai-compatible-explicit-metadata spec)
-                       (when dimensions
-                         (openai-compatible-base-metadata spec dimensions)))]
+  (let [explicit   (explicit-dimensions spec)
+        dimensions (or (:request-dimensions spec) explicit)
+        metadata   (when-let [dims (or explicit dimensions)]
+                     (openai-compatible-base-metadata spec dims))]
     (OpenAICompatibleProvider.
       spec
       (atom metadata)
@@ -952,11 +849,7 @@
 
 (defn- explicit-provider-space
   [spec]
-  (let [dimensions (or (:dimensions spec)
-                       (get-in spec [:embedding/output :dimensions])
-                       (get-in spec [:embedding-metadata
-                                     :embedding/output
-                                     :dimensions]))
+  (let [dimensions (explicit-dimensions spec)
         metadata   (some-> (:embedding-metadata spec)
                            validate-metadata-shape)]
     (when (and dimensions
@@ -1022,18 +915,9 @@
 
 (defn ^:no-doc lazy-provider
   [provider-spec init-fn]
-  (let [provider* (atom nil)
-        closed?   (atom false)
-        ensure!   (fn []
-                    (when @closed?
-                      (raise "Embedding provider is closed"
-                             {:provider-spec provider-spec}))
-                    (or @provider*
-                        (locking provider*
-                          (or @provider*
-                              (let [provider (init-fn provider-spec)]
-                                (reset! provider* provider)
-                                provider)))))]
+  (let [{:keys [ensure! close!]}
+        (provider/lazy-lifecycle provider-spec init-fn close-provider
+                                 "Embedding provider is closed")]
     (reify
       IEmbeddingProvider
       (embedding [_ items opts]
@@ -1043,9 +927,7 @@
       (embedding-dimensions [_]
         (embedding-dimensions (ensure!)))
       (close-provider [_]
-        (when (compare-and-set! closed? false true)
-          (when-let [provider @provider*]
-            (close-provider provider))))
+        (close!))
 
       ITokenCounter
       (token-count* [_ item opts]

@@ -549,15 +549,15 @@
 (defn property-memo-summary
   [{:keys [logical-key demand alternatives selected subsets rejected]}]
   (let [summary (fn [{:keys [kind properties cost size cost-breakdown plan]}]
-                  {:kind       kind
-                   :properties properties
-                   :fragment-properties (:fragment-properties plan)
-                   :cost       cost
-                   :size       size
-                   :mode       (:mode plan)
-                   :operators  (:operators plan)
-                   :fragment-cols (:fragment-cols plan)
-                   :cost-breakdown cost-breakdown})]
+                  (let [vertex (get-in plan [:choice :summary
+                                             :domain-variable])]
+                    (cond-> {:kind kind :properties properties
+                             :fragment-properties (:fragment-properties plan)
+                             :cost cost :size size :mode (:mode plan)
+                             :operators (:operators plan)
+                             :fragment-cols (:fragment-cols plan)
+                             :cost-breakdown cost-breakdown}
+                      vertex (assoc :domain-variable vertex))))]
     {:logical-key  logical-key
      :demand       demand
      :alternatives (mapv summary alternatives)

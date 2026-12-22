@@ -13,6 +13,7 @@
   (:require
    [clojure.set :as set]
    [clojure.walk :as w]
+   [datalevin.bits :as bits]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
@@ -118,15 +119,20 @@
       {} (:source (meta clause)) clause)
     @found?))
 
-(defn- join-input?
-  "Substitution across a logical clause can erase a correlation or
-  capture a private variable with the same name."
+(defn- binding-input?
+  "Keep inputs that constrain function outputs or participate in a
+  logical clause's scope. Only a function used solely as a call head can
+  be substituted across a logical clause."
   [parsed-q sym value]
   (some (fn [clause]
-          (and (or (instance? Not clause) (instance? Or clause))
-               (contains? (shape/collect-vars clause) sym)
-               (or (not (fn? value))
-                   (join-value-use? clause sym))))
+          (cond
+            (instance? Function clause)
+            (contains? (shape/collect-vars (:binding clause)) sym)
+
+            (or (instance? Not clause) (instance? Or clause))
+            (and (contains? (shape/collect-vars clause) sym)
+                 (or (not (fn? value))
+                     (join-value-use? clause sym)))))
         (:qwhere parsed-q)))
 
 (defn- collection-input-candidate
@@ -137,7 +143,7 @@
         (when (and (= 1 (count values))
                    (substitutable-input? parsed-q inputs sym (first values))
                    (not (contains? (req/basis parsed-q) sym))
-                   (not (join-input? parsed-q sym (first values)))
+                   (not (binding-input? parsed-q sym (first values)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -186,7 +192,7 @@
                                  (not (sequential? val))
                                  (substitutable-input? parsed-q inputs s val)
                                  (not (some #(= s %) finds))
-                                 (not (join-input? parsed-q s val)))
+                                 (not (binding-input? parsed-q s val)))
                         [i s])))
                   qins)
         rm-idxs (into #{} (map first) to-rm)
@@ -313,16 +319,34 @@
                   (instance? Constant e) (pattern-var-symbol v))))))
         (:qwhere parsed-q)))
 
-(defn- entity-id-target?
-  "A ref pattern resolves lookup refs and idents. Equality compares them
-  literally, so only push targets known to hold entity IDs."
-  [{:keys [parsed-q rels]} sym]
+(defn- equality-key-type [value-type]
+  ;; Decimal scale, signed zero and nested data can distinguish join keys
+  ;; that compare equal in a predicate. Keep the predicate in those cases.
+  (case value-type
+    (:db.type/long :db.type/ref) :db.type/long
+    (:db.type/string :db.type/keyword :db.type/symbol :db.type/uuid
+     :db.type/boolean :db.type/instant :db.type/bytes) value-type
+    nil))
+
+(defn- equality-key?
+  "An AV lookup encodes its input and can resolve lookup refs. Only
+  replace a predicate if the target already has the required key type."
+  [{:keys [parsed-q rels sources]} key-type sym]
   (if-let [rel (some #(when (contains? (:attrs %) sym) %) rels)]
     (let [idx (int (get (:attrs rel) sym))]
-      (every? #(int? (aget ^objects % idx)) (:tuples rel)))
-    (some (fn [clause]
-            (and (instance? Pattern clause)
-                 (= sym (pattern-var-symbol (first (:pattern clause))))))
+      (every? #(bits/valid-data? (aget ^objects % idx) key-type) (:tuples rel)))
+    (some (fn [{:keys [source pattern] :as clause}]
+            (when (instance? Pattern clause)
+              (let [[e a v]  pattern
+                    database (get sources (dp/source-symbol source))]
+                (and (db/-searchable? database)
+                     (or (and (= sym (pattern-var-symbol e))
+                              (= key-type :db.type/long))
+                         (and (= sym (pattern-var-symbol v))
+                              (= key-type
+                                 (equality-key-type
+                                   (get-in (db/-schema database)
+                                           [(:value a) :db/valueType])))))))))
           (:qwhere parsed-q))))
 
 (defn- protected-query-vars
@@ -342,15 +366,31 @@
           (assoc join :idx idx :var-set (set vars)))))
     forms))
 
+(defn- only-patterns-between?
+  "Moving a binding past a logical clause can change its local variables.
+  Moving it past a call can change which rows reach the call."
+  [forms ^long i ^long j]
+  (every? #(shape/eav-pattern? (shape/pattern-form (nth forms %)))
+          (range (inc (min i j)) (max i j))))
+
 (defn- rewrite-equality-or-join
-  [qorig-where target? pattern-idx orig-pattern e-sym value-sym value-idx
+  [qorig-where target? pattern-idx orig-pattern e-sym value-sym
    {:keys [idx source vars branches var-set]}]
   (when (and (var-set value-sym)
              (not (var-set e-sym))
+             (only-patterns-between? qorig-where pattern-idx idx)
              (not-any? #(contains? (shape/collect-vars %) e-sym) branches))
-    (let [rewrites (mapv #(rewrite-equality-branch
-                            orig-pattern value-idx value-sym %)
-                         branches)]
+    ;; A source-qualified disjunction changes the default source
+    ;; of an unqualified pattern moved inside its branches.
+    (let [pattern   (if (and source
+                             (not= '$ source)
+                             (not (shape/clause-source orig-pattern)))
+                      (into ['$] orig-pattern)
+                      orig-pattern)
+          value-idx (pattern-value-form-idx pattern)
+          rewrites  (mapv #(rewrite-equality-branch
+                             pattern value-idx value-sym %)
+                          branches)]
       (when (every? some? rewrites)
         (let [targets (map :target rewrites)]
           (when (and (every? var-set targets)
@@ -384,17 +424,18 @@
                      (not (anchored e-sym))
                      (not (protected value-sym))
                      (db/-searchable? source))
-            (let [value-idx (pattern-value-form-idx orig-pattern)
-                  target?   (if (db/ref? source (:value attr))
-                              #(and (anchored %)
-                                    (entity-id-target? context %))
-                              anchored)]
+            (let [value-type (get-in (db/-schema source)
+                                     [(:value attr) :db/valueType])
+                  key-type   (equality-key-type value-type)
+                  target?    #(and key-type
+                                   (anchored %)
+                                   (equality-key? context key-type %))]
               (some
                 (fn [{:keys [idx] :as join}]
                   (when-let [or-clause
                              (rewrite-equality-or-join
                                where target? pattern-idx orig-pattern e-sym
-                               value-sym value-idx join)]
+                               value-sym join)]
                     {:pattern-idx pattern-idx
                      :or-idx      idx
                      :or-clause   or-clause}))

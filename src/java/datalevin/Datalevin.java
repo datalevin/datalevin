@@ -588,6 +588,17 @@ public final class Datalevin {
         return kv.beginTransaction();
     }
 
+    /** See {@link KV#withReadTransaction}. */
+    public static <T> T withReadTransaction(KV kv, Function<KV, T> fn) {
+        return kv.withReadTransaction(fn);
+    }
+
+    /** See {@link Connection#withReadTransaction}. */
+    public static <T> T withReadTransaction(Connection conn,
+                                            Function<Connection, T> fn) {
+        return conn.withReadTransaction(fn);
+    }
+
     /**
      * Runs {@code fn} inside a single KV write transaction.
      */

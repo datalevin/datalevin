@@ -704,6 +704,7 @@
 
 (defn re-index*
   [db opts]
+  (assert-writable! db)
   (try
     (let [bk    (when (:backup? opts)
                   (u/tmp-dir

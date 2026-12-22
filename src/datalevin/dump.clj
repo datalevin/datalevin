@@ -466,6 +466,7 @@
        (let [store (.-store ^DB @db)]
          (if (db/remote-store? store)
            (do (i/re-index store schema opts) db)
-           (do (when bk (copy @db bk true))
+           (do (conn/assert-writable! db)
+               (when bk (copy @db bk true))
                (re-index-datalog db schema opts))))
        (i/re-index db opts)))))

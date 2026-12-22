@@ -15,6 +15,7 @@
    [clojure.set :as set]
    [datalevin.query-util :as qu]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.physical-ir :as ir]))
@@ -200,10 +201,7 @@
     plans
     (reduce retain-property-alternative [] plans)))
 
-(defn cheaper
-  "Prefer the first alternative on a cost tie."
-  [left right]
-  (if (neg? (compare (:cost right) (:cost left))) right left))
+(def cheaper cost/cheaper)
 
 (defn prefer-prefix
   "Compare equivalent prefixes on cost, then rows, then traversal order."
@@ -269,11 +267,7 @@
     (retain-rival prefer left right)
     (retain-rival prefer right left)))
 
-(defn winner [frontier]
-  (case (count frontier)
-    0 nil
-    1 (first frontier)
-    (reduce cheaper frontier)))
+(def winner cost/winner)
 
 (defn choose-realized
   "Compare already bound alternatives for the same consumer. Apply the

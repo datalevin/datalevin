@@ -2090,6 +2090,8 @@
                       ^FastList new-docs]
   IIndexWriter
   (write [_ doc-ref doc-text]
+    ;; A buffered document can otherwise be committed after the read ends.
+    (l/assert-writable! lmdb)
     (when-not (s/blank? doc-text)
       (let [result    (analyzer doc-text)
             new-terms ^HashMap (collect-terms result)
@@ -2133,6 +2135,7 @@
           (.clear new-docs)))))
 
   (commit [_]
+    (l/assert-writable! lmdb)
     (commit-writer-batch lmdb terms-dbi txs nil new-docs)
     (.clear txs)
     (.clear new-docs)
@@ -2156,6 +2159,7 @@
   ([lmdb]
    (search-index-writer lmdb nil))
   ([lmdb {:keys [domain] :or {domain c/default-domain} :as opts}]
+   (l/assert-writable! lmdb)
    (let [opts          (resolve-analyzer-options (assoc opts :domain domain))
          {:keys [analyzer index-position? include-text?]
           :or   {analyzer        a/en-analyzer

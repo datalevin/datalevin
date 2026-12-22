@@ -33,13 +33,12 @@
                         attr]))
             offset (if cycle? (long (first (sort-by rank (range 3)))) 0)
             attrs  (mapv #(attrs (mod (+ (long %) offset) 3)) (range 3))]
-        (when-let [access (planner/choose-access props sizes attrs cycle?
-                                                 index/*access*)]
-          {:attrs   attrs
-           :columns (mapv #(mod (- (long %) offset) 3) columns)
-           :access  access
-           :summary {:attributes attrs :access access
-                     :input-rows (mapv sizes attrs)}})))))
+        (when-let [methods (seq (planner/accesses props sizes attrs cycle?
+                                                  index/*access*))]
+          {:attrs    attrs
+           :columns  (mapv #(mod (- (long %) offset) 3) columns)
+           :accesses methods
+           :summary  {:attributes attrs :input-rows (mapv sizes attrs)}})))))
 
 (defn- output
   "Read the distinct projection or count basis, optionally fixing its width."
@@ -207,21 +206,13 @@
                   (assoc :residual more)
                   (assoc-in [:summary :residual-clauses] (vec more))))))))))
 
-(defn- fragment
-  [{:keys [parsed-q sources] :as context} db? where]
-  (when-let [choice (subgraph sources db? where)]
-    (or (when (and db?
-                   (::push-domains? context))
-          (planner/domain (sources '$) choice (output parsed-q 3)))
-        choice)))
-
 (defn- fits-driver?
   "Compare a positive driver size with eight times the binary estimate."
   [size rows]
   (< (quot (dec (long rows)) 8) (long size)))
 
 (defn- candidate
-  [{:keys [parsed-q sources plan] :as context} db? where]
+  [{:keys [parsed-q sources plan]} db? where]
   (when (every? vector? where)
     (if (= 3 (count where))
       (when-let [out (output parsed-q 3)]
@@ -231,10 +222,10 @@
         ;; would exceed eight times the estimated first binary stage.
         (when-let [size (get-in plan ['$ 0 0 :size])]
           (when (fits-driver? size planner/min-driver-rows)
-            (when-let [choice (fragment context true where)]
+            (when-let [choice (subgraph sources true where)]
               (when (fits-driver? size (first (:input-rows (:summary choice))))
                 choice))))
-        (fragment context false where)))))
+        (subgraph sources false where)))))
 
 (defn- generic-inputs
   [{:keys [sources]} db? labels pattern]
@@ -323,8 +314,8 @@
       (when-let [choice (generic-plan context true where)]
         (assoc choice :early? true)))))
 
-(defn plan
-  "Try generic intersection or a triangle with a residual join tree."
+(defn plans
+  "Enumerate compatible graph producers for the terminal demand."
   [{:keys [parsed-q sources late-clauses plan] :as context}]
   (let [where (:qorig-where parsed-q)]
     (when (and (<= 3 (count where))
@@ -332,13 +323,16 @@
       (cond
         (and (empty? plan)
              (= (count where) (count late-clauses)))
-        (or (generic-plan context false late-clauses)
-            (when (<= (count where) 6)
-              (candidate context false late-clauses)))
+        (remove nil? [(generic-plan context false late-clauses)
+                      (when (<= (count where) 6)
+                        (candidate context false late-clauses))])
 
         (and (<= (count where) 6)
              (= 1 (count sources))
              (= 1 (count (:qin parsed-q)))
              (or (> (count where) 3)
                  (empty? late-clauses)))
-        (candidate context true where)))))
+        (when-let [choice (candidate context true where)]
+          (planner/plans (sources '$) choice
+                         (when (::push-domains? context)
+                           (output parsed-q 3))))))))

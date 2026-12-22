@@ -174,17 +174,14 @@
   (and (shape/call-clause? clause)
        (not (shape/scalar-comparison-predicate? clause))))
 
-(defn- guards?
-  "Logical filters can eliminate a whole row, even when they test its entity
-  and the guarded call reads a different column of the same row."
-  [inputs clause]
-  (or (logical-filter? clause)
-      (and (shape/predicate-clause? clause)
-           (some inputs (shape/call-vars (first clause))))))
+(defn- guard? [clause]
+  ;; A predicate on any column can eliminate the row that would make a
+  ;; later call fail, including a predicate on the entity itself.
+  (or (logical-filter? clause) (shape/predicate-clause? clause)))
 
 (defn guarded-predicate?
-  "A scan may evaluate a partial predicate if earlier guards on the value
-  have already been pushed into the scan, where they run in order."
+  "A partial predicate can follow guards already pushed onto the same
+  variable. A filter on a different scan may run after this scan."
   [{:keys [parsed-q opt-clauses]} i]
   (let [forms  (:qorig-where parsed-q)
         clause (nth forms i)]
@@ -192,48 +189,67 @@
                (partial-call? clause))
       (let [inputs (shape/call-vars (first clause))
             pushed (set opt-clauses)]
-        (some #(and (not (pushed %))
-                    (guards? inputs %))
+        (some #(and (guard? %)
+                    (not (and (pushed %)
+                              (shape/predicate-clause? %)
+                              (= inputs (shape/call-vars (first %))))))
               (take i forms))))))
 
 (defn- guarded-call?
   "A function supplying a missing guard input must run before that guard.
   Other partial calls must wait, even while the guard awaits its inputs."
-  [bound todo guards {:keys [clause requires provides]}]
+  [bound todo guards {:keys [clause provides]}]
   (and (seq guards)
-       (seq requires)
        (partial-call? clause)
        (some (fn [guard]
-               (and (guards? requires (:clause guard))
-                    (or (empty? provides)
-                        (clause-ready? bound guard)
-                        (let [inputs (into (or (:requires guard) #{})
-                                           (:requires-any guard))]
-                          (not-any? (needed-inputs inputs todo) provides)))))
+               (or (empty? provides)
+                   (clause-ready? bound guard)
+                   (let [inputs (into (or (:requires guard) #{})
+                                      (:requires-any guard))]
+                     (not-any? (needed-inputs inputs todo) provides))))
              guards)))
+
+(defn- break-guard-cycle
+  "A forward reference can require a division behind a second guard.
+  Run the first available filter, or supply a missing guard input from
+  the innermost guard out. Leave unrelated partial calls blocked."
+  [bound todo guards blocked]
+  (or (some #(when (guard? (:clause (nth todo %))) %) blocked)
+      (some (fn [{:keys [requires requires-any]}]
+              (let [missing (into #{} (remove bound)
+                                  (concat requires requires-any))
+                    needed  (needed-inputs missing todo)]
+                (some #(when (some needed (:provides (nth todo %))) %)
+                      blocked)))
+            (rseq guards))))
 
 (defn ready-clause-indices
   "Eligible clauses in source order. Keep producers of private names behind
   their negations and calls behind filters that guard their inputs."
   [bound todo]
-  (loop [i      0
-         locals #{}
-         guards []
-         ready  []]
+  (loop [i       0
+         locals  #{}
+         guards  []
+         ready   []
+         blocked []]
     (if (< i (count todo))
-      (let [{:keys [clause provides] :as entry} (nth todo i)]
+      (let [{:keys [clause provides] :as entry} (nth todo i)
+            eligible? (and (clause-ready? bound entry)
+                           (not-any? locals provides))
+            blocked?  (and eligible?
+                           (guarded-call? bound todo guards entry))]
         (recur (inc i)
                (if-let [more (:locals entry)] (into locals more) locals)
-               (cond-> guards
-                 (or (shape/predicate-clause? clause)
-                     (logical-filter? clause))
-                 (conj entry))
-               (cond-> ready
-                 (and (clause-ready? bound entry)
-                      (not-any? locals provides)
-                      (not (guarded-call? bound todo guards entry)))
-                 (conj i))))
-      ready)))
+               (cond-> guards (guard? clause) (conj entry))
+               (if (and eligible?
+                        (not blocked?))
+                 (conj ready i)
+                 ready)
+               (cond-> blocked blocked? (conj i))))
+      (if (and (empty? ready)
+               (seq blocked))
+        (if-let [idx (break-guard-cycle bound todo guards blocked)] [idx] [])
+        ready))))
 
 (defn legal-prefix?
   "Check a proposed runtime prefix by original position. Recompute

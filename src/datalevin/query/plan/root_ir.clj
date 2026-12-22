@@ -100,9 +100,13 @@
                                    (slot? width (second %))) outputs))
             {:kernel :fused-aggregate :outputs outputs}))))))
 
-(defn graph [{:keys [symbols columns residual incidence summary]}]
-  {:input     {:op :edge-relations :algorithm (if incidence :generic :triangle)
-               :variables symbols}
+(defn graph [{:keys [symbols columns residual incidence summary access]}]
+  {:input     (cond-> {:op :edge-relations
+                       :algorithm (if incidence :generic :triangle)
+                       :variables symbols}
+                access (assoc :access access)
+                (:domain-variable summary)
+                (assoc :domain-variable (:domain-variable summary)))
    :operators (cond-> []
                 columns (conj {:op :permute :slots columns})
                 residual (conj {:op :resolve :clauses (count residual)}))
@@ -110,14 +114,20 @@
                      :count-assignments :emit-assignments)}})
 
 (defn- edges [{:keys [input operators sink]}]
-  (let [{:keys [variables algorithm]} input
-        [projection residual]         operators
-        triangle?                     (= :triangle algorithm)
-        rows?                         (= :emit-assignments (:op sink))]
+  (let [{:keys [variables algorithm access domain-variable]} input
+        [projection residual] operators
+        triangle?             (= :triangle algorithm)
+        rows?                 (= :emit-assignments (:op sink))]
     (when (and (vector? variables)
                (seq variables)
                (every? symbol? variables)
                (= (count variables) (count (set variables)))
+               (or (nil? access)
+                   (and triangle?
+                        (#{:hash :postings} access)))
+               (or (nil? domain-variable)
+                   (and (not residual)
+                        (some #{domain-variable} variables)))
                (or rows? (= :count-assignments (:op sink)))
                (if triangle?
                  (and (= 3 (count variables))
@@ -125,6 +135,11 @@
                       (vector? (:slots projection))
                       (= 3 (count (:slots projection)))
                       (= #{0 1 2} (set (:slots projection)))
+                      (or (nil? domain-variable)
+                          (and access
+                               (= (if (= :hash access) 0 1)
+                                  (get (zipmap variables (:slots projection))
+                                       domain-variable))))
                       (or (= 1 (count operators))
                           (and rows?
                                (= 2 (count operators))
@@ -133,6 +148,7 @@
                  (and (= :generic algorithm)
                       (empty? operators))))
       {:kernel :graph :symbols variables :columns (:slots projection)
+       :access access :domain-variable domain-variable
        :rows? rows? :algorithm algorithm})))
 
 (defn neighbors [choice]

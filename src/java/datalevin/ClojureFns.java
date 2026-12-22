@@ -23,6 +23,18 @@ final class ClojureFns {
     private ClojureFns() {
     }
 
+    /** Pass the callback result through without converting Java values. */
+    @SuppressWarnings("unchecked")
+    static <T> T readTransaction(Object source, Function<Object, T> fn) {
+        return (T) ClojureRuntime.core("with-read-transaction-fn", source,
+                new AFn() {
+                    @Override
+                    public Object invoke(Object view) {
+                        return fn.apply(view);
+                    }
+                });
+    }
+
     static AFn biPredicate(BiPredicate<Object, Object> predicate) {
         return new AFn() {
             @Override

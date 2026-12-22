@@ -316,6 +316,7 @@
   ([db retain-floor-lsn {:keys [dry-run?] :or {dry-run? false}} dependencies]
    (when-not (or (nil? dry-run?) (boolean? dry-run?))
      (raise "GC dry-run flag must be boolean" {:error :gc/invalid-options}))
+   (when-not dry-run? (l/assert-writable! db))
    (let [dry-run?     (boolean dry-run?)
          dependencies (merge
                         {:delete!         delete-txlog-segment!

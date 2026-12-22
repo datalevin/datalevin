@@ -2,6 +2,7 @@ package test_jar;
 
 import datalevin.Connection;
 import datalevin.Datalevin;
+import datalevin.DatalevinException;
 import datalevin.DatalevinInterop;
 import datalevin.DatalogQuery;
 import datalevin.KV;
@@ -22,6 +23,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 public final class JavaSmoke {
 
@@ -441,10 +444,61 @@ public final class JavaSmoke {
                 }
             }
 
+            readTransactions(dir);
             preparedApis(dir);
             System.out.println("Java jar test succeeded!");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void expectReadOnly(Runnable operation) {
+        try {
+            operation.run();
+        } catch (DatalevinException e) {
+            if (":transaction/read-only".equals(e.getErrorType())) return;
+            throw e;
+        }
+        throw new AssertionError("Expected a read-only rejection");
+    }
+
+    private static void readTransactions(Path dir) {
+        String path = dir.resolve("read-transactions").toString();
+        String query = "[:find ?v . :where [1 :balance ?v]]";
+        try (Connection conn = Datalevin.createConn(path);
+             KV kv = conn.datalogKV()) {
+            kv.openDbi("app");
+            conn.transact(List.of(List.of(":db/add", 1L, ":balance", 70L)));
+            kv.transact(List.of(List.of(":put", "app", "balance", 70L)));
+            Object token = new Object();
+            Object result = Datalevin.withReadTransaction(conn, view -> {
+                CompletableFuture.runAsync(() -> {
+                    conn.transact(List.of(
+                            List.of(":db/add", 1L, ":balance", 60L)));
+                    kv.transact(List.of(
+                            List.of(":put", "app", "balance", 60L)));
+                }).orTimeout(10, TimeUnit.SECONDS).join();
+                expectReadOnly(conn::close);
+                expectReadOnly(() -> view.transact(List.of(
+                        List.of(":db/add", 1L, ":balance", 0L))));
+                preparedEquals(70L, view.query(query));
+                return kv.withReadTransaction(inner -> {
+                    preparedEquals(70L, inner.getValue("app", "balance"));
+                    return token;
+                });
+            });
+            preparedEquals(token, result);
+            preparedEquals(60L, conn.query(query));
+            preparedEquals(60L, Datalevin.withReadTransaction(kv,
+                    view -> view.getValue("app", "balance")));
+            conn.withTransaction(tx -> {
+                tx.transact(List.of(List.of(":db/add", 1L, ":balance", 50L)));
+                preparedEquals(50L, tx.withReadTransaction(
+                        v -> v.query(query)));
+                tx.abortTransact();
+                return null;
+            });
+            preparedEquals(60L, conn.query(query));
         }
     }
 
@@ -537,6 +591,14 @@ public final class JavaSmoke {
                 tx.transact(List.of(List.of(":put", "typed", Datalevin.kw("key"), "staged", ":keyword", ":string")));
                 preparedEquals(List.of(Datalevin.kw("key"), "staged"), read.execute(tx, Datalevin.kw("key")));
                 preparedEquals("staged", tx.prepareGetValue("typed", ":keyword", ":string").execute(Datalevin.kw("key")));
+                tx.withReadTransaction(view -> {
+                    expectReadOnly(tx::commit);
+                    expectReadOnly(tx::abort);
+                    expectReadOnly(kv::close);
+                    preparedEquals(List.of(Datalevin.kw("key"), "staged"),
+                            read.execute(view, Datalevin.kw("key")));
+                    return null;
+                });
                 tx.abort();
             }
             preparedEquals(List.of(Datalevin.kw("key"), "old"), read.execute(Datalevin.kw("key")));

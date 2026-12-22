@@ -96,6 +96,8 @@ public final class KVTransaction extends KV {
         if (!active()) {
             throw new IllegalStateException("KV transaction is closed.");
         }
+        // Reject before commit/abort enter their terminal cleanup paths.
+        ClojureRuntime.invoke("datalevin.lmdb", "assert-writable!", resource());
     }
 
     private void finish() {

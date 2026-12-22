@@ -13,7 +13,9 @@
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.terminal :as terminal]
    [datalevin.query.predicate :as qpred]
@@ -168,12 +170,28 @@
       (assoc branch :access :dense :cost scan-cost)
       (assoc branch :access :indexed :cost indexed))))
 
+(defn- populations
+  "A shorter prefix changes the number of probes, but each target still
+  has the same rows and distinct keys. Admit only the missing observations
+  together, including branches skipped over an unpriced prefix."
+  [database known branches]
+  (let [attrs (into [] (comp (keep :attr) (remove known) (distinct)) branches)]
+    (when (or (empty? attrs)
+              (evidence/admit-positions?
+                database :count-targets attrs (count attrs)))
+      (reduce
+        (fn [facts attr]
+          (let [rows (long (db/-count database [nil attr nil]))
+                keys (evidence/distinct-values database attr :posting-count)
+                n    (max 1 (long (or keys rows)))]
+            (assoc facts attr [rows (/ (double rows) n)])))
+        known attrs))))
+
 (defn- posting-cost
-  [database {:keys [attr attrs-v] :as branch} ^long input-size]
-  (let [rows         (long (db/-count database [nil attr nil]))
-        keys         (evidence/distinct-values database attr :posting-count)
-        domain       (max 1 (long (or keys rows)))
-        degree       (/ (double rows) domain)
+  [facts {:keys [attr attrs-v] :as branch} ^long input-size]
+  (let [[rows degree]  (facts attr)
+        rows         (long rows)
+        degree       (double degree)
         check-cost   (* (double c/magic-cost-merge-scan-v) (count attrs-v))
         ;; Indexed expansion buffers posting IDs before appending each pair.
         ;; The range scan emits each pair directly.
@@ -188,7 +206,7 @@
                            (+ (double c/magic-cost-init-scan-e) check-cost)))
       (double input-size) degree)))
 
-(defn- sample-degree
+(defn- read-degree
   [^DB database attr ^List keys]
   (let [n      (.size keys)
         sample (if (<= n posting-sample-size)
@@ -199,12 +217,15 @@
                            (.get keys
                                  (int (quot (* i n) posting-sample-size)))))
                    sample))]
+    (when-let [summary (storage/long-key-fanout-summary
+                         (.-store database) attr sample 0)]
+      (/ (double (:sum summary)) (long (:n summary))))))
+
+(defn- sample-degree [database attr ^List keys]
+  (let [n (min (.size keys) posting-sample-size)]
     (when (and (pos? n)
-               (evidence/admit-positions? database :count-postings attr
-                                          (min n posting-sample-size)))
-      (when-let [summary (storage/long-key-fanout-summary
-                           (.-store database) attr sample 0)]
-        (/ (double (:sum summary)) (long (:n summary)))))))
+               (evidence/admit-positions? database :count-postings attr n))
+      (read-degree database attr keys))))
 
 (defn hash-postings-cheaper?
   "Price the first batch's actual distinct keys and sample their posting
@@ -229,12 +250,29 @@
       :probe
       scan-access)))
 
-(defn probe-work
-  "Estimate posting work for a complete distinct-key domain."
-  ^double [database {:keys [attr rows domain] :as access} ^List keys]
-  (let [degree (or (sample-degree database attr keys)
-                   (/ (double rows) (long domain)))]
-    (indexed-cost access (.size keys) (double degree))))
+(defn- probe-work
+  ^double [{:keys [rows domain] :as access} ^List keys degree]
+  (indexed-cost access (.size keys)
+                (if degree (double degree) (/ (double rows) (long domain)))))
+
+(defn bridge-direction
+  "Both directions count the same pairs. Reserve both samples together
+  or compare both using their original populations and live key counts."
+  [database [left right] [^List xs ^List ys]]
+  (let [a       (:attr left)
+        b       (:attr right)
+        nx      (min (.size xs) posting-sample-size)
+        ny      (min (.size ys) posting-sample-size)
+        [dx dy] (when (and (pos? nx)
+                           (pos? ny)
+                           (evidence/admit-sample? database :count-postings a)
+                           (evidence/admit-sample? database :count-postings b)
+                           (allowance/admit! :positions :count-postings
+                                             (+ nx ny)))
+                  (when-let [x (read-degree database a xs)]
+                    (when-let [y (read-degree database b ys)]
+                      [x y])))]
+    (if (<= (probe-work left xs dx) (probe-work right ys dy)) 0 1)))
 
 (defn refine-access
   "Reprice a posting branch using the first batch's surviving, distinct keys.
@@ -264,36 +302,55 @@
           branch))
       branch)))
 
-(defn- priced-plan
-  [database estimates prefix branches]
-  (when-let [{:keys [size cost]} (estimates (:out (peek prefix)))]
-    (let [attrs (mapv :attr (remove #(= :hash (:access %)) branches))]
-      (when (or (empty? attrs)
-                (evidence/admit-positions?
-                  database :count-targets attrs (count attrs)))
-        (let [factored? (< 1 (count branches))
-              branches
-              (mapv
-                (fn [{:keys [access target-rows] :as branch}]
-                  (if (= :hash access)
-                    (assoc branch :cost
-                           (+ (* (double size) (double c/magic-cost-link-probe))
-                              ;; The streamed hash join can read its target
-                              ;; while the prefix runs. Factoring builds a
-                              ;; full frequency table before it counts a batch.
-                              (if factored?
-                                (* (long target-rows)
-                                   (double c/magic-cost-hash-join))
-                                0.0)))
-                    (posting-cost database branch (long size))))
-                branches)]
-          {:prefix prefix :branches branches :size size
-           :cost   (+ (double cost)
-                      (double (reduce + (map :cost branches))))})))))
+(defn- priced-plan [facts {:keys [size cost]} prefix branches]
+  (let [factored? (< 1 (count branches))
+        branches
+        (mapv
+          (fn [{:keys [access target-rows] :as branch}]
+            (if (= :hash access)
+              (assoc branch :cost
+                     (+ (* (double size) (double c/magic-cost-link-probe))
+                        ;; A streamed hash join overlaps the prefix. A
+                        ;; factored one must build a full frequency table.
+                        (if factored?
+                          (* (long target-rows) (double c/magic-cost-hash-join))
+                          0.0)))
+              (posting-cost facts branch (long size))))
+          branches)]
+    {:prefix prefix :branches branches :size size
+     :cost (+ (double cost) (double (reduce + (map :cost branches))))}))
 
-(defn choose-plan
-  "Keep the cheapest exact count over a suffix of independently bound joins.
-  A branch may be moved past an earlier expansion only if its key predates it."
+(defn- offer
+  "An ordinary indexed lookup or hash sink already counts in the stream.
+  Only a dense scan, independent product or eligible hash probe replaces it."
+  [database steps step-type {:keys [branches cost size] :as choice}]
+  (let [last-step (peek steps)
+        branch    (first branches)
+        plan      (cond
+                    (or (< 1 (count branches))
+                        (= :dense (:access branch))) choice
+
+                    ;; Reverse-reference targets already have SIP.
+                    (and (= :hash (:access branch))
+                         (= :val-eq (get-in last-step [:link :type]))
+                         (nil? (:sip-domain-id last-step)))
+                    (when-let [probe (hash-posting-plan
+                                       database branch size step-type)]
+                      (assoc choice :branches [probe])))]
+    (if plan
+      {:kind :suffix :plan plan :cost cost}
+      {:kind :steps :plan {:steps steps :size size} :cost cost})))
+
+(defn- extendable?
+  "Every later key must still exist before the proposed expansion."
+  [earlier branches]
+  (let [width (count (:cols (peek earlier)))]
+    (every? #(< (long (:index %)) width) branches)))
+
+(defn alternatives
+  "Enumerate exact suffix counts from shortest to longest. Losing an
+  estimate can skip a prefix. Losing a required population stops extension
+  because every longer suffix would still need it."
   [database steps estimates step-type]
   (when (and (seq estimates)
              (< 1 (count steps))
@@ -305,48 +362,45 @@
           terminal  (if hash?
                       (when-let [branch (hash-branch last-step step-type)]
                         (assoc branch :prefix (pop steps)))
-                      (posting-branch database steps step-type))]
-      (when terminal
-        (let [prefix       (:prefix terminal)
-              first-branch (dissoc terminal :prefix)]
-          (when-let [initial (priced-plan
-                               database estimates prefix [first-branch])]
-            (loop [t        prefix
-                   branches [first-branch]
-                   best     initial]
-              (let [{earlier :prefix :as branch}
-                    (posting-branch database t step-type)
-                    width (count (:cols (peek earlier)))]
+                      (posting-branch database steps step-type))
+          initial   (get estimates (:out (peek (:prefix terminal))))]
+      (when (and terminal initial)
+        (loop [prefix   (:prefix terminal)
+               branches [(dissoc terminal :prefix)]
+               facts    {}
+               offers   []]
+          (let [estimate (get estimates (:out (peek prefix)))
+                ;; Require enough avoided prefix rows to pay for building
+                ;; a hash target before counting a factored batch.
+                eligible? (and estimate
+                               (or (empty? offers)
+                                   (not hash?)
+                                   (<= (long (:target-rows terminal))
+                                       (- (long (:size initial))
+                                          (long (:size estimate))))))
+                facts     (if eligible?
+                            (populations database facts branches)
+                            facts)]
+            (if facts
+              (let [offers (if eligible?
+                             (conj offers
+                                   (offer database steps step-type
+                                          (priced-plan facts estimate prefix
+                                                       branches)))
+                             offers)
+                    {earlier :prefix :as branch}
+                    (posting-branch database prefix step-type)]
                 (if (and branch
-                         (every? #(< (long (:index %)) width) branches))
-                  (let [branches  (into [(dissoc branch :prefix)] branches)
-                        candidate (priced-plan
-                                    database estimates earlier branches)]
-                    (recur earlier
-                           branches
-                           (if (and candidate
-                                    ;; Counting a hash branch builds its full
-                                    ;; target.
-                                    ;; Require enough avoided prefix work to pay
-                                    ;; for it.
-                                    (or (not hash?)
-                                        (<= (long (:target-rows first-branch))
-                                            (- (long (:size initial))
-                                               (long (:size candidate)))))
-                                    (< (double (:cost candidate))
-                                       (double (:cost best))))
-                             candidate best)))
-                  (if (or (< 1 (count (:branches best)))
-                          (= :dense (:access (first (:branches best)))))
-                    best
-                    ;; Reverse-reference targets already have SIP. Comparing
-                    ;; only with a full scan can overvalue repeated probes
-                    ;; there.
-                    (when
-                      (and hash?
-                           (= :val-eq (get-in last-step [:link :type]))
-                           (nil? (:sip-domain-id last-step)))
-                      (when-let [probe (hash-posting-plan
-                                         database first-branch (:size initial)
-                                         step-type)]
-                        (assoc initial :branches [probe])))))))))))))
+                         (extendable? earlier branches))
+                  (recur earlier
+                         (into [(dissoc branch :prefix)] branches)
+                         facts offers)
+                  offers))
+              offers)))))))
+
+(defn choose-plan
+  "Step-only callers already implement the ordinary streaming sink."
+  [database steps estimates step-type]
+  (let [best (cost/winner (alternatives database steps estimates step-type))]
+    (when (= :suffix (:kind best))
+      (:plan best))))

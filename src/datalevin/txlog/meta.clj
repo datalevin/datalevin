@@ -36,7 +36,8 @@
   [dir]
   (str dir u/+separator+ maintenance-lock-file-name))
 
-(defn- newer-slot
+(defn newer-slot
+  "Select the newest valid metadata or commit marker slot. Ties favor A."
   [slot-a slot-b]
   (cond
     (and slot-a

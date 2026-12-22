@@ -18,8 +18,6 @@
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
-   [datalevin.query.optimizer.plan-build.scan :as scan]
-   [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -37,31 +35,30 @@
            (= :db.type/ref (:db/valueType (schema attr)))))
     (:free node)))
 
-(defn- bitmap-shapes
-  [schema nodes]
-  (let [vars (into {}
-                   (map
-                     (fn [[e node]]
-                       [e (anchor/scalar-node-vars schema e node)]))
-                   nodes)]
-    (when (every? some? (vals vars))
-      (for [[root node] nodes
-            dimension   (keys nodes)
-            :when       (and
-                          (not= root dimension)
-                          (reference-to? schema node dimension)
-                          (= #{dimension}
-                             (set/intersection (vars root) (vars dimension))))
-            :let        [fact (first (keys (dissoc nodes root dimension)))
-                         node (nodes fact)]
-            :when
-            (and (= 2 (count (:free node)))
-                 (empty? (:bound node))
-                 (every? #(and (nil? (:val %)) (nil? (:range %))) (:free node))
-                 (reference-to? schema node root)
-                 (= #{root} (set/intersection (vars root) (vars fact)))
-                 (empty? (set/intersection (vars dimension) (vars fact))))]
-        [root dimension fact]))))
+(defn shapes
+  "A scalar fact points to a root which references a dimension."
+  [^DB database schema nodes vars]
+  (when (and (= 3 (count nodes))
+             (not (.isVirtual (Thread/currentThread)))
+             (instance? CppLMDB
+                        (kv/raw-lmdb (.-lmdb ^Store (.-store database)))))
+    (for [[root node] nodes
+          dimension   (keys nodes)
+          :when       (and
+                        (not= root dimension)
+                        (reference-to? schema node dimension)
+                        (= #{dimension}
+                           (set/intersection (vars root) (vars dimension))))
+          :let        [fact (first (keys (dissoc nodes root dimension)))
+                       node (nodes fact)]
+          :when
+          (and (= 2 (count (:free node)))
+               (empty? (:bound node))
+               (every? #(and (nil? (:val %)) (nil? (:range %))) (:free node))
+               (reference-to? schema node root)
+               (= #{root} (set/intersection (vars root) (vars fact)))
+               (empty? (set/intersection (vars dimension) (vars fact))))]
+      [root dimension fact])))
 
 (defn- bitmap-access
   [database schema nodes fact root]
@@ -127,7 +124,6 @@
                   root-index   (cols/find-index root (:cols (peek steps)))
                   dim          (first branches)]
               (when (and (some? root-index)
-                         (< elapsed (* 0.8 (double incumbent)))
                          (< total-work (* 1.5 (double incumbent))))
                 {:steps         steps
                  :root-index    root-index
@@ -141,52 +137,21 @@
                  :workers       workers
                  :cost          elapsed}))))))))
 
-(defn choose-plan
-  "Consider scanning an indexed presence attribute once for a scalar count."
-  [database graph steps estimates anchored]
-  (let [entities (:out (peek steps))]
-    (when (and (= 3 (count entities))
-               (instance? DB database)
-               (instance? Store (.-store ^DB database))
-               (not (.isVirtual (Thread/currentThread)))
-               (not (scan/writing? database))
-               (not (db/pending-tx-cache? database))
-               (every?
-                 #(#{:init :merge :link :hash-join :identity}
-                   (plan/step-type %))
-                 steps))
-      (let [^Store store (.-store ^DB database)
-            nodes        (select-keys graph entities)]
-        (when (and (= 3 (count nodes))
-                   (instance? CppLMDB (kv/raw-lmdb (.-lmdb store))))
-          (let [schema (db/-schema database)]
-            (when-let [shapes (seq (bitmap-shapes schema nodes))]
-              (let [original
-                    (anchor/original-count
-                      database
-                      (filterv #(not= :identity (plan/step-type %)) steps)
-                      estimates)
-                    incumbent (or (:cost anchored) (:cost original))]
-                (when incumbent
-                  (let [nodes (scan/update-nodes database nodes)]
-                    (when (scan/within-scan-limit? database nodes max-scan-rows)
-                      (->> shapes
-                           (keep
-                             (fn [[root dimension :as shape]]
-                               (when-let [size
-                                          (some
-                                            (fn [[out estimate]]
-                                              (when (= #{root dimension}
-                                                       (set out))
-                                                (:size estimate)))
-                                            estimates)]
-                                 (price-plan
-                                   database schema nodes estimates
-                                   (double incumbent) (double size) shape))))
-                           (sort-by :cost)
-                           first
-                           (#(when %
-                               (let [snapshot (i/schema-snapshot store)]
-                                 (when (= schema (:schema snapshot))
-                                   (assoc % :schema-revision
-                                          (:revision snapshot))))))))))))))))))
+(defn plans
+  "Bind the schema revision only after pricing both scans."
+  [^DB database schema nodes estimates original shapes]
+  (let [offers
+        (keep
+          (fn [[root dimension :as shape]]
+            (when-let [size (some (fn [[out estimate]]
+                                    (when (= #{root dimension} (set out))
+                                      (:size estimate)))
+                                  estimates)]
+              (when-let [choice (price-plan database schema nodes estimates
+                                            (:cost original) size shape)]
+                (assoc choice :entities shape))))
+          shapes)]
+    (when (seq offers)
+      (let [snapshot (i/schema-snapshot (.-store database))]
+        (when (= schema (:schema snapshot))
+          (map #(assoc % :schema-revision (:revision snapshot)) offers))))))

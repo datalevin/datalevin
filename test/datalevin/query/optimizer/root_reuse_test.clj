@@ -14,6 +14,7 @@
    [datalevin.parser :as parser]
    [datalevin.query :as query]
    [datalevin.query.execute :as execute]
+   [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -199,3 +200,85 @@
         (is (= 4097 (count rows)))
         (is (every? rows (:rows first)))
         (is (every? #(contains? rows [% 1]) (range 3 4097)))))))
+
+(deftest graph-build-bounds-belong-to-one-reader
+  (let [schema {:edge {:db/valueType :db.type/ref
+                       :db/cardinality :db.cardinality/many}}
+        query  '[:find ?a ?b ?c :where
+                 [?a :edge ?b] [?b :edge ?c] [?c :edge ?a]]
+        rows   (set (for [i (range 1 301)] [i i i]))]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(vector :db/add % :edge %) (range 1 301)))
+      (let [parsed  (parser/parse-query query)
+            context (execute/plan-context* parsed [@conn])
+            finish  (execute/result-processor parsed)
+            reader  (d/prepare-q @conn query)]
+        (is (= :graph
+               (get-in context [:property-memo :selected :plan :kernel])))
+        (is (= rows (set (reader []))))
+        (d/transact! conn [[:db/add 301 :edge 301]])
+        (let [check (fn []
+                      (let [result (execute/execute-plan
+                                     (assoc context :run? true))]
+                        (is (= :unavailable (:root-fallback result)))
+                        (is (= (conj rows [301 301 301])
+                               (set (finish parsed result))
+                               (set (reader []))))))]
+          (check)
+          (d/with-read-transaction [_ conn] (check)))))))
+
+(deftest factored-state-rechecks-the-bound-driver-and-selector
+  (let [many     {:db/valueType :db.type/long
+                  :db/cardinality :db.cardinality/many}
+        query    '[:find ?e (count ?a) :with ?b :where [?e :a ?a] [?e :b ?b]]
+        filtered (conj query '[?e :tag 9])]
+    (with-open [conn (d/create-conn nil {:a many :b many :tag many})]
+      (d/transact! conn [{:db/id 1 :a [1] :b [1 2] :tag 9}])
+      (let [bind   #(execute/plan-context* (parser/parse-query %) [@conn])
+            plain  (bind query)
+            tagged (bind filtered)
+            run    (fn [ctx limit]
+                     (factored/execute
+                       ctx (assoc (::factored/plan ctx) :state-limit limit)))]
+        (is (= :a (get-in plain [::factored/plan :physical-ir
+                                 :operators 0 :attribute])))
+        (is (= :tag (get-in tagged [::factored/plan :selector :attr])))
+        (d/transact! conn [[:db/add 1 :a 2] [:db/add 1 :a 3]
+                           [:db/add 2 :tag 9]])
+        (d/with-read-transaction [_ conn]
+          ;; :b is smaller now, but the bound plan still allocates on :a.
+          (is (nil? (run plain 2)))
+          (is (nil? (run tagged 1)))
+          (let [fresh (run tagged 2)]
+            (is (= 5 (get-in fresh [:fused-aggregation-plan :scan-work])))
+            (is (= [[1 6]] (get-in fresh [:fused-aggregation :rows]))))
+          (binding [allowance/*limits* {:positions 3}]
+            (binding [allowance/*account* (allowance/account true)]
+              (let [result (run tagged 2)
+                    work   (:charges (allowance/report))]
+                (is (= :scan
+                       (get-in result [:fused-aggregation-plan :access])))
+                (is (= [[1 6]] (get-in result [:fused-aggregation :rows])))
+                (is (= 1 (get-in work [:filtered-aggregate :declined])))))))))))
+
+(deftest expired-column-lease-rebuilds-the-ordinary-input
+  (binding [query/*cache?* false
+            fused/*min-input* 0
+            fused/*columnar-min-input* 0
+            fused/*min-scan-fraction* 0]
+    (with-open [conn (d/create-conn nil schema)]
+      (populate! conn 10)
+      (dotimes [_ 2] (d/q sums @conn))
+      (let [query   '[:find ?e ?g :where [?e :g ?g] [?e :v ?v]
+                      [(>= ?g 1)] [(>= ?v 1)]]
+            parsed  (parser/parse-query query)
+            context (execute/plan-context* parsed [@conn])
+            finish  (execute/result-processor parsed)]
+        (is (= :project
+               (get-in context [:property-memo :selected :plan :kernel])))
+        (d/transact! conn [[:db/add 11 :v 0] [:db/add 1 :g 2]])
+        (let [result (execute/execute-plan (assoc context :run? true))]
+          (is (= :unavailable (:root-fallback result)))
+          (is (= (conj (set (for [e (range 12 31)] [e (quot (dec e) 10)]))
+                       [1 2])
+                 (set (finish parsed result)))))))))

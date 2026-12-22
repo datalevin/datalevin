@@ -603,20 +603,7 @@
   (opts [_] opts)
 
   (assoc-opt [this k v]
-    (let [k'       (c/canonical-wal-option-key k)
-          new-opts (apply-option-mutations opts {k v})]
-      (vld/validate-ha-store-opts new-opts)
-      (if (= opts new-opts)
-        opts
-        (do
-          (set! opts new-opts)
-          (let [res (transact-opts lmdb new-opts)]
-            (when (= k' :columnar-memory-mib)
-              (columns/configure! column-pool new-opts))
-            (when (contains? async-secondary-index-option-keys k')
-              (enqueue-secondary-index-work! this)
-              nil)
-            res)))))
+    (i/assoc-opts this {k v}))
 
   (assoc-opts [this kvs]
     (let [new-opts (apply-option-mutations opts kvs)]
@@ -2375,6 +2362,7 @@
   ([^Store store {:keys [max-jobs retry-due-only? reclaim-failed-running?]
                   :or {max-jobs Long/MAX_VALUE}
                   :as job-opts}]
+   (lmdb/assert-writable! (.-lmdb store))
    (let [now-ms       (System/currentTimeMillis)
          owner        (or (:owner job-opts)
                           (str (db-name store) "/" (UUID/randomUUID)))

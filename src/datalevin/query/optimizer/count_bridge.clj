@@ -12,14 +12,8 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
    [datalevin.query.optimizer.count-anchor :as anchor]
-   [datalevin.query.optimizer.plan-build.scan :as scan]
-   [datalevin.query.plan :as plan]
-   [datalevin.query.plan.columns :as cols])
-  (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]))
+   [datalevin.query.plan.columns :as cols]))
 
 (defn- reference-attr
   [schema node key]
@@ -30,41 +24,34 @@
         attr))
     (:free node)))
 
-(defn- bridge-shapes
-  [schema nodes]
-  (let [variables (into {}
-                        (map
-                          (fn [[e node]]
-                            [e (anchor/scalar-node-vars schema e node)]))
-                        nodes)]
-    (when (every? some? (vals variables))
-      (let [shared (into #{}
-                         (keep (fn [[v n]] (when (< 1 (long n)) v)))
-                         (frequencies (mapcat val variables)))]
-        (keep
-          (fn [[e vars]]
-            (let [connected (set/intersection vars shared)]
-              (when (and (= 2 (count connected))
-                         (not (contains? connected e))
-                         (every?
-                           #(and (contains? nodes %)
-                                 (reference-attr schema (nodes e) %))
-                           connected))
-                (let [ordered-keys (vec (sort connected))
-                      members      (dissoc (update-vals
-                                             variables
-                                             #(set/intersection shared %))
-                                           e)
-                      groups       (group-by (comp first val) members)]
-                  (when (and (every? #(= 1 (count %)) (vals members))
-                             (= connected (set (keys groups)))
-                             (every? #(<= 2 (count (groups %)))
-                                     ordered-keys))
-                    {:entity    e
-                     :join-keys ordered-keys
-                     :sides     (mapv #(mapv key (groups %))
-                                      ordered-keys)})))))
-          variables)))))
+(defn shapes
+  "A two-key scalar bridge separates two independent groups of leaves."
+  [schema nodes variables shared]
+  (when (<= 5 (count nodes) 7)
+    (keep
+      (fn [[e vars]]
+        (let [connected (set/intersection vars shared)]
+          (when (and (= 2 (count connected))
+                     (not (contains? connected e))
+                     (every?
+                       #(and (contains? nodes %)
+                             (reference-attr schema (nodes e) %))
+                       connected))
+            (let [ordered-keys (vec (sort connected))
+                  members      (dissoc (update-vals
+                                         variables
+                                         #(set/intersection shared %))
+                                       e)
+                  groups       (group-by (comp first val) members)]
+              (when (and (every? #(= 1 (count %)) (vals members))
+                         (= connected (set (keys groups)))
+                         (every? #(<= 2 (count (groups %)))
+                                 ordered-keys))
+                {:entity    e
+                 :join-keys ordered-keys
+                 :sides     (mapv #(mapv key (groups %))
+                                  ordered-keys)})))))
+      variables)))
 
 (defn- side-count-fits?
   [leaves endpoint accesses]
@@ -78,7 +65,7 @@
         ;; overflowing a long.
         (pos? (long (reduce quot Long/MAX_VALUE bounds))))))
 
-(defn- price-side
+(defn- side-plans
   [database schema nodes bases estimates endpoint members]
   (let [leaves (remove #{endpoint} members)
         accesses
@@ -94,95 +81,67 @@
                         (map #(vector % endpoint)))
                      leaves)]
     (when (side-count-fits? leaves endpoint accesses)
-      (->> roots
-           (keep
-             (fn [root]
-               (when-let [side (anchor/price-shape
-                                 database nodes #{endpoint} bases estimates
-                                 accesses
-                                 {:anchor root
-                                  :keys   (zipmap (remove (set root) leaves)
-                                                  (repeat endpoint))})]
-                 (when-some [index (cols/find-index
-                                     endpoint (:cols (peek (:steps side))))]
-                   (assoc side :key-index index)))))
-           (sort-by :cost)
-           first))))
+      (into []
+            (keep
+              (fn [root]
+                (let [keys (zipmap (remove (set root) leaves)
+                                   (repeat endpoint))]
+                  (when-let [side (anchor/price-shape
+                                    database nodes #{endpoint} bases estimates
+                                    accesses {:anchor root :keys keys})]
+                    (when-some [index (cols/find-index
+                                        endpoint (:cols (peek (:steps side))))]
+                      (assoc side :key-index index))))))
+            roots))))
 
-(defn- price-direction
-  [database schema nodes entity key other-key side]
+(defn- direction
+  "Compile the bridge checks once for each possible probe key."
+  [database schema nodes entity key other-key]
   (when-let [access (anchor/key-access database schema nodes entity key)]
-    (let [other-attr    (reference-attr schema (nodes entity) other-key)
-          distinct-keys (min (double (:size side)) (double (:domain access)))
-          candidates    (* distinct-keys
-                           (/ (double (:rows access)) (long (:domain access))))
-          posting-cost  (+ (double (:posting-cost access))
-                           (double c/magic-cost-hash-join-output-cell))]
+    (let [other (reference-attr schema (nodes entity) other-key)]
       (assoc access
-             :attrs-v (mapv
-                        (fn [[a opts]]
-                          [a (assoc opts :skip? (not= a other-attr))])
-                        (:attrs-v access))
-             :posting-cost posting-cost
-             :cost (+ (* distinct-keys (double c/magic-cost-link-probe))
-                      (* candidates posting-cost))))))
+             :attrs-v (mapv (fn [[a opts]]
+                              [a (assoc opts :skip? (not= a other))])
+                            (:attrs-v access))
+             :posting-cost (+ (double (:posting-cost access))
+                              (double c/magic-cost-hash-join-output-cell))))))
 
-(defn- price-bridge
-  [database schema nodes estimates {:keys [entity join-keys sides]}]
+(defn- price-direction [{:keys [domain rows posting-cost] :as access} side]
+  (let [keys       (min (double (:size side)) (double domain))
+        candidates (* keys (/ (double rows) (long domain)))]
+    (assoc access :cost (+ (* keys (double c/magic-cost-link-probe))
+                           (* candidates (double posting-cost))))))
+
+(defn- combinations
+  [database schema nodes estimates original {:keys [entity join-keys sides]}]
   (let [bases (anchor/base-scans database nodes (set join-keys))
-        sides (mapv #(price-side database schema nodes bases estimates %1 %2)
-                    join-keys sides)]
-    (when (every? some? sides)
-      (let [[left right] join-keys
-            directions
-            [(price-direction
-               database schema nodes entity left right (first sides))
-             (price-direction
-               database schema nodes entity right left (peek sides))]]
-        (when (every? some? directions)
-          (let [build-costs (map :cost sides)
-                probe-cost  (double (reduce min (map :cost directions)))]
-            ;; Both sides can build concurrently. The probe waits for both
-            ;; key domains and must pay for the rows it reads from the bridge.
-            {:sides sides :directions directions
-             :cost  (+ (double (reduce max build-costs))
-                       (* 0.5 (double (reduce min build-costs))) probe-cost)
-             :work  (+ (double (reduce + (map :work sides))) probe-cost)}))))))
+        [xs ys]
+        (mapv #(side-plans database schema nodes bases estimates %1 %2)
+              join-keys sides)
+        [a b] join-keys]
+    (when (and (seq xs)
+               (seq ys))
+      (when-let [ab (direction database schema nodes entity a b)]
+        (when-let [ba (direction database schema nodes entity b a)]
+          ;; A slower build can shrink the probe. Price it once per root,
+          ;; then compare complete plans under the combined work limit.
+          (let [left     (mapv #(price-direction ab %) xs)
+                right    (mapv #(price-direction ba %) ys)
+                entities (into [entity] cat sides)
+                limit    (* 1.5 (double (:cost original)))]
+            (for [[x l] (map vector xs left)
+                  [y r] (map vector ys right)
+                  :let [probe (min (double (:cost l)) (double (:cost r)))
+                        work  (+ (double (:work x)) (double (:work y)) probe)
+                        cx    (double (:cost x))
+                        cy    (double (:cost y))]
+                  :when (< work limit)]
+              {:sides [x y] :directions [l r] :entities entities
+               :work work
+               :cost (+ (max cx cy) (* 0.5 (min cx cy)) probe)})))))))
 
-(defn choose-plan
-  "Consider factoring a two-key relation when both side builds and a probe win."
-  [database graph steps estimates anchored]
-  (let [entities (:out (peek steps))]
-    (when (and (<= 5 (count entities) 7)
-               (instance? DB database)
-               (instance? Store (.-store ^DB database))
-               (not (scan/writing? database))
-               (not (db/pending-tx-cache? database))
-               (every?
-                 #(#{:init :merge :link :hash-join :identity}
-                   (plan/step-type %))
-                 steps))
-      (let [nodes  (select-keys graph entities)
-            schema (db/-schema database)]
-        (when (= (count nodes) (count entities))
-          (when-let [shapes (seq (bridge-shapes schema nodes))]
-            (let [incumbent (or (:cost anchored)
-                                (:cost (anchor/original-count
-                                         database
-                                         (filterv
-                                           #(not= :identity (plan/step-type %))
-                                           steps)
-                                         estimates)))]
-              (when incumbent
-                (let [nodes (scan/update-nodes database nodes)]
-                  (when (scan/within-scan-limit? database nodes 1000000)
-                    (->> shapes
-                         (keep #(price-bridge database schema nodes estimates
-                                              %))
-                         (filter
-                           #(and
-                              (< (double (:cost %)) (* 0.9 (double incumbent)))
-                              (< (double (:work %))
-                                 (* 1.5 (double incumbent)))))
-                         (sort-by :cost)
-                         first)))))))))))
+(defn plans
+  "Offer every legal pair of side builds. Five to seven entities give
+  at most nine combinations for a two-key bridge."
+  [database schema nodes estimates original shapes]
+  (mapcat #(combinations database schema nodes estimates original %) shapes))

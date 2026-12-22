@@ -353,19 +353,16 @@
         (run-builds (mapv (fn [side] #(side-counts database side scan)) sides))]
     (if (or (.isEmpty left) (.isEmpty right))
       0
-      (let [[left-keys right-keys :as domains] (mapv count-keys counts)
-            [left-access right-access]         directions
-            index
-            (if (<= (optimizer/probe-work database left-access left-keys)
-                    (optimizer/probe-work database right-access right-keys))
-              0 1)
-            ^LongLongHashMap input             (counts index)
-            ^LongLongHashMap output            (counts (- 1 index))
+      (let [domains                 (mapv count-keys counts)
+            index                   (optimizer/bridge-direction
+                                      database directions domains)
+            ^LongLongHashMap input  (counts index)
+            ^LongLongHashMap output (counts (- 1 index))
             ;; The posting supplies the probe key and entity ID. The EAV
             ;; checks append the opposite key for each surviving entity.
             ^List rows
             (checked-postings database (directions index) (domains index))
-            n                                  (long (if rows (.size rows) 0))]
+            n                       (long (if rows (.size rows) 0))]
         (loop [i     0
                total 0]
           (if (< i n)

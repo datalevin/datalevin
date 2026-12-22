@@ -11,6 +11,7 @@
   "Local LLM generation providers"
   (:require
    [datalevin.inline :as inl]
+   [datalevin.provider :as provider :refer [compact-metadata ensure-max-tokens]]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.llm LlamaGenerator]
@@ -54,40 +55,6 @@
     (raise "LLM provider does not support token counting"
            {:provider provider})))
 
-(defn- ensure-max-tokens
-  [max-tokens]
-  (when-not (integer? max-tokens)
-    (raise "max-tokens must be an integer"
-           {:max-tokens max-tokens}))
-  (when (neg? (long max-tokens))
-    (raise "max-tokens must be non-negative"
-           {:max-tokens max-tokens}))
-  (long max-tokens))
-
-(defn- compact-map
-  [m]
-  (reduce-kv
-    (fn [acc k v]
-      (cond
-        (nil? v) acc
-        (and (map? v)
-             (empty? v)) acc
-        :else (assoc acc k v)))
-    {}
-    (or m {})))
-
-(defn- ensure-provider-spec
-  [provider-spec]
-  (cond
-    (keyword? provider-spec)
-    {:provider provider-spec}
-
-    (map? provider-spec)
-    provider-spec
-
-    :else
-    provider-spec))
-
 (defn- validated-provider-spec
   [provider-spec opts]
   (let [spec     (merge provider-spec opts)
@@ -105,16 +72,15 @@
 
 (defn- llm-provider-metadata
   [spec ^String model-path context-size]
-  (compact-map
+  (compact-metadata
     {:llm/provider
      {:kind :local
       :id   :llama.cpp}
      :llm/runtime
-     (compact-map
-       {:context-size context-size
-        :gpu-layers   (:gpu-layers spec)
-        :ctx-size     (:ctx-size spec)
-        :threads      (:threads spec)})
+     {:context-size context-size
+      :gpu-layers   (:gpu-layers spec)
+      :ctx-size     (:ctx-size spec)
+      :threads      (:threads spec)}
      :llm/artifact
      {:format :gguf
       :file   (.getName (java.io.File. ^String model-path))
@@ -158,18 +124,9 @@
 
 (defn- lazy-provider
   [provider-spec init-fn]
-  (let [provider* (atom nil)
-        closed?   (atom false)
-        ensure!   (fn []
-                    (when @closed?
-                      (raise "LLM provider is closed"
-                             {:provider-spec provider-spec}))
-                    (or @provider*
-                        (locking provider*
-                          (or @provider*
-                              (let [provider (init-fn provider-spec)]
-                                (reset! provider* provider)
-                                provider)))))]
+  (let [{:keys [ensure! close!]}
+        (provider/lazy-lifecycle provider-spec init-fn close-llm-provider
+                                 "LLM provider is closed")]
     (reify
       ILLMProvider
       (generate-text* [_ prompt max-tokens opts]
@@ -181,9 +138,7 @@
       (llm-context-size [_]
         (llm-context-size (ensure!)))
       (close-llm-provider [_]
-        (when (compare-and-set! closed? false true)
-          (when-let [provider @provider*]
-            (close-llm-provider provider))))
+        (close!))
 
       ILLMTokenCounter
       (llm-token-count* [_ text opts]
@@ -212,7 +167,9 @@
   ([provider-spec]
    (init-llm-provider provider-spec nil))
   ([provider-spec opts]
-   (let [provider-spec (ensure-provider-spec provider-spec)]
+   (let [provider-spec (if (keyword? provider-spec)
+                         {:provider provider-spec}
+                         provider-spec)]
      (if (inl/implements-protocol? ILLMProvider provider-spec)
        provider-spec
        (lazy-provider (validated-provider-spec provider-spec opts)

@@ -561,46 +561,26 @@
                     new))))
     @new-v))
 
-(defn- replace-db-state-if-current
-  [^Server server db-name expected-state guard-fn new-state]
-  (let [^ConcurrentHashMap dbs (.-dbs server)
-        present?               (volatile! false)
-        updated?               (volatile! false)
-        final-v                (volatile! nil)]
-    (.computeIfPresent dbs db-name
-                       (reify BiFunction
-                         (apply [_ _ state]
-                           (vreset! present? true)
-                           (let [next (if (and (identical? state expected-state)
-                                               (guard-fn state))
-                                        (do
-                                          (vreset! updated? true)
-                                          new-state)
-                                        state)]
-                             (vreset! final-v next)
-                             next))))
-    {:updated? @updated?
-     :state (when @present? @final-v)}))
-
 (defn- transform-db-state-when
   [^Server server db-name guard-fn f]
   (let [^ConcurrentHashMap dbs (.-dbs server)
-        present?               (volatile! false)
         updated?               (volatile! false)
-        final-v                (volatile! nil)]
-    (.computeIfPresent dbs db-name
-                       (reify BiFunction
-                         (apply [_ _ state]
-                           (vreset! present? true)
-                           (let [next (if (guard-fn state)
-                                        (do
-                                          (vreset! updated? true)
-                                          (f state))
-                                        state)]
-                             (vreset! final-v next)
-                             next))))
-    {:updated? @updated?
-     :state (when @present? @final-v)}))
+        state
+        (.computeIfPresent dbs db-name
+          (reify BiFunction
+            (apply [_ _ state]
+              (if (guard-fn state)
+                (do (vreset! updated? true) (f state))
+                state))))]
+    {:updated? @updated? :state state}))
+
+(defn- replace-db-state-if-current
+  [^Server server db-name expected-state guard-fn new-state]
+  (transform-db-state-when
+    server db-name
+    #(and (identical? % expected-state)
+          (guard-fn %))
+    (constantly new-state)))
 
 (def ^:dynamic *server-runtime-opts-fn*
   (fn [_ _ _ _] nil))
@@ -787,7 +767,6 @@
 (def ^:dynamic *consensus-ha-opts-fn*
   consensus-ha-opts)
 
-(def ^:private ha-runtime-option-key-set sha/ha-runtime-option-key-set)
 (def ^:private start-ha-authority sha/start-ha-authority)
 (def ^:private stop-ha-authority sha/stop-ha-authority)
 
@@ -1072,8 +1051,6 @@
   stop-ha-follower-sync-loop)
 
 (defn- resolved-ha-runtime-opts
-  ([root db-name store]
-   (resolved-ha-runtime-opts root db-name store nil nil))
   ([root db-name store m]
    (resolved-ha-runtime-opts root db-name store m nil))
   ([root db-name store m explicit-ha-runtime-opts]
@@ -1994,54 +1971,8 @@
 
 ;; Server-owned option-mutation helpers used by extracted message handlers.
 
-(declare cleanup-assoc-opt-rollback-backup!)
-
-(defn- prepare-assoc-opt-rollback-backup!
-  [^Server server db-name store k]
-  (let [ks (if (sequential? k) k [k])]
-    (when (and (instance? Store store)
-               (or (some ha-runtime-option-key-set ks)
-                   (some? (resolved-ha-runtime-opts (.-root server)
-                                                    db-name
-                                                    store))))
-      (let [current-state   (get (.-dbs server) db-name)
-            runtime-ha-opts (resolved-ha-runtime-opts
-                             (.-root server)
-                             db-name
-                             store
-                             current-state)]
-        {:ha-runtime-opts runtime-ha-opts}))))
-
-(defn- reject-unsafe-live-ha-option-mutation!
-  [^Server server db-name store k old-opts new-opts]
-  (when (and (= k :ha-members)
-             (not= old-opts new-opts)
-             (instance? Store store)
-             (some? (resolved-ha-runtime-opts
-                     (.-root server)
-                     db-name
-                     store
-                     (get (.-dbs server) db-name))))
-    (raise "Option :ha-members cannot be changed via assoc-opt on a live "
-           "consensus HA database"
-             {:error :ha/unsafe-live-option-mutation
-              :db-name db-name
-              :option k})))
-
-(defn- reject-unsafe-live-ha-option-mutations!
-  [^Server server db-name store ks old-opts new-opts]
-  (doseq [k ks]
-    (reject-unsafe-live-ha-option-mutation!
-     server db-name store k old-opts new-opts)))
-
-(defn- cleanup-assoc-opt-rollback-backup!
-  [{:keys [backup-root]}]
-  (when (and (string? backup-root)
-             (u/file-exists backup-root))
-    (u/delete-files backup-root)))
-
 (defn- rollback-assoc-opt!
-  [^Server server db-name store old-opts k rollback-backup]
+  [^Server server db-name store old-opts ks ha-runtime-opts]
   (when (and (instance? Store store)
              old-opts
              (not= old-opts (i/opts store)))
@@ -2055,97 +1986,45 @@
         (add-store server db-name
                    (open-owned-store env-dir schema old-opts)
                    true
-                   (:ha-runtime-opts rollback-backup)))
+                   ha-runtime-opts))
       (catch Throwable rollback-t
         (log/error rollback-t
                    "Failed to roll back store option mutation"
                    {:db-name db-name
-                    :option k}))
-      (finally
-        (cleanup-assoc-opt-rollback-backup! rollback-backup)))))
-
-(defn- apply-store-option-mutations
-  [opts kvs]
-  (reduce-kv
-   (fn [m k v]
-     (let [k' (c/canonical-wal-option-key k)]
-       (-> m
-           (dissoc k)
-           (assoc k' v))))
-   opts
-   kvs))
-
-(defn- apply-assoc-opt!
-  [^Server server db-name store writing? k v]
-  (let [old-opts (when (instance? IStore store)
-                   (i/opts store))
-        k'       (c/canonical-wal-option-key k)
-        new-opts (when old-opts
-                   (-> old-opts
-                       (dissoc k)
-                       (assoc k' v)))]
-    (if (and old-opts
-             (= old-opts new-opts))
-      old-opts
-      (let [rollback-backup (when-not writing?
-                              (prepare-assoc-opt-rollback-backup!
-                               server db-name store k'))]
-        (try
-          (when-not writing?
-            (reject-unsafe-live-ha-option-mutation!
-             server db-name store k' old-opts new-opts))
-          (let [result (i/assoc-opt store k' v)]
-            ;; For direct mutations, make runtime restart part of the same
-            ;; logical operation as the store option change.
-            (when-not writing?
-              (add-store server db-name store true))
-            result)
-          (catch Throwable t
-            (when-not writing?
-              (rollback-assoc-opt! server
-                                   db-name
-                                   store
-                                   old-opts
-                                   k'
-                                   rollback-backup))
-            (throw t))
-          (finally
-            (when-not writing?
-              (cleanup-assoc-opt-rollback-backup! rollback-backup))))))))
+                    :option ks})))))
 
 (defn- apply-assoc-opts!
   [^Server server db-name store writing? kvs]
-  (let [old-opts (when (instance? IStore store)
-                   (i/opts store))
-        ks       (mapv c/canonical-wal-option-key (keys kvs))
-        new-opts (when old-opts
-                   (apply-store-option-mutations old-opts kvs))]
-    (if (and old-opts
-             (= old-opts new-opts))
+  (let [old-opts (when (instance? IStore store) (i/opts store))
+        ks       (mapv c/canonical-wal-option-key (keys kvs))]
+    (cond
+      (and old-opts
+           (= old-opts (merge old-opts kvs)))
       old-opts
-      (let [rollback-backup (when-not writing?
-                              (prepare-assoc-opt-rollback-backup!
-                               server db-name store ks))]
+
+      writing?
+      (i/assoc-opts store kvs)
+
+      :else
+      ;; A direct mutation and its runtime restart must succeed together.
+      (let [ha-opts (when (instance? Store store)
+                      (resolved-ha-runtime-opts
+                        (.-root server) db-name store
+                        (get (.-dbs server) db-name)))]
+        (when (and ha-opts
+                   (contains? kvs :ha-members))
+          (raise "Option :ha-members cannot be changed via assoc-opt on a live "
+                 "consensus HA database"
+                 {:error   :ha/unsafe-live-option-mutation
+                  :db-name db-name
+                  :option  :ha-members}))
         (try
-          (when-not writing?
-            (reject-unsafe-live-ha-option-mutations!
-             server db-name store ks old-opts new-opts))
           (let [result (i/assoc-opts store kvs)]
-            (when-not writing?
-              (add-store server db-name store true))
+            (add-store server db-name store true)
             result)
           (catch Throwable t
-            (when-not writing?
-              (rollback-assoc-opt! server
-                                   db-name
-                                   store
-                                   old-opts
-                                   ks
-                                   rollback-backup))
-            (throw t))
-          (finally
-            (when-not writing?
-              (cleanup-assoc-opt-rollback-backup! rollback-backup))))))))
+            (rollback-assoc-opt! server db-name store old-opts ks ha-opts)
+            (throw t)))))))
 
 (defn- get-lock
   [^Server server db-name]
@@ -2440,7 +2319,6 @@
     ::handler-deps
     sh/handler-deps-contract
     {:add-store #'add-store
-     :apply-assoc-opt! #'apply-assoc-opt!
      :apply-assoc-opts! #'apply-assoc-opts!
      :authenticate #'authenticate
      :cleanup-copy-tmp-dir! #'cleanup-copy-tmp-dir!

@@ -443,6 +443,7 @@
 
   (create-snapshot!
     [_]
+    (l/assert-writable! db)
     ;; Snapshot creation updates backup-pin floor metadata before copying the
     ;; environment, so it participates in the same write-capable lock ordering
     ;; as replica-floor bookkeeping and transaction close.

@@ -55,6 +55,23 @@
                (d/q '[:find ?e :in $ ?x :where [?e :tag ?x] [?e :tag ?y]]
                     db value)))))))
 
+(deftest scalar-inputs-constrain-function-outputs
+  (let [rows  [[1 :n 1] [2 :n 2]]
+        cases [['[(inc ?n) ?x] #{[1]}]
+               ['[(tuple ?n ?n) [?x ?other]] #{[2]}]
+               ['[(ground [2 4]) [?x ...]] #{[1] [2]}]
+               ['[(ground [[2 4]]) [[?x ?other]]] #{[1] [2]}]]]
+    (with-open [^Closeable conn
+                (database {:n {:db/valueType :db.type/long}}
+                          (mapv #(into [:db/add] %) rows))]
+      (doseq [[clause matches] cases]
+        (let [q    (conj '[:find ?e :in $ ?x :where [?e :n ?n]] clause)
+              read (d/prepare-q @conn q)]
+          (doseq [[x expected] [[2 matches] [99 #{}]]]
+            (is (= expected (d/q q rows x) (d/q q @conn x)
+                   (read [x]) (:result (d/explain {:run? true} q @conn x)))
+                (pr-str [clause x]))))))))
+
 (deftest plain-symbol-function-inputs
   (let [q    '[:find ?out ?literal :in $ decorate
                :where [?e :name ?name]
@@ -192,6 +209,59 @@
                 (or-join [?f ?a ?b] [(= ?f ?a)] [(= ?f ?b)])]]
         (is (= #{[1] [2] [3]} (d/q q @conn 11 10)))
         (is (= #{[3]} (d/q q @conn [:name "Bob"] 10)))))))
+
+(deftest equality-branches-preserve-negation-scope
+  (let [rows    [[1 :n 1] [2 :n 2] [4 :ok true] [4 :link 1]]
+        pattern '[?e :n ?v]
+        exclude '(not [?a :link ?e])
+        either  '(or-join [?v ?x ?y] [(= ?v ?x)] [(= ?v ?y)])]
+    (with-open [^Closeable conn
+                (database {:n    {:db/valueType :db.type/long}
+                           :link {:db/valueType :db.type/ref}}
+                          (mapv #(into [:db/add] %) rows))]
+      ;; Only a preceding pattern correlates ?e with the negation.
+      (doseq [[clauses expected] [[[pattern exclude] #{[2]}]
+                                  [[exclude pattern] #{}]]]
+        (let [q (into '[:find ?e :in $ ?x ?y :where [?a :ok true]]
+                      (conj clauses either))]
+          (is (= expected (d/q q rows 1 2) (d/q q @conn 1 2)
+                 ((d/prepare-q @conn q) [1 2])
+                 (:result (d/explain {:run? true} q @conn 1 2)))))))))
+
+(deftest equality-branches-skip-incompatible-lookup-keys
+  (let [rows [[1 :name "Ada"] [2 :name "Bob"]]
+        q    '[:find ?e :in $ ?x ?y :where [?e :name ?v]
+               (or-join [?v ?x ?y] [(= ?x ?v)] [(= ?v ?y)])]]
+    (with-open [^Closeable conn
+                (database {:name {:db/valueType :db.type/string}}
+                          (mapv #(into [:db/add] %) rows))]
+      (let [read (d/prepare-q @conn q)]
+        (doseq [[x expected] [["Ada" #{[1] [2]}] [:Ada #{[2]}] [1 #{[2]}]]]
+          (is (= expected (d/q q rows x "Bob") (d/q q @conn x "Bob")
+                 (read [x "Bob"])
+                 (:result (d/explain {:run? true} q @conn x "Bob")))))))))
+
+(deftest equality-branches-preserve-source-and-numeric-equivalence
+  (let [schema {:n {:db/valueType :db.type/long}
+                :d {:db/valueType :db.type/bigdec}}
+        rows   [{:db/id 1 :n 1 :d 1.0M} {:db/id 2 :n 2 :d 1.00M}]]
+    (with-open [^Closeable a (database schema rows)
+                ^Closeable b (database schema [{:db/id 11 :n 1}])]
+      (testing "moving a pattern under another source preserves its origin"
+        (let [q '[:find ?e :in $ $other ?x ?y
+                  :where [?e :n ?v]
+                  ($other or-join [?v ?x ?y] [(= ?x ?v)] [(= ?v ?y)])]]
+          (is (= #{[1] [2]} (d/q q @a @b 1 2)
+                 (:result (d/explain {:run? true} q @a @b 1 2))))))
+      (testing "predicate equality can match different numeric keys"
+        (doseq [[attr x expected] [[:n 1N #{[1]}] [:d 1.000M #{[1] [2]}]]]
+          (let [q {:find  '[?e]
+                   :in    '[$ ?x ?y]
+                   :where [['?e attr '?v]
+                           '(or-join [?v ?x ?y] [(= ?x ?v)] [(= ?v ?y)])]}]
+            (is (= expected (d/q q @a x 9)
+                   ((d/prepare-q @a q) [x 9])
+                   (:result (d/explain {:run? true} q @a x 9))))))))))
 
 (deftest sampled-merge-respects-inserted-filter
   (with-open [^Closeable conn

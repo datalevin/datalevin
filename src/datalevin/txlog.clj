@@ -1006,7 +1006,7 @@
 
 (def valid-commit-marker trec/valid-commit-marker)
 
-(def newer-commit-marker trec/newer-commit-marker)
+(def newer-commit-marker tmeta/newer-slot)
 
 (def validate-commit-marker-reference trec/validate-commit-marker-reference)
 
@@ -1321,84 +1321,60 @@
         (assoc round :target-lsn target)))
     round))
 
-(defn- perform-sync-round*
-  [state ^FileChannel ch sync-manager sync-begin
-   {:keys [mark-fatal! before-sync! after-sync!]}]
-  (when (:target-lsn sync-begin)
-    (if (:sync-on-write? state)
-      (try
-        (let [sync-begin (capture-sync-round-prefix state ch sync-begin)
-              target-lsn (:target-lsn sync-begin)
-              reason     (:reason sync-begin)
-              done-ms    (System/currentTimeMillis)]
-          (before-sync-round! state sync-begin before-sync!)
+(defn- fail-sync-round!
+  [state manager mark-fatal! error]
+  (try
+    (when mark-fatal! (mark-fatal! state error))
+    (finally
+      (complete-sync-failure! manager error false)
+      (notify-runtime-failure! state error)))
+  (throw error))
+
+(defn- sync-prefix!
+  "Return the completion time for the captured prefix. A competing sync may
+  already have made it durable while this caller waited for the lock."
+  [state ^FileChannel ch manager round before-sync!]
+  (cond
+    (:sync-on-write? state)
+    (let [done-ms (System/currentTimeMillis)]
+      (before-sync-round! state round before-sync!)
+      (mark-meta-dirty! state)
+      (record-fsync-ms! manager 0 false)
+      done-ms)
+
+    (<= (long (:target-lsn round)) (long @(:last-durable-lsn manager)))
+    (System/currentTimeMillis)
+
+    :else
+    (do
+      (before-sync-round! state round before-sync!)
+      (let [start-ms (System/currentTimeMillis)]
+        (force-segment! state ch (:sync-mode state))
+        (let [done-ms (System/currentTimeMillis)]
           (mark-meta-dirty! state)
-          (record-fsync-ms! sync-manager 0 false)
-          (complete-sync-success! sync-manager
-                                  target-lsn
-                                  done-ms
-                                  reason
-                                  false)
-          (after-sync-round! state sync-begin after-sync!)
-          {:target-lsn target-lsn
-           :sync-done-ms done-ms
-           :sync-reason reason})
-        (catch Throwable e
-          (try
-            (when mark-fatal!
-              (mark-fatal! state e))
-            (finally
-              (complete-sync-failure! sync-manager e false)
-              (notify-runtime-failure! state e)))
-          (throw e)))
-      (if-let [lock-state (try-acquire-sync-lock! state)]
+          (record-fsync-ms! manager (- done-ms start-ms) false)
+          done-ms)))))
+
+(defn- perform-sync-round*
+  [state ^FileChannel ch manager round
+   {:keys [mark-fatal! before-sync! after-sync!]}]
+  (when (:target-lsn round)
+    (let [on-write? (:sync-on-write? state)
+          lock      (when-not on-write? (try-acquire-sync-lock! state))]
+      (if (or on-write? lock)
         (try
-          (let [sync-begin     (capture-sync-round-prefix state ch sync-begin)
-                target-lsn     (:target-lsn sync-begin)
-                reason         (:reason sync-begin)
-                durable-before (long @(:last-durable-lsn sync-manager))]
-            (if (<= ^long target-lsn ^long durable-before)
-              (let [done-ms (System/currentTimeMillis)]
-                (complete-sync-success! sync-manager
-                                        target-lsn
-                                        done-ms
-                                        reason
-                                        false)
-                (after-sync-round! state sync-begin after-sync!)
-                {:target-lsn target-lsn
-                 :sync-done-ms done-ms
-                 :sync-reason reason})
-              (do
-                (before-sync-round! state sync-begin before-sync!)
-                (let [force-start-ms (System/currentTimeMillis)]
-                  (force-segment! state ch (:sync-mode state))
-                  (let [force-end-ms (System/currentTimeMillis)]
-                    (mark-meta-dirty! state)
-                    (record-fsync-ms! sync-manager
-                                      (- force-end-ms force-start-ms)
-                                      false)
-                    (complete-sync-success! sync-manager
-                                            target-lsn
-                                            force-end-ms
-                                            reason
-                                            false)
-                    (after-sync-round! state sync-begin after-sync!)
-                    {:target-lsn target-lsn
-                     :sync-done-ms force-end-ms
-                     :sync-reason reason})))))
+          (let [round   (capture-sync-round-prefix state ch round)
+                target  (:target-lsn round)
+                reason  (:reason round)
+                done-ms (sync-prefix! state ch manager round before-sync!)]
+            (complete-sync-success! manager target done-ms reason false)
+            (after-sync-round! state round after-sync!)
+            {:target-lsn target :sync-done-ms done-ms :sync-reason reason})
           (catch Throwable e
-            (try
-              (when mark-fatal!
-                (mark-fatal! state e))
-              (finally
-                (complete-sync-failure! sync-manager e false)
-                (notify-runtime-failure! state e)))
-            (throw e))
+            (fail-sync-round! state manager mark-fatal! e))
           (finally
-            (release-sync-lock! lock-state)))
-        (do
-          (defer-sync-attempt! sync-manager)
-          nil)))))
+            (when lock (release-sync-lock! lock))))
+        (defer-sync-attempt! manager)))))
 
 (defn- perform-sync-round!
   [state ^FileChannel ch sync-manager round hooks]
@@ -1409,12 +1385,7 @@
     (when-let [check (:check-admission! (control state))]
       (check))
     (catch Throwable e
-      (try
-        (when-let [mark (:mark-fatal! hooks)] (mark state e))
-        (finally
-          (complete-sync-failure! sync-manager e false)
-          (notify-runtime-failure! state e)))
-      (throw e)))
+      (fail-sync-round! state sync-manager (:mark-fatal! hooks) e)))
   (perform-sync-round* state ch sync-manager round hooks))
 
 (defn- commit-timeout?
@@ -2799,13 +2770,7 @@
       (after-sync-round! state sync-begin after-sync!)
       done-ms)
     (catch Throwable e
-      (try
-        (when mark-fatal!
-          (mark-fatal! state e))
-        (finally
-          (complete-sync-failure! manager e false)
-          (notify-runtime-failure! state e)))
-      (throw e))))
+      (fail-sync-round! state manager mark-fatal! e))))
 
 (defn complete-sync-failure!
   ([manager ex]

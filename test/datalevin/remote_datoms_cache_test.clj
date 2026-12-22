@@ -24,6 +24,16 @@
       (is (not= (i/dir (:store @reader)) (i/dir (:store @writer))))
       (f reader writer))))
 
+(deftest remote-handles-reject-embedded-read-transactions
+  (with-connections
+    (fn [conn _]
+      (doseq [source [conn @conn (d/datalog-kv conn)]]
+        (is (= :transaction/unsupported-read-source
+               (try
+                 (d/with-read-transaction [_ source] ::entered)
+                 (catch clojure.lang.ExceptionInfo e
+                   (:error (ex-data e))))))))))
+
 (deftest limited-index-reads-on-a-remote-store
   (with-connections
     (fn [reader writer]

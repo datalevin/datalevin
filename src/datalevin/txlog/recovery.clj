@@ -678,19 +678,6 @@
                 (long (:checksum marker-record))))
     marker))
 
-(defn newer-commit-marker
-  [slot-a slot-b]
-  (cond
-    (and slot-a
-         slot-b)
-    (if (>= ^long (:revision slot-a) ^long (:revision slot-b))
-      slot-a
-      slot-b)
-
-    slot-a slot-a
-    slot-b slot-b
-    :else nil))
-
 (defn- marker-record-by-reference
   [marker records]
   (when marker

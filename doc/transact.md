@@ -93,6 +93,21 @@ positions on one snapshot, even outside an explicit read transaction.
    (d/get-value view "accounts" 2)])
 ```
 
+For a callback, use `(d/with-read-transaction-fn source f)`. Java offers
+`withReadTransaction` on both `Connection` and `KV`, with corresponding
+static methods on `Datalevin`. The callback receives a borrowed handle and
+returns its result to the caller.
+
+```java
+Object balance = conn.withReadTransaction(view ->
+    view.query("[:find ?v . :where [1 :balance ?v]]"));
+Object revision = kv.withReadTransaction(view ->
+    view.getValue("app-state", "revision"));
+```
+
+These examples open separate snapshots. To combine Datalog and KV reads
+in one Java callback, use `view.datalogKV()` on the connection view.
+
 Nested reads in the same environment reuse the snapshot. The body runs on
 the calling thread and releases its reader on return or exception. Create
 and access lazy entities inside the body, and finish consuming cursors there.
@@ -108,9 +123,16 @@ Both regular and compact copies fail with `:transaction/unsupported-copy`
 inside a read transaction.
 
 To read staged writes, pass the view from `d/with-transaction` or
-`d/with-transaction-kv`. Write outside the read-only body. Each embedded
-environment has its own snapshot. For remote databases, use an explicit
-server-side write transaction if several calls must see the same state.
+`d/with-transaction-kv`. Writes to the same environment fail with
+`:transaction/read-only`. This includes buffering documents for a later
+commit, submitting asynchronous writes, re-indexing, processing index jobs,
+rotating WAL snapshots and deleting WAL segments. A WAL GC dry run is allowed.
+WAL diagnostics and file listings report live operational state.
+
+Each embedded environment has its own snapshot. Remote handles fail with
+`:transaction/unsupported-read-source` before the callback runs. For remote
+databases, use an explicit server-side write transaction if several calls
+must see the same state.
 
 ## Empty and unchanged Datalog transactions
 

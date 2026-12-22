@@ -12,6 +12,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as l]
    [datalevin.storage :as s]
    [datalevin.util :as u]
    [datalevin.validate :as vld])
@@ -71,9 +72,11 @@
               (swap! shared-local-stores dissoc dir-key)
               (recur))
             (do
-              (swap! shared-local-stores update-in [dir-key :refs] inc)
               (when schema
+                (l/assert-writable! (.-lmdb ^Store store))
                 (i/set-schema store schema))
+              ;; A rejected schema update never acquires a reference.
+              (swap! shared-local-stores update-in [dir-key :refs] inc)
               store))
           (let [store (s/open dir schema store-opts)]
             (swap! shared-local-stores

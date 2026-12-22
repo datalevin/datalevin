@@ -159,7 +159,8 @@
                        (projection parsed-q schema)]
               (when (and (some #{(:attr anchor)} attrs)
                          (columns/available? pool lmdb attrs 1.0))
-                (assoc choice :store store :revision revision
+                (assoc choice :database database :store store
+                       :revision revision
                        :summary {:operator :column-scan :attributes attrs
                                  :physical-ir physical-ir
                                  :filters (count (:operators physical-ir))
