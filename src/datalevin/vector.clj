@@ -1005,14 +1005,14 @@
     (i/transact-kv lmdb txs)
     ;; Map growth can replay these very rows and restore the graph before
     ;; transact-kv returns. Applying them again would duplicate native IDs.
-    (not (== revision (.getAndSet (.-revision vi) revision)))))
+    (not (== revision (.getAndSet ^AtomicLong (.-revision vi) revision)))))
 
 (defn- undo-changes!
   "Compensate a non-WAL native apply failure along with its mapping rows."
   [^VectorIndex vi rows]
   (let [lmdb     (.-lmdb vi)
         domain   (.-domain vi)
-        revision (.get (.-revision vi))
+        revision (.get ^AtomicLong (.-revision vi))
         metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)
         txs      (ArrayList. ^java.util.Collection rows)]
     (.add txs (l/kv-tx :del c/vec-index-dbi (change-key domain revision)
@@ -1021,7 +1021,7 @@
                        (assoc metadata :vec-revision (dec revision))
                        :string :data))
     (i/transact-kv lmdb txs)
-    (.decrementAndGet (.-revision vi))))
+    (.decrementAndGet ^AtomicLong (.-revision vi))))
 
 (defn- empty-graph [^VectorIndex vi]
   (create-index (.-dimensions vi) (.-metric-type vi) (.-quantization vi)
@@ -1031,7 +1031,7 @@
 (defn- restore-graph!
   "Rebuild shared state after rollback or replay of a resized writer."
   [^VectorIndex vi db]
-  (let [lock (.writeLock (.-vec-lock vi))]
+  (let [lock (.writeLock ^ReentrantReadWriteLock (.-vec-lock vi))]
     (.lock lock)
     (try
       (let [domain   (.-domain vi)
@@ -1048,9 +1048,9 @@
                   (VecIdx/loadBuffer index buffer size)))
               (finally (VecIdx/free empty)))))
         (replay-changes! db index domain (.-quantization vi) metadata)
-        (.empty vecs)
+        (.empty ^SpillableMap vecs)
         (init-vecs db (.-vecs-dbi vi) vecs)
-        (.set (.-revision vi) (graph-revision metadata)))
+        (.set ^AtomicLong (.-revision vi) (graph-revision metadata)))
       (finally (.unlock lock)))))
 
 (defn- read-graph
@@ -1068,7 +1068,8 @@
       (let [domain   (.-domain vi)
             metadata (i/get-value lmdb c/vec-meta-dbi domain :string :data)]
         (when (or closed?
-                  (not= (.get (.-revision vi)) (graph-revision metadata)))
+                  (not= (.get ^AtomicLong (.-revision vi))
+                        (graph-revision metadata)))
           (l/read-index scope (.-vec-lock vi)
             (fn []
               (let [graph (empty-graph vi)]

@@ -380,7 +380,7 @@
     false))
 
 (defn- optimize-like
-  [helpers source m pred [input pattern {:keys [escape]}] v not?]
+  [helpers source m pred [input pattern {:keys [escape]} :as args] v not?]
   ;; Validate constant patterns before choosing a range. An empty scan may
   ;; never invoke the residual matcher that would otherwise reject them.
   (when (and (= input v)
@@ -391,6 +391,8 @@
     ;; it for NOT LIKE would discard valid rows before the predicate runs.
     ;; Keep negation as a residual filter, including alongside other ranges.
     (if (and (not not?)
+             ;; The fourth argument to like can invert the matcher.
+             (<= 2 (count args) 3)
              (= input v)
              (string? pattern)
              (:attr-value-type helpers)
@@ -478,7 +480,11 @@
         call     ((:make-call helpers) ((:resolve-pred helpers) f nil))]
     (dotimes [i len]
       (let [arg (aget args i)]
-        (when (list? arg)
+        (cond
+          (= arg v)
+          (aset fn-preds i (qpred/shareable-predicate identity))
+
+          (list? arg)
           (aset fn-preds i (if (some list? arg)
                              (nested-pred helpers (first arg) (rest arg) v)
                              (activate-var-pred helpers v arg))))))
@@ -594,9 +600,12 @@
                           (<= 1 (count %) c/+val-bytes-trunc+)
                           (every? (fn [ch] (<= 32 (int ch) 126)) %)))
                 args)
-    (let [[[lo hi]] (:range (inequality->range {} op args v))]
-      [(if (= c/v0 (second lo)) lo (prefix-lower-bound (second lo)))
-       hi])))
+    (let [ranges (:range (inequality->range {} op args v))]
+      (if (= :empty-range ranges)
+        :empty-range
+        (let [[lo hi] (first ranges)]
+          [(if (= c/v0 (second lo)) lo (prefix-lower-bound (second lo)))
+           hi])))))
 
 (defn- apply-scan-predicate
   [helpers source v m pred]
@@ -622,7 +631,9 @@
                   scan (push-residual m pred test)]
               (if-let [interval (when (= vt :db.type/string)
                                   (string-interval f args v))]
-                (add-range scan interval)
+                (if (= :empty-range interval)
+                  (assoc scan :range :empty-range)
+                  (add-range scan interval))
                 scan))))
         =
         (or (when-some [value (equality-constant v args)]

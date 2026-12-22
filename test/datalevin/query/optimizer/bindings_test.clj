@@ -125,6 +125,24 @@
       (is (= #{} (d/q n @conn "a")))
       (is (= #{[1] [2]} (d/q n @conn "b"))))))
 
+(deftest inputs-respect-private-join-variables
+  (let [schema {:a {:db/valueType :db.type/long}
+                :b {:db/valueType :db.type/long}}
+        rows   [[1 :a 5] [2 :a 6] [1 :b 7] [2 :b 5]]
+        cases  [['(not-join [?e] [?e :b ?v]) #{}]
+                ['(or-join [?e] [?e :b ?v] [?e :b 0]) #{[1]}]
+                ['(or-join [?e]
+                    (and [?e :b ?b] [(identity ?b) ?v])
+                    [?e :b 0]) #{[1]}]]]
+    (with-open [^Closeable conn
+                (database schema (mapv #(into [:db/add] %) rows))]
+      (let [db @conn]
+        (doseq [[clause expected] cases]
+          (let [q (conj '[:find ?e :in $ ?v :where [?e :a ?v]] clause)]
+            (is (= expected (d/q q rows 5) (d/q q db 5)
+                   ((d/prepare-q db q) [5])
+                   (:result (d/explain {:run? true} q db 5))))))))))
+
 (deftest equality-branches-preserve-scope-and-value-type
   (with-open [^Closeable conn
               (database {:friend {:db/valueType :db.type/ref}

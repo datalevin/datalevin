@@ -219,11 +219,11 @@
       (when (and (< start n)
                  (< i (count sizes)))
         (let [end  (+ offset (long (sizes i)))
-              stop (loop [j start]
-                     (if (and (< j n)
-                              (< (aget ranks j) end))
-                       (recur (inc j))
-                       j))]
+              stop (long (loop [j start]
+                           (if (and (< j n)
+                                    (< (aget ranks j) end))
+                             (recur (inc j))
+                             j)))]
           (when (< start stop)
             ;; The native rank iterator always includes its start key.
             ;; Skip that entire posting for an exclusive lower bound.
@@ -239,7 +239,7 @@
                 (aset-long local j (+ skip (- (aget ranks (+ start j))
                                              offset))))
               (visit! interval bounds local)))
-          (recur (inc i) end (long stop)))))
+          (recur (inc i) end stop))))
     n))
 
 (defn measure-spans?

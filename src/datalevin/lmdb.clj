@@ -64,7 +64,7 @@
 (defn read-index
   "Share a private secondary index across nested reads and query workers."
   [^ReadScope scope key open release]
-  (let [indexes (.-indexes scope)]
+  (let [^IdentityHashMap indexes (.-indexes scope)]
     (locking indexes
       (if-let [entry (.get indexes key)]
         (first entry)

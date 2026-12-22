@@ -107,11 +107,13 @@
         (dp/collect #(instance? Pattern %) (:qwhere parsed-q))))))
 
 (defn- join-input?
+  "Substitution across a logical clause can erase a correlation or
+  capture a private variable with the same name."
   [parsed-q sym]
-  (or (some #(shape/or-join-var? % sym) (:qorig-where parsed-q))
-      ;; A substituted constant can erase the only correlation of a negation.
-      (some (fn [clause] (some #(= sym (:symbol %)) (:vars clause)))
-            (dp/collect #(instance? Not %) (:qwhere parsed-q)))))
+  (some (fn [clause]
+          (and (or (instance? Not clause) (instance? Or clause))
+               (contains? (shape/collect-vars clause) sym)))
+        (:qwhere parsed-q)))
 
 (defn- collection-input-candidate
   [parsed-q inputs input-idx qin]

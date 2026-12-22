@@ -48,6 +48,28 @@
         (is (= #{[3] [4]} (d/q query @conn)
                ((d/prepare-q @conn query) [])))))))
 
+(deftest scan-predicates-preserve-arguments-and-empty-intervals
+  (let [rows   [[1 :n 5] [2 :n 6] [1 :s "a"] [2 :s "b"]]
+        schema {:n {:db/valueType :db.type/long}
+                :s {:db/valueType :db.type/string}}
+        cases  [[:n '(= ?v (identity ?v)) #{[1] [2]}]
+                [:n '(= (inc 4) ?v) #{[1]}]
+                [:n '(< ?v (inc ?v)) #{[1] [2]}]
+                [:s '(like ?v "a%" nil true) #{[2]}]
+                [:s '(like ?v "a" nil true) #{[2]}]
+                [:s '(< "z" ?v "a") #{}]
+                [:s '(> "a" ?v "a") #{}]
+                [:s '(<= "b" ?v "b") #{[2]}]]]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(into [:db/add] %) rows))
+      (doseq [[attr pred expected] cases]
+        (let [q  [:find '?e :where ['?e attr '?v] [pred]]
+              db @conn]
+          (is (= expected (d/q q rows) (d/q q db)
+                 ((d/prepare-q db q) [])
+                 (:result (d/explain {:run? true} q db)))
+              (pr-str pred)))))))
+
 (deftest prefix-membership-respects-the-set-comparator
   (let [choices (sorted-set-by String/CASE_INSENSITIVE_ORDER "a")
         query   {:find '[?e]
