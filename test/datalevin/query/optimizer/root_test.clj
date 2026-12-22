@@ -36,6 +36,33 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest large-windows-preserve-offset-and-limit
+  (let [query   '[:find ?v ?k :in $ ?lo ?off ?n
+                  :where [?e :k ?k] [(> ?k ?lo)] [?e :v ?v]
+                  :order-by ?k :offset ?off :limit ?n]
+        schema  {:k {:db/valueType :db.type/long
+                     :db/unique    :db.unique/identity}
+                 :v {:db/valueType :db.type/long}}
+        grouped (dp/parse-query
+                  '[:find ?k (count ?e) :where [?e :k ?k]
+                    :order-by ?k :offset 1 :limit 9223372036854775807])]
+    (doseq [demand [(access/limit-demand 1 Long/MAX_VALUE :exact nil)
+                    (access/source-bounds Long/MAX_VALUE 1)
+                    (req/grouped-count grouped)]]
+      (is (= Long/MAX_VALUE (:required-count demand))))
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn [{:k 1 :v 10} {:k 2 :v 20} {:k 3 :v 30}])
+      (let [db       @conn
+            prepared (d/prepare-q db query)]
+        (doseq [[offset limit expected] [[0 Long/MAX_VALUE [[20 2] [30 3]]]
+                                         [1 Long/MAX_VALUE [[30 3]]]
+                                         [Long/MAX_VALUE 2 []]]]
+          (is (= expected (d/q query db 1 offset limit)))
+          (is (= expected (prepared [1 offset limit])))
+          (is (= expected
+                 (:result (d/explain {:run? true :evidence? true}
+                                     query db 1 offset limit)))))))))
+
 (deftest conventional-root-checks-the-bound-layout
   (let [parsed (dp/parse-query '[:find ?p :with ?i :where [?p :i ?i]])
         demand (req/terminal parsed)

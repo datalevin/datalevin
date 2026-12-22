@@ -186,7 +186,7 @@
   preserve the multiplicity of the producer in their posting totals.
   A nil provider sum records overflow and leaves pricing to the usual
   fallback."
-  [context database attr scope measure]
+  [context database attr scope charge-family measure]
   (let [request  (assoc (conditioning context)
                         :quantity :degrees :attr attr :scope scope)
         decision (decide database request :native #{:native :full :skip})
@@ -195,13 +195,16 @@
     (if (= :skip decision)
       (do (observe! context (assoc base :kind :unknown :source :policy) {})
           nil)
-      (let [measured (volatile! {})
+      (let [admitted (or (nil? charge-family)
+                         (allowance/admit! :positions charge-family
+                                           (:positions scope)))
+            measured (volatile! {})
             report!  (fn
                        ([work] (vswap! measured merge work))
                        ([method n]
                         (vswap! measured merge (read-work method n)
                                 {::method method})))
-            summary  (measure request decision report!)
+            summary  (when admitted (measure request decision report!))
             method   (::method @measured)
             supplied (= :provider method)
             overflow (and supplied
@@ -209,6 +212,8 @@
             source   (if supplied (:id (provider database)) :index)
             fact     (assoc base :source source :method method)
             fact     (cond
+                       (nil? summary)
+                       (assoc base :kind :unknown :source :budget)
                        overflow
                        (assoc fact :kind :unknown :reason :overflow)
                        (:max-degree (meta summary))
@@ -226,28 +231,34 @@
 
 (defn- acquire-degrees
   [context database cache tuples attr index floor side input purpose]
-  (let [rows (pipe/remove-end-scan tuples)
-        n    (.size ^List rows)]
+  (let [rows      (pipe/remove-end-scan tuples)
+        n         (.size ^List rows)
+        family    (if (= purpose :coverage) :coverage :degrees)
+        complete? (and (= input :result)
+                       (= purpose :visits))
+        ;; A provider inspects keys even if it delegates. Otherwise a
+        ;; native summary only needs a reservation on a cache miss.
+        reserve?  (or complete? (provider database))]
     (degree-observation
       context database attr
       {:side side :input input :positions n :purpose purpose}
+      (when reserve? family)
       (fn [request decision report!]
         (if-some [summary
                   (supplied-degrees database request rows index report!)]
           (do (report! :provider n) summary)
-          (if (and (= input :result)
-                   (= purpose :visits))
+          (if complete?
             {:n n :sum (degree/total database rows attr index report!)}
             (degree/summary-cached
               database cache rows attr index
-              (when (= :native decision) floor) report!)))))))
+              (when (= :native decision) floor) report!
+              (when-not reserve? family))))))))
 
 (defn sample-degrees [context db cache rows attr index floor]
-  (when (allowance/admit! :positions :degrees (.size ^List rows))
-    (if context
-      (acquire-degrees context db cache rows attr index floor
-                       :producer :sample :visits)
-      (degree/summary-cached db cache rows attr index floor nil))))
+  (if context
+    (acquire-degrees context db cache rows attr index floor
+                     :producer :sample :visits)
+    (degree/summary-cached db cache rows attr index floor nil :degrees)))
 
 (defn degree-work
   "Logical count operations. One Java batch submission calls DLMDB to
@@ -298,39 +309,40 @@
       (if (:degrees summary) summary (:sum summary)))))
 
 (defn complete-total [context db cache rows attr index]
-  (when (allowance/admit! :positions :degrees (.size ^List rows))
-    (if context
-      (:sum (acquire-degrees context db cache rows attr index nil
-                             :producer :result :visits))
+  (if context
+    (:sum (acquire-degrees context db cache rows attr index nil
+                           :producer :result :visits))
+    (when (allowance/admit! :positions :degrees (.size ^List rows))
       (degree/total db rows attr index nil))))
 
 (defn coverage [context db cache rows attr side input]
-  (when (allowance/admit! :positions :coverage (.size ^List rows))
-    (if context
-      (acquire-degrees context db cache rows attr 0 nil side input :coverage)
-      (degree/summary-cached db cache rows attr 0 nil nil))))
+  (if context
+    (acquire-degrees context db cache rows attr 0 nil side input :coverage)
+    (degree/summary-cached db cache rows attr 0 nil nil :coverage)))
 
 (defn or-total
   "The policy sees producer positions before resolution. A provider sees
   the distinct resolved free values, one degree per key."
   [context db sources rules cache rows link index input]
-  (when (allowance/admit! :positions :or-degrees (.size ^List rows))
+  (let [n (.size ^List rows)]
     (if context
-      (let [n (.size ^List rows)]
+      (let [supply? (provider db)]
         (:sum
           (degree-observation
             context db (:tgt-attr link)
             {:side :producer :input input :via :or-join
              :positions n :purpose :visits}
+            :or-degrees
             (fn [request _ report!]
-              (let [supply! (when (provider db)
+              (let [supply! (when supply?
                               (fn [keys]
                                 (degree-values db request
                                                (mapv pop/describe keys)
                                                report!)))]
                 {:n n :sum (degree/or-total db sources rules cache rows link
                                              index report! supply!)})))))
-      (degree/or-total db sources rules cache rows link index nil))))
+      (when (allowance/admit! :positions :or-degrees n)
+        (degree/or-total db sources rules cache rows link index nil)))))
 
 (defn ratio!
   "A reused ratio prices a new input. It cannot establish a degree bound."

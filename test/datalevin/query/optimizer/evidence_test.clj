@@ -438,6 +438,47 @@
           (is (= [3001 :rank 2000]
                  (plan provider (assoc-in nodes ['?e :bound] bound)))))))))
 
+(deftest scalar-degree-totals-stay-on-the-pinned-reader
+  (let [schema {:tag {:db/valueType :db.type/string}}
+        rows   (mapv #(object-array [%]) (repeat 2048 "tag"))
+        total  #(acq/complete-total (acq/join-context {}) % nil rows :tag 0)]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn [{:tag "tag"}])
+      (d/with-read-transaction [db conn]
+        (is (= 2048 (total db)))
+        (let [writer (future (d/transact! conn [{:tag "tag"}]) :committed)]
+          (is (= :committed (deref writer 10000 :timeout))))
+        (is (= 2048 (total db))))
+      (is (= 4096 (total @conn))))))
+
+(deftest degree-allowance-charges-only-admitted-reads
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:rank 8}])
+    (let [db   @conn
+          skip (ev/with-acquisition-policy db :skip (constantly :skip))
+          rows [(object-array [8])]]
+      (doseq [trace? [false true]]
+        (binding [allowance/*limits* {:positions 1}]
+          (binding [allowance/*account* (allowance/account trace?)]
+            (let [cache (java.util.IdentityHashMap.)
+                  ctx   (acq/join-context {})
+                  live  (when trace? ctx)
+                  read! #(acq/sample-degrees live db cache % :rank 0 nil)]
+              (is (nil? (acq/sample-degrees ctx skip cache rows :rank 0 nil)))
+              (is (nil? (acq/complete-total ctx skip cache rows :rank 0)))
+              (is (nil? (acq/coverage ctx skip cache rows :rank :tgt :result)))
+              (is (= 1 (get-in (allowance/report) [:remaining :positions])))
+              (is (= 1 (:hits (read! rows))))
+              (is (= 0 (get-in (allowance/report) [:remaining :positions])))
+              (is (= 1 (:hits (read! rows))))
+              (is (= 1 (:hits (acq/coverage live db cache rows :rank
+                                            :tgt :sample))))
+              (is (zero? (:declines (allowance/report))))
+              (is (nil? (read! [(object-array [8])])))
+              (is (= 1 (:declines (allowance/report))))
+              (when trace?
+                (is (= :budget (:source (peek (:observations @ctx)))))))))))))
+
 (deftest measured-degree-work
   (let [schema (assoc schema :key {:db/valueType :db.type/long
                                    :db/unique    :db.unique/value})]

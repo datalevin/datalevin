@@ -11,12 +11,12 @@
   "Measure AVE posting degrees over key positions in one read view.
   A reporter is optional and runs once per acquisition, outside the loop."
   (:require
-   [clojure.core.reducers :as rd]
    [datalevin.custom-datalog :as cd]
    [datalevin.db :as db]
    [datalevin.interface :refer [av-range-size av-size]]
    [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.resolve :as qresolve]
    [datalevin.storage :as storage]
    [datalevin.timeout :as timeout]
@@ -48,13 +48,16 @@
                        (storage/long-key-batch-counts store attr rows index))]
       (do (when report! (report! :batch (.size rows)))
           (areduce degrees i total 0 (+ total (aget degrees i))))
-      (let [counts (rd/map #(av-size store attr (aget ^objects % index)) rows)]
-        (when report! (report! :scalar (.size rows)))
-        ;; A write transaction belongs to the calling thread.
-        (if (and (instance? Store store)
-                 (lmdb/writing? (.-lmdb ^Store store)))
-          (reduce + 0 counts)
-          (rd/fold + counts))))))
+      ;; Both pinned readers and write transactions belong to this thread.
+      (let [n (.size rows)]
+        (when report! (report! :scalar n))
+        (loop [i     0
+               total 0]
+          (if (< i n)
+            (let [value (aget ^objects (.get rows i) index)]
+              (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+              (recur (inc i) (+ total (long (av-size store attr value)))))
+            total))))))
 
 (defn total [db tuples attr index report!]
   (if (db/pending-tx-cache? db)
@@ -358,19 +361,23 @@
 (defn summary-cached
   "Reuse a summary only for the identical tuple list, key slot, attribute
   and stopping rule. The guarded shortcut omits hits."
-  [^DB db ^IdentityHashMap cache tuples attr index floor report!]
-  (let [^HashMap entries (or (.get cache tuples)
-                             (let [m (HashMap.)]
-                               (.put cache tuples m)
-                               m))
-        k                [::link-follow-summary attr index floor]]
-    (if-let [summary (.get entries k)]
-      (do (when report! (report! :reuse 0))
-          summary)
-      (let [summary (sampled-fanout-summary
-                      db (p/remove-end-scan tuples) attr index floor report!)]
-        (.put entries k summary)
-        summary))))
+  ([db cache tuples attr index floor report!]
+   (summary-cached db cache tuples attr index floor report! nil))
+  ([db ^IdentityHashMap cache tuples attr index floor report! family]
+   (let [^HashMap entries (.get cache tuples)
+         k                [::link-follow-summary attr index floor]]
+     (if-let [summary (when entries (.get entries k))]
+       (do (when report! (report! :reuse 0))
+           summary)
+       (when (or (nil? family)
+                 (allowance/admit! :positions family (.size ^List tuples)))
+         (let [summary
+               (sampled-fanout-summary
+                 db (p/remove-end-scan tuples) attr index floor report!)
+               ^HashMap m (or entries (HashMap.))]
+           (.put m k summary)
+           (when-not entries (.put cache tuples m))
+           summary))))))
 
 (defn- or-sizes
   "Collect the same distinct free keys that the native lookup memoizes.

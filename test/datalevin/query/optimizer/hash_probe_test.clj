@@ -1,6 +1,7 @@
 (ns datalevin.query.optimizer.hash-probe-test
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -10,6 +11,20 @@
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest sip-cutoff-remains-strict-for-large-estimates
+  (let [link   {:type :_ref}
+        domain (quot Long/MAX_VALUE 5)
+        cutoff (* 5 domain)]
+    (binding [c/sip-ratio-threshold 5]
+      (doseq [[n rows expected] [[domain cutoff false]
+                                 [domain (inc cutoff) true]
+                                 [(inc domain) Long/MAX_VALUE false]]]
+        (is (= expected (probe/late-sip? link n rows)))
+        (is (= expected (probe/reuse-domain? n rows Long/MAX_VALUE)))))
+    (binding [c/sip-ratio-threshold 0]
+      (is (probe/late-sip? link Long/MAX_VALUE 1))
+      (is (not (probe/late-sip? link Long/MAX_VALUE 0))))))
 
 (deftest probe-requires-a-complete-domain
   (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]

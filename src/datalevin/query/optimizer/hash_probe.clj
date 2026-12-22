@@ -24,16 +24,22 @@
   [target]
   (when (:lookup target) 4096))
 
+(defn- above-sip-threshold?
+  "Compare nonnegative row estimates without overflowing the cutoff."
+  [^long domain ^long rows]
+  (let [ratio (long c/sip-ratio-threshold)]
+    (and (pos? rows)
+         (or (zero? ratio)
+             (<= domain (quot (dec rows) ratio))))))
+
 (defn late-sip? [link ^long in-size ^long tgt-size]
   (and (identical? (:type link) :_ref)
-       (> tgt-size (* in-size (long c/sip-ratio-threshold)))))
+       (above-sip-threshold? in-size tgt-size)))
 
 (defn reuse-domain?
   [^long cardinality ^long in-size ^long tgt-size]
-  (let [cutoff (* (double cardinality) (double c/sip-ratio-threshold))]
-    (and (pos? cardinality)
-         (> in-size cutoff)
-         (> tgt-size cutoff))))
+  (and (pos? cardinality)
+       (above-sip-threshold? cardinality (min in-size tgt-size))))
 
 (defn decide
   "Price probes from distinct keys and live posting sizes. A partial sum

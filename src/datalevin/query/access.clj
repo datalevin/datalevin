@@ -107,7 +107,8 @@
   [ordering offset limit]
   (let [offset (long (or offset 0))
         limit  (long limit)]
-    (->AccessDemand ordering offset limit (window-end offset limit) :exact nil)))
+    (->AccessDemand ordering offset limit (window-end offset limit)
+                    :exact nil)))
 
 (defn limit-demand
   [offset limit quality required-vars]
