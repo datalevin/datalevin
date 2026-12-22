@@ -476,6 +476,12 @@
                       {:error      :txlog/transaction-view-invalidated
                        :retryable? false})))))
 
+(defn- active-reader? [^ThreadLocal readers]
+  (when-let [^Rtx rtx (.get readers)]
+    (pos? (long @(.-depth rtx)))))
+
+(declare assert-copyable!)
+
 (def-native-env CppLMDB
   [^Env env
    info
@@ -736,7 +742,7 @@
             :unpublished-reader-lsn :await-native-publication!))
 
   (dbi-opts [this dbi-name]
-    (if (l/read-scope this)
+    (if (or (l/read-context this) (active-reader? tl-reader))
       (scan/get-value this c/kv-info [:dbis dbi-name] [:keyword :string]
                       :data true)
       (get-in @info [:dbis dbi-name])))
@@ -808,7 +814,7 @@
     (catalog/drop-dbi! this env info dbis dbi-name))
 
   (list-dbis [this]
-    (if (l/read-scope this)
+    (if (or (l/read-context this) (active-reader? tl-reader))
       ;; The process catalog can advance while this reader is pinned.
       (mapv second
             (scan/key-range this c/kv-info
@@ -821,6 +827,7 @@
     (.copy this dest false))
   (copy
     [this dest compact?]
+    (assert-copyable! this)
     (if (-> dest u/file u/empty-dir?)
       (do (.copy env dest (if compact? true false))
           (lifecycle/copy-version-file this dest)
@@ -1433,6 +1440,13 @@
                (let [^Info info (Info/create (.-env lmdb))]
       (try (.me_last_txnid ^DTLV$MDB_envinfo (.get info))
            (finally (.close info))))))
+
+(defn assert-copyable!
+  "Native backups always open a separate transaction, even inside a visit."
+  [^CppLMDB lmdb]
+  (when (or (l/read-context lmdb) (active-reader? (.-tl-reader lmdb)))
+    (raise "Database copy requires its own snapshot outside a read transaction"
+           {:error :transaction/unsupported-copy})))
 
 (defn thread-reader-current?
   "An enclosing KV scan can pin an older revision on this thread. Idle

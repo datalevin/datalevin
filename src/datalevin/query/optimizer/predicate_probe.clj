@@ -83,12 +83,6 @@
                      (not= :db.cardinality/many (:db/cardinality value)))
             (value-lookup init (:db/valueType value))))))))
 
-(defn target-lookup
-  "Reproduce a late SIP target initialization by reading each matching entity."
-  [database {:keys [link in-size tgt-size tgt-steps]}]
-  (when (probe/late-sip? link in-size tgt-size)
-    (posting-lookup database tgt-steps (:attr link))))
-
 (defn- filtered-posting-target
   [database {:keys [link link-e in-cols tgt-steps]}]
   (let [init (first tgt-steps)]

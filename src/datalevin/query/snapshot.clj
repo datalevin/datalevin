@@ -9,49 +9,45 @@
    [datalevin.util :as u])
   (:import
    [datalevin.cpp Txn]
+   [datalevin.lmdb ReadContext]
    [datalevin.utl LRUCache]))
 
 ;; Never convey a native handle through a future. Workers borrow their own
 ;; readers and compare transaction IDs before doing any work.
 (deftype SchemaView [^long revision schema attrs rschema])
 
-(deftype View [lmdb ^long version cache ^long generation schema-view scope])
-
-(def ^:private ^ThreadLocal views (ThreadLocal.))
-
-(defn current [] (.get views))
+(defn current [] (l/read-contexts))
 
 (defn scoped?
   "True when a public read transaction participates in the current read."
   []
-  (boolean (some #(.-scope ^View %) (current))))
-
-(defn- find-view [lmdb]
-  (loop [remaining (current)]
-    (when-let [^View view (first remaining)]
-      (if (identical? lmdb (.-lmdb view))
-        view
-        (recur (next remaining))))))
+  (boolean (some #(.-explicit? ^ReadContext %) (current))))
 
 (defn schema-view ^SchemaView [lmdb]
-  (when-let [^View view (find-view lmdb)]
+  (when-let [^ReadContext view (l/read-context lmdb)]
     (.-schema-view view)))
 
 (defn revision
   "The pinned reader's transaction ID for this environment, if any."
   [lmdb]
-  (when-let [^View view (find-view lmdb)]
+  (when-let [^ReadContext view (l/read-context lmdb)]
     (when-not (neg? (.-version view))
       (.-version view))))
 
 (defn- reader-current? [lmdb]
   (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
 
+(defn live-index?
+  "Check under the index's read lock, before using shared mutable state."
+  [lmdb]
+  (and (nil? @(l/write-txn lmdb))
+       (reader-current? lmdb)))
+
 (defn cache-current?
   "Check after lookup and before publication. A cache can advance or be
   replaced while an older reader still holds a valid native snapshot."
   [lmdb ^LRUCache cache]
-  (if-let [^View view (find-view lmdb)]
+  (if-let [^ReadContext view (l/read-context lmdb)]
     (and (identical? cache (.-cache view))
          (== (.generation cache) (.-generation view)))
     ;; Result lookup precedes with-reader and publication follows it.
@@ -61,78 +57,78 @@
 (defn snapshot-id ^long [rtx]
   (.id ^Txn (iter/rtx-txn rtx)))
 
-(defn- with-views [active f]
-  (let [previous (current)]
-    (.set views active)
-    (try (f)
-         (finally
-           (if previous (.set views previous) (.remove views))))))
-
-(defn with-read-only
-  "Carry a public read scope into planning and execution, including when
-  an enclosing query or pull has already acquired the native reader."
-  [lmdb f]
-  (l/with-read-only lmdb
-    (fn []
-      (let [scope      (l/read-scope lmdb)
-            ^View view (find-view lmdb)]
-        (cond
-          (and view
-               (identical? scope (.-scope view))) (f)
-
-          ;; Staged rows have no committed revision a worker can borrow.
-          (l/writing? lmdb)
-          (with-views (cons (View. lmdb -1 nil 0 nil scope) (current)) f)
-
-          view
-          (let [scoped (View. lmdb (.-version view) (.-cache view)
-                              (.-generation view) (.-schema-view view) scope)]
-            (with-views (replace {view scoped} (current)) f))
-
-          ;; A fresh borrow in with-reader will capture the scope.
-          :else (f))))))
+(defn- inherit-reader [^ReadContext ctx read-schema explicit? f]
+  ;; A KV reader can acquire its schema on the first Datalog call. An
+  ;; explicit body inside a query restricts writes only until it returns.
+  (let [attach? (and read-schema
+                     (nil? (.-schema-view ctx))
+                     (not (neg? (.-version ctx))))
+        guard?  (and explicit?
+                     (not (.-explicit? ctx)))]
+    (if (or attach? guard?)
+      (let [lmdb (.-lmdb ctx)
+            rtx  (when attach? (i/get-rtx lmdb))]
+        (try
+          (let [nested (cond-> ctx
+                         attach? (assoc :schema-view (read-schema rtx))
+                         guard?  (assoc :explicit? true))]
+            (l/with-read-contexts
+              (mapv #(if (identical? ctx %) nested %) (current)) f))
+          (finally (when rtx (i/return-rtx lmdb rtx)))))
+      (f))))
 
 (defn with-reader
-  "An outer borrow keeps the thread's reader active across nested scans.
-  If supplied, read-schema detaches metadata from that reader for all workers.
-  Only use the cache if an inherited reader sees the latest commit.
-  Capture the generation first to detect a commit racing that check."
+  "Bind one read context per environment. Ordinary reads and explicit
+  transactions share the same revision, schema and private indexes."
   ([lmdb cache f]
-   (with-reader lmdb cache nil f))
-  ([lmdb ^LRUCache cache read-schema f]
-   (let [^View inherited (find-view lmdb)]
-     (if (and inherited (or (.-schema-view inherited) (nil? read-schema)))
-       (f)
-       (let [generation (if inherited (.-generation inherited)
-                            (if cache (.generation cache) 0))
-             eligible   (if inherited (.-cache inherited)
-                            (when (and cache (reader-current? lmdb)) cache))
-             rtx        (i/get-rtx lmdb)]
-         (try
-           (let [schema (when read-schema (read-schema rtx))
-                 view   (View. lmdb (snapshot-id rtx) eligible generation
-                               schema (l/read-scope lmdb))
-                 active (if inherited
-                          (remove #(identical? inherited %) (current))
-                          (current))]
-             (with-views (cons view active) f))
-           (finally (i/return-rtx lmdb rtx))))))))
+   (with-reader lmdb cache nil false f))
+  ([lmdb cache read-schema f]
+   (with-reader lmdb cache read-schema false f))
+  ([lmdb ^LRUCache cache read-schema explicit? f]
+   (if-let [ctx (l/read-context lmdb)]
+     (inherit-reader ctx read-schema explicit? f)
+     (let [env (i/kv-info lmdb)]
+       (l/with-read-resources env
+         (fn [indexes]
+           ;; Check an inherited native cursor before borrowing. A fresh
+           ;; reader starts current. Generation guards a racing commit.
+           (let [generation (if cache (.generation cache) 0)
+                 writing?   (l/writing? lmdb)
+                 eligible   (when (and cache
+                                       (not writing?)
+                                       (reader-current? lmdb))
+                              cache)
+                 rtx        (when-not writing? (i/get-rtx lmdb))]
+             (try
+               (let [version (if rtx (snapshot-id rtx) -1)
+                     schema  (when (and rtx
+                                        read-schema)
+                               (read-schema rtx))
+                     ctx     (l/->ReadContext env lmdb version eligible
+                                              generation schema indexes
+                                              explicit?)]
+                 (l/with-read-contexts (cons ctx (current)) f))
+               (finally (when rtx (i/return-rtx lmdb rtx)))))))))))
+
+(defn with-index-reader
+  "Standalone synchronous searches can inherit an enclosing KV cursor."
+  [lmdb sync? f]
+  (if (or (not sync?) (l/read-context lmdb))
+    (f)
+    (with-reader lmdb nil f)))
 
 (defn- borrow-matching [remaining active f mismatch]
-  (if-let [^View view (first remaining)]
+  (if-let [^ReadContext view (first remaining)]
     (if (neg? (.-version view))
       (mismatch)
       (let [lmdb (.-lmdb view)
             rtx  (i/get-rtx lmdb)]
         (try
           (if (== (snapshot-id rtx) (.-version view))
-            (if-let [scope (.-scope view)]
-              (l/with-read-scope scope
-                #(borrow-matching (next remaining) active f mismatch))
-              (borrow-matching (next remaining) active f mismatch))
+            (borrow-matching (next remaining) active f mismatch)
             (mismatch))
           (finally (i/return-rtx lmdb rtx)))))
-    (with-views active f)))
+    (l/with-read-contexts active f)))
 
 (defn on-worker
   "Run f only if this thread can read every input at its original version."

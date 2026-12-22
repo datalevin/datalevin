@@ -74,66 +74,64 @@
   "Split movable cardinality-one EAV clauses from their entity nodes. Groups
   are dependency nodes in the join DP, so their placement is costed against
   the complete component rather than decided at the originating scan."
-  ([db nodes component]
-   (classify-attribute-groups db nodes component #{}))
-  ([db nodes component already-late-attrs]
-   (when (< 1 (count component))
-     (let [connection-vars (component-connection-vars nodes component)
-           candidates
-           (into {}
-                 (keep
-                   (fn [e]
-                     (let [{:keys [free mcount]} (get nodes e)
-                           clauses
-                           (filterv
-                             #(and (not (contains? already-late-attrs
-                                                   (:attr %)))
-                                   (movable-attribute-clause?
-                                     db connection-vars %))
-                             free)]
-                       (when (and (not (int? e))
-                                  (< (long c/init-exec-size-threshold)
-                                     (long mcount))
-                                  (seq clauses))
-                         [e clauses]))))
-                 component)
-           raw-groups
-           (for [[e clauses]    (sort-by (comp str key) candidates)
-                 [role grouped] (sort-by
-                                  (comp str key)
-                                  (group-by attribute-group-role clauses))]
-             (let [id [:datalevin.query.optimizer.plan-build/attribute-group
-                       e role]]
-               [id {:id      id
-                    :owner   e
-                    :role    role
-                    :clauses (vec (sort-by (comp (aid db) :attr) grouped))
-                    :selectivity
-                    (reduce * 1.0
-                            (map #(attribute-clause-selectivity db %)
-                                 grouped))}]))
-           groups          (into {} raw-groups)
-           node-count      (+ (count component) (count groups))]
-       (when (and (seq groups)
-                  (<= (count groups) max-deferred-attribute-groups)
-                  (<= node-count max-deferred-attribute-plan-nodes))
-         (let [nodes'
-               (reduce-kv
-                 (fn [nodes e clauses]
-                   (let [deferred (set clauses)]
-                     (update nodes e
-                             (fn [node]
-                               (-> node
-                                   (update :free
-                                           (fn [free]
-                                             (filterv
-                                               #(not (contains? deferred %))
-                                               free)))
-                                   (recount-node e))))))
-                 nodes candidates)]
-           {:nodes     nodes'
-            :groups    groups
-            :component (into (vec component) (map first raw-groups))}))))))
+  [db nodes component already-late-attrs]
+  (when (< 1 (count component))
+    (let [connection-vars (component-connection-vars nodes component)
+          candidates
+          (into {}
+                (keep
+                  (fn [e]
+                    (let [{:keys [free mcount]} (get nodes e)
+                          clauses
+                          (filterv
+                            #(and (not (contains? already-late-attrs
+                                                  (:attr %)))
+                                  (movable-attribute-clause?
+                                    db connection-vars %))
+                            free)]
+                      (when (and (not (int? e))
+                                 (< (long c/init-exec-size-threshold)
+                                    (long mcount))
+                                 (seq clauses))
+                        [e clauses]))))
+                component)
+          raw-groups
+          (for [[e clauses]    (sort-by (comp str key) candidates)
+                [role grouped] (sort-by
+                                 (comp str key)
+                                 (group-by attribute-group-role clauses))]
+            (let [id [:datalevin.query.optimizer.plan-build/attribute-group
+                      e role]]
+              [id {:id      id
+                   :owner   e
+                   :role    role
+                   :clauses (vec (sort-by (comp (aid db) :attr) grouped))
+                   :selectivity
+                   (reduce * 1.0
+                           (map #(attribute-clause-selectivity db %)
+                                grouped))}]))
+          groups          (into {} raw-groups)
+          node-count      (+ (count component) (count groups))]
+      (when (and (seq groups)
+                 (<= (count groups) max-deferred-attribute-groups)
+                 (<= node-count max-deferred-attribute-plan-nodes))
+        (let [nodes'
+              (reduce-kv
+                (fn [nodes e clauses]
+                  (let [deferred (set clauses)]
+                    (update nodes e
+                            (fn [node]
+                              (-> node
+                                  (update :free
+                                          (fn [free]
+                                            (filterv
+                                              #(not (contains? deferred %))
+                                              free)))
+                                  (recount-node e))))))
+                nodes candidates)]
+          {:nodes     nodes'
+           :groups    groups
+           :component (into (vec component) (map first raw-groups))})))))
 
 (defn- selective-anchor-node? [node]
   (and (seq (:bound node))

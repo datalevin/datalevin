@@ -338,9 +338,6 @@
   ([db cache tuples attr index floor]
    (degree/summary-cached db cache tuples attr index floor nil)))
 
-(defn count-or-join-follows [db sources rules cache tuples link index]
-  (degree/or-total db sources rules cache tuples link index nil))
-
 (defn sampled-link-ratio
   "Floor the observed mean by the one-sided 95% Wilson upper match rate
   times the attribute-wide mean degree of a matching key."

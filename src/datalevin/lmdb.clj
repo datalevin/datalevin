@@ -39,55 +39,6 @@
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-;; A public read transaction is thread-local, just like its native reader.
-;; Use environment identity so aliases share the same write restriction.
-(deftype ReadScope [env ^IdentityHashMap indexes])
-
-(def ^:private ^ThreadLocal read-scopes (ThreadLocal.))
-
-(defn read-scope
-  "Return the public read scope for this environment, if any."
-  ^ReadScope [kv]
-  (when-let [scopes (.get read-scopes)]
-    (let [env (kv-info kv)]
-      (some #(when (identical? env (.-env ^ReadScope %)) %) scopes))))
-
-(defn with-read-scope [scope f]
-  (let [previous (.get read-scopes)]
-    (.set read-scopes (conj previous scope))
-    (try (f)
-         (finally
-           (if previous
-             (.set read-scopes previous)
-             (.remove read-scopes))))))
-
-(defn read-index
-  "Share a private secondary index across nested reads and query workers."
-  [^ReadScope scope key open release]
-  (let [^IdentityHashMap indexes (.-indexes scope)]
-    (locking indexes
-      (if-let [entry (.get indexes key)]
-        (first entry)
-        (let [index (open)]
-          (.put indexes key [index release])
-          index)))))
-
-(defn with-read-only [kv f]
-  (if (read-scope kv)
-    (f)
-    (let [env     (kv-info kv)
-          guard   (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
-          indexes (IdentityHashMap.)]
-      ;; Register before borrowing the native reader. Only a destructive
-      ;; catalog change needs exclusive access.
-      (.lock guard)
-      (try
-        (with-read-scope (ReadScope. env indexes) f)
-        (finally
-          (.unlock guard)
-          (doseq [[index release] (.values indexes)]
-            (release index)))))))
-
 (defn with-dbi-drop [kv dbi-name f]
   (let [guard (.writeLock ^ReentrantReadWriteLock
                           (:catalog-lock @(kv-info kv)))]
@@ -97,11 +48,6 @@
              {:error :transaction/active-readers :dbi dbi-name}))
     (try (f)
          (finally (.unlock guard)))))
-
-(defn assert-writable! [kv]
-  (when (read-scope kv)
-    (raise "Cannot write inside a read transaction"
-           {:error :transaction/read-only})))
 
 (defprotocol IWriterContext
   (^WriterContext writer-context [view]
@@ -280,6 +226,64 @@
     "return deref'able object that is the write-txn or a mutex for locking")
   (mark-write [db] "return a new db what uses write-txn")
   (reset-write [db] "Reset buffers for writing"))
+
+;; A context can be shared by matching workers. Native readers stay on
+;; their owning thread. Aliases share the same environment identity.
+(defrecord ReadContext
+    [env lmdb ^long version cache ^long generation schema-view indexes
+     explicit?])
+
+(def ^:private ^ThreadLocal contexts (ThreadLocal.))
+
+(defn read-contexts [] (.get contexts))
+
+(defn read-context ^ReadContext [kv]
+  (loop [active (read-contexts)]
+    (when-let [^ReadContext ctx (first active)]
+      (if (or (identical? kv (.-lmdb ctx))
+              (and (identical? (kv-info kv) (.-env ctx))
+                   (= (writing? kv) (neg? (.-version ctx)))))
+        ctx
+        (recur (next active))))))
+
+(defn with-read-contexts [active f]
+  (let [previous (read-contexts)]
+    (.set contexts active)
+    (try (f)
+         (finally
+           (if previous (.set contexts previous) (.remove contexts))))))
+
+(defn read-index
+  "Share a private secondary index across nested reads and query workers."
+  [^ReadContext ctx key open release]
+  (let [^IdentityHashMap indexes @(.-indexes ctx)]
+    (locking indexes
+      (if-let [entry (.get indexes key)]
+        (first entry)
+        (let [index (open)]
+          (.put indexes key [index release])
+          index)))))
+
+(defn with-read-resources
+  "Protect the catalog from DBI drops for the lifetime of the outer reader."
+  [env f]
+  (let [guard   (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
+        indexes (delay (IdentityHashMap.))]
+    (.lock guard)
+    (try
+      (f indexes)
+      (finally
+        (.unlock guard)
+        (when (realized? indexes)
+          (doseq [[index release] (.values ^IdentityHashMap @indexes)]
+            (release index)))))))
+
+(defn assert-writable! [kv]
+  (when (some #(and (.-explicit? ^ReadContext %)
+                    (identical? (kv-info kv) (.-env ^ReadContext %)))
+              (read-contexts))
+    (raise "Cannot write inside a read transaction"
+           {:error :transaction/read-only})))
 
 (deftype RangeContext [^boolean forward?
                        ^boolean include-start?

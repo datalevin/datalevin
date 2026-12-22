@@ -839,18 +839,25 @@
   "Run a logical Datalog read on one native revision, including schema and
   cache eligibility. Nested reads inherit the reader. A writer already owns
   its transaction and must see staged changes."
-  [^DB db f]
-  (let [store (.-store db)]
-    (if (instance? Store store)
-      (let [lmdb (.-lmdb ^Store store)]
-        (if (or (l/writing? lmdb) (snapshot/schema-view lmdb))
-          (f)
-          (do
-            (when-not (pending-tx-cache? db)
-              (s/maybe-ensure-current! store))
-            (snapshot/with-reader lmdb (cache/cache-for-store store)
-              #(s/capture-read-schema store %) f))))
-      (f))))
+  ([db f] (with-read-view db false f))
+  ([^DB db explicit? f]
+   (let [store (.-store db)]
+     (if (instance? Store store)
+       (let [lmdb (.-lmdb ^Store store)]
+         (cond
+           (l/writing? lmdb)
+           (snapshot/with-reader lmdb nil nil explicit? f)
+
+           (snapshot/schema-view lmdb)
+           (if explicit? (snapshot/with-reader lmdb nil nil true f) (f))
+
+           :else
+           (do
+             (when-not (pending-tx-cache? db)
+               (s/maybe-ensure-current! store))
+             (snapshot/with-reader lmdb (cache/cache-for-store store)
+               #(s/capture-read-schema store %) explicit? f))))
+       (f)))))
 
 (defn search-datoms [db e a v]
   (with-read-view db #(-search db [e a v])))

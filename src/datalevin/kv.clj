@@ -610,6 +610,7 @@
   (copy [this dest] (.copy this dest false))
   (copy
     [this dest compact?]
+    (cpp/assert-copyable! db)
     (kvtx/txlog-copy-with-backup-pin! this db dest compact?))
 
   (dbi-opts [_ dbi-name] (i/dbi-opts db dbi-name))

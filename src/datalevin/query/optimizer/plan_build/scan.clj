@@ -36,6 +36,7 @@
    [datalevin.query.resolve :as qresolve]
    [datalevin.storage :as storage]
    [datalevin.storage.scan :as scans]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [concatv]])
   (:import
    [datalevin.db DB]
@@ -373,8 +374,16 @@
 
 (defn- root-sample
   [^DB db [{:keys [attr vars pred range mcount] :as init} step :as steps]]
+  (timeout/assert-time-left)
   (let [store    (.-store db)
-        raw      (when (:value-scan-keys init) (db/-e-sample db attr))
+        ;; Keep the original draw for the denominator of a filtered scan.
+        ;; A second lookup can sample again when the index cache is disabled.
+        raw      (when (and pred
+                            (not (:know-e? init))
+                            (nil? range)
+                            (nil? (:val init))
+                            (not (db/multival? db attr)))
+                   (db/-e-sample db attr))
         measured (when (and (nil? raw)
                             (instance? Store store)
                             (seq range)
@@ -383,7 +392,7 @@
         requests (when (and measured
                             (evidence/detailed? db))
                    (volatile! 0))
-        drawn    (when measured
+        draw     (when measured
                    (storage/sample-ave-rows
                      (.-lmdb ^Store store) ((db/-schema db) attr)
                      measured mcount range pred (< 1 (count vars))
@@ -398,21 +407,21 @@
         ;; Measure yield before the merge retains only an inspected prefix.
         input    (cond
                    raw (.size ^List raw)
-                   measured drawn
-                   (nil? pred) nil
-                   (or range (some? (:val init)) (db/multival? db attr))
-                   (min (long mcount) (long c/init-exec-size-threshold))
-                   :else (.size ^List (db/-e-sample db attr)))
+                   measured (:drawn draw)
+                   pred (min (long mcount) (long c/init-exec-size-threshold)))
         initial  (cond-> (assoc init :sample rows)
+                   measured (assoc :sample-population (:population draw))
                    input (assoc :sample-input-size input)
-                   (or raw (and pred
-                                step
-                                rows))
+                   (or (:value-scan-keys init)
+                       (and pred
+                            step
+                            rows))
                    (assoc :sample-hit-count (.size ^List rows)))
         sampled  (if (and step
                           rows)
                    (merge-sample initial step db)
                    (assoc steps 0 initial))]
+    (timeout/assert-time-left)
     (if requests
       (vary-meta sampled assoc-in [::acq/sample-work :range-requests]
                  @requests)
@@ -455,6 +464,16 @@
     (cond-> sampled
       response (vary-meta update ::acq/sample-work merge (:work response)))))
 
+(defn- sample-positions
+  "Reserve the draw and its optional range counts together. Each selected
+  open start may also need one posting length to locate the first rank."
+  ^long [ranges ^long limit]
+  (if (and (seq ranges)
+           (scans/measure-spans? ranges))
+    (let [open (count (filter #(= :open (ffirst %)) ranges))]
+      (+ limit (count ranges) (min limit open)))
+    limit))
+
 (defn- sample-base-steps [steps db node]
   (let [init  (first steps)
         n     (long (:mcount init))
@@ -469,7 +488,9 @@
           (and request
                (= :skip (acq/decide db request :sample #{:sample :skip})))
           steps
-          (not (allowance/admit! :positions :star-sample limit)) steps
+          (not (allowance/admit! :positions :star-sample
+                                 (sample-positions (:range init) limit)))
+          steps
           request (acquire-sample db steps node request)
           :else (native-base-steps steps db node))))))
 
@@ -755,6 +776,14 @@
 (defn- priced-base [db e node steps sample?]
   (let [rows       (:result (peek steps))
         prediction (when-not rows (evidence/star-size db e node steps))
+        ;; Open endpoints can exclude entire postings. Scale the observed
+        ;; yield by the measured draw population, preserving advisory prices.
+        population (:sample-population (first steps))
+        node       (if (and population
+                            (not= :estimate (::count-kind
+                                              (get-in node (:mpath node)))))
+                     (assoc node :mcount (max 1 (long population)))
+                     node)
         size       (cond
                      prediction prediction
                      (and rows
@@ -857,7 +886,6 @@
        (into {} (if (writing? db)
                   (map f (keys nodes))
                   (map+ f (keys nodes)))))))
-  ([db nodes src] (update-nodes db nodes src nil))
   ([db nodes src consumer]
    ;; Metadata survives deferred recounting without changing node equality.
    (update-nodes db
@@ -1080,9 +1108,6 @@
     (estimate-scan-v-cost (long size)
                           (- (count variables) bound)
                           (long (.-predicates layout)) bound)))
-
-(defn merge-scan-cost [input-cols steps size]
-  (prepared-merge-scan-cost input-cols (merge-cost-layout steps) size))
 
 (defn attribute-group-price
   "Price the fields read from an already bound owner. Keep the field

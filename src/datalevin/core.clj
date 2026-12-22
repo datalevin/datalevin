@@ -529,8 +529,9 @@ Only usable for debug output.
         [(get-value kv \"a\" 1) (get-value kv \"b\" 2)])
 
   Queries, pulls and KV reads in the same environment share the reader.
-  Synchronous full-text and vector searches share the snapshot. Indexes
-  configured with `:indexing-mode :async` remain eventually consistent.
+  Synchronous full-text, vector and indexed-document searches share the
+  snapshot. Indexes configured with `:indexing-mode :async` remain eventually
+  consistent. Run [[copy]] outside the transaction.
   Nested scopes reuse it. Passing a write transaction's view includes
   staged changes. Writes to this environment are disallowed in the body.
   Other threads may write but cannot drop DBIs while the scope is open.
@@ -1876,7 +1877,8 @@ Only usable for debug output.
                    [db dest compact?])
        :doc
        "Copy a Datalog or a key-value database to a destination directory path,
-  optionally compact while copying, default not compact. "}
+  optionally compact while copying, default not compact. A copy uses its
+  own snapshot and must run outside [[with-read-transaction]]."}
   copy dump/copy)
 
 (def ^{:arglists '([db]

@@ -316,9 +316,11 @@
    (let [store (.-store db)]
      (if (db/remote-store? store)
        (i/fulltext-datoms store query opts)
-       (let [^FastList res (fulltext db query opts)]
-         (mapv (fn [^objects t] [(aget t 0) (aget t 1) (aget t 2)])
-               res))))))
+       (db/with-read-view db
+         (fn []
+           (let [^FastList res (fulltext db query opts)]
+             (mapv (fn [^objects t] [(aget t 0) (aget t 1) (aget t 2)])
+                   res))))))))
 
 (defn- vector-neighbor-results
   [aid->attr lmdb index query opts ^ints needed]

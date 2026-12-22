@@ -11,6 +11,7 @@
   "Query parsing and result cache."
   (:require
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.pricing :as pricing]
    [clojure.edn :as edn]
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
@@ -324,7 +325,9 @@
    (q-result parsed-q inputs nil execute cache? run))
   ([parsed-q inputs analysis execute cache? run]
    (let [^CacheAnalysis analysis
+         ;; Pricing replays must reach the planner even on a warm store.
          (when (and cache?
+                    (nil? pricing/*profile*)
                     (not (allowance/constrained?)))
            (or analysis (query-analysis parsed-q)))
          parsed-q (qexec/resolve-window parsed-q inputs)]

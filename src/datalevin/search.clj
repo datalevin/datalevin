@@ -11,8 +11,7 @@
   "Full-text search engine"
   (:require
    [datalevin.inline :as inl]
-   [datalevin.binding.cpp :as cpp]
-   [datalevin.kv :as kv]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.lmdb :as l]
    [datalevin.interface :as if
     :refer [clear-dbi env-dir get-value visit transact-kv closed-kv? open-dbi]]
@@ -923,20 +922,19 @@
       (clear-dbi lmdb positions-dbi)
       (clear-dbi lmdb rawtext-dbi)))
 
-  (doc-indexed? [this doc-ref] (some-> (stored-doc-entry this doc-ref) first))
+  (doc-indexed? [this doc-ref]
+    (snapshot/with-index-reader lmdb sync?
+      #(some-> (stored-doc-entry this doc-ref) first)))
 
   (doc-count [_]
-    (if (and sync?
-             (l/read-scope lmdb))
-      (if/entries lmdb docs-dbi)
-      (count docs)))
+    (if sync? (if/entries lmdb docs-dbi) (count docs)))
 
   (search [this query]
     (.search this query {}))
   (search [this query opts]
-    (if-let [scope (and sync?
-                        (l/read-scope lmdb))]
-      (search-view this scope query opts)
+    (if sync?
+      (snapshot/with-index-reader lmdb true
+        #(search-view this (l/read-context lmdb) query opts))
       (search* this query opts)))
 
   IAdmin
@@ -1093,7 +1091,8 @@
   [engine k v]
   ;; An enclosing reader can predate the shared cache generation.
   `(let [^LRUCache c# (.-cache ~engine)
-         local?#      (l/read-scope (.-lmdb ~engine))
+         local?#      (and (l/read-context (.-lmdb ~engine))
+                           (not (Thread/holdsLock (.-docs ~engine))))
          k#           ~k
          generation#  (.generation c#)]
      (or (when-not local?# (.get c# k#))
@@ -1855,8 +1854,7 @@
                                                    :doc-filter
                                                    c/default-doc-filter)))
                (locking docs
-                 (when (and (nil? @(l/write-txn lmdb))
-                            (cpp/thread-reader-current? (kv/raw-lmdb lmdb)))
+                 (when (snapshot/live-index? lmdb)
                    ;; Finish decoding document IDs before releasing the lock.
                    [(doall (search* engine query opts))])))]
     (if live
@@ -1871,7 +1869,7 @@
                    (fn [^SearchEngine view]
                      (.empty ^SpillableMap (.-docs view))
                      (.empty ^SpillableMap (.-terms view))))]
-        (search* view query opts)))))
+        (doall (search* view query opts))))))
 
 (defn- restore-search-state!
   "Reload shared search metadata after rollback, without analyzing text or

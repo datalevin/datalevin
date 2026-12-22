@@ -258,15 +258,6 @@
 (defn prefix-supplies-vars? [input-cols variables]
   (every? (fn [v] (some #(= v (col-var %)) input-cols)) variables))
 
-(defn semi-join-eligible?
-  [nodes incoming-link-counts required-vars prev-plan link-e new-e link
-   new-base-plan]
-  (when (#{:ref :_ref :val-eq} (:type link))
-    (when-some [vars (semi-join-required-vars
-                       nodes incoming-link-counts required-vars
-                       link-e new-e new-base-plan)]
-      (prefix-supplies-vars? (:cols (peek (:steps prev-plan))) vars))))
-
 (defn- or-join-plan*
   [db sources rules last-step
    {:keys [clause bound-var free-vars tgt tgt-attr]} new-key new-base bound-idx]

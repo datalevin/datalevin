@@ -15,6 +15,7 @@ and join order for you.
 - [Combine queries](#nested-queries-and-derived-relations)
 - [Repeat a query](#repeating-a-query)
 - [Inspect a slow query](#reading-a-query-plan)
+- [Trace the optimizer's estimates](#tracing-estimates)
 - [Call a registered function](#runtime-udfs-in-queries)
 
 ## Run a query
@@ -100,7 +101,7 @@ Choose the `:find` form that matches how you will use the answer.
 
 | Form | Result |
 | --- | --- |
-| `:find ?number ?total` | A relation of distinct rows |
+| `:find ?number ?total` | A relation of rows, distinct by default |
 | `:find [?number ...]` | A collection of numbers |
 | `:find [?number ?total]` | One tuple, or `nil` if there is no match |
 | `:find ?total .` | One value, or `nil` if there is no match |
@@ -262,7 +263,25 @@ sort by a pulled attribute, also include the attribute variable in `:find`
 and order by that variable.
 
 Both `:limit` and `:offset` accept constants or scalar inputs. If the data
-changes between requests, rows can move from one page to another.
+changes between requests, rows can move from one page to another. In an
+embedded database, use a [read transaction](transact.md#read-transactions)
+to read several pages from the same snapshot.
+
+The choice of distinct rows affects pagination. To list one total per
+order, keep the order ID in `:with` even though only the total is shown.
+
+```clojure
+(d/q '[:find ?total
+       :with ?order
+       :where [?order :order/total ?total]
+       :order-by ?total
+       :limit 2]
+     @conn)
+;; => [[30] [30]]
+```
+
+Without `:with ?order`, the two 30s collapse into one row before the
+limit applies, so the first page is `[[30] [50]]`.
 
 ## Grouping and aggregation
 
@@ -420,21 +439,30 @@ its result before reduction.
 
 ## Reading a query plan
 
-Datalevin's cost-based optimizer can start from any suitable indexed
-pattern and follow references in either direction. To see the plan for
-your data, pass the query and its usual inputs to `d/explain`. The first
-argument is an options map.
+Pass an options map to `d/explain`, followed by the same query and inputs
+you would pass to `d/q`. Start with `{}` to inspect the plan without
+requesting the answer. Planning itself can read indexes and sample rows.
 
 ```clojure
 (def planned (d/explain {} orders-by-customer @conn "Ava"))
 
+(get-in planned [:consumer-requirements :basis])
+;; => #{?number ?total}
+
 (:plan planned)
 ```
 
-For the sample data, look for a step that finds Ava by name, a reverse
-lookup of orders by `:order/customer`, and a step that reads each order's
-number and total. A different distribution of customers and orders can
-change that sequence.
+The native optimizer starts with what the query needs to return.
+`:basis` lists the variables that distinguish rows before projection or
+aggregation. Here the order number and total suffice. In the
+[pagination example](#ordering-and-pagination), `:with ?order` adds
+`?order` to the basis even though it never appears in the answer.
+
+In `:plan`, look for a step that finds Ava by name, a reverse lookup of
+orders by `:order/customer`, and a step that reads each order's number
+and total. Different inputs and data can change that sequence.
+
+### Comparing estimates with execution
 
 Use `:run? true` to execute the query and compare estimates with actual
 counts. The answer under `:result` includes ordering, offset and limit.
@@ -446,7 +474,15 @@ so it may exceed the number of rows in the answer.
 
 (select-keys report [:actual-result-size :result])
 ;; => {:actual-result-size 2 :result #{[101 30] [102 30]}}
+
+(mapv #(select-keys % [:size :actual-size])
+      (get-in report [:plan '$ 0]))
+;; => [{:size 1 :actual-size 1} {:size 2 :actual-size 2}]
 ```
+
+Here `$` names the default database and `0` selects the first group of
+joined patterns. The first step found one customer and the second found
+two orders, just as estimated. Other plans can have a different shape.
 
 When a query is slow, start with these checks.
 
@@ -464,6 +500,51 @@ When a query is slow, start with these checks.
    or `:opaque-predicate` if the expressions are unavailable. Check
    `:late-clauses` for filters and calculations applied after the index
    reads.
+4. When available, compare `:selected-plan-alternative` with
+   `:executed-plan-alternative`. Check `:kind` to see which strategy ran
+   and `:fallback` to see why execution switched strategies. Use `:cost`
+   in `:physical-plan-alternatives` to compare estimated work. Use the
+   timing fields for elapsed milliseconds.
+
+### Tracing estimates
+
+If an estimate looks surprising, use `:evidence? true` to see what the
+native optimizer measured. This replans with a private plan cache and
+leaves the application's cached plan in place. Add `:run? true` to run
+the freshly planned query in the same call. Preparation time then
+includes the cost of tracing.
+
+```clojure
+(def trace (d/explain {:evidence? true} orders-by-customer @conn "Ava"))
+
+(for [obs (get-in trace [:evidence :observations])
+      :when (and (= :scan-entries (:quantity obs))
+                 (= :customer/name (:attr obs)))]
+  (select-keys obs [:scope :kind :value]))
+;; => ({:scope {:value "Ava"} :kind :exact :value 1})
+```
+
+Read `:kind` together with `:scope`. Here the index establishes exactly
+one entry for the name "Ava". That count alone says nothing about how
+many orders Ava placed. A join estimate can still be off even if the
+initial scan count is exact.
+
+- `[:evidence :work]` records operations such as index lookups and rows
+  sampled during planning. `[:evidence :allowance]` shows the budget for
+  optional work and how much remains.
+- `[:producer-search :decisions]` shows which starting scans and lookups
+  the planner considered. For example, look for `:stage :choose-span` to
+  see the competing attributes and their estimated costs.
+
+Each list of observations or decisions holds up to 256 entries. Check
+`:omitted` in its parent map for the number left out. Some queries bypass
+these planning steps and produce empty lists.
+
+See [how DEO chooses a plan](query-optimization.md#how-deo-chooses-a-plan)
+for more on the native optimizer. Queries over external sources have a
+[separate explain report](query-source-spi.md#errors-caching-and-explanation).
+
+### Setting a deadline
 
 Use `:timeout 5000` in a query to set a five-second deadline. A nested
 query inherits the outer deadline and can shorten it. A query timeout

@@ -3,9 +3,12 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.interpret :as inter]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as ev]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -14,10 +17,36 @@
 
 (use-fixtures :each db-fixture)
 
+(defn- root-fact [plan quantity]
+  (some #(when (and (= quantity (:quantity %))
+                    (= '?e (:entity %))
+                    (not= :unknown (:kind %))) %)
+        (get-in plan [:evidence :observations])))
+
+(deftest predicate-yield-uses-one-entity-draw
+  (let [draws (atom 0)
+        store (reify i/IStore
+                (dir [_] "uncached-entity-draw")
+                (rschema [_] {})
+                (e-sample [_ _]
+                  (swap! draws inc)
+                  [[1] [2] [3] [4]])
+                (eav-scan-v-list [_ in _ attrs]
+                  (let [pred (get-in attrs [0 1 :pred])]
+                    (filterv #(pred (first %)) in))))
+        view  (db/map->DB {:store store :max-eid 10 :max-tx 1})
+        node  {:free [{:attr :v :var '?v :pred even? :count 10}]
+               :mpath [:free 0] :mcount 10}]
+    (binding [c/init-exec-size-threshold 4]
+      (let [init (first (:steps (scan/base-plan view {'?e node} '?e)))]
+        (is (= 1 @draws))
+        (is (= 4 (:sample-input-size init)))
+        (is (= [[2] [4]] (:sample init)))))))
+
 (deftest ranks-address-the-concatenated-scan
   (let [schema {:v {:db/valueType :db.type/long}
                 :x {:db/valueType :db.type/ref}}
-        values (mapv #(* 2 %) (range 64))]
+        values (mapv #(* 2 (long %)) (range 64))]
     (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
       (d/transact! conn
         (mapv #(hash-map :db/id %1 :v %2 :x %1) (range 1 65) values))
@@ -37,15 +66,62 @@
           (is (= [2 4 8 10 12 14]
                  (mapv second
                        (i/sample-ave-tuples-list store :v 9 spans nil true))))
+          (testing "a declined recount leaves the complete scan available"
+            (binding [allowance/*limits* {:positions 64}]
+              (let [plan (d/explain {:run? true :evidence? true} query @conn)
+                    root (root-fact plan :star-rows)]
+                (is (= 64 (count (:result plan))))
+                (is (= :skipped (:acquisition root)))
+                (is (nil? (get-in root [:work :range-requests]))))))
           (doseq [seed [0 9]]
             (binding [u/*reservoir-sampling-seed* seed]
               (let [info  (d/explain {:run? true :evidence? true} query @conn)
-                    facts (get-in info [:evidence :observations])
-                    work  (some #(when (and (= :star-rows (:quantity %))
-                                            (= '?e (:entity %)))
-                                   (:work %)) facts)]
+                    work  (:work (root-fact info :star-rows))]
                 (is (= 64 (count (:result info)) (:range-requests work)))
-                (is (= 32 (:acquired-rows work) (:sample-rows work)))))))))))
+                (is (= 32 (:acquired-rows work) (:sample-rows work)))
+                (is (= 128 (get-in info [:evidence :allowance :charges
+                                         :star-sample :positions])))))))))))
+
+(deftest open-range-prices-use-the-population-actually-sampled
+  (let [schema {:v {:db/valueType :db.type/long}
+                :x {:db/valueType :db.type/ref}}
+        query  '[:find ?e ?v ?b :where
+                 [?e :v ?v] [(> ?v 1)] [?b :x ?e]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn
+                   (mapv (fn [^long id]
+                           {:db/id id :v (if (<= id 100) 1 2) :x id})
+                         (range 1 106)))
+      (binding [c/init-exec-size-threshold 16]
+        (let [opts {:run? true :evidence? true}
+              info (d/explain opts query @conn)
+              root (root-fact info :star-rows)]
+          (is (= (set (for [id (range 101 106)] [id 2 id]))
+                 (set (:result info))))
+          (is (= 105 (:value (root-fact info :scan-entries))))
+          (is (= 2 (get-in root [:work :range-requests])))
+          (is (= 34 (get-in info [:evidence :allowance :charges
+                                  :star-sample :positions])))
+          (is (= 5 (:value root) (get-in root [:observations 0 :population])
+                 (get-in root [:work :acquired-rows])))
+          (testing "an advisory scan price does not change the draw"
+            (let [view (ev/with-estimator
+                         @conn :prior
+                         #(when (and (= :scan-entries (:quantity %))
+                                     (= :v (:attr %))) 42))
+                  plan (d/explain opts query view)
+                  star (root-fact plan :star-rows)]
+              (is (= (set (:result info)) (set (:result plan))))
+              (is (= 42 (:value star)))
+              (is (= 5 (get-in star [:observations 0 :population])))))
+          (testing "an empty draw keeps a positive planning price"
+            (let [form '[:find ?e ?v ?b :where
+                         [?e :v ?v] [(< ?v 1)] [?b :x ?e]]
+                  plan (d/explain opts form @conn)
+                  star (root-fact plan :star-rows)]
+              (is (empty? (:result plan)))
+              (is (= 1 (:value star)))
+              (is (zero? (get-in star [:observations 0 :population]))))))))))
 
 (deftest open-start-excludes-the-entire-posting
   (let [schema {:v {:db/valueType :db.type/long}}

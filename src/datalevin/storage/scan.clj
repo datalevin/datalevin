@@ -211,7 +211,8 @@
                 (range-population lmdb vt interval
                                   (ave-key-range aid vt interval)))
               ranges)
-        ^longs ranks (draw (reduce + 0 sizes))
+        population   (reduce + 0 sizes)
+        ^longs ranks (draw population)
         n            (alength ranks)]
     (loop [i      0
            offset 0
@@ -240,7 +241,7 @@
                                              offset))))
               (visit! interval bounds local)))
           (recur (inc i) end stop))))
-    n))
+    {:population population :drawn n}))
 
 (defn measure-spans?
   "Planner counts include both endpoints. Open or multiple spans need
@@ -259,7 +260,7 @@
         (visit-list-key-range lmdb c/ave visit bounds :avg :id)))))
 
 (defn sample-ave-ranges
-  "Draw once across all intervals and return the pre-predicate sample size."
+  "Return the population used for the draw and its pre-predicate size."
   [lmdb aid vt ranges population limit charge! work]
   (let [draw  (fn [^long n]
                 (u/reservoir-sampling n (min n (long limit))))
@@ -272,16 +273,17 @@
         (when (and interval
                    (pos? (alength ranks)))
           (read! interval (ave-key-range aid vt interval) ranks))
-        (alength ranks)))))
+        {:population population :drawn (alength ranks)}))))
 
 (defn ave-tuples-scan*
   [lmdb aid vt val-ranges sample-indices work]
   (if (and sample-indices
            (measure-spans? val-ranges))
-    (visit-ranked-ranges
-      lmdb aid vt val-ranges (constantly sample-indices) nil
-      (fn [interval bounds ranks]
-        (visit-ave-interval lmdb vt interval bounds ranks work)))
+    (:drawn
+      (visit-ranked-ranges
+        lmdb aid vt val-ranges (constantly sample-indices) nil
+        (fn [interval bounds ranks]
+          (visit-ave-interval lmdb vt interval bounds ranks work))))
     (doseq [interval val-ranges]
       (visit-ave-interval lmdb vt interval (ave-key-range aid vt interval)
                           sample-indices work))))

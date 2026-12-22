@@ -1121,13 +1121,6 @@
                total))))
      (do (when report! (report! :scalar 0)) 0))))
 
-(defn or-join-count-link
-  "Count linked or-join tuples without materializing the final target tuples."
-  [db sources rules ^List tuples clause bound-var bound-idx free-vars tgt-attr]
-  (or-join-count-built
-    db tuples bound-idx tgt-attr
-    (or-join-build sources rules tuples clause bound-var bound-idx free-vars)))
-
 (defn or-join-execute-link-into
   ([db sources rules ^List tuples clause bound-var bound-idx free-vars tgt-attr
     sink]

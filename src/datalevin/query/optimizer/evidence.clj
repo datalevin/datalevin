@@ -671,7 +671,8 @@
             fact     {:quantity :star-sample :kind :sample :source source
                       :revision (:revision request) :scope (:star request)
                       :entity (:entity request) :attr (:attr init)
-                      :population (:mcount init) :output-rows rows
+                      :population (or (:sample-population init) (:mcount init))
+                      :output-rows rows
                       :sample-input-size (:sample-input-size init)
                       :sample-hit-count (:sample-hit-count init)
                       :acquired-rows acquired :consumed-rows consumed
@@ -736,9 +737,6 @@
   "Predict after acquisition, before additional equality corrections."
   ([db e link input-rows target-rows]
    (join-sizes db (join-request db e link input-rows target-rows nil nil)))
-  ([db e link input-rows target-rows producer context]
-   (join-sizes db (join-request db e link input-rows target-rows
-                                producer context)))
   ([db {:keys [entity scope] :as request}]
    (when-let [est (estimator db)]
      (when (or (not= :or-join (:type scope))

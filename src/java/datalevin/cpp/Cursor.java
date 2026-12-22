@@ -23,6 +23,7 @@ public class Cursor {
 
     private BufVal key;
     private BufVal val;
+    private BufVal[] iteratorBuffers;
     private DTLV.MDB_val multipleVals;
     private boolean ownsMultipleVals;
     Txn.ReadCursorPool pool;
@@ -131,6 +132,30 @@ public class Cursor {
         return val;
     }
 
+    // A nested lookup reuses the transaction's scratch buffers. Keep the
+    // pointers retained by a native iterator on its borrowed cursor.
+    private BufVal iteratorBuffer(int slot, int capacity) {
+        if (iteratorBuffers == null) iteratorBuffers = new BufVal[6];
+        if (iteratorBuffers[slot] == null) {
+            iteratorBuffers[slot] = new BufVal(capacity);
+        }
+        return iteratorBuffers[slot];
+    }
+
+    /** The two key bounds followed by the two duplicate value bounds. */
+    public BufVal rangeBound(int slot, int capacity) {
+        return iteratorBuffer(slot, capacity);
+    }
+
+    /** Output descriptors stay valid until this iterator advances. */
+    public BufVal iteratorKey() {
+        return iteratorBuffer(4, 0);
+    }
+
+    public BufVal iteratorVal() {
+        return iteratorBuffer(5, 0);
+    }
+
     /**
      * Store the key/value currently held by this cursor's buffers.
      */
@@ -233,6 +258,12 @@ public class Cursor {
         DTLV.mdb_cursor_close(ptr);
         ptr.close();
         ptr = null;
+        if (iteratorBuffers != null) {
+            for (BufVal buffer : iteratorBuffers) {
+                if (buffer != null) buffer.close();
+            }
+            iteratorBuffers = null;
+        }
         if (multipleVals != null) {
             if (ownsMultipleVals) {
                 multipleVals.position(0).close();

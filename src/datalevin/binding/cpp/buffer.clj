@@ -13,6 +13,7 @@
    [clojure.string :as s]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.bits :as b]
+   [datalevin.constants :as c]
    [datalevin.buffer :as bf]
    [datalevin.interface :refer [bf-compress set-max-val-size]]
    [datalevin.lmdb :as l :refer [IBuffer IDB]]
@@ -196,6 +197,20 @@
       (.putLong bf id))
     (.flip bf)
     (.reset vp)))
+
+(defn- cursor-bound
+  "Encode each retained bound in scratch owned by this cursor."
+  [^Cursor cur slot x t codec scratch]
+  (when (some? x)
+    (let [bf (.rangeBound cur (int slot) (int c/+max-key-size+))]
+      (put-bufval bf x t codec scratch)
+      bf)))
+
+(defn- cursor-range
+  [cur offset [range-type x y] t codec scratch]
+  (l/range-table range-type
+                 (cursor-bound cur offset x t codec scratch)
+                 (cursor-bound cur (inc (long offset)) y t codec scratch)))
 
 (defn key-range-info*
   [key-codec rtx range-type k1 k2 kt]
@@ -431,28 +446,25 @@
         [(l/k (iter/->KV kp vp key-codec value-codec rtx))
          (iter/v-bf vp value-codec rtx)])))
   (iterate-key
-    [this rtx cur [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
+    [this rtx cur bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->KeyIterable lmdb this cur rtx ctx)))
   (iterate-key-sample
-    [this rtx cur indices [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
+    [this rtx cur indices bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->KeySampleIterable lmdb this indices cur rtx ctx)))
   (iterate-list
-    [this rtx cur [k-range-type k1 k2] k-type
-     [v-range-type v1 v2] v-type]
-    (let [ctx (list-range-info*
-                key-codec rtx k-range-type k1 k2 k-type v-range-type v1 v2
-                v-type
-                value-codec)]
+    [this rtx cur ks k-type vs v-type]
+    (let [ctx [(cursor-range cur 0 ks k-type key-codec (l/key-bf rtx))
+               (cursor-range cur 2 vs v-type value-codec (l/val-bf rtx))]]
       (iter/->ListIterable lmdb this cur rtx ctx)))
   (iterate-list-sample
-    [this rtx cur indices [k-range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx k-range-type k1 k2 k-type)]
+    [this rtx cur indices bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->ListSampleIterable lmdb this indices cur rtx ctx)))
   (iterate-list-key-range-val-full
-    [this rtx cur [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
+    [this rtx cur bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->ListKeyRangeFullValIterable lmdb this cur rtx ctx)))
   (iterate-list-val-full
     [this rtx cur]

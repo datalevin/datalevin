@@ -5,9 +5,11 @@
    [datalevin.protocol :as protocol]
    [datalevin.pull-api :as pull]
    [datalevin.query.optimizer.evidence :as evidence]
-   [datalevin.test.core :refer [db-fixture]])
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
+   [java.lang AutoCloseable]
    [java.nio ByteBuffer]))
 
 (use-fixtures :each db-fixture)
@@ -184,6 +186,55 @@
     (is (= 21 (d/get-value kv "b" 1)))
     (d/drop-dbi kv "a")
     (is (= #{"b" "new"} (set (d/list-dbis kv))))))
+
+(deftest nested-scans-retain-their-bounds
+  (d/with-kv [kv nil]
+    (d/open-dbi kv "a")
+    (d/open-list-dbi kv "b")
+    (d/transact-kv kv (mapv #(vector :put "a" % % :long :long) (range 10)))
+    (d/put-list-items kv "b" 1 (vec (range 10)) :long :long)
+    (d/with-read-transaction [view kv]
+      (let [scan #(d/get-range view "a" [:closed 4 9] :long :long)
+            seen (atom [])]
+        (with-open [^AutoCloseable rows
+                    (d/range-seq view "a" [:closed 1 5] :long :long)]
+          (scan)
+          (is (= (mapv #(vector % %) (range 1 6)) (vec (seq rows)))))
+        (d/visit view "a"
+                 (fn [k _]
+                   (swap! seen conj k)
+                   (when (= 1 k) (scan)))
+                 [:closed 1 5] :long :long false)
+        (is (= [1 2 3 4 5] @seen))
+        (reset! seen [])
+        (d/visit view "a"
+                 (fn [row]
+                   (d/get-value view "a" 9 :long :long)
+                   (swap! seen conj [(d/read-buffer (d/k row) :long)
+                                     (d/read-buffer (d/v row) :long)]))
+                 [:closed 1 2] :long :long true)
+        (is (= [[1 1] [2 2]] @seen))
+        (reset! seen [])
+        (d/visit-list-range
+          view "b"
+          (fn [_ v]
+            (swap! seen conj v)
+            (when (= 1 v)
+              (d/list-range view "b" [:all] :long [:closed 4 9] :long)))
+          [:all] :long [:closed 1 5] :long false)
+        (is (= [1 2 3 4 5] @seen))))))
+
+(deftest copy-requires-an-independent-snapshot
+  (d/with-kv [kv nil]
+    (let [dest (u/tmp-dir (str "read-copy-" (random-uuid)))]
+      (try
+        (d/with-read-transaction [view kv]
+          (doseq [compact? [false true]]
+            (is (= :transaction/unsupported-copy
+                   (try (d/copy view dest compact?)
+                        (catch Exception e (:error (ex-data e)))))))
+          (is (not (u/file-exists dest))))
+        (finally (when (u/file-exists dest) (u/delete-files dest)))))))
 
 (deftest read-transaction-includes-the-schema
   (with-open [^Closeable conn (d/create-conn nil schema)]

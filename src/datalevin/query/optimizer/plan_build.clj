@@ -58,7 +58,7 @@
   [f]
   (reset! plan-cache-provider* f))
 
-(def ^:private fallback-plan-cache (LRUCache. c/query-result-cache-size))
+(def ^:private fallback-plan-cache (LRUCache. c/query-plan-cache-size))
 
 (defn- plan-cache ^LRUCache []
   (if-let [f @plan-cache-provider*] (f) fallback-plan-cache))
@@ -88,10 +88,6 @@
   [entity attribute value-variable]
   (scan/value-lookup-step entity attribute value-variable))
 
-(defn writing?
-  [db]
-  (scan/writing? db))
-
 (defn multi-key-result-size
   "Estimate selectivity contributed by additional equality keys.
   Full independence is too aggressive for graph data, so each extra key
@@ -99,24 +95,6 @@
   [db link-e link prev-plan new-base-plan result-size]
   (join/multi-key-result-size db link-e link prev-plan new-base-plan
                               result-size))
-
-(def find-index qplan/find-index)
-
-;; These private entry points are used by the sibling optimizer tests.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private base-plan scan/base-plan)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private merge-scan-step scan/merge-scan-step)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private e-plan join/e-plan)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private indexed-join-cost join/indexed-join-cost)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private merge-join-cols join/merge-join-cols)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private join-output-width join/join-output-width)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private order-local-filters deferred/order-local-filters)
 
 (defn- plan-materialized-vars
   "Variables whose values must survive their originating index scan. Base
@@ -136,9 +114,6 @@
             (keep (fn [[var n]] (when (< 1 ^long n) var)))
             occurrences)
       nodes)))
-
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private hash-join-work enumeration/hash-join-work)
 
 (defn- binary-plan*
   ([db sources rules bases ratios cache prev source target link output leaf?]
@@ -819,11 +794,6 @@
      (not-empty (mapv :attribute-group-planning
                       (filter :attribute-group-planning alternatives)))}))
 
-(defn build-plan*
-  [db sources rules nodes required-vars projected-vars witnesses]
-  (plan-components db sources rules nodes required-vars projected-vars
-                   witnesses nil nil))
-
 (defn- strip-step-result
   "Plan entries survive writes. An executable result belongs to its read view,
    and each sampled step can hold a list of tuple arrays. Keep its cardinality
@@ -1036,7 +1006,7 @@
     (and (= '$ src)
          (empty? rels)
          (instance? DB database)
-         (not (writing? database))
+         (not (scan/writing? database))
          (not (db/pending-tx-cache? database))
          (every? #(or (instance? datalevin.parser.Pattern %)
                       (instance? datalevin.parser.Not %)

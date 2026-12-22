@@ -488,7 +488,7 @@
             (decode lmdb bf)))))))
 
 (defn ^:no-doc sample-ave-rows
-  "Append sampled tuples and return the number drawn before filtering."
+  "Append sampled tuples and report the population and number drawn."
   [lmdb props out mcount ranges pred get-v? charge!]
   (let [aid   (:db/aid props)
         vt    (idx/storage-type lmdb props)
@@ -2176,10 +2176,9 @@
     (when-not (closed? store)
       (get-value (.-lmdb store) c/secondary-index-jobs job-id :data :data))))
 
-(defn secondary-index-status
-  [^Store store]
-  (let [jobs        (secondary-index-jobs store)
-        now-ms      (System/currentTimeMillis)
+(defn- summarize-index-jobs
+  [jobs]
+  (let [now-ms      (System/currentTimeMillis)
         init-status (secondary-index-status-init)
         counts      (reduce add-job-to-secondary-index-status init-status jobs)
         by-domain   (reduce
@@ -2197,6 +2196,10 @@
                  (map (fn [[k status]]
                         [k (finalize-secondary-index-status now-ms status)]))
                  by-domain))))
+
+(defn secondary-index-status
+  [^Store store]
+  (summarize-index-jobs (secondary-index-jobs store)))
 
 (defn- update-secondary-index-job!
   [^Store store job]
@@ -2460,12 +2463,6 @@
                              (pos? (long (:running-count stats))))))))
         (:by-domain status)))
 
-(defn- unfinished-secondary-index-jobs
-  [^Store store opts]
-  (filter #(and (secondary-index-job-matches? opts %)
-                (si/unfinished-job? %))
-          (secondary-index-jobs store)))
-
 (defn wait-for-secondary-index
   ([^Store store]
    (wait-for-secondary-index store nil))
@@ -2473,7 +2470,8 @@
                   :or {timeout-ms 0
                        poll-ms 50}
                   :as opts}]
-   (let [target-tx    (long (or tx (max-tx store)))
+   ;; A retained store handle may predate the latest committed DB view.
+   (let [target-tx    (long (or tx (transaction-max-tx (.-lmdb store))))
          timeout-ms   (max 0 (long timeout-ms))
          poll-ms      (max 1 (long poll-ms))
          deadline-ms  (+ (System/currentTimeMillis) timeout-ms)
@@ -2485,8 +2483,11 @@
      (loop []
        (when process?
          (process-secondary-index-jobs! store process-opts))
-       (let [unfinished (vec (unfinished-secondary-index-jobs store opts))
-             status     (secondary-index-status store)]
+       (let [jobs       (secondary-index-jobs store)
+             unfinished (filterv #(and (secondary-index-job-matches? opts %)
+                                       (si/unfinished-job? %))
+                                 jobs)
+             status     (summarize-index-jobs jobs)]
          (if (empty? unfinished)
            {:caught-up? true
             :target-tx target-tx

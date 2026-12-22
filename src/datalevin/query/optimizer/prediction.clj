@@ -321,7 +321,7 @@
 
 (defn- weighted-first
   [price incumbent mu weights ^doubles support ceiling settle t]
-  (when-let [mass (weighted-mass weights (double mu) (long t))]
+  (when-let [^doubles mass (weighted-mass weights (double mu) (long t))]
     (let [tail    (aget mass (int t))
           moment  (aget mass (inc (long t)))
           omitted (if (or settle (zero? tail)) 0.0 (* tail (double ceiling)))
@@ -381,7 +381,7 @@
     (when (and (Double/isFinite (* b mu))
                (>= p0 Double/MIN_NORMAL)
                (or settle (Double/isFinite (double ceiling))))
-      (let [mass (when weights (weighted-mass weights mu t))
+      (let [^doubles mass (when weights (weighted-mass weights mu t))
             rest (if mass (aget mass t) (double (:mass (tail b mu t))))
             info {:tail-mass rest
                   :residual (if settle 0.0 (* rest (double ceiling)))}]
@@ -458,10 +458,11 @@
                       (cap-start updated (second bounds))
                       cutoff)
                   count?  (or (nil? limit) settle zero-prior?)
-                  support (when (and count?
-                                     mixed?
-                                     (not zero-prior?))
-                            (weighted-support weights t settle))
+                  ^doubles support
+                  (when (and count?
+                             mixed?
+                             (not zero-prior?))
+                    (weighted-support weights t settle))
                   size (cond zero-prior? 1
                              support (alength support)
                              settle (inc t)

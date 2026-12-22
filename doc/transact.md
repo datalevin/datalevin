@@ -38,10 +38,12 @@ LMDB suggests that:
 
 ## Read transactions
 
-Use `d/with-read-transaction` when several reads must agree, even if another
-thread commits between them. The snapshot starts on entry. A connection or
-DB binds a DB that you can pass directly to Datalog reads. Application KV
-tables in the same database share that snapshot.
+An embedded query or pull reads one snapshot per database, including any
+nested reads on the same thread. Use `d/with-read-transaction` to extend
+that guarantee across several calls, even if another thread commits between
+them. The snapshot starts on entry. A connection or DB binds a DB that you
+can pass directly to Datalog reads. Application KV tables in the same
+database share that snapshot.
 
 Query planning uses the same snapshot as execution. The optimizer can
 reuse a join plan for the same input revisions. If a worker cannot open
@@ -49,18 +51,20 @@ a matching reader, the calling thread handles that work. To inspect the
 evidence and the selected physical plan, run
 `(d/explain {:evidence? true :run? true} query db)` inside the body.
 
-Full-text and vector searches use the snapshot with the default synchronous
-indexing mode. Domains configured with `:indexing-mode :async` remain
-eventually consistent. Their matches can lag behind the snapshot or reflect
-a later update. Reading an entity returned by a search still uses the pinned
-snapshot.
+Full-text, vector and indexed-document searches use the snapshot with the
+default synchronous indexing mode. Domains configured with
+`:indexing-mode :async` remain eventually consistent. Their matches can
+lag behind the snapshot or reflect a later update. Reading an entity
+returned by a search still uses the pinned snapshot.
 
 If the live vector graph has changed, the first synchronous vector search
 rebuilds a private graph from the snapshot's checkpoint and later changes.
 Subsequent searches in the same transaction can reuse it. Full-text search
 can rebuild its document and term tables from the snapshot when the live
-tables have changed or the search uses custom callbacks. Keep transactions
-short to release these resources and let LMDB reclaim old pages.
+tables have changed or the search uses custom callbacks. Indexed-document
+searches can also rebuild document references and paths from the snapshot.
+Keep transactions short to release these resources and let LMDB reclaim old
+pages.
 
 ```clojure
 ;; Open the application table once, before reading.
@@ -89,6 +93,10 @@ from the body gets its own view.
 Other threads can continue writing. Dropping a DBI in the same environment
 would invalidate an open reader's handle, so `d/drop-dbi` fails with
 `:transaction/active-readers`. Retry after the readers have finished.
+
+Run `d/copy` outside the read transaction. A backup opens its own snapshot.
+Both regular and compact copies fail with `:transaction/unsupported-copy`
+inside a read transaction.
 
 To read staged writes, pass the view from `d/with-transaction` or
 `d/with-transaction-kv`. Write outside the read-only body. Each embedded

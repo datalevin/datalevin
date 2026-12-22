@@ -12,6 +12,7 @@
   (:require
    [datalevin.inline :as inl]
    [datalevin.lmdb :as l]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.secondary-index :as si]
    [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
@@ -712,6 +713,14 @@
 (declare new-vector-index index-options restore-graph! read-graph write-changes!
          undo-changes! schedule-checkpoint!)
 
+(defn- with-graph-read
+  [lmdb sync? ^ReentrantReadWriteLock lock f]
+  (snapshot/with-index-reader lmdb sync?
+    (fn []
+      (let [rlock (.readLock lock)]
+        (.lock rlock)
+        (try (f) (finally (.unlock rlock)))))))
+
 (deftype VectorIndex [lmdb
                       closed?
                       ^DTLV$usearch_index_t index
@@ -783,14 +792,11 @@
       @vec-id))
 
   (get-vec [this vec-ref]
-    (let [rlock (.readLock vec-lock)]
-      (.lock rlock)
-      (try
+    (with-graph-read lmdb sync? vec-lock
+      (fn []
         (let [ids   (i/get-list lmdb vecs-dbi vec-ref :data :id)
               graph (or (first (read-graph this)) index)]
-          (mapv #(get-vec* graph % quantization dimensions) ids))
-        (finally
-          (.unlock rlock)))))
+          (mapv #(get-vec* graph % quantization dimensions) ids)))))
 
   (remove-vec [this vec-ref]
     (l/assert-writable! lmdb)
@@ -893,9 +899,8 @@
       (u/delete-files fname)))
 
   (vecs-info [this]
-    (let [rlock (.readLock vec-lock)]
-      (.lock rlock)
-      (try
+    (with-graph-read lmdb sync? vec-lock
+      (fn []
         (let [graph                  (or (first (read-graph this)) index)
               ^VecIdx$IndexInfo info (VecIdx/info graph)
               meta-val               (i/get-value lmdb c/vec-meta-dbi domain
@@ -912,9 +917,8 @@
            :connectivity     connectivity
            :expansion-add    expansion-add
            :expansion-search expansion-search
-           :checkpoint       (checkpoint-state lmdb meta-val checkpoint-stats)})
-        (finally
-          (.unlock rlock)))))
+           :checkpoint
+           (checkpoint-state lmdb meta-val checkpoint-stats)}))))
 
   (vec-indexed? [_ vec-ref] (i/get-value lmdb vecs-dbi vec-ref))
 
@@ -924,9 +928,8 @@
                                :or   {display    (:display search-opts)
                                       top        (:top search-opts)
                                       vec-filter (:vec-filter search-opts)}}]
-    (let [rlock (.readLock vec-lock)]
-      (.lock rlock)
-      (try
+    (with-graph-read lmdb sync? vec-lock
+      (fn []
         (let [[graph refs]             (read-graph this)
               refs                     (or refs vecs)
               query                    (vec->arr dimensions quantization
@@ -937,9 +940,7 @@
           (case display
             :refs       (search-refs refs keys vec-filter)
             :refs+dists (search-refs+dists refs keys (.getDists res)
-                                          vec-filter)))
-        (finally
-          (.unlock rlock)))))
+                                          vec-filter))))))
 
   IAdmin
   (re-index [this opts]
@@ -1060,7 +1061,7 @@
   (let [lmdb    (.-lmdb vi)
         closed? @(.-closed? vi)
         scope   (and (.-sync? vi)
-                     (l/read-scope lmdb))]
+                     (l/read-context lmdb))]
     (when (and closed?
                (not scope))
       (raise "Vector index is closed." {:domain (.-domain vi)}))

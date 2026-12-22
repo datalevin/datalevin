@@ -1,14 +1,44 @@
 (ns datalevin.query.optimizer.pricing-test
   (:require
-   [clojure.test :refer [deftest is testing]]
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.core :as d]
    [datalevin.query.optimizer.estimates :as est]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
-   [datalevin.query.optimizer.pricing :as pricing]))
+   [datalevin.query.optimizer.pricing :as pricing]
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
+
+(use-fixtures :each db-fixture)
 
 (def ^:private rates
   {:unit 1 :cursor [3 2] :scalar [5 4] :batch [7 3 1]
    :posting 9 :ranks 10 :flat 3 :plan 1})
+
+(deftest pricing-runs-bypass-ordinary-query-results
+  (let [schema {:x {:db/valueType :db.type/long}
+                :y {:db/valueType :db.type/ref}}
+        form   '[:find ?e ?v ?b :where [?e :x ?v] [?b :y ?e]]
+        calls  (atom 0)]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 512})]
+      (d/transact! conn [{:db/id 1 :x 3} {:db/id 2 :y 1}])
+      (let [db   (evidence/with-estimator
+                   @conn :observe (fn [_] (swap! calls inc) nil))
+            read (d/prepare-q db form)
+            run  #(d/q form db)
+            plan (fn [execute]
+                   (reset! calls 0)
+                   (is (= #{[1 3 2]} (execute)))
+                   @calls)]
+        (testing "a pricing run leaves the ordinary result cache cold"
+          (is (pos? (plan #(pricing/call-with-prices rates :shared run))))
+          (is (pos? (plan run))))
+        (testing "a prepared replay bypasses a warm result and preserves it"
+          (is (pos? (plan #(pricing/call-with-prices rates :shared
+                                                     (fn [] (read []))))))
+          (is (zero? (plan run))))))))
 
 (deftest matched-rates
   (let [work  {:degree-lookups 4}

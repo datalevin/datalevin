@@ -90,10 +90,6 @@
                (not (pipeline/writing? db)))
       (next-partition-segment steps 1 step-type))))
 
-(defn partition-plan?
-  [context db steps step-type]
-  (boolean (first-plan-segment context db steps step-type)))
-
 (defn partition-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots ^long target-size]
   (let [cpu-capacity      (max 1 cpu-count)

@@ -22,7 +22,7 @@
    [datalevin.interface :as i
     :refer [open-dbi open-list-dbi get-value visit transact-kv]]
    [datalevin.lmdb :as l]
-   [datalevin.query.snapshot :refer [map+]]
+   [datalevin.query.snapshot :as snapshot :refer [map+]]
    [datalevin.spill :as sp]
    [datalevin.util :refer [raise]])
   (:import
@@ -84,20 +84,18 @@
            [:all])
     @max-id))
 
-(defn- init-doc-refs
-  [lmdb doc-ref-dbi]
-  (let [doc-refs    (sp/new-spillable-map)
-        all-doc-ids (RoaringBitmap.)
-        max-id      (volatile! 0)
-        load        (fn [kv]
-                      (let [ref (b/read-buffer (l/k kv) :data)
-                            did (b/read-buffer (l/v kv) :int)]
-                        (when (< ^int @max-id ^int did)
-                          (vreset! max-id did))
-                        (.put ^SpillableMap doc-refs did ref)
-                        (b/bitmap-add all-doc-ids (int did))))]
+(defn- load-doc-refs!
+  [lmdb doc-ref-dbi doc-refs all-doc-ids]
+  (let [max-id (volatile! 0)
+        load   (fn [kv]
+                 (let [ref (b/read-buffer (l/k kv) :data)
+                       did (b/read-buffer (l/v kv) :int)]
+                   (when (< ^int @max-id ^int did)
+                     (vreset! max-id did))
+                   (.put ^SpillableMap doc-refs did ref)
+                   (b/bitmap-add all-doc-ids (int did))))]
     (visit lmdb doc-ref-dbi load [:all-back])
-    [@max-id doc-refs all-doc-ids]))
+    @max-id))
 
 (defn- open-dbis
   [lmdb domain]
@@ -140,17 +138,12 @@
                     ^LRUCache range-cache
                     ^AtomicLong index-version])
 
-(defn new-idoc-index
-  [lmdb {:keys [domain format] :as opts}]
-  (let [[doc-ref-dbi doc-index-dbi path-dict-dbi]
-        (open-dbis lmdb domain)
-        format         (or format document/default-format)
-        path-filter    (compile-path-filter format opts)
-        max-path       (init-paths lmdb path-dict-dbi)
-
-        [max-doc doc-refs all-doc-ids]
-        (init-doc-refs lmdb doc-ref-dbi)
-
+(defn- load-index
+  [lmdb domain format path-filter doc-ref-dbi doc-index-dbi path-dict-dbi]
+  (let [max-path       (init-paths lmdb path-dict-dbi)
+        doc-refs       (sp/new-spillable-map)
+        all-doc-ids    (RoaringBitmap.)
+        max-doc        (load-doc-refs! lmdb doc-ref-dbi doc-refs all-doc-ids)
         path-cache     (ConcurrentHashMap.)
         path-seg-cache (ConcurrentHashMap.)
         pattern-cache  (LRUCache. (int c/idoc-pattern-cache-size))
@@ -179,6 +172,12 @@
                  paths-lock
                  range-cache
                  index-version)))
+
+(defn new-idoc-index
+  [lmdb {:keys [domain format] :as opts}]
+  (let [format (or format document/default-format)]
+    (apply load-index lmdb domain format (compile-path-filter format opts)
+           (open-dbis lmdb domain))))
 
 (defn transfer
   [^IdocIndex old lmdb]
@@ -221,14 +220,54 @@
   ^Lock [^IdocIndex index]
   (.writeLock ^ReentrantReadWriteLock (.-state-lock index)))
 
-(defn doc-ref-by-id
-  [^IdocIndex index doc-id]
-  (let [^Lock lock (state-read-lock index)]
+(extend-type IdocIndex
+  l/ITransactionState
+  (restore-transaction-state! [index db]
+    (let [^Lock lock (state-write-lock index)
+          refs       (.-doc-refs index)
+          ids        (.-all-doc-ids index)
+          root       (.-path-trie index)]
+      (.lock lock)
+      (try
+        (.empty ^SpillableMap refs)
+        (.clear ^RoaringBitmap ids)
+        (.set ^AtomicInteger (.-max-doc index)
+              (int (load-doc-refs! db (.-doc-ref-dbi index) refs ids)))
+        (.set ^AtomicInteger (.-max-path index)
+              (int (init-paths db (.-path-dict-dbi index))))
+        (.clear ^ConcurrentHashMap (.-path-cache index))
+        (.clear ^ConcurrentHashMap (.-path-seg-cache index))
+        (.clear ^ConcurrentHashMap (.-children ^PathTrieNode root))
+        (.set ^AtomicInteger (.-pid ^PathTrieNode root) 0)
+        (.set ^AtomicBoolean (.-paths-loaded index) false)
+        (.clear ^LRUCache (.-pattern-cache index))
+        (invalidate-range-cache! index)
+        (finally (.unlock lock))))))
+
+(defn- with-index-read
+  "Check each batch independently. A writer can commit between candidate
+  selection and reference lookup. Older readers own their metadata and caches."
+  [^IdocIndex index f]
+  (let [lmdb       (.-lmdb index)
+        ctx        (l/read-context lmdb)
+        ^Lock lock (state-read-lock index)]
     (.lock lock)
     (try
-      (.get ^SpillableMap (.-doc-refs index) doc-id)
-      (finally
-        (.unlock lock)))))
+      (if (or (nil? ctx) (snapshot/live-index? lmdb))
+        (f index)
+        (f (l/read-index ctx (.-state-lock index)
+             #(load-index lmdb (.-domain index) (.-format index)
+                          (.-path-filter index) (.-doc-ref-dbi index)
+                          (.-doc-index-dbi index) (.-path-dict-dbi index))
+             (fn [^IdocIndex view]
+               (.empty ^SpillableMap (.-doc-refs view))))))
+      (finally (.unlock lock)))))
+
+(defn doc-ref-by-id
+  [index doc-id]
+  (with-index-read index
+    (fn [^IdocIndex view]
+      (.get ^SpillableMap (.-doc-refs view) doc-id))))
 
 (declare ids-iterate)
 
@@ -237,18 +276,15 @@
 (defn doc-refs-by-ids
   "Return alternating document ids and document references for one bounded
   candidate batch."
-  [^IdocIndex index doc-ids]
-  (let [refs       (FastList. (* 2 (count doc-ids)))
-        ^Lock lock (state-read-lock index)]
-    (.lock lock)
-    (try
-      (doseq [doc-id doc-ids]
-        (when-let [doc-ref (.get ^SpillableMap (.-doc-refs index) doc-id)]
-          (.add refs doc-id)
-          (.add refs doc-ref)))
-      (finally
-        (.unlock lock)))
-    refs))
+  [index doc-ids]
+  (with-index-read index
+    (fn [^IdocIndex view]
+      (let [refs (FastList. (* 2 (count doc-ids)))]
+        (doseq [doc-id doc-ids]
+          (when-let [ref (.get ^SpillableMap (.-doc-refs view) doc-id)]
+            (.add refs doc-id)
+            (.add refs ref)))
+        refs))))
 
 (defn ids-iterate-doc-refs
   [^IdocIndex index ids f]
@@ -360,6 +396,8 @@
         (let [^IdocIndex index  (.getKey entry)
               ^FastList actions (.getValue entry)
               ^Lock lock        (state-write-lock index)]
+          (when-let [writer @(l/write-txn (.-lmdb index))]
+            (l/enlist-transaction-state! writer (.-state-lock index) index))
           (.lock lock)
           (try
             (doseq [action actions]
@@ -389,9 +427,8 @@
 
                 :invalidate
                 nil))
-            (finally
-              (.unlock lock)))
-          (invalidate-range-cache! index))))))
+            (invalidate-range-cache! index)
+            (finally (.unlock lock))))))))
 
 (defn- ensure-path-id
   ([^IdocIndex index path ^FastList txs]
@@ -1058,7 +1095,7 @@
                {:path (or ctx-path [])}))
       (ids-for-eq index (path/normalize-path format (or ctx-path [])) expr))))
 
-(defn candidate-ids*
+(defn- select-candidates
   [^IdocIndex index expr]
   (let [format  (.-format index)
         ids     (ids-for-expr index format expr nil)
@@ -1075,6 +1112,9 @@
     (if (nil? ids)
       {:ids (all-doc-ids index) :exact? false}
       {:ids ids :exact? exact? :verify verify})))
+
+(defn candidate-ids* [index expr]
+  (with-index-read index #(select-candidates % expr)))
 
 (defn candidate-ids
   [^IdocIndex index expr]
@@ -1095,12 +1135,9 @@
   "Return the current number of documents in an idoc domain without preparing
   query candidates."
   ^long [^IdocIndex index]
-  (let [^Lock lock (state-read-lock index)]
-    (.lock lock)
-    (try
-      (.getCardinality ^RoaringBitmap (.-all-doc-ids index))
-      (finally
-        (.unlock lock)))))
+  (with-index-read index
+    (fn [^IdocIndex view]
+      (.getCardinality ^RoaringBitmap (.-all-doc-ids view)))))
 
 (defn ids-empty?
   [ids]

@@ -20,7 +20,6 @@
    [datalevin.query.optimizer.estimates
     :refer [variable-ref-count]]
    [datalevin.query.optimizer.graph :as qog]
-   [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -534,12 +533,6 @@
       (cond-> (assoc context :parsed-q (substitute-where parsed-q replacements))
         qplan/*explain* (assoc ::req/original-vars
                                (set/map-invert replacements))))))
-
-(def combine-ranges qor/combine-ranges)
-
-(def flip-ranges qor/flip-ranges)
-
-(def intersect-ranges qor/intersect-ranges)
 
 (defn build-graph
   [context]
