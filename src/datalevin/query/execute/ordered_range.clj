@@ -211,7 +211,8 @@
   (let [limit    (long (:limit demand))
         ;; A unique key contributes at most one excluded boundary for > or <.
         work     (assoc (access/access-work (min 1024 limit))
-                        :max-candidates (+ limit (if strict? 1 0)))
+                        :max-candidates (access/window-end
+                                          (if strict? 1 0) limit))
         cursor   (access/open-access path demand work database)
         selected (FastList.)]
     (try

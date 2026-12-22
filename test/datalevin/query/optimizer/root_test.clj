@@ -22,6 +22,7 @@
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.ordered-range :as ordered]
    [datalevin.query.execute.point-lookup :as point]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
@@ -165,6 +166,13 @@
           winner  (:selected-plan-alternative plan)
           demand  (:physical-plan-demand plan)]
       (is (= [[3]] (:result plan)))
+      (binding [allowance/*limits* {:positions 0 :trials 0}]
+        (let [zero (d/explain {:run? true :evidence? true} query @conn 1)]
+          (is (= [[3]] (d/q query @conn 1) ((d/prepare-q @conn query) [1])
+                 (:result zero)))
+          (is (= 1 (get-in zero [:evidence :allowance :charges
+                                 :bound-limit :declined])))
+          (is (nil? (:bound-limit zero)))))
       (is (not-any? #(contains? % :aid) (:operators program)))
       (is (nil? (ir/analyze (update program :operators #(vec (reverse %))))))
       (doseq [other [(dissoc demand :limit) (assoc demand :limit 2)
@@ -378,7 +386,7 @@
           (let [form   (-> page
                            (update :where conj [(list '>= key bound)])
                            (assoc :order-by [[key :asc '?e :asc]]))
-                info   (d/explain {:run? true} form @conn)
+                info   (d/explain {:run? true :evidence? true} form @conn)
                 paths  (:physical-plan-alternatives info)
                 demand (:physical-plan-demand info)
                 plain  (binding [column/*enabled?* false]
@@ -386,6 +394,16 @@
                 oracle (mapv (fn [e] [e e "a" 1.0]) (range 3 10))]
             (is (= oracle (:result plain) (:result info)
                    (d/q form @conn) ((d/prepare-q @conn form) [])))
+            (binding [allowance/*limits* {:positions 0 :trials 0}]
+              (is (= oracle (d/q form @conn) ((d/prepare-q @conn form) [])
+                     (:result (d/explain {:run? true} form @conn)))))
+            (let [events (get-in info [:evidence :allowance :decisions])]
+              (is (some? (:access-root events)))
+              (is (pos? (long (get-in events
+                                      [:column-top-k
+                                       (if (= winner :access)
+                                         :retained-incumbent
+                                         :completed)] 0)))))
             (is (= #{:conventional :access :column-top-k}
                    (set (map :kind paths))))
             (is (= (:conventional-plan-cost plain)

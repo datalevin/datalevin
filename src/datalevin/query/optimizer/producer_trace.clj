@@ -102,7 +102,8 @@
              [ordinary grouped] [plain ordered] [(not wins?) wins?])})))
 
 (defn- describe [{:keys [pattern entity-sym source-sym] :as candidate}]
-  (cond-> (select-keys candidate [:clause-idx :rule :saving :fanout])
+  (cond-> (select-keys candidate
+                       [:clause-idx :rule :saving :fanout :trial-kind])
     pattern (assoc :entity entity-sym :source source-sym
                    :attr (second pattern))))
 
@@ -116,18 +117,21 @@
   lookup can still run if the chosen trial fails."
   [kind candidates memo]
   (let [winner (get-in memo [:selected :plan :producer :candidate])
-        priced (into #{} (map #(get-in % [:plan :producer :candidate :idx]))
+        slot   (juxt :trial-kind :idx)
+        priced (into #{} (map #(slot (get-in % [:plan :producer :candidate])))
                      (:alternatives memo))]
     (record!
       {:stage :next-trial :kind kind
        :alternatives
-       (mapv (fn [{:keys [idx key] :as candidate}]
+       (mapv (fn [{:keys [key trial-kind] :as candidate}]
                (assoc (describe candidate) :outcome
                       (cond
-                        (= idx (:idx winner)) :selected
-                        (not (priced idx)) :unsupported-lowering
-                        (= kind :rule-trial) :not-tried
-                        (= key (:key winner)) :duplicate
+                        (identical? candidate winner) :selected
+                        (not (priced (slot candidate))) :unsupported-lowering
+                        (= (or trial-kind kind) :rule-trial) :not-tried
+                        (and key
+                             (= trial-kind (:trial-kind winner))
+                             (= key (:key winner))) :duplicate
                         :else :deferred)))
              candidates)})))
 

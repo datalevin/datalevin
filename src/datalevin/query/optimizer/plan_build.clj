@@ -779,10 +779,15 @@
         alternatives    (mapv prepare alternatives)
         {:keys [plan orders]} (first alternatives)
         choice          (when (seq orders)
-                          (let [select (if (shape/scalar-comparison-predicate?
-                                             (first checks))
-                                         placement/select-prefix
-                                         placement/select-order)]
+                          (let [scalar? shape/scalar-comparison-predicate?
+                                select  (cond
+                                          (not (scalar? (first checks)))
+                                          placement/select-order
+                                          (and (not (scalar? (second checks)))
+                                               (<= (count checks) 2))
+                                          placement/select-prefix
+                                          :else
+                                          placement/select-filtered-order)]
                             (select db plan
                                     (map #(:plan (prepare {:plan %})) orders)
                                     checks)))
@@ -1042,7 +1047,7 @@
 (defn- prefix-filters
   "Limit trials to numeric comparisons with a known cost for any remaining
   existence check. Never run arbitrary user calls on a speculative prefix."
-  [database nodes clause checks]
+  [database nodes clauses checks]
   (let [schema   (db/-schema database)
         numeric? (into (set (keys nodes))
                        (keep (fn [{:keys [attr var]}]
@@ -1053,13 +1058,16 @@
         [head inputs body :as check]
         (some-> (first checks) shape/strip-clause-source)]
     (when (and (instance? Store (:store database))
-               (not (acq/configured? database))
+               (not (acq/provider database))
                (not (evidence/estimator database))
-               (shape/scalar-comparison-predicate? clause)
-               (= 3 (count (first clause)))
-               (every? shape/binding-var? (rest (first clause)))
-               (every? numeric? (rest (first clause)))
-               (or (empty? checks)
+               (every? (fn [clause]
+                         (and (shape/scalar-comparison-predicate? clause)
+                              (= 3 (count (first clause)))
+                              (every? numeric? (rest (first clause)))))
+                       clauses)
+               (or (< 1 (count clauses))
+                   (< 1 (count checks))
+                   (empty? checks)
                    (and (= 1 (count checks))
                         (= 'not-join head)
                         (= 3 (count check))
@@ -1069,17 +1077,16 @@
                         (schema (second body))
                         (not= :db.cardinality/many
                               (:db/cardinality (schema (second body)))))))
-      (into [clause] checks))))
+      (into (vec clauses) checks))))
 
 (defn- order-checks
-  "Compare keyed checks or one scalar comparison with a pending check."
+  "Compare keyed checks and numeric filters on retained join orders."
   [{:keys [graph late-clauses optimizable-not-joins] :as context} src nodes]
   (let [n      (count optimizable-not-joins)
         orders (long placement/*max-orders*)
-        scalar (and (= 1 (count late-clauses))
+        scalar (and (seq late-clauses)
                     (< 2 (count nodes))
-                    (< 1 orders)
-                    (<= n 1))]
+                    (< 1 orders))]
     (when (and (or scalar
                    (and (empty? late-clauses)
                         (pos? n)
@@ -1092,7 +1099,7 @@
                (placement-context? context src))
       (if scalar
         (prefix-filters (get-in context [:sources src]) nodes
-                        (first late-clauses) optimizable-not-joins)
+                        late-clauses optimizable-not-joins)
         optimizable-not-joins))))
 
 (defn build-plan
@@ -1157,10 +1164,14 @@
                   cacheable?     (and runtime-key
                                       (not (allowance/constrained?))
                                       (cache-data? k))
-                  cached         (when cacheable? (.get ^LRUCache cache k))]
-              (if (and cached
-                       (= (:bindings cached) bindings)
-                       (current-plan-sources? (:sources cached) sources))
+                  cached         (when cacheable? (.get ^LRUCache cache k))
+                  hit?           (and cached
+                                      (= (:bindings cached) bindings)
+                                      (current-plan-sources?
+                                        (:sources cached) sources))]
+              (allowance/record! :plan-cache
+                                 (cond hit? :hit cacheable? :miss :else :skip))
+              (if hit?
                 (assoc-source-plan
                   c src
                   (if (:bind-sources? cached)
@@ -1252,6 +1263,7 @@
              runtime (placement/settings)]
             bindings   (function-bindings parsed-q)
             cacheable? (and runtime
+                            (not (allowance/constrained?))
                             (cache-data? key))
             cached     (when cacheable? (.get ^LRUCache cache key))]
         (if (and cached
@@ -1261,6 +1273,7 @@
           (let [state    (plan-sources sources)
                 decision (placement/select database plans clauses)]
             (when (and cacheable?
+                       (not (allowance/constrained?))
                        (placement/cacheable-decision? decision))
               (pc/put!
                 cache key

@@ -44,6 +44,15 @@
                         (<= (- size n) n)))
                  payload))))
 
+(defn filtered-access
+  "Both methods consume the same selected IDs. Without a measured
+  probe price, scan the admitted branches. No output needs replay."
+  [^long n ^long scan-work probe-work forced]
+  {:access (or forced (if (and (some? probe-work)
+                               (<= (long probe-work) scan-work))
+                        :probe :scan))
+   :selected n :probe-work probe-work :scan-work scan-work})
+
 (defn reduce-groups?
   "Check producer rows before reducing and distinct identities before
   publishing. A failed second check replays the original union."

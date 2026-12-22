@@ -138,9 +138,6 @@
 (def ^:private materialize-selective-value-lookups
   qo/materialize-selective-value-lookups)
 
-(def ^:private materialize-selective-rule-anchors
-  qo/materialize-selective-rule-anchors)
-
 (def ^:private push-down-equality-disjunctions
   qo/push-down-equality-disjunctions)
 
@@ -562,6 +559,8 @@
         {:keys [kernel choice kind]} (get-in memo [:selected :plan])
         summary                      (:summary choice)
         planned                      (assoc context :property-memo memo)]
+    (when qplan/*explain*
+      (allowance/record! :native-root (or kernel :original-clauses)))
     (when (and qplan/*explain*
                (= :factored-aggregate kernel))
       (let [provided (get-in memo [:selected :properties :contributions])]
@@ -605,6 +604,7 @@
   "Discard partial results. A stale schema proof also invalidates the
   ordinary join plan. Rebuild it once without admitting another shortcut."
   [context kernel choice reason]
+  (allowance/record! :root-retry kernel)
   (let [fresh? (and (:database choice)
                     (not (#{:graph :project} kernel))
                     (not (and (= :factored-aggregate kernel)
@@ -846,9 +846,7 @@
                         (root/filtered-product context demand))
           context     (if filtered
                         context
-                        (-> context
-                            materialize-selective-value-lookups
-                            materialize-selective-rule-anchors))
+                        (materialize-selective-value-lookups context))
           early       (or filtered
                           (when (and specialize?
                                      (nil? (:result-set context)))
@@ -857,7 +855,17 @@
                         (do (build-explain) (select-root context early))
                         (planning context))
           context     (cond
-                        (:property-memo planned) planned
+                        (:property-memo planned)
+                        (if (and specialize?
+                                 (seq (:access-plans planned))
+                                 (nil? (:result-set planned)))
+                          (let [memo (root/extend-access planned)]
+                            (if (and memo
+                                     (nil? (get-in memo
+                                                   [:selected :plan :kernel])))
+                              (assoc planned :property-memo memo)
+                              (select-root planned memo)))
+                          planned)
                         (= #{} (:result-set planned))
                         (conventional-root planned)
                         :else
@@ -1719,7 +1727,7 @@
                   (assoc (qplan/make-context query true)
                          :sources {'$ db} :rels [rows]))))
 
-(defn- execute-access-choice
+(defn- execute-fragment-choice
   [parsed-q inputs planned-context]
   (let [alternative (qo/selected-alternative planned-context)]
     (if qplan/*explain*
@@ -1757,6 +1765,11 @@
       (execute-alternative
         parsed-q inputs (:access-plans planned-context)
         alternative))))
+
+(defn- execute-access-choice [parsed inputs context]
+  (if (get-in context [:property-memo :selected :plan :kernel])
+    (execute-planned-query (assoc context :run? true) inputs)
+    (execute-fragment-choice parsed inputs context)))
 
 (defn- offer-page
   "Compare an eligible page while its columns are leased. Keep the
@@ -1803,6 +1816,14 @@
                      :bound-top-k
                      (bound-top-k/attempt parsed inputs run?
                                           finish-prefix planned!))]
+      (when explain
+        (allowance/record!
+          kind (cond
+                 (nil? trial) (if (and fallback @fallback)
+                                :retained-incumbent :declined)
+                 (not run?) :planned
+                 (or (:row trial) (some? (:result trial))) :completed
+                 :else :restart)))
       (if trial
         (let [summary (dissoc trial :result :row)
               row     (:row trial)
@@ -1872,7 +1893,7 @@
                    parsed-q shape database (second inputs))
                  point-lookup/unsupported)))]
        (if-not (identical? point-lookup/unsupported point-result)
-         point-result
+         (do (allowance/record! :point-lookup :proved) point-result)
          (join-columns/execute
            inputs
            #(resolve-root parsed-q inputs true)))))))
@@ -1925,7 +1946,8 @@
   (let [shape    (point-lookup-projection-shape parsed-q)
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
-      (explain-point-lookup-projection-plan! parsed-q shape)
+      (do (allowance/record! :point-lookup :proved)
+          (explain-point-lookup-projection-plan! parsed-q shape))
       (binding [allowance/*account* (allowance/account)
                 placement/*budget* (placement/query-budget)
                 probe/*budget*     (probe/query-budget inputs)

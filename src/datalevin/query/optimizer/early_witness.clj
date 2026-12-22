@@ -15,6 +15,7 @@
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -209,6 +210,7 @@
                           (not (:db/noindex props))
                           (not= :db.cardinality/many (:db/cardinality props)))))
                  [key-attr ref-attr])
+               (evidence/admit-positions? database :witness-scan check-attr 3)
                (= 1 (long (i/av-size store check-attr value))))
       (when-let [owner (:e (db/-first database [nil check-attr value]))]
         (let [witness    (:var link)
@@ -244,7 +246,11 @@
              (not (pipeline/writing? database))
              (<= (count prefix) 12)
              (<= (long c/hash-join-min-input-size)
-                 (long (:size (peek prefix)))))
+                 (long (:size (peek prefix))))
+             (evidence/admit-positions?
+               database :witness-sites key
+               (* sampling/sample-limit
+                  (+ (count prefix) (count (mapcat :steps prefix))))))
       (let [sites     (witness-sites prefix key)
             evidence  (sample-sites database prefix sites chain)
             late-work (get evidence late)
@@ -264,7 +270,14 @@
                   (sort-by first evidence))]
         (if late-work
           (let [baseline (merge baseline late-work)
-                best     (first (sort-by (juxt :cost :access) alternatives))
+                demand   {:required-vars #{key} :quality :exact}
+                offer    (fn [option]
+                           (let [stage (nth prefix (:site option))
+                                 cols  (:cols (peek (:steps stage)))]
+                             {:plan option :cost (:cost option)
+                              :properties
+                              {:bindings (set (keys (qplan/cols->attrs cols)))
+                               :quality :exact :complete? true}}))
                 ;; Sampled prefixes can be thin after selective filters.
                 ;; Require more headroom on top of the ordinary cost margin.
                 margin   (+ min-cost-saving
@@ -272,9 +285,11 @@
                               (/ 2.0
                                  (Math/sqrt (double (:sample-rows baseline))))
                               0.0))
-                choice   (if (< (double (:cost best))
-                                (* (- 1.0 margin) (double (:cost baseline))))
-                           best baseline)]
+                ranked   (map offer (sort-by :access alternatives))
+                chosen   (memo/choose-realized
+                           demand (offer baseline) ranked
+                           (* margin (double (:cost baseline))))
+                choice   (or (:plan chosen) baseline)]
             (cond-> choice
               true                       (assoc :alternatives alternatives)
               (= :scan (:access choice)) (assoc :scan-steps (:steps scan))))

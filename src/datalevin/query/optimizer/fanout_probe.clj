@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :refer [estimate-hash-join-cost]]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
@@ -65,17 +66,20 @@
         [left right pairs]))))
 
 (defn- expansion-floors
-  [store root a b]
-  (let [n (long (i/a-size store a))
-        m (long (i/a-size store b))]
-    (when (<= (long c/hash-join-min-input-size) (min n m))
+  [database root a b]
+  (let [store (:store database)
+        n     (long (i/a-size store a))
+        m     (long (i/a-size store b))]
+    (when (and (<= (long c/hash-join-min-input-size) (min n m))
+               (evidence/admit-positions? database :fanout-screen [a b] 16))
       (let [seen               (HashSet.)
             [left right pairs] (posting-work store root a b n m 8 seen)]
         ;; This prices raw candidate pairs before the second equality or any
         ;; child filters. It screens for risk; only the separate posting
         ;; totals below become bounds on the two first expansions.
-        (when (> (* (double pairs) (double c/magic-cost-link-retrieval))
-                 (* 2.0 (double (estimate-hash-join-cost n m))))
+        (when (and (> (* (double pairs) (double c/magic-cost-link-retrieval))
+                      (* 2.0 (double (estimate-hash-join-cost n m))))
+                   (evidence/admit-positions? database :fanout-floor [a b] 128))
           (let [[more-left more-right _]
                 (posting-work store root a b n m 64 seen)]
             {a (+ (long left) (long more-left))
@@ -86,7 +90,7 @@
   (some-> (bases [(:tgt link)]) :steps peek :cols))
 
 (defn- guarded-base
-  [store nodes bases e base]
+  [database nodes bases e base]
   (let [steps (:steps base)
         root  (first steps)]
     (when (and (= 1 (count steps))
@@ -114,7 +118,7 @@
                              (and (shape/binding-var? v)
                                   (contains? vars v))))
                          (child-cols bases r)))
-              (when-let [floors (expansion-floors store root a b)]
+              (when-let [floors (expansion-floors database root a b)]
                 (assoc base :fanout-count-floors floors)))))))))
 
 (defn guard-bases
@@ -128,7 +132,7 @@
              (not (db/pending-tx-cache? database)))
       (reduce-kv
         (fn [result [e :as key] base]
-          (if-let [guarded (guarded-base store nodes bases e base)]
+          (if-let [guarded (guarded-base database nodes bases e base)]
             (assoc result key guarded)
             result))
         bases bases)

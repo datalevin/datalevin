@@ -263,7 +263,10 @@
   "Consume the hash within the lease, including any borrowed payloads.
   A declined consumer must not retry a different build after probing."
   [database version schema join consume]
-  (let [run (fn [lookup mode] [(consume lookup mode)])]
+  (let [run (fn [lookup mode]
+              (let [result (consume lookup mode)]
+                (parallel/check!)
+                [result]))]
     (first (or (direct-build (:store database) version schema join run)
                (when-let [lookup (tuple-build database version join)]
                  (run lookup :tuples))))))

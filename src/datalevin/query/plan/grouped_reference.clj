@@ -40,8 +40,6 @@
 
 (def ^:private ^:const batch-size 16384)
 (def ^:private ^:const ranges-per-reader 16)
-(def ^:private ^:const sample-size 128)
-(def ^:private all-values [[:closed c/v0] [:closed c/vmax]])
 
 (defn- date-ids ^Roaring64Bitmap [lmdb {:keys [db/aid db/valueType]} window]
   (let [ids     (Roaring64Bitmap.)
@@ -123,9 +121,8 @@
 
 (defn- posting-work
   [{:keys [database lmdb reference ref-attr]} ^Roaring64Bitmap ids
-   {:keys [window root-keys reference-rows]}]
+   {:keys [window root-keys reference-rows]} ^long n]
   (let [rows  (long reference-rows)
-        n     (min rows sample-size)
         ranks (long-array
                 (map #(range-cut 0 rows (inc (* 2 (long %))) (* 2 n))
                      (range n)))
@@ -154,24 +151,9 @@
       [0.0 0.0])))
 
 (defn- choose-access [plan ^Roaring64Bitmap ids]
-  (let [n           (.getLongCardinality ids)
-        full        {:window all-values :root-keys (:root-keys plan)
-                     :reference-rows (:reference-rows plan)}
-        bounded     (bounded-scan-range plan ids)
-        optimistic  (optimizer/scan-costs full bounded n 0.0 0.0)]
-    (if (or (zero? n)
-            (zero? (long (:reference-rows plan)))
-            (<= (double (:lookup-upper-bound optimistic))
-                (double (:scan optimistic))))
-      [(assoc optimistic :access :lookup :scan-lower-bound? true)]
-      (let [sampled (or bounded full)
-            [keys postings samples]
-            (posting-work plan ids sampled)
-            costs   (optimizer/scan-costs full bounded n keys postings)]
-        [(assoc costs :estimated-live-keys keys :estimated-postings postings
-                :access (if (< (double (:scan costs)) (double (:lookup costs)))
-                          :scan :lookup))
-         (when (= sampled (:scan-range costs)) samples)]))))
+  (optimizer/choose-access plan (.getLongCardinality ids)
+                           #(bounded-scan-range plan ids)
+                           #(posting-work plan ids %1 %2)))
 
 (defn- read-batches [database schema attr more? next-row consume!]
   (let [attrs  [[attr {:skip? false :cache-eids? false}]]

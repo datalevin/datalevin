@@ -12,6 +12,8 @@
   input relations."
   (:require
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo :as memo]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -416,24 +418,27 @@
                   (when (<= (.size keys) max-keys)
                     (recur (unchecked-inc-int i)))))
               true))
-      (let [store (.-store source)]
-        (loop [i        0
-               postings 0
-               expanded 0]
-          (if (< i (.size keys))
-            (let [_ (timeout/assert-time-left deadline)
-                  v (aget ^objects (.get keys i) 0)
-                  n (min (long (av-size store attr v))
-                         (inc (- bound-target-posting-limit postings)))
-                  p (+ postings n)
-                  w (+ expanded (* n (.get frequencies (long v))))]
-              (if (> p bound-target-posting-limit)
-                ;; Keep a lower bound for pricing the original expansion.
-                ;; A target with incomplete counts is not used for eager reads.
-                {:distinct-keys (.size keys) :postings p :expanded-rows w}
-                (recur (unchecked-inc-int i) p w)))
-            {:keys keys :distinct-keys (.size keys)
-             :postings postings :expanded-rows expanded}))))))
+      (when (and (evidence/admit-sample? source :bound-postings
+                                         {:attr attr :variable value-sym})
+                 (allowance/admit! :positions :bound-postings (.size keys)))
+        (let [store (.-store source)]
+          (loop [i        0
+                 postings 0
+                 expanded 0]
+            (if (< i (.size keys))
+              (let [_ (timeout/assert-time-left deadline)
+                    v (aget ^objects (.get keys i) 0)
+                    n (min (long (av-size store attr v))
+                           (inc (- bound-target-posting-limit postings)))
+                    p (+ postings n)
+                    w (+ expanded (* n (.get frequencies (long v))))]
+                (if (> p bound-target-posting-limit)
+                  ;; Keep a lower bound for pricing the original expansion.
+                  ;; Eager reads require complete counts.
+                  {:distinct-keys (.size keys) :postings p :expanded-rows w}
+                  (recur (unchecked-inc-int i) p w)))
+              {:keys keys :distinct-keys (.size keys)
+               :postings postings :expanded-rows expanded})))))))
 
 (defn- price-bound-targets
   [source input patterns original]
@@ -449,21 +454,23 @@
                        (next patterns))]
     ;; Every projected key must retain its equality semantics in native scans.
     (when (every? some? profiles)
-      (->> (map vector patterns profiles)
-           (keep
-             (fn [[anchor {:keys [keys distinct-keys postings] :as profile}]]
-               (when keys
-                 (let [cost (+ (double (estimate-link-cost distinct-keys
-                                                           postings))
-                               (double (estimate-scan-v-cost postings columns 0
-                                                             0))
-                               (double (estimate-hash-join-cost
-                                         inputs postings)))]
-                   (when (< cost baseline)
-                     {:anchor anchor :profile profile :cost cost
-                      :patterns patterns :input input})))))
-           (sort-by :cost)
-           first))))
+      (let [required (conj (set (keys (:attrs input)))
+                           (:entity-sym (first patterns)))
+            demand   {:required-vars required :complete? true :quality :exact}
+            delivery {:bindings required :complete? true :quality :exact}
+            base     {:kind :expand :properties delivery :cost baseline}
+            offers
+            (for [[anchor profile] (map vector patterns profiles)
+                  :when (:keys profile)
+                  :let [n    (:postings profile)
+                        cost (+ (double (estimate-link-cost
+                                         (:distinct-keys profile) n))
+                                (double (estimate-scan-v-cost n columns 0 0))
+                                (double (estimate-hash-join-cost inputs n)))]]
+              {:kind :bound-posting-hash :properties delivery :cost cost
+               :anchor anchor :profile profile :patterns patterns :input input})
+            choice (memo/choose-realized demand base offers 0.0)]
+        (when (= :bound-posting-hash (:kind choice)) choice)))))
 
 (defn- bound-target-choice
   [context candidates {:keys [source entity-sym value-sym attr value-bound?]
@@ -595,11 +602,13 @@
     value))
 
 (defn- capped-count-sum
-  ^long [values count-value ^long cap]
+  ^long [[source attr] values count-value ^long cap]
   (let [value-count (.size ^java.util.Set values)
         sample-size (long (min value-count
                                collection-input-plugin-threshold))
-        sampled     (take sample-size values)
+        admitted?   (evidence/admit-positions?
+                      source :propagation-count attr sample-size)
+        sampled     (when admitted? (take sample-size values))
         sample-sum
         (long
           (unreduced
@@ -612,7 +621,7 @@
                   (if (< cap total) (reduced total) total)))
               0 sampled)))]
     (cond
-      (< cap sample-sum) (unchecked-inc cap)
+      (or (not admitted?) (< cap sample-sum)) (unchecked-inc cap)
       (= sample-size value-count) sample-sum
       (zero? sample-size) 0
       :else
@@ -642,7 +651,7 @@
         (if (or existence? (not value-var?) (not cardinality-many?))
           (qu/relation-distinct-count e-rel e)
           (capped-count-sum
-            (qu/relation-distinct-values e-rel e)
+            [source attr] (qu/relation-distinct-values e-rel e)
             (fn [entity]
               (if-let [entity (resolved-bound-entity source entity)]
                 (db/-count source [entity attr nil])
@@ -652,7 +661,7 @@
       v-rel
       (let [values (qu/relation-distinct-values v-rel v)]
         (capped-count-sum
-          values
+          [source attr] values
           (fn [value]
             (let [value (resolved-bound-value source attr value)]
               (if (shape/binding-var? e)
@@ -681,8 +690,12 @@
                    (double c/magic-cost-hash-join-output-cell))]
     (if (or (not (pos? budget)) (not (pos? per-row)))
       0
-      (long (min (double (dec Long/MAX_VALUE))
-                 (Math/floor (/ budget per-row)))))))
+      ;; Leave room for the over-budget sentinel even when floating
+      ;; point conversion rounds the limit up to 2^63.
+      (let [rows (Math/floor (/ budget per-row))]
+        (if (>= rows (double Long/MAX_VALUE))
+          (dec Long/MAX_VALUE)
+          (long rows))))))
 
 (defn- abstract-bound-groups
   [context]

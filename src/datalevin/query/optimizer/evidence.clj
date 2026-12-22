@@ -14,6 +14,7 @@
    [datalevin.datom :as dd]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.acquisition :as acq :refer [cardinality]]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.population :as pop]
@@ -113,6 +114,13 @@
           (record! (assoc request :acquisition :skipped :kind :unknown
                           :work {})))
         (= :sample choice))))
+
+(defn admit-positions?
+  "Offer the method before reserving its maximum input positions.
+  A refusal leaves the original implementation in place."
+  [database quantity scope ^long n]
+  (and (admit-sample? database quantity scope)
+       (allowance/admit! :positions quantity n)))
 
 (defn- prediction
   [provider request]
@@ -374,6 +382,10 @@
     (= :skip decision)
     (assoc base :source :policy :kind :unknown :work {})
 
+    (and (not= :fanout-ratio quantity)
+         (not (allowance/admit! :positions quantity 1)))
+    (assoc base :source :budget :kind :unknown :work {})
+
     (= :probe decision)
     (describe-count base (probe db {:attr attr}) false)
 
@@ -436,19 +448,22 @@
       (domain-price model ledger request base fact)
       (when-not (= :probe decision) (:value fact)))))
 
+(defn- domain-counter [db attr]
+  (validate-scan db nil attr)
+  (when (allowance/admit! :positions :distinct-values 1)
+    (counter db (counter-id db attr))))
+
 (defn distinct-values
   "Price a value domain. A skipped observation leaves the caller's prior."
   ([db attr purpose]
    (if (detailed? db)
      (attribute-stat db nil attr :distinct-values purpose nil nil)
-     (do (validate-scan db nil attr)
-         (counter db (counter-id db attr)))))
+     (domain-counter db attr)))
   ([db ledger attr variable]
    (if (or ledger (detailed? db))
      (attribute-stat db ledger attr :distinct-values :additional-key variable
                      nil)
-     (do (validate-scan db nil attr)
-         (counter db (counter-id db attr))))))
+     (domain-counter db attr))))
 
 (defn fanout-prior
   "Share the native attribute mean within one search. Providers and policies
@@ -466,7 +481,9 @@
   ^long [db ledger attr purpose]
   (if (or ledger (detailed? db))
     (long (or (attribute-stat db ledger attr :scan-entries purpose nil nil) 0))
-    (long (db/-count db [nil attr nil]))))
+    (if (allowance/admit! :positions :scan-entries 1)
+      (long (db/-count db [nil attr nil]))
+      0)))
 
 (defn- priced-scan [db e clause cap request]
   (let [quote     (range-quote db request)

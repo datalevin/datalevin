@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.producer :as producer]
    [datalevin.query.optimizer.plan-build.scan :as scan]
@@ -171,6 +172,15 @@
                    (set (d/q query view))))
             (is (zero? (long (get-in skip [:producer-search :work
                                            :rows-read])))))
+          (binding [allowance/*limits* {:positions 0 :trials 0}]
+            (let [zero (d/explain {:run? true :evidence? true} query db)
+                  work (get-in zero [:evidence :allowance])]
+              (is (= (set (:result control)) (set (:result zero))
+                     (set (d/q query db)) (set ((d/prepare-q db query) []))))
+              (is (= (:limits work) (:remaining work)))
+              (is (pos? (long (:declines work))))
+              (is (zero? (long (get-in zero [:producer-search :work
+                                             :rows-read]))))))
           (is (nil? (:producer-search control)))
           (is (= (:pre-materialization-decisions control)
                  (:pre-materialization-decisions report)))
@@ -212,3 +222,16 @@
                (set (map (juxt :source :entity
                                #(get-in % [:alternatives 0 :cost]))
                          scans))))))))
+
+(deftest trial-families-compete-on-one-baseline
+  (let [clauses '[[?e :a 1] (eligible ?e ?v) [?e :b 2]]
+        context {:parsed-q {:qorig-where clauses}}
+        trials  (mapv (fn [i kind]
+                        {:trial-kind kind :clause (clauses i) :clause-idx i})
+                      (range) [:value-trial :rule-trial :domain-trial])]
+    (doseq [winner trials
+            order [trials (reverse trials)]]
+      (let [offers (map #(assoc % :saving (if (= winner %) 10.0 5.0)) order)
+            chosen (#'selective/next-trial :mixed context offers)]
+        (is (= (:trial-kind winner) (:trial-kind chosen)))
+        (is (= (:clause-idx winner) (:idx chosen)))))))

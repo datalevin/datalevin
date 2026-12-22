@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.join :as j]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.plan.columns :as cols]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout])
@@ -54,7 +55,9 @@
         ;; admission estimate; the dense operator still performs exact
         ;; costing after materializing the target side.
         fanout          (or sampled-fanout
-                            (double (db/-default-ratio db attr)))]
+                            (when (allowance/admit-prior!)
+                              (double (db/-default-ratio db attr)))
+                            1.0)]
     (when (pos? source-size)
       (let [fanout   (double fanout)
             estimate (* (double source-size) fanout)]

@@ -97,17 +97,24 @@
   (-close-cursor [cursor]
     "Release resources held by the cursor."))
 
+(defn window-end
+  "Saturate the work target for a nonnegative window. Preserve the
+  original offset and limit separately for result processing."
+  ^long [^long offset ^long limit]
+  (+ offset (min limit (- Long/MAX_VALUE offset))))
+
 (defn top-k-demand
   [ordering offset limit]
   (let [offset (long (or offset 0))
         limit  (long limit)]
-    (->AccessDemand ordering offset limit (+ offset limit) :exact nil)))
+    (->AccessDemand ordering offset limit (window-end offset limit) :exact nil)))
 
 (defn limit-demand
   [offset limit quality required-vars]
   (let [offset (long (or offset 0))
         limit  (long limit)]
-    (->AccessDemand nil offset limit (+ offset limit) quality required-vars)))
+    (->AccessDemand nil offset limit (window-end offset limit)
+                    quality required-vars)))
 
 (defn complete-demand
   ([quality required-vars]
@@ -123,7 +130,7 @@
    (let [offset (long (or offset 0))]
      (->AccessBounds offset limit
                      (when (some? limit)
-                       (+ offset (long limit)))))))
+                       (window-end offset (long limit)))))))
 
 (defn access-policy
   ([]

@@ -4,6 +4,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.plan-build.filters :as filters]
@@ -617,3 +618,75 @@
         (let [[fresh actual] (explain query @conn)]
           (is (not (:cache-hit? fresh)))
           (is (= (dissoc expected [0]) (frequencies actual))))))))
+
+(deftest additional-comparisons-share-join-and-check-work
+  (fixture
+    (fn [conn]
+      (let [db     @conn
+            forms  [(conj three '[(< ?x ?y)] '[(< ?y ?z)] anti)
+                    (conj three '[(< ?x ?y)] '[(< ?y ?z)] anti other-x)]
+            oracle (fn [second?]
+                     (set (for [^long i (range 96)
+                                :when (and (zero? (rem i 13))
+                                           (or (not second?)
+                                               (pos? (rem i 11))))]
+                            [(inc i) (+ 201 i) (+ 301 i)])))]
+        (doseq [[i query] (map-indexed vector forms)]
+          (let [expected (oracle (pos? (long i)))
+                prepared (d/prepare-q db query)
+                explain  #(d/explain {:run? true :evidence? true} query db)
+                full     (explain)]
+            (is (= expected (set (d/q query db)) (set (prepared []))
+                   (set (:result full))))
+            (is (= 2 (get-in full [:existence-placement 0 :scalar-count])))
+            (binding [allowance/*limits* {:positions 0 :trials 0}]
+              (let [zero (explain)
+                    work (get-in zero [:evidence :allowance])]
+                (is (= expected (set (d/q query db)) (set (prepared []))
+                       (set (:result zero))))
+                (is (= (:limits work) (:remaining work)))
+                (is (pos? (long (:declines work))))))))))))
+
+(deftest replay-each-small-join-order
+  (fixture
+    (fn [conn]
+      ;; Decline the smaller star sample so each placement observes its
+      ;; complete prefix. Its price can then be replayed from fixture data.
+      (let [patterns (subvec three 5)
+            expected (oracle three anti)
+            view     (evidence/with-acquisition-policy
+                       @conn :full-prefix
+                       #(when (= :star-sample (:quantity %)) :skip))]
+        (doseq [i (range 3)
+                j (range 3)
+                :when (not= i j)
+                :let [k     (- 3 (long i) (long j))
+                      query (conj (into (subvec three 0 5)
+                                        (map patterns [i j k]))
+                                  anti)
+                      run   (d/prepare-q view query)]
+                limits [allowance/defaults {:positions 0 :trials 0}]]
+          (binding [allowance/*limits* limits
+                    placement/*max-orders* 6
+                    placement/*min-improvement* 1.0
+                    placement/*sample-size* 768]
+            (let [[choice rows] (explain query view)]
+              (is (= expected (set (d/q query view)) (set (run []))
+                     (set rows)))
+              (when (= limits allowance/defaults)
+                (let [orders (:orders choice)
+                      prices
+                      (for [{:keys [order alternatives]} orders
+                            {:keys [site prefix-cost suffix-cost
+                                    sample-input sample-output
+                                    existence-cost]} alternatives
+                            :let [prefix (nth order site)
+                                  n      (if (some #{'?x} prefix) 96 100)
+                                  keep   (count (range 0 n 13))
+                                  pass   (/ (inc keep) (+ 2.0 n))]]
+                        (do
+                          (is (= [n keep] [sample-input sample-output]))
+                          (+ prefix-cost existence-cost
+                             (* pass suffix-cost))))]
+                  (is (= 6 (count orders)))
+                  (is (= (apply min prices) (:cost choice))))))))))))

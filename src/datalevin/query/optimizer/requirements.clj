@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.access :as access]
    [datalevin.query.shape :as shape]
    [datalevin.rules.clause :as rule])
   (:import
@@ -415,7 +416,8 @@
             (assoc :ordering (result-order qorder (dp/find-vars qfind)))
             (and (seq qorder)
                  (pos-int? qlimit))
-            (assoc :required-count (+ (long (or qoffset 0))
+            (assoc :required-count
+                   (access/window-end (long (or qoffset 0))
                                       (long qlimit)))))))))
 
 (defn- contribution [per group-by aggregate]

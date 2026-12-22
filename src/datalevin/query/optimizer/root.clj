@@ -19,6 +19,7 @@
    [datalevin.query.execute.shared-neighbor :as neighbor]
    [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.grouped-reference :as reference]
@@ -32,9 +33,9 @@
   (:import
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defn- candidates [_ {:keys [context choices]}]
+(defn- candidates [_ {:keys [context choices incumbent]}]
   (let [raw (delivery/rows (req/basis (:parsed-q context)))]
-    (into [(memo/->Candidate :conventional raw nil)]
+    (into (if incumbent [] [(memo/->Candidate :conventional raw nil)])
           (map (fn [choice]
                  (memo/->Candidate (get-in choice [:summary :operator])
                                    (delivery/properties choice) choice)))
@@ -177,21 +178,27 @@
    :lower-conventional? true})
 
 (defn- optimize [context demand product choices scan-rows]
-  (let [factors  (:factors product)
+  (let [incumbent (::incumbent context)
+        context   (dissoc context ::incumbent)
+        factors   (:factors product)
         needs    #(req/branch-needs demand (:per %) (:var %))
         demand   (cond-> (req/with-result-processor demand (:parsed-q context))
                    product (assoc :required-vars #{(:per (first factors))}
                                   :contributions
                                   (req/contributions factors needs)))
-        evidence {:context context :choices choices
+        evidence {:context context :choices choices :incumbent incumbent
                   :group-estimate
                   (when (and agg/*unique-group-aggregation?*
                              (:reduction demand)
                              (seq (:group-by demand)))
                     (memo/group-estimate (:parsed-q context) (:plan context)))
                   :scan-rows (or scan-rows (relation-rows context))}]
-    (memo/optimize (props/logical-plan-key (:graph context))
-                   demand evidence family)))
+    (if incumbent
+      (if (seq choices)
+        (memo/extend-root incumbent demand evidence family)
+        incumbent)
+      (memo/optimize (props/logical-plan-key (:graph context))
+                     demand evidence family))))
 
 (defn- graph-choice [choice]
   (when (or agg/*unique-group-aggregation?*
@@ -241,3 +248,31 @@
                              (column/plan context))
                            (graph-choice (triangle/plan context))]))]
     (optimize context demand product choices nil)))
+
+(defn extend-access
+  "A native AVE path covers ordinary clauses. Offer the same clauses
+  to native generators without a second ordinary price. Source functions
+  and approximate paths require their own residual executor."
+  [{:keys [access-plans access-query parsed-q property-memo] :as context}]
+  (let [request (:demand property-memo)]
+    (if (and (seq access-plans)
+             (every? #(= :ave (get-in % [:expr :method])) access-plans)
+             (= :exact (:quality request))
+             (= (req/terminal parsed-q) (req/terminal access-query)))
+      (let [native (-> context
+                       (dissoc :access-plans :access-demand :property-memo
+                               :preferred-access-plan)
+                       (assoc ::incumbent property-memo))
+            demand (assoc (req/terminal parsed-q)
+                          :complete? (boolean (:complete? request)))
+            result (plan native demand true)]
+        (allowance/record!
+          :access-root
+          (cond
+            (nil? result) :invalid-delivery
+            (identical? result property-memo) :no-native-offer
+            (get-in result [:selected :plan :kernel]) :native
+            :else :retained-incumbent))
+        result)
+      (do (allowance/record! :access-root :separate-consumer)
+          property-memo))))

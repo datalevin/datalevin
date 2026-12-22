@@ -288,6 +288,13 @@
       (< (double (:cost best)) (- (double (:cost base)) margin)) best
       :else base)))
 
+(defn- bound-satisfies? [{:keys [plan properties] :as prior} demand]
+  (and (alternative-satisfies? prior demand)
+       (or (not (contains? plan :delivery))
+           (let [actual (:delivery plan)]
+             (and (properties-satisfy? actual properties)
+                  (delivery-satisfies? actual demand))))))
+
 (defn compare-window
   "Offer a bound page to the selected access or ordinary implementation
   of the same query. Both searches have already retried failed lowerings.
@@ -312,7 +319,7 @@
                (= (:ordering demand) (:ordering request))
                (= (:limit demand) (:limit request))
                (= (or (:offset demand) 0) (or (:offset request) 0))
-               (alternative-satisfies? current common)
+               (bound-satisfies? current common)
                (properties-satisfy? actual (:properties offered))
                (delivery-satisfies? actual demand)
                (delivery-satisfies? actual common))
@@ -360,22 +367,47 @@
                        (delivery-satisfies? actual demand))))
         (assoc best :plan bound)))))
 
-(defn optimize
-  "Generate candidates from demand and scoped evidence. Price only legal
-  candidates, then lower the winner. A nil lowering declines that physical
-  implementation before execution. Retry with all remaining alternatives,
-  including any it dominated. Nil means this family has no implementation."
-  [key demand evidence family]
-  (let [declined     (volatile! [])
-        priced-plans (enumerate key demand evidence family declined)]
-    (loop [plans    priced-plans
+(defn- search
+  [key demand evidence family incumbent]
+  (let [prior    (:selected incumbent)
+        declined (volatile! (vec (:rejected incumbent)))
+        offers   (enumerate key demand evidence family declined)]
+    (loop [plans    offers
            rejected @declined]
-      (let [frontier (frontier plans)]
-        (when-let [best (winner frontier)]
-          (if-let [selected (implement best demand family)]
+      (let [retained (frontier plans)
+            rival    (winner retained)
+            keep?    (and prior
+                          (or (nil? rival)
+                              (identical? prior (cheaper prior rival))))
+            selected (if keep?
+                       prior
+                       (when rival (implement rival demand family)))]
+        (cond
+          selected
+          (if prior
+            (let [all (into (:alternatives incumbent) plans)
+                  f   (into (:frontier incumbent) retained)]
+              (assoc incumbent :demand demand :alternatives all
+                     :selected selected :frontier (frontier f)
+                     :rejected rejected))
             (assoc (qplan/->PropertyMemo key demand plans selected
-                                         {key frontier})
-                   :frontier frontier :rejected rejected)
-            (recur (filterv #(not (identical? % best)) plans)
-                   (conj rejected {:kind (:kind best)
-                                   :reason :unsupported-lowering}))))))))
+                                         {key retained})
+                   :frontier retained :rejected rejected))
+
+          rival
+          (recur (filterv #(not (identical? % rival)) plans)
+                 (conj rejected {:kind (:kind rival)
+                                 :reason :unsupported-lowering})))))))
+
+(defn optimize
+  "Price legal choices, then lower only the winner. A failed lowering
+  leaves even previously dominated alternatives available for retry."
+  [key demand evidence family]
+  (search key demand evidence family nil))
+
+(defn extend-root
+  "Retain the bound incumbent and its fallback. Compare new candidates
+  against its original price. Ties and failed lowerings keep the incumbent."
+  [incumbent demand evidence family]
+  (when (bound-satisfies? (:selected incumbent) demand)
+    (search (:logical-key incumbent) demand evidence family incumbent)))

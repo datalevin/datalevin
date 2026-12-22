@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
@@ -89,6 +90,15 @@
                 [plans (conj late clause)])))
           [plan []] late-clauses)]
     (assoc context :plan planned :late-clauses late)))
+
+(defn scalar-trace
+  "Use the executable insertion logic on a private trace for costing.
+  Reject a trial if any occurrence would remain unresolved."
+  [plans clauses]
+  (let [context (plan-tuple-predicates
+                  {:plan {'$ [plans]} :late-clauses clauses})]
+    (when (empty? (:late-clauses context))
+      (get-in context [:plan '$ 0]))))
 
 (defn checked-placement
   "A cached or freshly priced schedule must place every occurrence at a
@@ -243,8 +253,9 @@
 (def ^:dynamic *reference-membership?* true)
 
 (defn- reference-membership-step
-  [store snapshot stage previous]
-  (let [steps      (vec (:steps previous))
+  [database snapshot stage previous]
+  (let [store      (:store database)
+        steps      (vec (:steps previous))
         comparison (peek steps)
         projection (when (< 1 (count steps)) (nth steps (- (count steps) 2)))
         test-step  (first (:steps stage))]
@@ -299,6 +310,8 @@
                     aids (mapv :db/aid props)]
                 (when (and (apply < aids)
                            (not (b/giant? key))
+                           (evidence/admit-positions?
+                             database :reference-membership attr 1)
                            ;; Price one posting scan against per-candidate
                            ;; lookups.
                            (< (long (i/av-size store attr value))
@@ -336,7 +349,7 @@
                              (fn [stages stage]
                                (if-let [step (when-let [previous (peek stages)]
                                                (reference-membership-step
-                                                 store snapshot stage
+                                                 database snapshot stage
                                                  previous))]
                                  (let [previous (peek stages)
                                        prefix   (vec (:steps previous))

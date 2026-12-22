@@ -80,7 +80,9 @@
 (defn native-fanout ^double [database ^Map ratios attr]
   (if-some [prior (when ratios (.get ratios attr))]
     (double prior)
-    (read-prior database ratios attr)))
+    (if (allowance/admit-prior!)
+      (read-prior database ratios attr)
+      (double c/magic-link-ratio))))
 
 (defn fanout [database request ^Map ratios]
   (let [{:keys [answer source work]} (supply database request)
@@ -100,6 +102,9 @@
            (.containsKey ratios attr))
       {:kind :estimate :source :reuse :authority :advisory
        :value (.get ratios attr) :work (assoc work :ratio-reuses 1)}
+
+      (not (allowance/admit-prior!))
+      {:kind :unknown :source :budget :work (or work {})}
 
       :else
       {:kind :estimate :source :native :authority :advisory
@@ -320,7 +325,8 @@
             (fn [request _ report!]
               (let [supply! (when (provider db)
                               (fn [keys]
-                                (degree-values db request (mapv pop/describe keys)
+                                (degree-values db request
+                                               (mapv pop/describe keys)
                                                report!)))]
                 {:n n :sum (degree/or-total db sources rules cache rows link
                                              index report! supply!)})))))

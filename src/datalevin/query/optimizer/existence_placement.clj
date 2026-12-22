@@ -383,6 +383,8 @@
         (when (and (< left size)
                    (< left (long (i/a-size (:store database) attr))))
           (unsupported! :sample-budget))
+        (when-not (allowance/admit! :positions :placement-seeds size)
+          (unsupported! :sample-budget))
         (let [seeds (binding [c/init-exec-size-threshold size]
                       (scan/sort-tuples-by-eid (db/-e-sample database attr) 0))
               policy
@@ -664,6 +666,9 @@
     (let [states (snapshots database plan budget)]
       {:alternatives
        (cond
+         (empty? clauses)
+         [{:site (dec (count plan)) :cost (:work (peek states))}]
+
          (and ready
               (< 2 (count clauses)))
          (multiple-prices database clauses budget states ready)
@@ -1151,6 +1156,23 @@
             (binding [*sample-size* share]
               (compare-orders database clauses plans
                               (inc (count rivals))))))))))
+
+(defn select-filtered-order
+  "Price each order after placing all numeric comparisons. Recover the
+  original trace by occurrence so normal lowering installs each predicate
+  exactly once. Keyed sites are checked again on that final layout."
+  [database incumbent orders checks]
+  (let [[scalars keyed] (split-with shape/scalar-comparison-predicate? checks)
+        prepare (fn [trace]
+                  (when-let [steps (schedule/scalar-trace trace scalars)]
+                    (with-meta steps {::original trace})))]
+    (when-let [base (prepare incumbent)]
+      (when-let [{:keys [plan] :as choice}
+                 (select-order database base (keep prepare orders) keyed)]
+        (when-let [original (::original (meta plan))]
+          (-> choice
+              (assoc :plan original)
+              (assoc-in [:decision :scalar-count] (count scalars))))))))
 
 (defn valid-site?
   "Recheck the actual columns after any later physical rewrites."

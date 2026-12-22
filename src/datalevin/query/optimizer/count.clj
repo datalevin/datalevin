@@ -199,9 +199,12 @@
                            (.get keys
                                  (int (quot (* i n) posting-sample-size)))))
                    sample))]
-    (when-let [summary (storage/long-key-fanout-summary
-                         (.-store database) attr sample 0)]
-      (/ (double (:sum summary)) (long (:n summary))))))
+    (when (and (pos? n)
+               (evidence/admit-positions? database :count-postings attr
+                                          (min n posting-sample-size)))
+      (when-let [summary (storage/long-key-fanout-summary
+                           (.-store database) attr sample 0)]
+        (/ (double (:sum summary)) (long (:n summary)))))))
 
 (defn hash-postings-cheaper?
   "Price the first batch's actual distinct keys and sample their posting

@@ -18,16 +18,20 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.util :as u])
   (:import
+   [datalevin.db DB]
    [java.util List]))
 
 (defn- late-rule-call?
@@ -190,13 +194,26 @@
     Long/MAX_VALUE
     (+ x y)))
 
+(defn- count-pattern
+  ^long [source [e attr value :as pattern]]
+  (parallel/check!)
+  (if (instance? DB source)
+    (evidence/scan-size
+      (evidence/planner-population source e {:attr attr :val value}))
+    (long (db/-count source pattern))))
+
+(defn- admit-counts? [source attr purpose ^long positions]
+  (and (evidence/admit-sample? source purpose {:attribute attr
+                                               :positions positions})
+       (allowance/admit! :positions purpose positions)))
+
 (defn- indexed-fanout
   ^long [source attr values]
   (reduce
     (fn [^long total value]
       (let [pattern (qresolve/resolve-pattern-lookup-refs
                       source [nil attr value])]
-        (saturating-add total (long (db/-count source pattern)))))
+        (saturating-add total (count-pattern source pattern))))
     0
     values))
 
@@ -237,7 +254,9 @@
 (defn- late-indexed-side-fanout
   [source attr side {:keys [probes values]}]
   (let [probes (long probes)]
-    (when (<= probes late-or-join-branch-probe-limit)
+    (when (and (<= probes late-or-join-branch-probe-limit)
+               (admit-counts? source attr :branch-pattern
+                              (if values probes 1)))
       (try
         (if (some? values)
           {:fanout
@@ -248,10 +267,10 @@
                                 [nil attr value])
                      resolved (qresolve/resolve-pattern-lookup-refs
                                 source pattern)]
-                 (saturating-add total (long (db/-count source resolved)))))
+                 (saturating-add total (count-pattern source resolved))))
              0 values)
            :confidence :counted}
-          (let [scan-count (long (db/-count source [nil attr nil]))
+          (let [scan-count (count-pattern source [nil attr nil])
                 estimated  (long
                              (Math/ceil
                                (* (double probes)
@@ -260,7 +279,13 @@
              :confidence :heuristic}))
         ;; Planning must not surface lookup-ref or storage errors from a clause
         ;; that normal source-order execution may never reach.
-        (catch Exception _ nil)))))
+        (catch InterruptedException e (throw e))
+        (catch Exception e
+          (when (or (= :query/timeout (:type (ex-data e)))
+                    (instance? java.util.concurrent.CancellationException e))
+            (throw e))
+          (parallel/check!)
+          nil)))))
 
 (defn- cached-late-side-estimate
   [cache source-sym source attr side {:keys [probes values]}]
@@ -544,7 +569,8 @@
   [context {:keys [source attr producers] :as union}]
   (when-let [source-db (get (:sources context) source)]
     (when (and (db/-searchable? source-db)
-               (not (get-in (db/-schema source-db) [attr :db/noindex])))
+               (not (get-in (db/-schema source-db) [attr :db/noindex]))
+               (admit-counts? source-db attr :indexed-union (count producers)))
       (let [{:keys [probes output]}
             (reduce
               (fn [{:keys [^long probes ^long output]} producer]
@@ -579,7 +605,10 @@
         (when-let [{:keys [source-db attr range] :as producer}
                    (indexed-range-candidate
                      context pending entity idx candidate)]
-          (when (legal? (:selected-idxs producer))
+          (when (and (legal? (:selected-idxs producer))
+                     (admit-counts? source-db attr :indexed-range
+                                    (inc (count (filter #(= :open (first %))
+                                                        range)))))
             (assoc producer :fanout
                    (indexed-range-fanout source-db attr range))))))
     pending))
@@ -653,16 +682,18 @@
                  (indexed-range-alternatives context pending entity legal?)))]
          ;; Count the incumbent only if a compatible producer is waiting.
          (when (seq alternatives)
-           (when-some [values (context-bound-values context value)]
-             (let [base    {:kind :bound-pattern :entity entity :clause clause
-                            :selected-idxs [0] :selected-clauses [clause]
-                            :probe-count (count values)
-                            :fanout (indexed-fanout source-db attr values)}
-                   choices (cons base (reverse alternatives))
-                   memo    (schedule/choose entity pending choices
-                                            #(producer-price context %))]
-               (when-let [plan (get-in memo [:selected :plan])]
-                 (assoc plan :decision (late-producer-decision memo)))))))))))
+           (when-let [values (context-bound-values context value)]
+             (when (admit-counts? source-db attr :bound-pattern (count values))
+               (let [base    {:kind :bound-pattern :entity entity :clause clause
+                              :selected-idxs [0] :selected-clauses [clause]
+                              :probe-count (count values)
+                              :fanout (indexed-fanout source-db attr values)}
+                     choices (cons base (reverse alternatives))
+                     memo    (schedule/choose entity pending choices
+                                              #(producer-price context %))]
+                 (when-let [plan (get-in memo [:selected :plan])]
+                   (assoc plan :decision
+                          (late-producer-decision memo))))))))))))
 
 (defn isolated-union-context
   [context clause]

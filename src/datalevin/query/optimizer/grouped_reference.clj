@@ -149,6 +149,37 @@
       (assoc pruned :scan-range bounded)
       (assoc original :scan-range full))))
 
+(defn choose-access
+  "Use the exact ID domain for both methods. Sample only when the scan
+  could win. A declined sample leaves the complete lookup available."
+  [{:keys [database ref-attr root-keys reference-rows]} ^long n bounds sample]
+  (let [full    {:window [[:closed c/v0] [:closed c/vmax]]
+                 :root-keys root-keys :reference-rows reference-rows}
+        bounded (when (and *range-pruning?*
+                           (pos? n)
+                           (evidence/admit-positions?
+                             database :group-bounds ref-attr 2))
+                  (bounds))
+        floor   (scan-costs full bounded n 0.0 0.0)
+        scope   (or bounded full)
+        draws   (min 128 (long (:reference-rows scope)))]
+    (cond
+      (or (zero? n)
+          (zero? (long reference-rows))
+          (<= (double (:lookup-upper-bound floor)) (double (:scan floor))))
+      [(assoc floor :access :lookup :scan-lower-bound? true)]
+
+      (not (evidence/admit-positions? database :group-postings ref-attr draws))
+      [(assoc floor :access :lookup :sample-declined? true)]
+
+      :else
+      (let [[keys postings samples] (sample scope draws)
+            costs (scan-costs full bounded n keys postings)]
+        [(assoc costs :estimated-live-keys keys :estimated-postings postings
+                :access (if (< (double (:scan costs)) (double (:lookup costs)))
+                          :scan :lookup))
+         (when (= scope (:scan-range costs)) samples)]))))
+
 (defn dynamic-ranges?
   "Estimate the busiest round-robin reader's share of qualifying roots.
   Samples are in posting order. Repeated observations of a root each

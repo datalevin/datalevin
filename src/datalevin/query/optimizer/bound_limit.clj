@@ -22,9 +22,6 @@
 (def ^:private ^:const max-probe-extension 512)
 (def ^:private ^:const max-retained-cells 65536)
 
-(defn- window-end ^long [^long offset ^long limit]
-  (+ offset (min limit (- Long/MAX_VALUE offset))))
-
 (defn probe-decision
   "Use the latest tranche's cost per distinct row to extend a live walk."
   [target work distinct previous]
@@ -127,7 +124,7 @@
              :steps     steps
              :limit     qlimit
              :offset    offset
-             :target    (window-end offset qlimit)
+             :target    (access/window-end offset qlimit)
              :max-rows  (quot max-retained-cells (max 1 (count find)))}))))))
 
 (defn plan

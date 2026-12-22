@@ -52,18 +52,23 @@
 (defn- ranked-entity
   "Read one (attribute, value) rank. A missing rank makes the walk abstain."
   [store attr value ^long rank]
+  (allowance/record! :terminal-walks :rank-read)
   (let [row   (ArrayList. 1)
         bound [:closed value]]
     (i/ave-tuples store row attr [[bound bound]] nil false (long-array [rank]))
     (when (= 1 (.size row))
       (aget ^objects (.get row 0) 0))))
 
+(defn- degree ^long [store attr key]
+  (allowance/record! :terminal-walks :degree-read)
+  (long (i/av-size store attr key)))
+
 (defn- all-walks-pass?
   [store root middle edge point threshold]
   (let [^List rows  (:result root)
         n           (long (if rows
                             (.size rows)
-                            (i/av-size store (:attr root) point)))
+                            (degree store (:attr root) point)))
         ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
                       (Random. (long seed))
                       (ThreadLocalRandom/current))]
@@ -73,7 +78,7 @@
         (let [rank (.nextLong rng n)
               a    (if rows (aget ^objects (.get rows (int rank)) 0)
                        (ranked-entity store (:attr root) point rank))
-              ab   (long (if a (i/av-size store (:attr middle) a) 0))
+              ab   (long (if a (degree store (:attr middle) a) 0))
               b    (when (pos? ab)
                      (ranked-entity store (:attr middle) a (.nextLong rng ab)))]
           ;; The root row and then one of its children were chosen uniformly.
@@ -82,7 +87,7 @@
           (when (and b
                      (> (* (double n)
                            ab
-                           (long (i/av-size store (:attr edge) b)))
+                           (degree store (:attr edge) b))
                         (double threshold)))
             (or (= walk 7)
                 (recur (inc walk)))))))))

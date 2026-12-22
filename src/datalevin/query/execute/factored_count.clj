@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
    [datalevin.scan :as cursor]
@@ -427,13 +428,13 @@
           (recur (inc j) (+ sum m)))
         (+ (* 4 n) (quot (* n sum) (* 6 (max 1 k))))))))
 
-(defn- filtered-access [lmdb ids scan-size]
-  (let [work (probe-work lmdb ids)]
-    {:access     (or *filter-access*
-                     (if (<= work (long scan-size)) :probe :scan))
-     :selected   (.size ^LongArrayList ids)
-     :probe-work work
-     :scan-work  scan-size}))
+(defn- filtered-access
+  [{:keys [database lmdb scan-size selector]} ^LongArrayList ids]
+  (let [n    (.size ids)
+        work (when (evidence/admit-positions?
+                     database :filtered-aggregate (:attr selector) (min n 8))
+               (probe-work lmdb ids))]
+    (runtime/filtered-access n scan-size work *filter-access*)))
 
 (defn- multiplicity
   "Every attribute must be present. Multiply only retained witnesses,
@@ -559,13 +560,13 @@
 
 (defn execute
   "Pin selection and counting to one reader. Replan on a schema change."
-  [context {:keys [lmdb schema-revision summary scan-size] :as choice}]
+  [context {:keys [lmdb schema-revision summary] :as choice}]
   (let [rtx (i/get-rtx lmdb)]
     (try
       (when (= (long schema-revision) (metadata/schema-revision lmdb))
         (let [ids    (when-let [selector (:selector choice)]
                        (selected-ids lmdb (:filter-props choice) selector))
-              access (when ids (filtered-access lmdb ids scan-size))]
+              access (when ids (filtered-access choice ids))]
           (try
             (let [result (reduce-branches choice ids access)]
               (assoc context :rels [] :late-clauses []

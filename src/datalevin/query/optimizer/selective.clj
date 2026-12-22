@@ -437,20 +437,23 @@
             false))))
 
 (defn- next-trial [kind context candidates]
-  ;; A trial is an evidence request. Its projected saving ranks the
-  ;; requests. Only a complete trial can enter the residual comparison.
+  ;; Keep the original positions even for two different trials on one
+  ;; clause. Only the winner may request materialization work.
   (let [pending (get-in context [:parsed-q :qorig-where])
         choices (map #(assoc % :idx (:clause-idx %)) (reverse candidates))
-        price   (fn [{:keys [saving]}]
-                  {:cost (- (double saving)) :size 1})
-        memo    (schedule/clause-memo kind pending choices price)
+        offers  (map (fn [{:keys [idx clause trial-kind] :as candidate}]
+                       {:kind (or trial-kind kind) :selected-idxs [idx]
+                        :selected-clauses [clause] :candidate candidate})
+                     choices)
+        price   (fn [{:keys [candidate]}]
+                  {:cost (- (double (:saving candidate))) :size 1})
+        memo    (schedule/choose nil pending offers price)
         id      (when (and trace/*trace*
                            (seq choices))
                   (trace/trials! kind choices memo))]
     (when-let [trial (schedule/selected-clause memo)]
-      (when (admit-trial? kind context trial)
-        (cond-> (assoc trial :clause-idx (:idx trial))
-          id (assoc ::trace/trial-id id))))))
+      (cond-> (assoc trial :clause-idx (:idx trial))
+        id (assoc ::trace/trial-id id)))))
 
 (defn- decide-rule-trial [planned candidate baseline-size baseline-cost]
   (let [trial     (try-selective-rule-anchor
@@ -481,42 +484,7 @@
          :physical-ir            (:physical-ir choice)
          :guardrail              (:guardrail trial)}]
     (record-selective-value-decision! decision)
-    (assoc (:context choice)
-           :datalevin.query-optimizer/selective-preplanned? true)))
-
-(defn materialize-selective-rule-anchors
-  "Materialize an exact non-recursive rule relation before planning when the
-   late rule would otherwise permit a much larger physical intermediate. A
-   forced inline expansion is used only to cost the alternative; execution
-   retains the rule's set-valued boundary."
-  [context]
-  (let [raw-candidates (selective-rule-anchor-candidates context)]
-    (if (empty? raw-candidates)
-      context
-      (let [planned       (if (some? (:late-clauses context))
-                            context
-                            (planned-context-for-cost context))
-            baseline-size (long (estimated-plan-size planned))
-            baseline-cost (double (estimated-context-work planned))]
-        (if (< baseline-size selective-rule-anchor-min-plan-size)
-          (do
-            (when trace/*trace*
-              (doseq [candidate raw-candidates]
-                (trace/skip! :rule-trial candidate :small-baseline)))
-            (assoc planned
-                   :datalevin.query-optimizer/selective-preplanned? true))
-          (let [candidates
-                (into []
-                      (keep #(cost-selective-rule-anchor
-                               planned baseline-size baseline-cost %))
-                      (selective-rule-anchor-candidates planned))]
-            (if-let [candidate (next-trial :rule-trial planned candidates)]
-              (trace/with-trial candidate
-                (decide-rule-trial planned candidate baseline-size
-                                   baseline-cost))
-              (assoc planned
-                     :datalevin.query-optimizer/selective-preplanned?
-                     true))))))))
+    (when selected? (:context choice))))
 
 (defn- decide-value-trial [context planned candidate ^double base-cost]
   (let [trial         (try-selective-value-candidate
@@ -549,49 +517,20 @@
     (record-selective-value-decision! decision)
     (when selected? [(:context trial) (:context choice)])))
 
-(defn- select-value-trial [context planned candidates ^double base-cost]
-  (loop [candidates candidates]
-    (when-let [candidate (next-trial :value-trial context candidates)]
-      (or (trace/with-trial candidate
-            (decide-value-trial context planned candidate base-cost))
-          (recur (remove #(= (:key candidate) (:key %)) candidates))))))
+(defn- value-offers [planned base-cost raw]
+  (let [[src entity] (standalone-entity-scan planned)
+        covered?     (fn [candidate]
+                       (when (and entity
+                                  (= src (:source-sym candidate))
+                                  (= entity (:entity-sym candidate)))
+                         (when trace/*trace*
+                           (trace/skip! :value-trial candidate
+                                        :standalone-scan))
+                         true))]
+    (costed-selective-value-candidates planned base-cost
+                                       (remove covered? raw))))
 
-(defn- materialize-selective-value-lookups*
-  "Cost non-unique constant AVE lookups as possible pre-planning entity
-   relations. A candidate first has to beat the normal plan step that would
-   introduce its entity. The fully propagated relation and residual plan must
-   then beat the unchanged plan before the rewrite is accepted."
-  [context]
-  (loop [context    context
-         preplanned nil]
-    (if-let [raw (seq (selective-value-candidates context))]
-      (let [planned         (or preplanned (planned-context-for-cost context))
-            [source entity] (standalone-entity-scan planned)
-            candidates
-            (if entity
-              (remove (fn [candidate]
-                        (when (and (= source (:source-sym candidate))
-                                   (= entity (:entity-sym candidate)))
-                          (when trace/*trace*
-                            (trace/skip! :value-trial candidate
-                                         :standalone-scan))
-                          true))
-                      raw)
-              raw)
-            selected        (when (seq candidates)
-                              (let [base-cost (estimated-context-work planned)]
-                                (select-value-trial context planned
-                                  (costed-selective-value-candidates
-                                    planned base-cost candidates) base-cost)))]
-        (if selected
-          (recur (first selected) (second selected))
-          (assoc planned :datalevin.query-optimizer/selective-preplanned?
-                 true)))
-      (cond-> (or preplanned context)
-        preplanned (assoc :datalevin.query-optimizer/selective-preplanned?
-                          true)))))
-
-(defn- decide-domain [planned candidate]
+(defn- domain-winner [planned candidate]
   (let [domain        (domains/materialize candidate)
         baseline-cost (estimated-context-work planned)
         trial         (when (and domain
@@ -627,23 +566,85 @@
                          (nil? trial) :insufficient-savings
                          selected? :lower-cost
                          :else :baseline-cheaper)}))
-    (assoc (:context choice)
-           :datalevin.query-optimizer/selective-preplanned? true)))
+    (when selected? (:context choice))))
+
+(defn- decide-domain [planned candidate]
+  (assoc (or (domain-winner planned candidate) planned)
+         :datalevin.query-optimizer/selective-preplanned? true))
 
 (defn- propagate-bounded-domain
-  [planned]
-  (let [candidate (domains/next-trial planned)]
-    (if (and candidate
-             (admit-trial? :domain-trial planned candidate))
-      (trace/with-trial candidate (decide-domain planned candidate))
-      planned)))
+  ([planned]
+   (let [candidate (domains/next-trial planned)]
+     (if (and candidate
+              (admit-trial? :domain-trial planned candidate)
+              (allowance/admit! :trials :domain-trial 1))
+       (trace/with-trial candidate (decide-domain planned candidate))
+       planned)))
+  ([planned candidate] (domain-winner planned candidate)))
+
+(defn- trial-offers [planned values rules size cost]
+  (let [domain (when (and (:plan planned)
+                          (not= #{} (:result-set planned)))
+                 (domains/next-trial planned))
+        rules  (if (< (long size) selective-rule-anchor-min-plan-size)
+                 (when trace/*trace*
+                   (doseq [rule rules]
+                     (trace/skip! :rule-trial rule :small-baseline)))
+                 (keep #(cost-selective-rule-anchor planned size cost %)
+                       rules))]
+    ;; The last occurrence wins a tie, including within each family.
+    (vec (concat (map #(assoc % :trial-kind :rule-trial) rules)
+                 (when domain
+                   [(assoc domain :trial-kind :domain-trial
+                           :clause-idx (:idx domain)
+                           :saving (:downstream-cost domain))])
+                 (map #(assoc % :trial-kind :value-trial)
+                      (value-offers planned cost values))))))
+
+(defn- run-trial [context planned candidate size cost]
+  (let [kind (:trial-kind candidate)]
+    (when (admit-trial? kind planned candidate)
+      (if (allowance/admit! :trials kind 1)
+        (trace/with-trial candidate
+          (case kind
+            :value-trial (decide-value-trial context planned candidate cost)
+            :rule-trial [nil (decide-rule-trial planned candidate size cost)]
+            :domain-trial [nil (propagate-bounded-domain planned candidate)]))
+        (when trace/*trace*
+          (trace/skip! kind candidate :budget))))))
+
+(defn- trial-round [context planned values rules]
+  (let [size (estimated-plan-size planned)
+        cost (estimated-context-work planned)]
+    (loop [offers (trial-offers planned values rules size cost)]
+      (when (seq offers)
+        (let [kinds (distinct (map :trial-kind offers))
+              kind  (if (next kinds) :mixed (first kinds))]
+          (when-let [candidate (next-trial kind planned offers)]
+            (let [[seed result] (run-trial context planned candidate size cost)]
+              (if result
+                [seed result]
+                (let [tried? (fn [offer]
+                               (and (= (:trial-kind candidate)
+                                       (:trial-kind offer))
+                                    (= (:key candidate) (:key offer))))]
+                  (recur (remove tried? offers)))))))))))
 
 (defn materialize-selective-value-lookups
-  "Compare selective anchors with the ordinary plan, then consider one bounded
-  dimension domain. Reuse the baseline when neither alternative wins."
+  "Compare value, domain and nonrecursive rule seeds on one baseline.
+  Keep the ordinary plan until a completed residual wins. Only a value
+  rewrite can restart discovery, since it removes its anchor clause."
   [context]
-  (let [planned (materialize-selective-value-lookups* context)]
-    (if (and (:plan planned)
-             (not= #{} (:result-set planned)))
-      (propagate-bounded-domain planned)
-      planned)))
+  (loop [context context
+         prior   nil]
+    (let [values (selective-value-candidates context)
+          rules  (selective-rule-anchor-candidates context)]
+      (if (or prior (seq values) (seq rules))
+        (let [planned       (or prior (planned-context-for-cost context))
+              [seed result] (when-not (= #{} (:result-set planned))
+                              (trial-round context planned values rules))]
+          (if seed
+            (recur seed result)
+            (assoc (or result planned)
+                   :datalevin.query-optimizer/selective-preplanned? true)))
+        context))))

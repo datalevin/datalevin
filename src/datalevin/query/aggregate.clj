@@ -13,6 +13,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]
    [datalevin.query.group :as group]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -164,6 +165,7 @@
         injective?        (volatile! true)
         ^List outer-ts    (:tuples outer-rel)]
     (dotimes [i (.size outer-ts)]
+      (when (zero? (bit-and i 1023)) (parallel/check!))
       (let [^objects tuple (.get outer-ts i)
             outer-key      (tuple-values tuple outer-key-i)
             group-key      (tuple-values tuple group-i)
@@ -252,6 +254,7 @@
                                          (not physical-identity-direct?))
                                 (object-array (count physical-plan)))]
         (dotimes [i (.size tuples)]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
           (let [^objects tuple (.get tuples i)
                 identity
                 (when check-identity?
@@ -298,6 +301,7 @@
       (let [^List tuples      (:tuples rel)
             ^ints outer-key-i outer-key-i]
         (dotimes [i (.size tuples)]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
           (let [^objects tuple (.get tuples i)
                 outer-key      (tuple-values tuple outer-key-i)
                 groups         (.get outer-groups outer-key)]
@@ -338,6 +342,7 @@
                                    value-var input-count producer-disjoint?)
           (sum-noninjective-producers producer-plans outer-groups group-vars
                                       value-var))]
+    (parallel/check!)
     (merge {:input-count    input-count
             :outer-count    outer-count
             :producer-count (count producers)}

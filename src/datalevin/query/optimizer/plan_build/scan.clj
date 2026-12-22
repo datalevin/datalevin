@@ -332,7 +332,10 @@
                  (sparse-reverse-links? db links (long (or (:mcount init) 0))))
         (let [k (min (long *root-sample-target*)
                      (long c/init-exec-size-threshold))]
-          (when-let [rows (sample-point-rows store init value k)]
+          ;; A short draw restarts the root sample. Reserve this attempt
+          ;; separately so the remaining allowance covers that restart.
+          (when-let [rows (when (allowance/admit! :positions :dimension-point k)
+                            (sample-point-rows store init value k))]
             (let [n         (.size ^List rows)
                   projected (when (= k n) (-sample step db rows))
                   kept      (when projected (.size ^List projected))]
@@ -452,25 +455,23 @@
     (cond-> sampled
       response (vary-meta update ::acq/sample-work merge (:work response)))))
 
-(defn- admitted-base-steps [steps db node]
-  (let [init (first steps)
-        n    (:mcount init)]
-    (if (and (> (long n) (long c/init-exec-size-threshold))
-             (acq/configured? db)
-             (exact-root-count node))
-      (let [request (acq/star-request db (first (:vars init)) node
-                                      (evidence/revision db) n)]
-        (case (acq/decide db request :sample #{:sample :skip})
-          :skip   steps
-          :sample (acquire-sample db steps node request)))
-      (native-base-steps steps db node))))
-
 (defn- sample-base-steps [steps db node]
-  (let [limit (long c/init-exec-size-threshold)]
-    (if (or (<= (long (:mcount (first steps))) limit)
-            (allowance/admit! :positions :star-sample limit))
-      (admitted-base-steps steps db node)
-      steps)))
+  (let [init  (first steps)
+        n     (long (:mcount init))
+        limit (long c/init-exec-size-threshold)]
+    (if (<= n limit)
+      (native-base-steps steps db node)
+      (let [request (when (and (acq/configured? db)
+                               (exact-root-count node))
+                      (acq/star-request db (first (:vars init)) node
+                                        (evidence/revision db) n))]
+        (cond
+          (and request
+               (= :skip (acq/decide db request :sample #{:sample :skip})))
+          steps
+          (not (allowance/admit! :positions :star-sample limit)) steps
+          request (acquire-sample db steps node request)
+          :else (native-base-steps steps db node))))))
 
 (defn- literal-like?
   [var form]

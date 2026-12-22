@@ -17,6 +17,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.shape :as shape]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.late
@@ -371,6 +372,7 @@
                                    [(long (attrs var)) false nil]))
                                vars)]
         (dotimes [i n]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
           (let [^objects tuple (.get tuples i)
                 projected      (object-array (count vars))]
             (dotimes [j (count plan)]
@@ -379,6 +381,7 @@
                       (if constant? constant (aget tuple (int idx))))))
             (when (.add seen (r/wrap-array projected))
               (.add output projected))))
+        (parallel/check!)
         (r/relation! (zipmap vars (range)) output)))))
 
 (defn- virtual-producer-fallback

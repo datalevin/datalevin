@@ -13,6 +13,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
@@ -212,6 +213,11 @@
                                (filter #(instance? Pattern %)
                                        (:qwhere parsed)))))
         memo    (memo/optimize :query demand {:kind kind :shape shape} family)]
-    (when (= kind (get-in memo [:selected :kind])) memo)))
+    ;; Reserve only after proving eligibility. Neither a point lookup
+    ;; nor a leased page offered to the memo is a speculative prefix.
+    (when (and (= kind (get-in memo [:selected :kind]))
+               (or (not (#{:bound-limit :bound-top-k :ordered-minimum} kind))
+                   (allowance/admit! :trials kind 1)))
+      memo)))
 
 (defn layout [memo] (get-in memo [:selected :plan :layout]))

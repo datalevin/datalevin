@@ -30,6 +30,8 @@
   ([explain?]
    (or *account*
        (let [limits (merge defaults *limits*)]
+         (when-not (every? defaults (keys limits))
+           (throw (ex-info "Invalid acquisition limits" {:limits limits})))
          (doseq [k (keys defaults)]
            (let [n (get limits k)]
              (when-not (and (int? n)
@@ -39,6 +41,7 @@
           :positions (AtomicLong. (long (:positions limits)))
           :trials (AtomicLong. (long (:trials limits)))
           :declines (AtomicLong.)
+          :decisions (when explain? (atom {}))
           :charges (when explain? (atom {}))}))))
 
 (defn constrained? []
@@ -69,10 +72,23 @@
       ok?)
     true))
 
+(defn admit-prior!
+  "A cache miss may reach legacy-fanout. Reserve the counter request,
+  the first 257 distinct keys and up to 256 sampled posting positions."
+  []
+  (admit! :positions :fanout-prior 514))
+
+(defn record!
+  "Count outcomes by fixed operation and reason. Never retain query data."
+  [operation reason]
+  (when-let [decisions (:decisions *account*)]
+    (swap! decisions update-in [operation reason] (fnil inc 0))))
+
 (defn report []
   (when-let [{:keys [limits charges] :as a} *account*]
     {:limits limits
      :remaining (update-vals (select-keys a (keys defaults))
                              #(.get ^AtomicLong %))
      :charges (when charges @charges)
+     :decisions (some-> (:decisions a) deref)
      :declines (.get ^AtomicLong (:declines a))}))

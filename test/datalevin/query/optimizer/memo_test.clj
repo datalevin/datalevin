@@ -209,3 +209,39 @@
         (is (= (mapv :type (:operators chosen))
                (mapv :op (:operators program))))
         (is (= (:fragment-cols chosen) (get-in program [:sink :columns])))))))
+
+(deftest extend-a-bound-root-without-repricing-its-fallback
+  (let [demand '{:basis #{?x ?e} :with #{?e} :quality :exact}
+        rows   '{:bindings #{?x ?e} :complete? true :quality :exact}
+        base   {:kind :access :cost 8 :properties rows
+                :plan {:fallback :ordinary}}
+        prior  {:logical-key :query :selected base
+                :frontier [base] :alternatives [base]}
+        family {:generate (fn [_ offers]
+                            (map (fn [[k cost]]
+                                   (memo/->Candidate k rows cost))
+                                 offers))
+                :price (fn [{:keys [payload kind]} _ _]
+                         {:cost payload :size 1 :plan {:kind kind}})
+                :lower (constantly
+                         '{:input {:op :access-rows :columns [?x ?e]}
+                           :operators []
+                           :sink {:op :residual-query :columns [?x ?e]}})
+                :bind (fn [plan _]
+                        (assoc plan :delivery
+                               (if (= :lost (:kind plan))
+                                 (assoc rows :bindings '#{?x})
+                                 rows)))
+                :bound-properties :delivery}
+        extend #(memo/extend-root prior demand % family)]
+    (doseq [offers [[[:lost 1] [:native 7]] [[:native 7] [:lost 1]]]]
+      (let [result (extend offers)]
+        (is (= :native (get-in result [:selected :kind])))
+        (is (= :lost (get-in result [:rejected 0 :kind])))
+        (is (= base (first (:alternatives result))))))
+    (is (identical? base (:selected (extend [[:lost 1] [:native 8]]))))
+    (is (identical? base (:selected (extend [[:native 9]]))))
+    (doseq [invalid [(assoc rows :bindings '#{?x})
+                     (assoc rows :complete? false) nil]]
+      (let [lost (assoc-in prior [:selected :plan :delivery] invalid)]
+        (is (nil? (memo/extend-root lost demand [[:native 9]] family)))))))

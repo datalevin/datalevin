@@ -10,6 +10,7 @@
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.evidence :as ev]
    [datalevin.query.optimizer.plan-build.join :as join]
@@ -1184,3 +1185,23 @@
                                   :done)
                                 10000 ::timeout)))
             (is (= expected (reduce!)))))))))
+
+(deftest exhausted-statistics-keep-only-existing-observations
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 8}
+                       {:db/id 2 :owner 1} {:db/id 3 :owner 1}])
+    (doseq [trace? [false true]]
+      (let [ratios (java.util.HashMap.)
+            prior  #(ev/fanout-prior @conn nil :owner ratios)]
+        (binding [allowance/*limits* {:positions 0}
+                  ev/*trace* (when trace?
+                               (atom {:observations [] :omitted 0 :work {}}))]
+          (binding [allowance/*account* (allowance/account true)]
+            (is (nil? (ev/distinct-values @conn :owner :group)))
+            (is (= 0 (ev/normalization-rows @conn nil :owner :join)))
+            (is (= (double c/magic-link-ratio) (prior)))
+            (is (.isEmpty ratios))
+            (is (= 3 (:declines (allowance/report))))
+            (.put ratios :owner 2.0)
+            (is (= 2.0 (prior)))
+            (is (= 3 (:declines (allowance/report))))))))))

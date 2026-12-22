@@ -6,6 +6,8 @@
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.factored-count :as factored]
+   [datalevin.query.execute.late :as late]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.rules :as rules]
@@ -127,6 +129,20 @@
               plan (compare-plan db self)]
           (is (= -3 (:result plan)))
           (is (= 5 (get-in plan [:fused-aggregation :input-tuples])))))
+      (testing "declining a filtered probe preserves the selector and witnesses"
+        (let [query '[:find (sum ?i) . :with ?p
+                      :where [?p :i ?i] [?p :l ?l]
+                      [?p :k ?k] [(<= 3 ?k 4)]]
+              run   (d/prepare-q db query)
+              check #(d/explain {:run? true :evidence? true} query db)
+              full  (check)
+              path  [:evidence :allowance :charges :filtered-aggregate]]
+          (is (pos? (long (:positions (get-in full path)))))
+          (binding [allowance/*limits* {:positions 0 :trials 0}]
+            (let [zero (check)]
+              (is (= -1 (:result full) (:result zero) (run []) (d/q query db)))
+              (is (= 1 (:declined (get-in zero path))))
+              (is (= :scan (get-in zero [:fused-aggregation :access])))))))
       (testing "overlapping range matches contribute once on both paths"
         (doseq [access [:scan :probe]]
           (binding [factored/*filter-access* access]
@@ -235,7 +251,42 @@
                                      [7 [] []]]]
           (when hide
             (d/transact! conn [{:db/id hide :hidden true}]))
-          (doseq [[view form prepared] runs]
-            (let [expected (if (= page form) pages groups)]
+          (doseq [[view form prepared] runs
+                  limits [allowance/defaults {:positions 0 :trials 0}]
+                  :let [expected (if (= page form) pages groups)]]
+            (binding [allowance/*limits* limits]
               (is (= expected (d/q form view) (prepared [])
                      (:result (d/explain {:run? true} form view)))))))))))
+
+(deftest late-branches-respect-guards-and-propagate-errors
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :i [0 2]} {:db/id 2 :l [3]}])
+    (doseq [limits [allowance/defaults {:positions 0 :trials 0}]
+            guard  ['(pos? ?v) '(zero? ?v)]]
+      (binding [allowance/*limits* limits]
+        (let [branch (list 'and '[?e :i ?v] [guard] '[(quot 12 ?v) ?n])
+              form   (conj '[:find ?e ?n :where]
+                           (list 'or-join '[?e ?n] branch '[?e :l ?n]))
+              run    (d/prepare-q @conn form)]
+          (doseq [call [#(d/q form @conn)
+                        #(run [])
+                        #(:result (d/explain {:run? true} form @conn))]]
+            (if (= 'pos? (first guard))
+              (is (= #{[1 6] [2 3]} (set (call))))
+              (is (thrown? ArithmeticException (call))))))))))
+
+(deftest branch-estimates-share-the-invocation-budget
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :i [2]} {:db/id 2 :i [2] :l [3]}])
+    (doseq [[limit selected] [[0 0] [1 0] [2 1]]]
+      (binding [allowance/*limits* {:positions limit}]
+        (binding [allowance/*account* (allowance/account true)]
+          (let [context {:sources {'$ @conn}}
+                pending '[[?e :i 2] [?e :l 3]]
+                choose  (late/late-or-join-branch-selector
+                          '(or-join [?e] (and [?e :i 2] [?e :l 3]) [?e :k 4]))]
+            (is (= selected (choose context pending [0 1])))
+            (let [after (allowance/report)]
+              (is (zero? (long (get-in after [:remaining :positions]))))
+              (is (= selected (choose context pending [0 1])))
+              (is (= after (allowance/report))))))))))

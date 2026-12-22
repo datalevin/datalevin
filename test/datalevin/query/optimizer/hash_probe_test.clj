@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.test.core :refer [db-fixture]])
@@ -29,6 +30,15 @@
         (is (= :scan (:method dense)))
         (is (= 1024 (:degree-lookups dense)))
         (is (= [[0 1024]] @calls)))
+      (binding [allowance/*limits* {:positions 1024}]
+        (binding [allowance/*account* (allowance/account true)]
+          (let [partial (choose @conn 1)
+                report  (allowance/report)]
+            (is (= [:scan :budget 1024]
+                   ((juxt :method :reason :degree-lookups) partial)))
+            (is (= [[0 1024]] @calls))
+            (is (= {:positions 1024 :declined 1}
+                   (get-in report [:charges :hash-probe]))))))
       (let [sparse (choose @conn 1)]
         (is (= :probe (:method sparse)))
         (is (= 1025 (:degree-lookups sparse)))

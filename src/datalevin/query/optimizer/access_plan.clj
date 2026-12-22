@@ -849,22 +849,16 @@
           scan-rows       (qaccess/estimate-scan-rows estimate)
           output-rows     (qaccess/estimate-output-rows estimate)
           adaptive?       (qaccess/adaptive-demand? path demand)
+          threshold       (long c/init-exec-size-threshold)
+          request-size    (min range-rows threshold
+                               (long (or (:sample-size work) threshold)))
           sample?         (and (qaccess/planning-sample? path)
-                               (pos? range-rows)
+                               (pos? request-size)
                                (evidence/admit-sample?
                                  db :access-sample (:qorig-where parsed-q))
                                (allowance/admit!
-                                 :positions :access-sample
-                                 (min range-rows
-                                      (long c/init-exec-size-threshold)
-                                      (long (or (:sample-size work)
-                                                c/init-exec-size-threshold)))))
-          sample-size     (if sample?
-                            (long (min range-rows
-                                       (long c/init-exec-size-threshold)
-                                       (long (or (:sample-size work)
-                                                 c/init-exec-size-threshold))))
-                            0)
+                                 :positions :access-sample request-size))
+          sample-size     (if sample? request-size 0)
           bounded-sample? (and sample?
                                (number? sample-cost-budget)
                                (Double/isFinite

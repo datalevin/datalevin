@@ -13,10 +13,17 @@
    [datalevin.core :as d]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.aggregate :as aggregate]
    [datalevin.query.execute.column-join :as join]
+   [datalevin.query.execute.group-reduction :as groups]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.grouped-reference :as grouped]
+   [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.optimizer.triangle :as triangle]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan :as plan]
+   [datalevin.relation :as r]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [datalevin.cpp ColumnLookupJoin]
@@ -86,3 +93,104 @@
         (binding [join/*build-sources* #{}]
           (is (= :done (probe (version @conn) (constantly :done))))
           (is (= [[:tuples 20]] @calls)))))))
+
+(deftest column-exchange-retargets-the-posting-guard
+  (let [link (plan/map->LinkStep
+               '{:cols [?e ?left ?right ?next] :index 1 :posting-guard-index 2
+                 :posting-guard :guard :var ?next :attr :edge})
+        move #(#'deferred/swap-step-columns % 1 2)
+        step (move link)]
+    (is (= '?left (get (:cols step) (:index step))))
+    (is (= '?right (get (:cols step) (:posting-guard-index step))))
+    (is (= link (move step)))
+    (is (not (#'deferred/swappable-tail? [{:steps [link]}]
+                                         '[?e ?right ?left])))))
+
+(deftest cancellation-after-a-partial-chain-probe
+  (with-open [^Closeable conn
+              (d/create-conn nil {:parent {:db/valueType :db.type/ref}
+                                  :code   {:db/valueType :db.type/long}}
+                             {:wal? false})]
+    (d/transact! conn [{:db/id 1 :parent 3} {:db/id 2 :parent 3}
+                       {:db/id 3 :code 10}])
+    (let [before (version @conn)
+          calls  (atom [])
+          probe  (fn [revision finish]
+                   (join/with-hash
+                     @conn revision (db/-schema @conn)
+                     {:path [:parent :code] :limit 16}
+                     (fn [^ColumnLookupJoin table mode]
+                       (swap! calls conj [mode (.lookup table 1)])
+                       (finish))))]
+      (binding [join/*build-sources* #{:ave}
+                parallel/*failure* (atom nil)]
+        (is (thrown? InterruptedException
+                     (probe before #(reset! parallel/*failure* :cancel))))
+        (is (= [[:ave 10]] @calls)))
+      (d/transact! conn [{:db/id 3 :code 20}])
+      (is (nil? (probe before (constantly :stale))))
+      (is (= :done (probe (version @conn) (constantly :done))))
+      (is (= [[:ave 10] [:ave 20]] @calls)))))
+
+(deftest virtual-producers-publish-only-after-completion
+  (let [outer     (r/relation! '{?e 0} [(object-array [1])])
+        reads     (atom 0)
+        tuples    (proxy [java.util.AbstractList] []
+                    (size [] 2048)
+                    (get [i]
+                      (when (and (= (swap! reads inc) 2)
+                                 parallel/*failure*)
+                        (reset! parallel/*failure* :cancel))
+                      (object-array [1 i])))
+        producer  {:rel {:attrs '{?e 0 ?w 1} :tuples tuples}
+                   :constants '{?v 2} :distinct? false}
+        variables '[?e ?w ?v]
+        group     '{:outer-key-vars [?e] :group-vars [?e]
+                    :with-vars [?w] :value-var ?v}
+        reduce!   #(aggregate/keyed-sum-producers outer [producer] group)
+        replay!   #(#'groups/materialize-virtual-producer producer variables)]
+    (doseq [attempt [reduce! replay!]]
+      (reset! reads 0)
+      (binding [parallel/*failure* (atom nil)]
+        (is (thrown? InterruptedException (attempt)))
+        (is (= 1024 @reads))))
+    (is (= 2048 (count (:tuples (replay!)))))
+    (is (= [[1 4096]] (mapv vec (:tuples (:relation (reduce!))))))))
+
+(deftest invalid-search-limits
+  (doseq [limits [{:positions -1} {:trials 0.1} {:trial 0}]]
+    (binding [allowance/*limits* limits]
+      (is (thrown? clojure.lang.ExceptionInfo (allowance/account))))))
+
+(deftest concurrent-reservations-and-nested-plans
+  (binding [allowance/*limits* {:positions 32 :trials 1}]
+    (binding [allowance/*account* (allowance/account true)]
+      (let [workers (mapv (fn [kind]
+                            (future
+                              (binding [allowance/*account* (allowance/account)]
+                                (allowance/admit! :positions kind 16))))
+                          [:degrees :placement :terminal-walks :hash-probe])]
+        (is (= 2 (count (filter deref workers))))
+        (is (allowance/admit! :trials :value-trial 1))
+        (is (not (allowance/admit! :trials :propagation 1)))
+        (let [report (allowance/report)]
+          (is (= {:trials 0 :positions 0} (:remaining report)))
+          (is (= 3 (:declines report)))
+          (is (= 32 (reduce + (keep :positions (vals (:charges report)))))))))))
+
+(deftest grouped-lookup-remains-available-after-a-refused-sample
+  (let [plan  {:root-keys 10 :reference-rows 10000 :ref-attr :ref}
+        reads (atom [])
+        run   #(first (grouped/choose-access
+                        plan 5000 (fn [] (swap! reads conj :bounds) nil)
+                        (fn [_ n] (swap! reads conj n) [1.0 10.0 nil])))]
+    (doseq [[budget expected calls] [[0 :lookup []]
+                                     [2 :lookup [:bounds]]
+                                     [130 :scan [:bounds 128]]]]
+      (reset! reads [])
+      (binding [allowance/*limits* {:positions budget}]
+        (binding [allowance/*account* (allowance/account true)]
+          (is (= expected (:access (run))))
+          (is (= calls @reads))
+          (is (zero? (long (get-in (allowance/report)
+                                   [:remaining :positions])))))))))

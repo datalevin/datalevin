@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :as est]
    [datalevin.query.optimizer.posting-sample :as sample]
    [datalevin.query.plan :as p]
@@ -194,7 +195,10 @@
   (let [schema (db/-schema database)
         end    (apply max (keys sites))]
     (loop [i      0
-           cohort (root-sample database (first steps) limit)
+           cohort (when (evidence/admit-positions?
+                          database :live-projection (keys sites)
+                          (* (long limit) (+ 1 (long end) (* 2 (count sites)))))
+                    (root-sample database (first steps) limit))
            out    {}]
       (if (and cohort
                (seq (first cohort)))
@@ -230,7 +234,10 @@
                  (nil? (:val init))
                  (nil? (:sample init))
                  (>= (long (or (:mcount init) 0))
-                     (long c/init-exec-size-threshold)))
+                     (long c/init-exec-size-threshold))
+                 (evidence/admit-positions?
+                   database :projection-root (:attr init)
+                   (long c/init-exec-size-threshold)))
           (assoc-in steps [0 :sample] (p/step-sample init database nil))
           steps)
         first-pass (measurements database steps sites sample/sample-limit)

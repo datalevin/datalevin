@@ -37,8 +37,6 @@
 (def flip-ranges qrewrite/flip-ranges)
 (def intersect-ranges qrewrite/intersect-ranges)
 (def materialize-input-bound-patterns qbound/materialize-input-bound-patterns)
-(def materialize-selective-rule-anchors
-  qselective/materialize-selective-rule-anchors)
 (def materialize-selective-value-lookups
   qselective/materialize-selective-value-lookups)
 (def plan-access-joins qaccess/plan-access-joins)

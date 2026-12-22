@@ -419,6 +419,7 @@
     (cond-> (update step :cols swap-cols)
       (some? (:index step)) (update :index swap-index)
       (some? (:fidx step)) (update :fidx swap-index)
+      (:posting-guard-index step) (update :posting-guard-index swap-index)
       (:in-cols step) (update :in-cols swap-cols)
       (:attrs-v step) (update :attrs-v swap-attrs)
       (:cost-attrs-v step) (update :cost-attrs-v swap-attrs)
@@ -462,18 +463,19 @@
               (not= :db.cardinality/many (:db/cardinality (get schema pa)))))))
 
 (defn- swappable-tail?
-  [tail ^long b]
-  ;; These operators preserve their input column prefix.
-  (every? (fn [plan]
-            (every? (fn [step]
-                      (and (#{:merge :link :hash-join} (qplan/step-type step))
-                           (< b (count (:cols step)))
-                           (or (nil? (:in-cols step))
-                               (< b (count (:in-cols step))))
-                           (not (:result step))
-                           (not (:sample step))))
-                    (:steps plan)))
-          tail))
+  [tail prefix]
+  ;; A valid width does not establish the identities of the moved slots.
+  (let [preserves? #(= prefix (vec (take (count prefix) %)))]
+    (every? (fn [plan]
+              (every? (fn [step]
+                        (and (#{:merge :link :hash-join} (qplan/step-type step))
+                             (preserves? (:cols step))
+                             (or (nil? (:in-cols step))
+                                 (preserves? (:in-cols step)))
+                             (not (:result step))
+                             (not (:sample step))))
+                      (:steps plan)))
+            tail)))
 
 (defn- reorder-profitable-filter
   [trace idx input projection filter-step n m]
@@ -489,19 +491,21 @@
             a    (count (:cols input))
             b    (inc a)
             tail (subvec trace (inc idx))]
-        (when (swappable-tail? tail b)
+        (when (and (= (:cols input) (vec (take a (:cols projection))))
+                   (= (:cols projection) (vec (take b (:cols filter-step))))
+                   (swappable-tail? tail (:cols filter-step)))
           (let [previous (nth trace (dec idx))
                 current  (nth trace idx)
                 before   (:steps previous)
                 early
-                (assoc filter-step
+                (assoc (dissoc filter-step :eav-provenance)
                        :in (:in projection) :out (:out projection)
                        :cols (conj (:cols input)
                                    (nth (:cols filter-step) b))
                        :strata (conj (:strata input)
                                      (set (:vars filter-step))))
                 fetch
-                (assoc projection
+                (assoc (dissoc projection :eav-provenance)
                        :in (:in filter-step) :out (:out filter-step)
                        :cols (assoc (:cols filter-step)
                                     a (nth (:cols filter-step) b)
