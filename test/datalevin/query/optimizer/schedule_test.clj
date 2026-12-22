@@ -33,6 +33,14 @@
       (is (= :unsatisfied-properties (get-in retry [:rejected 0 :reason])))
       (is (every? #{'?e} @prices)))))
 
+(deftest equal-clauses-cannot-exchange-positions
+  (let [clause '[?e :x ?v]
+        choice {:kind :resolve-clause :selected-idxs [0]
+                :selected-clauses [clause]
+                :candidate {:idx 1 :clause clause}}]
+    (is (nil? (schedule/choose nil [clause clause] [choice]
+                               (constantly {:cost 1 :size 1}))))))
+
 (deftest deferred-scan-binds-the-remaining-clause-position
   (let [node   {:bound [{:attr :id :count 10}]
                 :free  [{:attr :x :count 7} {:attr :y :count 7}]}

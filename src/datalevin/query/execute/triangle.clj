@@ -95,13 +95,13 @@
       (zipmap labels (map count rows)))))
 
 (defn- large-inputs? [sizes]
-  (<= index/min-driver-rows (long (apply min (vals sizes)))))
+  (<= planner/min-driver-rows (long (apply min (vals sizes)))))
 
 (defn- relation-plan
   [sources relations cycle? columns]
   (when-let [sizes (relation-sizes sources relations)]
     (when (and (large-inputs? sizes)
-               (index/hash-fits? sizes relations cycle?))
+               (planner/hash-fits? sizes relations cycle?))
       {:relations relations
        :columns   columns
        :summary   {:input-rows (reduce + (vals sizes))}})))
@@ -220,7 +220,7 @@
         ;; would exceed eight times the estimated first binary stage.
         (when-let [size (get-in plan ['$ 0 0 :size])]
           (let [budget (* 8 (long size))]
-            (when (<= index/min-driver-rows budget)
+            (when (<= planner/min-driver-rows budget)
               (when-let [choice (fragment context true where)]
                 (when (<= (long (first (:input-rows (:summary choice))))
                           budget)

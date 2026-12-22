@@ -99,6 +99,21 @@
                  (update trace :omitted inc))))))
   observation)
 
+(defn admit-sample?
+  "Offer optional work on the current reader. A veto cannot suppress
+  required execution. Describe the scope only for an installed policy."
+  [database quantity scope]
+  (or (not (instance? DB database))
+      (nil? (acq/policy database))
+      (let [request {:quantity quantity :scope (pop/describe scope)
+                     :revision (revision database)}
+            choice  (acq/decide database request :sample #{:sample :skip})]
+        (when (and *trace*
+                   (= :skip choice))
+          (record! (assoc request :acquisition :skipped :kind :unknown
+                          :work {})))
+        (= :sample choice))))
+
 (defn- prediction
   [provider request]
   (let [answer ((:invoke provider) request)]

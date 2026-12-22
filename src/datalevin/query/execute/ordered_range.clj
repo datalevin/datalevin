@@ -345,7 +345,7 @@
           encoded?
           (fn [database _ _ demand start-value _]
             (fn [out]
-              ;; Recheck the layout after run-query refreshes the store.
+              ;; Check the schema and endpoint on every pinned read.
               (if-let [[layout path] (bind-layout database start-value)]
                 (if-let [page (select-page database path demand start-value)]
                   (write-key-page! out database layout page)
@@ -373,10 +373,10 @@
       (or (when (or (not check-offset?) (zero? (long (:qoffset resolved-q))))
             (when-some [start-value (start inputs)]
               (when-let [database (get-db inputs)]
-                (when-let [[layout path] (bind-layout database start-value)]
-                  (let [demand (access/top-k-demand
-                                 ordering (:qoffset resolved-q)
-                                 (:qlimit resolved-q))]
+                (let [demand (access/top-k-demand
+                               ordering (:qoffset resolved-q)
+                               (:qlimit resolved-q))]
+                  (when-let [[layout path] (bind-layout database start-value)]
                     (read-page database layout path demand start-value
                                inputs))))))
           unsupported))))
@@ -417,3 +417,13 @@
       (when (and (seq (:fields shape))
                  (empty? (:pulls shape)))
         (prepare-range-reader parsed-q shape true)))))
+
+(defn transport-writer
+  "If a local range declines, run the general reader inside the transport
+  snapshot on each write. Never retain a materialized page across retries."
+  [reader resolved inputs]
+  (let [write (reader resolved inputs)]
+    (if (and (identical? unsupported write)
+             (encoded-range-db inputs))
+      (constantly unsupported)
+      write)))

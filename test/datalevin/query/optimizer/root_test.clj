@@ -11,8 +11,10 @@
   (:require
    [clojure.edn :as edn]
    [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.bits :as bits]
    [datalevin.core :as d]
    [datalevin.parser :as dp]
+   [datalevin.query :as query]
    [datalevin.query.access :as access]
    [datalevin.query.access.ave :as ave]
    [datalevin.query.execute :as execute]
@@ -295,7 +297,12 @@
     (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
       (d/transact! conn [{:v "😀" :n 1} {:v "Ａ" :n 2}])
       (is (identical? point/unsupported (encode parsed [@conn])))
-      (is (= [["😀" 1]] ((d/prepare-q @conn query) []))))))
+      (is (= [["😀" 1]] ((d/prepare-q @conn query) [])))
+      (let [result ((query/query-reader query) @conn [@conn] true)
+            decode #(bits/deserialize (bits/serialize result))]
+        (is (= [["😀" 1]] (decode)))
+        (d/transact! conn [[:db/add [:v "😀"] :n 3]])
+        (is (= [["😀" 3]] (decode)))))))
 
 (deftest ordered-pages-recheck-numeric-endpoints
   (doseq [[type convert lower idx] [[:db.type/long long 0.5 1]

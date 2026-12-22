@@ -251,6 +251,11 @@
         before      (:cols (peek (:steps previous)))
         driver      (join/key-variable source link)]
     (when (and (some? driver)
+               (= key (.-index choice))
+               (= (count before) (get-in (.-physical-ir input) [:input :width]))
+               (= (:type link)
+                  (get-in (.-physical-ir input) [:operators 0 :link]))
+               (= kernel (ir/join-kernel (.-kind choice)))
                (= driver (scan/col-var (get before key))))
       (let [plan  (case kernel
                     :attribute-group
@@ -752,3 +757,12 @@
           (evidence/trace-join-retry! (:kind choice) (:kind fallback)
                                       (some? retry)))
         retry))))
+
+(defn indexed-extension
+  "Rebuild a fixed indexed suffix through the normal binding checks.
+  Reordering cannot change the physical join or drop its target."
+  [database previous source output link index base estimates]
+  (let [demand (assoc complete :required-vars #{(:tgt link)})
+        facts  (Extension. previous link index base estimates false)
+        choice (price indexed demand facts)]
+    (materialize database previous source output choice)))

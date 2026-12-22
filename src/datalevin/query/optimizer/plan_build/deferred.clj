@@ -16,6 +16,8 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-round final-plan-size]]
    [datalevin.query.optimizer.plan-build.scan
@@ -300,19 +302,42 @@
        :estimated-selectivity selectivity})
     (sort-by (comp str key) groups)))
 
+(defn- component-bindings [trace]
+  (set (keys (qplan/cols->attrs (:cols (peek (:steps (last trace))))))))
+
+(defn- choose-component
+  "Deferring a filter can drop rows even if nobody projects its value.
+  Require every removed group exactly once as well as the final bindings."
+  [eager grouped groups margin]
+  (let [vars     (component-bindings eager)
+        demand   {:required-vars vars :quality :exact :complete? true}
+        present  (keep :attribute-group (mapcat :steps grouped))
+        valid?   (and (seq grouped)
+                      (not-any? nil? grouped)
+                      (= (count groups) (count present))
+                      (= (set (keys groups)) (set present)))
+        base     {:kind :eager :properties (delivery/rows vars)
+                  :cost (final-plan-cost eager)}
+        rival    (when valid?
+                   {:kind :deferred
+                    :properties (delivery/rows (component-bindings grouped))
+                    :cost (final-plan-cost grouped)})]
+    (:kind (memo/choose-realized demand base (if rival [rival] [])
+                                 (double margin)))))
+
 (defn component-plan-alternatives
   [plan-component db sources rules nodes incoming-counts required-vars
    component deferred]
   (let [{eager :plan :as eager-choice}
         (plan-component db sources rules nodes incoming-counts
                         required-vars component deferred)
-        classified (when (hash-join-plan-trace? eager)
+        classified (when (and (not-any? nil? eager)
+                              (hash-join-plan-trace? eager))
                      (classify-attribute-groups
                        db nodes component (post-hash-merge-attrs eager)))]
     (if-not classified
       eager-choice
-      (let [eager-valid? (not (some nil? eager))
-            eager-cost   (when eager-valid? (final-plan-cost eager))
+      (let [eager-cost   (final-plan-cost eager)
             potential    (attribute-group-potential-savings
                            eager (:groups classified))
             min-saving   (* (double eager-cost)
@@ -344,12 +369,10 @@
                                               (vals grouped-placements)))
                 grouped-cost       (when grouped-valid?
                                      (final-plan-cost grouped))
-                selected-kind      (if (and grouped-valid?
-                                            (or (not eager-valid?)
-                                                (< (double grouped-cost)
-                                                   (- (double eager-cost)
-                                                      min-saving))))
-                                     :deferred
+                selected-kind      (if grouped-valid?
+                                     (choose-component
+                                       eager grouped (:groups classified)
+                                       min-saving)
                                      :eager)
                 selected           (if (= :deferred selected-kind)
                                      grouped
@@ -373,7 +396,7 @@
               :alternatives
               (cond-> [{:kind :eager
                         :cost eager-cost
-                        :size (when eager-valid? (final-plan-size eager))}]
+                        :size (final-plan-size eager)}]
                 grouped-valid?
                 (conj {:kind :deferred
                        :cost grouped-cost

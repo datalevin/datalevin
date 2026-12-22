@@ -90,10 +90,26 @@
           [plan []] late-clauses)]
     (assoc context :plan planned :late-clauses late)))
 
+(defn checked-placement
+  "A cached or freshly priced schedule must place every occurrence at a
+  stage binding its keys. Grouping has already proved the last stage legal."
+  [plans clauses decision]
+  (let [sites (or (:placements decision)
+                  (repeat (count clauses) (:site decision)))]
+    (if (and (= (count clauses) (count sites))
+             (every? (fn [[site clause]]
+                       (and (nat-int? site)
+                            (component-binds-vars?
+                              [(get plans site)] (shape/not-join-vars clause))))
+                     (map vector sites clauses)))
+      decision
+      {:site (dec (count plans)) :strategy :late :reason :invalid-placement})))
+
 (defn- add-not-join-steps
   [place-existence {:keys [sources rules] :as context} src plans clauses]
   (let [plans    (vec plans)
-        decision (place-existence context src plans clauses)
+        decision (checked-placement
+                   plans clauses (place-existence context src plans clauses))
         sites    (or (:placements decision)
                      (repeat (count clauses) (:site decision)))
         planned

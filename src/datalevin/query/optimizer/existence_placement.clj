@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.existence-placement
   "Bounded work samples for placing keyed existence filters."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -85,6 +86,8 @@
   (let [used (long @budget)]
     (when (> n (- (long *max-rows*) used)) (unsupported! :sample-budget))
     (when *budget* (reserve! *budget* n))
+    (when-not (allowance/admit! :positions :placement n)
+      (unsupported! :sample-budget))
     (when *work* (vswap! *work* update operation (fnil + 0) n))
     (vreset! budget (+ used n))))
 
@@ -591,6 +594,59 @@
                 :when price]
             price))))
 
+(defn- schedule-price
+  "Estimate a complete schedule. At each new site replay earlier checks
+  on that site's sample before measuring the next checks. Only the latter
+  are execution work. All observations consume the acquisition budget."
+  [database clauses budget states ready placements]
+  (let [groups (group-by placements (range (count clauses)))]
+    (loop [sites (sort (keys groups))
+           prior []
+           start 0.0
+           share 1.0
+           cost  0.0
+           work  0.0]
+      (if-let [i (first sites)]
+        (when (every? (set (ready i)) prior)
+          (let [state (states i)
+                rel   (check-input state)
+                input (:rel (filters database rel (map clauses prior) budget))
+                n     (.size ^List (:tuples input))]
+            ;; A sample with no survivors cannot price the conditional work.
+            (when (pos? n)
+              (let [batch  (groups i)
+                    result (filters database input (map clauses batch) budget)
+                    rows   (.size ^List (:tuples (:rel result)))
+                    at     (double (:work state))
+                    check  (* share (/ (double (:rows state)) n)
+                              (double (:work result)))
+                    yield  (/ (double (inc rows)) (+ n 2.0))]
+                (recur (next sites) (into prior batch) at (* share yield)
+                       (+ cost (* share (- at start)) check)
+                       (+ work check))))))
+        {:placements placements :existence-cost work
+         :cost (+ cost (* share (- (double (:work (peek states))) start)))}))))
+
+(defn- multiple-prices
+  "Bound search to one move per occurrence and one joint move. Always
+  retain the source-order all-late completion for the stability check."
+  [database clauses budget states ready]
+  (let [last-site (dec (count states))
+        late      (vec (repeat (count clauses) last-site))
+        earliest  (reduce-kv
+                    (fn [sites i indices]
+                      (reduce #(assoc %1 %2 (min (long (%1 %2)) (long i)))
+                              sites indices))
+                    late ready)
+        moves     (keep-indexed (fn [i site]
+                                  (when (not= site last-site)
+                                    (assoc late i site)))
+                                earliest)
+        plans     (distinct (cons earliest moves))
+        price     #(schedule-price database clauses budget states ready %)
+        baseline  (price late)]
+    (conj (into [] (comp (remove #{late}) (keep price)) plans) baseline)))
+
 (defn choose-placement
   "Apply the stability margin once, against the original late placement."
   ([alternatives] (choose-placement alternatives (peek alternatives)))
@@ -603,10 +659,18 @@
 
 (defn- price-order [database clauses budget {:keys [plan sites ready]}]
   (try
+    (when-not (evidence/admit-sample? database :existence-placement clauses)
+      (unsupported! :policy))
     (let [states (snapshots database plan budget)]
       {:alternatives
-       (if ready
-         (pair-prices database clauses budget states ready)
+       (cond
+         (and ready
+              (< 2 (count clauses)))
+         (multiple-prices database clauses budget states ready)
+
+         ready (pair-prices database clauses budget states ready)
+
+         :else
          (mapv (fn [site]
                  (let [input (check-input (states site))]
                    (price-site states site (filters database input clauses
@@ -958,7 +1022,9 @@
                                      (assoc % :price-work *work*))
                                   acquisition/initial-price))
                        first)]
-        (when (or rival (seq (:early base)))
+        (when (and (or rival (seq (:early base)))
+                   (evidence/admit-sample?
+                     database :prefix-placement [clause check]))
           (let [plans  (share-prefix
                          (cond-> [(assoc base :original? true)]
                            rival (conj rival)))
@@ -1006,7 +1072,7 @@
   (let [sites (legal-sites plans entries)]
     (when (= (peek sites) (dec (count plans)))
       (cond-> {:order (order-key plans) :plan plans :sites sites}
-        (= 2 (count entries))
+        (< 1 (count entries))
         (assoc :ready (mapv #(ready-indices % entries) plans))))))
 
 (defn- first-ready [{:keys [sites ready]}]

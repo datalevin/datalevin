@@ -17,6 +17,7 @@
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.lmdb :as l]
+   [datalevin.query.optimizer.triangle :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
    [datalevin.storage.metadata :as metadata]
@@ -33,51 +34,12 @@
   "Force :postings or :hash for comparisons within the memory budget."
   nil)
 
-(def ^:const min-driver-rows 256)
-
 (defn- ref-attr [lmdb rtx attr]
   (let [props (custom/metadata-value-at lmdb rtx c/schema attr :attr)]
     (when (and (= :db.type/ref (:db/valueType props))
                (integer? (:db/aid props))
                (not (:db/noindex props)))
       props)))
-
-(defn hash-fits?
-  "Allow one neighbor set per source ID. A reverse closing edge needs
-  another index only if the same relation is also traversed forward."
-  [sizes [ab bc ac] cycle?]
-  (let [extra (if (and cycle?
-                       (or (= ac ab)
-                           (= ac bc)))
-                (long (sizes ac)) 0)]
-    (<= (* 192 (+ (long (reduce + (vals sizes))) extra))
-        (quot (.maxMemory (Runtime/getRuntime)) 8))))
-
-(defn- choose-access
-  "A functional driver visits each a once. For many-valued drivers
-  repeated seeks can dominate, especially on a self-join where one scan
-  builds all indexes. Keep very asymmetric joins on selective probes."
-  [props sizes [ab bc ac :as attrs] cycle?]
-  (let [n       (long (sizes ab))
-        largest (long (apply max (vals sizes)))
-        many?   #(= :db.cardinality/many (:db/cardinality (props %)))
-        hash?   (and (<= largest (* 8 n))
-                     (hash-fits? sizes attrs cycle?))]
-    (when (and (<= min-driver-rows n)
-               (<= n (* 4 (long (apply min (vals sizes)))))
-               (some many? attrs))
-      (cond
-        (and hash?
-             (or (= *access* :hash)
-                 (and (nil? *access*)
-                      (many? ab))))
-        :hash
-
-        ;; Two reusable primitive lists, bounded by the posting populations.
-        (and (not= *access* :hash)
-             (<= (* 16 (+ (long (sizes bc)) (long (sizes ac))))
-                 (quot (.maxMemory (Runtime/getRuntime)) 8)))
-        :postings))))
 
 (defn- plan-at [^DB database lmdb rtx attrs choose]
   (let [props (into {} (map #(vector % (ref-attr lmdb rtx %)))
@@ -118,7 +80,8 @@
                         attr]))
             offset (if cycle? (long (first (sort-by rank (range 3)))) 0)
             attrs  (mapv #(attrs (mod (+ (long %) offset) 3)) (range 3))]
-        (when-let [access (choose-access props sizes attrs cycle?)]
+        (when-let [access (planner/choose-access props sizes attrs cycle?
+                                                 *access*)]
           {:attrs   attrs
            :columns (mapv #(mod (- (long %) offset) 3) columns)
            :access  access

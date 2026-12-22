@@ -11,6 +11,7 @@
   "Correlated access scheduling, indexed joins, and bounded sampling
   of physical access plans."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.inline :as inl]
    [clojure.set :as set]
    [datalevin.constants :as c]
@@ -30,6 +31,7 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [adjusted-scan-ratio]]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.optimizer.sampling
     :refer [access-sample-relation estimated-access-sample-stage-cost
             sample-context-size sample-relation-projection-count
@@ -130,27 +132,31 @@
                :estimate {:rows rows
                           :confidence :medium}))))
 
+(defn- next-access-clause
+  "Bind the next legal position in the original query. Preserve last-wins
+  ties, preferring constant filters to equally priced expansions."
+  [kind pending eligible]
+  (let [choices (map #(assoc % :idx (:clause-idx %)) (reverse eligible))
+        ordered (if (= kind :access-join)
+                  (sort-by (complement :constant-value?) choices)
+                  choices)]
+    (schedule/next-clause kind pending ordered
+                          (fn [{:keys [rows]}] {:size rows :cost rows}))))
+
 (defn- order-access-joins
-  [db parsed-q {:keys [expr] :as plan}]
+  [parsed-q expr candidates]
   (let [initial-bound (into (:requires expr)
                             (filter shape/binding-var?)
-                            (:cols expr))
-        candidates    (access-join-candidates db parsed-q plan)]
+                            (:cols expr))]
     (loop [bound      initial-bound
            candidates candidates
            joins      []]
       (let [eligible (keep #(eligible-access-join bound %) candidates)]
-        (if (seq eligible)
-          (let [{:keys [clause-idx vars] :as chosen}
-                ;; On equal catalog counts, apply a constant-value filter
-                ;; before a value-producing lookup that may fan out.
-                (apply u/min-key-comp
-                       (juxt :rows #(if (:constant-value? %) 0 1))
-                       eligible)
-                join (access-join-from-bound bound chosen)]
-            (recur (into bound vars)
-                   (filterv #(not= clause-idx (:clause-idx %)) candidates)
-                   (conj joins join)))
+        (if-let [{:keys [clause-idx vars] :as chosen}
+                 (next-access-clause :access-join (:qwhere parsed-q) eligible)]
+          (recur (into bound vars)
+                 (filterv #(not= clause-idx (:clause-idx %)) candidates)
+                 (conj joins (access-join-from-bound bound chosen)))
           joins)))))
 
 (defn- order-correlated-bindings
@@ -200,16 +206,15 @@
                              (comp (map candidates)
                                    (filter #(some missing (:provides %))))
                              (req/ready-clause-indices bound candidates))]
-          (when (seq eligible)
-            (let [chosen (apply min-key :rows eligible)]
-              (recur (into bound (:provides chosen))
-                     (filterv #(not= (:clause-idx chosen)
-                                     (:clause-idx %))
-                              candidates)
-                     (conj outer (-> chosen
-                                     (assoc :orig-clause (:clause chosen)
-                                            :clause (:parsed chosen))
-                                     (dissoc :parsed)))))))))))
+          (when-let [chosen (next-access-clause
+                              :access-input (:qorig-where parsed-q) eligible)]
+            (recur (into bound (:provides chosen))
+                   (filterv #(not= (:clause-idx chosen) (:clause-idx %))
+                            candidates)
+                   (conj outer (-> chosen
+                                   (assoc :orig-clause (:clause chosen)
+                                          :clause (:parsed chosen))
+                                   (dissoc :parsed))))))))))
 
 (defn schedule-correlated-access
   "Schedule a correlated access source after a bounded outer subset has
@@ -845,7 +850,15 @@
           output-rows     (qaccess/estimate-output-rows estimate)
           adaptive?       (qaccess/adaptive-demand? path demand)
           sample?         (and (qaccess/planning-sample? path)
-                               (pos? range-rows))
+                               (pos? range-rows)
+                               (evidence/admit-sample?
+                                 db :access-sample (:qorig-where parsed-q))
+                               (allowance/admit!
+                                 :positions :access-sample
+                                 (min range-rows
+                                      (long c/init-exec-size-threshold)
+                                      (long (or (:sample-size work)
+                                                c/init-exec-size-threshold)))))
           sample-size     (if sample?
                             (long (min range-rows
                                        (long c/init-exec-size-threshold)
@@ -955,8 +968,26 @@
   "Reject a missing correlation key or witness before spending the
   sampling budget or allowing a path into the subset memo."
   [parsed {:keys [expr step outer-joins] :as plan}]
-  (if (or (::boundary plan) (nil? step) (nil? parsed))
-    plan
+  (cond
+    (or (nil? step) (nil? parsed)) plan
+
+    (and (:query plan)
+         (not= parsed (:query plan)))
+    (assoc plan :unavailable? true :unavailable-reason :different-query)
+
+    (not= (count (:cols step)) (count (set (:cols step))))
+    (assoc plan :unavailable? true :unavailable-reason :duplicate-columns)
+
+    (and (:access-cols step)
+         (let [inputs (:input-cols step)]
+           (or (not= (:access-cols step) (:cols expr))
+               (not= (:cols step)
+                     (into (vec inputs) (remove (set inputs)) (:cols expr)))
+               (not= (:demand step) (:demand plan))
+               (not= (:path step) (:path plan)))))
+    (assoc plan :unavailable? true :unavailable-reason :stale-access-step)
+
+    :else
     (let [boundary (req/access-boundary parsed expr outer-joins
                                         (req/basis parsed))
           plan     (assoc plan ::boundary boundary)]
@@ -994,14 +1025,14 @@
                    (let [plan (check-access-bindings parsed-q plan)]
                      (if (:unavailable? plan)
                        plan
-                       (let [plan
-                             (assoc plan
-                                    :sample-cost-budget remaining
-                                    :joins
-                                    (order-access-joins plan-db parsed-q plan)
-                                    :join-candidates
-                                    (access-join-candidates
-                                      plan-db parsed-q plan))]
+                       (let [candidates (access-join-candidates
+                                          plan-db parsed-q plan)
+                             joins      (order-access-joins
+                                          parsed-q (:expr plan) candidates)
+                             plan       (assoc plan
+                                               :sample-cost-budget remaining
+                                               :joins joins
+                                               :join-candidates candidates)]
                          (if (:correlated? plan)
                            plan
                            (adjust-access-plan plan-db parsed-q inputs plan)))))

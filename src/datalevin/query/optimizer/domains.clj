@@ -15,10 +15,12 @@
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost materialized-output-cost]]
    [datalevin.query.optimizer.plan-cost :refer [final-plan-cost]]
    [datalevin.query.optimizer.producer-trace :as trace]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan])
   (:import
    [datalevin.db DB]
@@ -44,8 +46,8 @@
 (defn- patterns
   [{:keys [parsed-q sources]}]
   (into []
-        (keep
-          (fn [[parsed form]]
+        (keep-indexed
+          (fn [idx [parsed form]]
             (when (and (instance? Pattern parsed)
                        (vector? form))
               (let [src    (dp/source-symbol (:source parsed))
@@ -69,7 +71,7 @@
                    :value-type (:db/valueType schema)
                    :unique? (boolean (:db/unique schema))
                    :many? (= :db.cardinality/many (:db/cardinality schema))
-                   :form form})))))
+                   :idx idx :form form})))))
         (map vector (:qwhere parsed-q) (:qorig-where parsed-q))))
 
 (defn- equality-classes
@@ -87,6 +89,10 @@
 (defn- representative [classes v]
   (if-let [members (classes v)] (first (sort members)) v))
 
+(defn- population ^long [source attr value]
+  (evidence/scan-size
+    (evidence/planner-population source nil {:attr attr :val value})))
+
 (defn- paths-from
   [patterns classes start]
   (let [canon #(representative classes %)
@@ -101,7 +107,7 @@
                       ;; Counts only gate admission; bounded reads still prove
                       ;; completeness if statistics underestimate the fanout.
                       (or unique?
-                          (<= (long (db/-count source [nil attr nil]))
+                          (<= (population source attr nil)
                               max-producer-rows))
                       (conj (assoc pattern :from (canon value)
                                    :to (canon entity)
@@ -184,9 +190,21 @@
             :downstream-cost downstream
             :equality-vars   (vec (sort (get classes (:value target)
                                              #{(:value target)})))})
-         ;; Prefer a short proof over exploring a longer route through facts.
-         (sort-by (juxt #(count (:path %))
-                        #(- (double (:downstream-cost %))))))))
+         (sort-by #(count (:path %))))))
+
+(defn next-trial
+  "Budget one trial among the shortest proofs. Compare their avoidable
+  work before reading any domain. Bind the anchor by clause position."
+  [planned]
+  (when-let [options (seq (candidates planned))]
+    (let [depth   (count (:path (first options)))
+          pending (get-in planned [:parsed-q :qorig-where])
+          choices (for [{:keys [anchor] :as option} options
+                        :while (= depth (count (:path option)))]
+                    (assoc option :idx (:idx anchor) :clause (:form anchor)))
+          price   (fn [{:keys [downstream-cost input-rows]}]
+                    {:cost (- (double downstream-cost)) :size input-rows})]
+      (schedule/next-clause :domain-trial pending choices price))))
 
 (defn- bounded-values
   [source direction attr inputs budget]
@@ -248,10 +266,10 @@
         producer-cost         (double producer-cost)
         downstream-cost       (double downstream-cost)
         input-rows            (long input-rows)
-        total                 (long (db/-count source [nil attr nil]))
+        total                 (population source attr nil)
         matched
         (reduce (fn [^long n value]
-                  (+ n (long (db/-count source [nil attr value]))))
+                  (+ n (population source attr value)))
                 0 values)
         fraction              (if (pos? total)
                                 (min 1.0 (/ (double matched) total))

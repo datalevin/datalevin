@@ -13,6 +13,14 @@
   (:require
    [clojure.set :as set]))
 
+(defn join-kernel [kind]
+  (case kind
+    :indexed :index-join
+    :hash :hash-join
+    :or-join :or-join
+    :attribute-group :attribute-group
+    :semi :semi-join))
+
 (defn join
   "Address the key by its slot in the actual prefix. An existence test
   returns that prefix unchanged, even when the lookup itself expands."
@@ -21,12 +29,7 @@
         kind   (:kind choice)
         cols   (:cols (peek (:steps (:previous input))))]
     {:input     {:op :join-prefix :width (count cols)}
-     :operators [{:op   (case kind
-                          :indexed :index-join
-                          :hash :hash-join
-                          :or-join :or-join
-                          :attribute-group :attribute-group
-                          :semi :semi-join)
+     :operators [{:op   (join-kernel kind)
                   :link (:type (:link choice))
                   :key  (:index choice)}]
      :sink      (if (= kind :semi)
@@ -73,6 +76,7 @@
                (vector? operators)
                (= :residual-query (:op sink)))
       (loop [cols  initial
+             seen  #{}
              steps []
              todo  (seq operators)]
         (if todo
@@ -80,6 +84,7 @@
                 bound (set cols)]
             (when (and (#{:index-join :hash-join} op)
                        (nat-int? clause)
+                       (not (contains? seen clause))
                        (set? requires)
                        (seq requires)
                        (set/subset? requires bound)
@@ -88,6 +93,7 @@
                        (not-any? bound produces))
               (let [output (into cols produces)]
                 (recur output
+                       (conj seen clause)
                        (conj steps {:op op :clause clause :columns output})
                        (next todo)))))
           (when (= cols (:columns sink))
@@ -176,7 +182,8 @@
                              (< (long %) (long width))) clauses)
                (case op
                  (:init-scan :value-scan :resolve-clause :branch-pattern
-                  :value-trial :rule-trial)
+                  :access-input :access-join
+                  :value-trial :rule-trial :domain-trial)
                  (= 1 (count clauses))
                  :bound-pattern (= [0] clauses)
                  :indexed-union (and (= 1 (count clauses))

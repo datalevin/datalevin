@@ -16,6 +16,7 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.shape :as shape]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.late
@@ -162,10 +163,9 @@
 
 (defn- keyed-group-reduction-profitable?
   [^long input-count ^long outer-count]
-  (and (<= (long qagg/*keyed-group-reduction-min-input*) input-count)
-       (<= (* (double qagg/*keyed-group-reduction-min-ratio*)
-              (double (max 1 outer-count)))
-           (double input-count))))
+  (runtime/reduce-groups? (long qagg/*keyed-group-reduction-min-input*)
+                          (double qagg/*keyed-group-reduction-min-ratio*)
+                          input-count outer-count))
 
 (defn- branch-producer-row-count
   ^long [branch-rels]

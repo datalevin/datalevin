@@ -435,12 +435,40 @@
       (access-price key (:plan @conventional) properties path fragment mode))
     @conventional))
 
+(defn- bind-access
+  "Reconstruct the root guarantee from the cursor and the bound join
+  schedule. A hash step must invalidate the cursor's order proof."
+  [{:keys [mode access-plan fragment-cols] :as plan}
+   {:keys [kernel columns steps] :as program}]
+  (let [{:keys [path step joins query]} access-plan]
+    (when (and (= :access-fragment kernel)
+               (= columns (:cols step))
+               (= (count steps) (count joins))
+               (= fragment-cols (:columns (peek steps) columns))
+               (every? (fn [[join {:keys [clause]}]]
+                         (and (= clause (:clause-idx join))
+                              (or (nil? query)
+                                  (= (:clause join)
+                                     (get (:qwhere query) clause)))))
+                       (map vector joins steps)))
+      (let [fragment
+            (reduce (fn [props {:keys [op columns]}]
+                      (propagate-physical-properties
+                        props {:type op :produces columns
+                               :preserves-outer-order? (= :index-join op)}))
+                    (access-fragment-properties path step) steps)]
+        (when (= mode (access-mode fragment access-plan))
+          (-> plan
+              (assoc-in [:access-plan :program] program)
+              (assoc :delivery
+                     (root-access-properties fragment mode access-plan))))))))
+
 (def ^:private access-family
   {:generate access-candidates
    :price    price-root
    :lower    alternative/access
-   :bind     (fn [plan program]
-               (assoc-in plan [:access-plan :program] program))})
+   :bind     bind-access
+   :bound-properties :delivery})
 
 (def ^:private fallback-family
   {:lower (comp root/ordinary :context)
@@ -464,11 +492,12 @@
 (defn- prepare-access [parsed path]
   ;; The residual query projects in find order. Derive its layout once per
   ;; path, independently of the consumer and of the cursor's column order.
-  (let [query (or (:query path) parsed)]
-    (cond-> (check-access-bindings query path)
-      (and query
+  (let [path (dissoc (check-access-bindings parsed path) ::output-columns)]
+    (cond-> path
+      parsed (assoc :query parsed)
+      (and parsed
            (get-in path [:demand :required-count]))
-      (assoc ::output-columns (vec (dp/find-vars (:qfind query)))))))
+      (assoc ::output-columns (vec (dp/find-vars (:qfind parsed)))))))
 
 (defn build-property-memo
   "For access queries, retain conventional and physical access alternatives
@@ -476,7 +505,9 @@
   [{:keys [access-plans access-demand graph] :as context}]
   (if (seq access-plans)
     (let [logical-key  (logical-plan-key graph)
-          parsed       (or (:parsed-q context) (:query (first access-plans)))
+          parsed       (or (:access-query context)
+                           (:parsed-q context)
+                           (:query (first access-plans)))
           request      (or access-demand (:demand (first access-plans)))
           demand       (if (and (:required-count request)
                                 parsed)

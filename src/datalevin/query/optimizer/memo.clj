@@ -44,16 +44,30 @@
                          (qu/ordering-terms (:ordering provided)))]
         (= keys (into #{} (map first) prefix)))))
 
+(defn- matches-window?
+  [provided required]
+  (let [page (:window provided)]
+    (or (nil? page)
+        (and (vector? page)
+             (= 2 (count page))
+             (nat-int? (first page))
+             (pos-int? (second page))
+             (not (:complete? provided))
+             (not (contains? (:capabilities provided) :complete))
+             (if-let [requested (:window required)]
+               (and (= page requested)
+                    (or (nil? (:offset required))
+                        (= (first page) (:offset required)))
+                    (or (nil? (:limit required))
+                        (= (second page) (:limit required))))
+               (= page [(or (:offset required) 0) (:limit required)]))))))
+
 (defn properties-satisfy?
   "Return true when provided physical properties are a superset of required
    properties for one logical subset."
   [provided required]
   (and (req/covers? provided required)
-       (or (nil? (:window provided))
-           (= (:window provided) (:window required))
-           (and (pos-int? (:limit required))
-                (= (:window provided)
-                   [(or (:offset required) 0) (:limit required)])))
+       (matches-window? provided required)
        (or (nil? (:grouping required))
            (grouping-satisfies? provided (:grouping required)))
        (or (nil? (:ordering required))
@@ -261,6 +275,19 @@
     1 (first frontier)
     (reduce cheaper frontier)))
 
+(defn choose-realized
+  "Compare already bound alternatives for the same consumer. Apply the
+  switching margin only to legal rivals and keep the incumbent on ties."
+  [demand incumbent rivals ^double margin]
+  (let [legal? #(alternative-satisfies? % demand)
+        base   (when (legal? incumbent) incumbent)
+        best   (winner (filterv legal? rivals))]
+    (cond
+      (nil? base) best
+      (nil? best) base
+      (< (double (:cost best)) (- (double (:cost base)) margin)) best
+      :else base)))
+
 (defn compare-window
   "Offer a bound page to the selected access or ordinary implementation
   of the same query. Both searches have already retried failed lowerings.
@@ -271,9 +298,12 @@
         actual  (get-in offered [:plan :delivery])
         key     (:logical-key incumbent)
         request (:demand incumbent)
-        demand  (assoc (:demand page)
-                       :required-count (:required-count request)
-                       :result-processor? true)]
+        demand  (:demand page)
+        ;; Raw rows may still need a tuple layout. Keep every other
+        ;; obligation of the original consumer, including hidden witnesses.
+        common  (cond-> (assoc request :result-processor? true)
+                  (nil? (:tuple-columns request))
+                  (assoc :tuple-columns (:tuple-columns demand)))]
     (when (and current
                (:window actual)
                (not (:complete? request))
@@ -282,14 +312,15 @@
                (= (:ordering demand) (:ordering request))
                (= (:limit demand) (:limit request))
                (= (or (:offset demand) 0) (or (:offset request) 0))
-               (alternative-satisfies? current demand)
+               (alternative-satisfies? current common)
                (properties-satisfy? actual (:properties offered))
-               (delivery-satisfies? actual demand))
+               (delivery-satisfies? actual demand)
+               (delivery-satisfies? actual common))
       (let [candidate (assoc offered :logical-key key :properties actual)
             frontier  (retain-property-alternative
                         (:frontier incumbent) candidate)]
         (assoc incumbent
-               :demand demand
+               :demand common
                :alternatives (conj (:alternatives incumbent) candidate)
                :frontier frontier
                :selected (cheaper current candidate))))))

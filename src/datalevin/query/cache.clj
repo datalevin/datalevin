@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.cache
   "Query parsing and result cache."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.edn :as edn]
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
@@ -323,7 +324,9 @@
    (q-result parsed-q inputs nil execute cache? run))
   ([parsed-q inputs analysis execute cache? run]
    (let [^CacheAnalysis analysis
-         (when cache? (or analysis (query-analysis parsed-q)))
+         (when (and cache?
+                    (not (allowance/constrained?)))
+           (or analysis (query-analysis parsed-q)))
          parsed-q (qexec/resolve-window parsed-q inputs)]
      (if (and analysis
               (not (.-nested? analysis)))

@@ -6,6 +6,7 @@
    [datalevin.query :as q]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
+   [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan :as plan]
    [datalevin.test.core :refer [db-fixture]]
@@ -137,6 +138,15 @@
 (def ^:private anti '(not-join [?y] [?y :block true]))
 (def ^:private weak '(not-join [?y] [?y :other true]))
 (def ^:private semi '(not-join [?y] (not-join [?y] [?y :other true])))
+
+(deftest every-keyed-check-must-survive-binding
+  (let [plans  [{:steps [{:cols '[?x]}]} {:steps [{:cols '[?x ?y]}]}]
+        decide #(filters/checked-placement
+                  plans [other-x anti anti] {:placements % :cost 1})]
+    (is (= [0 1 1] (:placements (decide [0 1 1]))))
+    (doseq [bad [[0 1] [0 1 1 1] [0 0 1] [0 1 2] [0 1 nil]]]
+      (is (= {:site 1 :strategy :late :reason :invalid-placement}
+             (decide bad))))))
 
 (deftest scalar-comparison-prices-the-remaining-joins
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
@@ -558,6 +568,37 @@
                 (is (empty? rows))
                 (is (= 1 (or (second (:placements choice))
                              (:site choice))))))))))))
+
+(deftest independent-sites-for-more-than-two-checks
+  (fixture
+    (fn [conn]
+      (let [query    (conj three other-x anti '(not-join [?z] [?z :block true]))
+            prepared (d/prepare-q @conn query)
+            expected (set (for [^long i (range 13 96 13)]
+                            [(inc i) (+ 201 i) (+ 301 i)]))]
+        (let [view (evidence/with-acquisition-policy
+                     @conn :decline-placement
+                     #(when (= :existence-placement (:quantity %)) :skip))
+              [decision rows] (explain query view)]
+          (is (= :policy (:reason decision)))
+          (is (= 0 (:sample-work decision)))
+          (is (= expected (set rows))))
+        (doseq [budget [32768 0]]
+          (binding [placement/*max-rows* budget]
+            (let [[decision rows] (explain query @conn)]
+              (is (= expected (set rows) (set (prepared []))
+                     (set (d/q query @conn))
+                     (binding [placement/*strategy* :late]
+                       (set (d/q query @conn)))))
+              (is (<= (long (:sample-work decision)) (long budget)))
+              (if (zero? (long budget))
+                (is (= :late (:strategy decision)))
+                (do
+                  (is (= 3 (count (:placements decision))))
+                  (is (some #(= 3 (count (set (:placements %))))
+                            (:alternatives decision)))
+                  (is (= [2 2 2]
+                         (-> decision :alternatives peek :placements))))))))))))
 
 (deftest paired-checks-preserve-hidden-witnesses
   (fixture

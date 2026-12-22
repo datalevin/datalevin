@@ -7,6 +7,7 @@
    [datalevin.query.access :as cursor]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.optimizer.access-plan :as access]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.properties :as props]
    [datalevin.query.plan :as plan]
@@ -74,6 +75,18 @@
                   :order-by [[?rank :asc]] :offset 2 :limit 7}]
     (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
       (d/transact! conn (mapv #(hash-map :db/id % :rank %) (range 1 2049)))
+      (let [calls    (atom [])
+            view     (evidence/with-acquisition-policy
+                       @conn :no-window-sample
+                       (fn [{:keys [quantity] :as request}]
+                         (when (= :access-sample quantity)
+                           (swap! calls conj request)
+                           :skip)))
+            expected (mapv #(vector % %) (range 3 10))
+            report   (d/explain {:run? true :evidence? true} ordered view)]
+        (is (seq @calls))
+        (is (= expected (:result report) (d/q ordered view)
+               ((d/prepare-q view ordered) []))))
       (doseq [[mode query] [[:adaptive-top-k ordered]
                             [:adaptive-limit (dissoc ordered :order-by)]]]
         (let [info   (d/explain {:run? true} query @conn)
@@ -132,6 +145,18 @@
              (:unavailable-reason (check '[?p]))))
       (is (not (:unavailable? (check '[?p ?i])))))))
 
+(deftest access-schedules-are-bound-to-original-positions
+  (let [pending '[[?p :x ?i] [?p :n 7] [?p :y ?j]]
+        select  (fn [choices]
+                  (#'access/next-access-clause :access-join pending choices))
+        choices (mapv (fn [i]
+                        {:clause-idx i :clause (pending i) :rows 4
+                         :constant-value? (= i 1)})
+                      (range 3))]
+    (is (= 1 (:idx (select choices))))
+    (is (= 2 (:idx (select (assoc-in choices [1 :clause] (pending 0))))))
+    (is (= 0 (:idx (select (assoc-in choices [0 :rows] 1)))))))
+
 (deftest prepared-access-cannot-win-by-dropping-a-witness
   (let [parsed (dp/parse-query '[:find ?p :with ?i :where [?p :i ?i]])
         demand {:quality :exact :required-vars '#{?p ?i}}
@@ -143,7 +168,14 @@
                   :path      {:quality :exact :capabilities #{:complete}}
                   :estimate  {:rows 1 :cost cost :per-row cost
                               :conventional-cost 300}})
-        paths  [(source '[?p] 1) (source '[?p ?i] 2)]
+        valid  (access/check-access-bindings parsed (source '[?p ?i] 2))
+        stale  (assoc-in valid [:step :cols] '[?p])
+        other  (dp/parse-query '[:find ?p :with ?i :where [?p :j ?i]])
+        wrong  (-> valid
+                   (assoc-in [:expr :cols] '[?p ?i])
+                   (assoc-in [:step :access-cols] '[?i ?p]))
+        paths  [(source '[?p] 1) stale (assoc valid :query other)
+                (source '[?p ?i ?i] 1) wrong valid]
         plan   (props/build-property-memo
                  {:parsed-q parsed :access-plans paths})
         winner (props/selected-alternative plan)]

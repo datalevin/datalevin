@@ -18,6 +18,7 @@
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
@@ -150,10 +151,10 @@
 
 (defn worthwhile?
   "Keep small or selective scans and large build relations on index plans."
-  [database {:keys [path limit]} ^long rows]
+  [database {:keys [path] :as build} ^long rows]
   (and (<= (long *min-rows*) rows)
-       (<= 1 (long (i/a-size (:store database) (first path)))
-           (min (long limit) (quot rows (max 2 (count path)))))))
+       (runtime/column-build?
+         rows (long (i/a-size (:store database) (first path))) build)))
 
 (defn- build-rows [database path rows many?]
   (cond
@@ -219,7 +220,7 @@
         (when (*build-sources* :ave)
           (let [sizes (into [n] (map #(i/a-size store %)) (rest attrs))
                 jobs  (workers/participants n workers/*scan-rows-per-worker*)]
-            (when (every? #(<= (long %) (* 2 n)) (rest sizes))
+            (when (runtime/numeric-scan? sizes)
               (when-let [input (storage/numeric-build
                                  lmdb version (mapv schema attrs)
                                  types sizes jobs)]
@@ -241,9 +242,8 @@
                      (.lookup input nil true parallel/check!))
                    mode))))
     ;; Only invert a reference chain if its suffix is also a small build.
-    (let [n           (long (i/a-size store (first path)))
-          suffix-size (reduce + 0 (map #(i/a-size store %) (rest path)))]
-      (when (<= (long suffix-size) n)
+    (let [n (long (i/a-size store (first path)))]
+      (when (runtime/fits? n (map #(i/a-size store %) (rest path)))
         (loop [attrs  (rseq path)
                suffix nil
                source nil]

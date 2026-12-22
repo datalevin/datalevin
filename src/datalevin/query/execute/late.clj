@@ -557,11 +557,13 @@
         (assoc union :probe-count probes :fanout output)))))
 
 (defn- indexed-union-alternatives
-  [context pending entity]
+  [context pending entity legal?]
   (keep-indexed
     (fn [idx candidate]
       (when (pos? (long idx))
-        (when-let [union (indexed-or-union context candidate entity)]
+        (when-let [union (when (and (shape/or-join-form? candidate)
+                                    (legal? [idx]))
+                           (indexed-or-union context candidate entity))]
           (when-let [estimate (union-producer-estimate context union)]
             (assoc estimate
                    :kind             :indexed-union
@@ -570,15 +572,16 @@
     pending))
 
 (defn- indexed-range-alternatives
-  [context pending entity]
+  [context pending entity legal?]
   (keep-indexed
     (fn [idx candidate]
       (when (pos? (long idx))
         (when-let [{:keys [source-db attr range] :as producer}
                    (indexed-range-candidate
                      context pending entity idx candidate)]
-          (assoc producer :fanout
-                 (indexed-range-fanout source-db attr range)))))
+          (when (legal? (:selected-idxs producer))
+            (assoc producer :fanout
+                   (indexed-range-fanout source-db attr range))))))
     pending))
 
 (defn- producer-price [context {:keys [kind clause probe-count fanout]}]
@@ -639,12 +642,15 @@
    (let [clause (first pending)]
      (when-let [{:keys [entity attr source-db value]}
                 (bound-pattern-producer context clause)]
-       (let [alternatives
+       (let [bound   (qresolve/bound-vars context)
+             entries (delay (req/clause-entries bound context pending))
+             legal?  #(req/legal-prefix? bound @entries %)
+             alternatives
              (concat
                (when (contains? kinds :indexed-union)
-                 (indexed-union-alternatives context pending entity))
+                 (indexed-union-alternatives context pending entity legal?))
                (when (contains? kinds :indexed-range)
-                 (indexed-range-alternatives context pending entity)))]
+                 (indexed-range-alternatives context pending entity legal?)))]
          ;; Count the incumbent only if a compatible producer is waiting.
          (when (seq alternatives)
            (when-some [values (context-bound-values context value)]

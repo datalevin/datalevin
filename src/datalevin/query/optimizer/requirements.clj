@@ -234,6 +234,24 @@
                  (conj i))))
       ready)))
 
+(defn legal-prefix?
+  "Check a proposed runtime prefix by original position. Recompute
+  readiness after each binding, keeping the original negation scopes.
+  An isolated access cannot skip past an opaque call."
+  [bound entries positions]
+  (loop [available bound
+         todo      (mapv #(assoc %1 ::position %2) entries (range))
+         pending   (seq positions)]
+    (if pending
+      (let [idx (first pending)]
+        (when-let [i (some #(when (= idx (::position (nth todo %))) %)
+                           (ready-clause-indices available todo))]
+          (when-not (some #(partial-call? (:clause %)) (take i todo))
+            (recur (into available (:provides (nth todo i)))
+                   (into (subvec todo 0 i) (subvec todo (inc (long i))))
+                   (next pending)))))
+      true)))
+
 (defn clause-vars
   "Variables visible outside a clause. Explicit joins hide their private
   witnesses. A plain negation may still correlate with outer bindings."
@@ -493,6 +511,11 @@
          (= (:tuple-columns required) (:tuple-columns provided))
          (or (empty? bindings)
              (set/subset? bindings (or (:bindings provided) #{})))
+         (or (:reduction required)
+             (and (or (empty? (:basis required))
+                      (set/subset? (:basis required) (:bindings provided)))
+                  (or (empty? (:with required))
+                      (set/subset? (:with required) (:bindings provided)))))
          (or (empty? needs)
              (every? (fn [[scope quantities]]
                        (supplies? quantities

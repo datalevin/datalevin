@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query
   "Datalog query entry points."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.edn :as edn]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
@@ -130,11 +131,13 @@
   (if (:evidence? opts)
     ;; Trace fresh observations without evicting a cached application plan.
     (binding [*plan-cache*      (LRUCache. 16)
+              allowance/*account* (allowance/account true)
               producers/*trace* (producers/new-trace)
               producers/*trial* nil
               evidence/*trace*  (atom {:observations [] :omitted 0 :work {}})]
       (assoc (apply explain-plan opts args)
-             :evidence @evidence/*trace* :producer-search @producers/*trace*))
+             :evidence (assoc @evidence/*trace* :allowance (allowance/report))
+             :producer-search @producers/*trace*))
     (apply explain-plan opts args)))
 
 (defn- only-remote-db
@@ -289,8 +292,10 @@
             write
             (if encoded?
               (if encoded-range
-                (let [resolved     (qexec/resolve-window parsed-q inputs)
-                      range-result (encoded-range resolved inputs)]
+                (let [resolved (qexec/resolve-window parsed-q inputs)
+                      range-result
+                      (ordered-range/transport-writer
+                        encoded-range resolved inputs)]
                   (if (identical? range-result point/unsupported)
                     (encoded-point inputs)
                     range-result))

@@ -29,8 +29,13 @@
 
 (defn- bind-prefix
   [{:keys [kind pending producer physical-ir value]} {:keys [kernel idxs]}]
-  (when (and (= kind kernel)
-             (= (:selected-clauses producer) (mapv pending idxs)))
+  (when (and (= kind kernel (:kind producer))
+             (= idxs (:selected-idxs producer))
+             (= (:selected-clauses producer) (mapv pending idxs))
+             (if-let [{:keys [idx clause]} (:candidate producer)]
+               (and (= [idx] idxs)
+                    (= clause (pending idx)))
+               true))
     {:kernel kernel :producer producer :idxs idxs
      :physical-ir physical-ir :value value}))
 

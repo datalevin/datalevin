@@ -10,9 +10,11 @@
 (ns ^:no-doc datalevin.query.optimizer.terminal-probe
   "Bounded final-round comparison for a three-entity reverse-reference chain."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :refer [estimate-link-cost]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost point-scan-value]]
@@ -136,7 +138,14 @@
                   budget ^AtomicBoolean *budget*]
               (when (and (pos? unit)
                          (> (double (:cost winner)) fixed)
-                         (.compareAndSet budget true false))
+                         (evidence/admit-sample?
+                           database :terminal-walks
+                           {:root (:attr root) :point point
+                            :middle (:attr middle) :edge (:attr edge)
+                            :max-walks 8})
+                         (.compareAndSet budget true false)
+                         (allowance/admit! :positions :terminal-walks
+                                           (if (:result root) 24 33)))
                 ;; Each walk needs at most four index operations. The one
                 ;; uncached point count brings the per-query maximum to 33.
                 ;; Require a twofold modeled advantage after a 160-unit

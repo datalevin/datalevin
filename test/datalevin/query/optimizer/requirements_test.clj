@@ -6,6 +6,7 @@
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.factored-count :as factored]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.rules :as rules]
    [datalevin.test.core :refer [db-fixture]])
@@ -13,6 +14,17 @@
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest runtime-prefix-must-preserve-the-remaining-scope
+  (let [bound '#{?p}
+        forms '[[?e :owner ?p] [?e :score ?s] [(< 0 ?s)] [(< ?s 5)]]
+        valid #(req/legal-prefix? bound (req/clause-entries bound {} %1) %2)]
+    (is (valid forms [1 2 3]))
+    (is (not (valid forms [2 3 1])))
+    (is (not (valid forms [1 2 2])))
+    (doseq [barrier '[[(/ 1 ?p) ?q] (not [?p :score ?s])]]
+      (let [pending (into [(first forms) barrier] (next forms))]
+        (is (not (valid pending [2 3 4])))))))
 
 (def ^:private many
   {:db/valueType :db.type/long :db/cardinality :db.cardinality/many})
@@ -188,3 +200,42 @@
                   :late-clauses '[[(identity ?x) ?y]]
                   :optimizable-not-joins '[(not-join [?x] [?x :a ?private])]}
                  '$)))))))
+
+(deftest witness-pages-and-counts-across-reader-changes
+  (doseq [wal? [true false]]
+    (with-open [^Closeable conn
+                (d/create-conn nil
+                               {:owner {:db/valueType :db.type/ref}
+                                :score {:db/valueType :db.type/long}
+                                :hidden {:db/valueType :db.type/boolean}
+                                :rank {:db/valueType :db.type/long}}
+                               {:wal? wal? :cache-limit 0})]
+      (d/transact! conn [{:db/id 1 :owner 7 :score 10}
+                         {:db/id 2 :owner 7 :score 10}
+                         {:db/id 3 :owner 8 :score 10}
+                         {:db/id 4 :owner 8 :score 0}
+                         {:db/id 7 :rank 1}
+                         {:db/id 8 :rank 2}])
+      (let [body  '[:with ?e
+                    :where [?e :owner ?owner] [?e :score ?score]
+                    [?owner :rank ?rank] [(pos? ?score)]
+                    (not-join [?e] [?e :hidden true])
+                    (not-join [?owner] [?owner :hidden true])
+                    :order-by [?owner :asc]]
+            page  (into [:find '?owner] (concat body [:limit 2]))
+            tally (into '[:find ?owner (count ?score)] body)
+            skip  (fn [{:keys [choices]}] (when (choices :skip) :skip))
+            views [@conn (evidence/with-acquisition-policy @conn :skip skip)]
+            runs  (for [view views
+                        form [page tally]]
+                    [view form (d/prepare-q view form)])]
+        (doseq [[hide pages groups] [[nil [[7] [7]] [[7 2] [8 1]]]
+                                     [1 [[7] [8]] [[7 1] [8 1]]]
+                                     [8 [[7]] [[7 1]]]
+                                     [7 [] []]]]
+          (when hide
+            (d/transact! conn [{:db/id hide :hidden true}]))
+          (doseq [[view form prepared] runs]
+            (let [expected (if (= page form) pages groups)]
+              (is (= expected (d/q form view) (prepared [])
+                     (:result (d/explain {:run? true} form view)))))))))))

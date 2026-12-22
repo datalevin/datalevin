@@ -16,7 +16,7 @@
    [datalevin.query.optimizer.range :as qr]
    [datalevin.query.optimizer.reference-filters :as filters]
    [datalevin.query.plan :as plan]
-   [datalevin.query.plan.hash-join :as hj]
+   [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.query.predicate :as qpred])
   (:import
    [datalevin.db DB]
@@ -86,7 +86,7 @@
 (defn target-lookup
   "Reproduce a late SIP target initialization by reading each matching entity."
   [database {:keys [link in-size tgt-size tgt-steps]}]
-  (when (hj/late-sip? link in-size tgt-size)
+  (when (probe/late-sip? link in-size tgt-size)
     (posting-lookup database tgt-steps (:attr link))))
 
 (defn- filtered-posting-target
@@ -116,7 +116,7 @@
   "After join ordering, offer a posting lookup on a shared scalar column.
   Compare its actual domain with the filtered initialization at execution."
   [database {:keys [link tgt-steps in-size tgt-size sip-target-attr] :as step}]
-  (if (or sip-target-attr (hj/late-sip? link in-size tgt-size))
+  (if (or sip-target-attr (probe/late-sip? link in-size tgt-size))
     (if-let [lookup (posting-lookup database tgt-steps
                                    (or sip-target-attr (:attr link)))]
       (assoc-in step [:tgt-steps 0 :sip-lookup] lookup)

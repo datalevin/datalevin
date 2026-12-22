@@ -11,7 +11,49 @@
   "Select indexed vertex domains and budget temporary neighbor sets."
   (:require
    [datalevin.db :as db]
+   [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.shape :as shape]))
+
+(def ^:const min-driver-rows 256)
+
+(defn- row-limit ^long [^long bytes]
+  (quot (quot (.maxMemory (Runtime/getRuntime)) 8) bytes))
+
+(defn hash-fits?
+  "A reversed closing edge needs a second index when also read forward."
+  [sizes [ab bc ac] cycle?]
+  (let [counts (vals sizes)
+        both?  (and cycle?
+                    (or (= ac ab) (= ac bc)))]
+    (runtime/fits? (row-limit 192)
+                   (if both? (cons (sizes ac) counts) counts))))
+
+(defn- within-factor?
+  "Test n <= factor * base for positive populations without overflow."
+  [^long n ^long factor ^long base]
+  (< (quot (dec n) factor) base))
+
+(defn choose-access
+  "Limit search to balanced reference joins. Prefer a single scan for
+  a many-valued driver. A forced method still has to fit in memory."
+  [props sizes [ab bc ac :as attrs] cycle? forced]
+  (let [n       (long (sizes ab))
+        largest (long (apply max (vals sizes)))
+        many?   #(= :db.cardinality/many (:db/cardinality (props %)))]
+    (when (and (<= min-driver-rows n)
+               (within-factor? n 4 (long (apply min (vals sizes))))
+               (some many? attrs))
+      (cond
+        (and (or (= forced :hash)
+                 (and (nil? forced)
+                      (many? ab)))
+             (within-factor? largest 8 n)
+             (hash-fits? sizes attrs cycle?))
+        :hash
+
+        (and (not= forced :hash)
+             (runtime/fits? (row-limit 16) [(sizes bc) (sizes ac)]))
+        :postings))))
 
 (defn selector
   "Only consume a standalone constant or an unprojected numeric leaf.
@@ -41,8 +83,7 @@
 
 (defn domain-fits? [database attr ^long rows]
   (let [size (long (db/-count database [nil attr nil]))]
-    (and (<= size rows)
-         (<= (* 128 size) (quot (.maxMemory (Runtime/getRuntime)) 8)))))
+    (<= 0 size (min rows (row-limit 128)))))
 
 (defn domain
   "Use a vertex domain where it can skip whole adjacency lists. On a
@@ -79,5 +120,4 @@
 (defn fits?
   "Check the combined heap budget for distinct adjacency indexes."
   [sizes paths]
-  (let [cost (long (reduce + (map (comp sizes first) (distinct paths))))]
-    (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8))))
+  (runtime/fits? (row-limit 256) (map (comp sizes first) (distinct paths))))

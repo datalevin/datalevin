@@ -11,6 +11,7 @@
   "Optional planning work on a database view. Neither callback can
   authorize a semantic shortcut or change the rows read by execution."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.pipe :as pipe]
@@ -237,10 +238,11 @@
               (when (= :native decision) floor) report!)))))))
 
 (defn sample-degrees [context db cache rows attr index floor]
-  (if context
-    (acquire-degrees context db cache rows attr index floor
-                     :producer :sample :visits)
-    (degree/summary-cached db cache rows attr index floor nil)))
+  (when (allowance/admit! :positions :degrees (.size ^List rows))
+    (if context
+      (acquire-degrees context db cache rows attr index floor
+                       :producer :sample :visits)
+      (degree/summary-cached db cache rows attr index floor nil))))
 
 (defn degree-work
   "Logical count operations. One Java batch submission calls DLMDB to
@@ -274,7 +276,10 @@
   Unavailable storage paths cannot silently substitute scalar probes."
   [context db attr index]
   (fn [{:keys [access] :as offer} start]
-    (when-let [summary (degree/read-prepared db attr index offer context)]
+    (when-let [summary
+               (when (allowance/admit! :positions :degree-batch
+                                       (long (:positions offer)))
+                 (degree/read-prepared db attr index offer context))]
       (when context
         (let [{:keys [n probes matches]} summary]
           (observe! context
@@ -288,35 +293,38 @@
       (if (:degrees summary) summary (:sum summary)))))
 
 (defn complete-total [context db cache rows attr index]
-  (if context
-    (:sum (acquire-degrees context db cache rows attr index nil
-                           :producer :result :visits))
-    (degree/total db rows attr index nil)))
+  (when (allowance/admit! :positions :degrees (.size ^List rows))
+    (if context
+      (:sum (acquire-degrees context db cache rows attr index nil
+                             :producer :result :visits))
+      (degree/total db rows attr index nil))))
 
 (defn coverage [context db cache rows attr side input]
-  (if context
-    (acquire-degrees context db cache rows attr 0 nil side input :coverage)
-    (degree/summary-cached db cache rows attr 0 nil nil)))
+  (when (allowance/admit! :positions :coverage (.size ^List rows))
+    (if context
+      (acquire-degrees context db cache rows attr 0 nil side input :coverage)
+      (degree/summary-cached db cache rows attr 0 nil nil))))
 
 (defn or-total
   "The policy sees producer positions before resolution. A provider sees
   the distinct resolved free values, one degree per key."
   [context db sources rules cache rows link index input]
-  (if context
-    (let [n (.size ^List rows)]
-      (:sum
-        (degree-observation
-          context db (:tgt-attr link)
-          {:side :producer :input input :via :or-join
-           :positions n :purpose :visits}
-          (fn [request _ report!]
-            (let [supply! (when (provider db)
-                            (fn [keys]
-                              (degree-values db request (mapv pop/describe keys)
-                                             report!)))]
-              {:n n :sum (degree/or-total db sources rules cache rows link
-                                           index report! supply!)})))))
-    (degree/or-total db sources rules cache rows link index nil)))
+  (when (allowance/admit! :positions :or-degrees (.size ^List rows))
+    (if context
+      (let [n (.size ^List rows)]
+        (:sum
+          (degree-observation
+            context db (:tgt-attr link)
+            {:side :producer :input input :via :or-join
+             :positions n :purpose :visits}
+            (fn [request _ report!]
+              (let [supply! (when (provider db)
+                              (fn [keys]
+                                (degree-values db request (mapv pop/describe keys)
+                                               report!)))]
+                {:n n :sum (degree/or-total db sources rules cache rows link
+                                             index report! supply!)})))))
+      (degree/or-total db sources rules cache rows link index nil))))
 
 (defn ratio!
   "A reused ratio prices a new input. It cannot establish a degree bound."

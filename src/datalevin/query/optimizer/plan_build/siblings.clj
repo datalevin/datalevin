@@ -15,6 +15,9 @@
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.join-enumeration :as enumeration]
+   [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.plan :as plan]
@@ -88,27 +91,43 @@
               last-step    (peek (:steps prev))
               index        (join/index-by-link (:cols last-step) parent link)
               key          (conj (:out last-step) (:tgt link))
-              [raw output :as prices]
-              (join/estimate-join-size database sources rules parent link
-                                       local-ratios build-cache prev index base)
-              size         (if survival
+              prices       (when (some? index)
+                             (join/estimate-join-size
+                               database sources rules parent link
+                               local-ratios build-cache prev index base))
+              [raw output] prices
+              stage
+              (when prices
+                (let [size (if survival
                              (estimate-round (* (double raw) (double survival)))
-                             output)
-              stage        (join/e-plan
-                             database prev index parent link key base raw size)]
-          (conj stages (evidence/inherit-price
-                         (join/inherit-key-sources prev stage) prices))))
+                             output)]
+                  (enumeration/indexed-extension
+                    database prev parent key link index base [raw size])))]
+          (if stage
+            (conj stages (evidence/inherit-price
+                           (join/inherit-key-sources prev stage) prices))
+            (reduced nil))))
       [prefix] siblings)))
 
 (defn- compare-orders
-  [database sources rules ratios build-cache parent prefix siblings]
+  [database sources rules ratios build-cache parent prefix siblings required]
   ;; Restore the key producers stripped from the search trace before repricing.
   (let [input    (reduce join/inherit-key-sources prefix)
         price    #(rebuild
                     database sources rules ratios build-cache parent input %)
         original (price siblings)
-        moved    (price (into [(peek siblings)] (pop siblings)))]
-    (when (< (long (:cost (peek moved))) (long (:cost (peek original))))
+        moved    (price (into [(peek siblings)] (pop siblings)))
+        demand   {:required-vars required :quality :exact :complete? true}
+        offer    (fn [trace]
+                   (let [last (peek trace)]
+                     {:cost (:cost last)
+                      :properties (delivery/rows (bound-variables last))}))]
+    (when (and original
+               moved
+               (let [rival (offer moved)]
+                 (identical? rival
+                             (memo/choose-realized
+                               demand (offer original) [rival] 0.0))))
       (into prefix (map #(dissoc % ::join/key-sources)) (next moved)))))
 
 (defn prefer-filtered-sibling
@@ -146,4 +165,5 @@
                                    suffix targets)]
                 (when (:survival (peek siblings))
                   (compare-orders database sources rules ratios build-cache
-                                  parent prefix siblings))))))))))
+                                  parent prefix siblings
+                                  (bound-variables (peek trace))))))))))))

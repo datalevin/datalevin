@@ -11,6 +11,7 @@
   "Query execution orchestration, access paths, and terminal collection."
   (:refer-clojure :exclude [update assoc])
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
    [datalevin.inline :refer [update assoc]]
@@ -323,7 +324,8 @@
   [context plans]
   (if (or (empty? plans) (:prepared? (first plans)))
     plans
-    (let [{:keys [query inputs]} (first plans)
+    (let [query                  (:access-query context)
+          inputs                 (:inputs (first plans))
           sample-cost-budget     (qo/access-sample-cost-budget context)]
       (mapv
         (fn [plan]
@@ -612,7 +614,7 @@
                    (prepare-context (:parsed-q context)
                                     (into [(:database choice)]
                                           (:input-values choice))
-                                    [] false))
+                                    [] false nil))
                  (-> context
                      (dissoc ::triangle/plan ::column-scan/plan ::factored/plan
                              ::shared-neighbor/plan :triangle-join-plan
@@ -1513,8 +1515,12 @@
 (defn- prepare-context
   "Run the shared context preparation pipeline. `execute?` selects execution
    vs planning mode for `make-context` and `-q`."
-  [parsed-q inputs access-plans execute?]
+  [parsed-q inputs access-plans execute? access-query]
+  ;; Access clauses address the query before input substitution and
+  ;; rule rewriting. Retain that scope independently of the paths.
   (let [context (-> (qplan/make-context parsed-q execute?)
+                    (cond-> (seq access-plans)
+                      (assoc :access-query access-query))
                     (attach-access-plans access-plans)
                     (qresolve/resolve-ins inputs)
                     (existence/key-negations))]
@@ -1559,21 +1565,21 @@
 (defn- execute-query
   ([parsed-q inputs]
    (execute-query parsed-q inputs []))
-  ([parsed-q inputs access-plans]
-   (let [[parsed-q inputs] (plugin-inputs parsed-q inputs)
+  ([original inputs access-plans]
+   (let [[parsed-q inputs] (plugin-inputs original inputs)
          udf-db            (first (filter db/-searchable? inputs))
          context
          (binding [built-ins/*udf-db* udf-db]
-           (prepare-context parsed-q inputs access-plans true))]
+           (prepare-context parsed-q inputs access-plans true original))]
      (binding [built-ins/*udf-db* udf-db]
        (finish-query parsed-q context)))))
 
 (defn- access-query-plan
-  [parsed-q inputs access-plans]
-  (let [[parsed-q inputs] (plugin-inputs parsed-q inputs)
+  [original inputs access-plans]
+  (let [[parsed-q inputs] (plugin-inputs original inputs)
         udf-db            (first (filter db/-searchable? inputs))]
     (binding [built-ins/*udf-db* udf-db]
-      (prepare-context parsed-q inputs access-plans false))))
+      (prepare-context parsed-q inputs access-plans false original))))
 
 (defmulti ^:private execute-alternative
   (fn [_parsed-q _inputs _access-plans alternative]
@@ -1830,19 +1836,27 @@
                   (= 1 (count inputs))      :column-top-k
                   :else                     :bound-top-k))))
 
-(defn- execute-with-access-plans
-  [parsed-q inputs]
-  (let [plans (discover-access-plans parsed-q inputs)]
-    (if (seq plans)
-      (execute-access-choice parsed-q inputs
-                             (access-query-plan parsed-q inputs plans))
-      (or (try-direct parsed-q inputs true :ordered-minimum)
-          (execute-query parsed-q inputs plans)))))
+(defn- resolve-root
+  "Use the same discovery order for execution and plan-only explain.
+  A declined trial continues under the original deadline and budgets."
+  [parsed-q inputs run?]
+  (or (try-window parsed-q inputs run?)
+      (let [plans (discover-access-plans parsed-q inputs)]
+        (if (seq plans)
+          (let [planned (access-query-plan parsed-q inputs plans)]
+            (if run?
+              (execute-access-choice parsed-q inputs planned)
+              (result-explain planned)))
+          (or (try-direct parsed-q inputs run? :ordered-minimum)
+              (if run?
+                (execute-query parsed-q inputs plans)
+                (result-explain (access-query-plan parsed-q inputs plans))))))))
 
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
-   (binding [placement/*budget* (placement/query-budget)
+   (binding [allowance/*account* (allowance/account)
+             placement/*budget* (placement/query-budget)
              probe/*budget*     (probe/query-budget inputs)
              timeout/*deadline* (timeout/effective-deadline
                                   (:qtimeout parsed-q))]
@@ -1861,8 +1875,7 @@
          point-result
          (join-columns/execute
            inputs
-           #(or (try-window parsed-q inputs true)
-                (execute-with-access-plans parsed-q inputs))))))))
+           #(resolve-root parsed-q inputs true)))))))
 
 (defn query-runner
   "Retain result processing, point projections and simple ordered range plans.
@@ -1892,16 +1905,20 @@
     (vswap! qplan/*explain* assoc :parsing-time
             (- (System/nanoTime) ^long qplan/*start-time*))))
 
+(defn- plan-resolved-context
+  [parsed-q inputs]
+  (let [original (resolve-window parsed-q inputs)
+        plans    (discover-access-plans original inputs)]
+    (access-query-plan original inputs plans)))
+
 (defn plan-context*
   [parsed-q inputs]
-  (binding [placement/*budget* (placement/query-budget)
+  (binding [allowance/*account* (allowance/account)
+            placement/*budget* (placement/query-budget)
             probe/*budget*     (probe/query-budget inputs)
             timeout/*deadline* (timeout/effective-deadline
                                  (:qtimeout parsed-q))]
-    (let [parsed-q          (resolve-window parsed-q inputs)
-          plans             (discover-access-plans parsed-q inputs)
-          [parsed-q inputs] (plugin-inputs parsed-q inputs)]
-      (prepare-context parsed-q inputs plans false))))
+    (plan-resolved-context parsed-q inputs)))
 
 (defn plan*
   [parsed-q inputs]
@@ -1909,14 +1926,12 @@
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
       (explain-point-lookup-projection-plan! parsed-q shape)
-      (binding [placement/*budget* (placement/query-budget)
+      (binding [allowance/*account* (allowance/account)
+                placement/*budget* (placement/query-budget)
                 probe/*budget*     (probe/query-budget inputs)
                 timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
-        (let [parsed-q (resolve-window parsed-q inputs)]
-          (or (try-window parsed-q inputs false)
-              (try-direct parsed-q inputs false :ordered-minimum)
-              (result-explain (plan-context* parsed-q inputs))))))))
+        (resolve-root (resolve-window parsed-q inputs) inputs false)))))
 
 (defn- relation-product-count
   [rels]
@@ -1934,6 +1949,7 @@
   ;; This probe consumes the binary steps directly.
   (binding [live-projection/*enabled?* false
             triangle/*enabled?*        false
+            allowance/*account* (allowance/account)
             placement/*budget*         (placement/query-budget)
             probe/*budget*             (probe/query-budget inputs)
             timeout/*deadline*         (timeout/effective-deadline
@@ -1942,7 +1958,7 @@
       (binding [built-ins/*udf-db* udf-db]
         (let [{:keys [plan graph sources late-clauses rels result-set]
                :as   context}
-              (plan-context* parsed-q inputs)
+              (plan-resolved-context parsed-q inputs)
               component-plans
               (vec
                 (for [[src components] plan

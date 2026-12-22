@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.producer :as producer]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.producer-trace :as trace]
@@ -157,6 +158,19 @@
               work    (:work choice)]
           (is (= (set (map vector rows)) (set (:result report))
                  (set (:result control)) (set (d/q query db))))
+          (let [calls (atom [])
+                view  (evidence/with-acquisition-policy
+                        db :no-trial
+                        (fn [request]
+                          (when (= :materialization (:quantity request))
+                            (swap! calls conj request)
+                            :skip)))
+                skip  (d/explain {:run? true :evidence? true} query view)]
+            (is (some #(= :value-trial (:kind %)) @calls))
+            (is (= (set (:result control)) (set (:result skip))
+                   (set (d/q query view))))
+            (is (zero? (long (get-in skip [:producer-search :work
+                                           :rows-read])))))
           (is (nil? (:producer-search control)))
           (is (= (:pre-materialization-decisions control)
                  (:pre-materialization-decisions report)))

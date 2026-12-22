@@ -20,6 +20,7 @@
    [datalevin.join :as j]
    [datalevin.pipe :as p]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.physical-ir :as ir]
@@ -55,10 +56,7 @@
          (when (integer? v)
            (b/bitmap64-add bitmap (long v))))))))
 
-(defn late-sip?
-  [link ^long in-size ^long tgt-size]
-  (and (identical? (:type link) :_ref)
-       (> tgt-size (* in-size (long c/sip-ratio-threshold)))))
+(def late-sip? probe/late-sip?)
 
 (declare hash-join-execute-into)
 
@@ -138,12 +136,8 @@
     (timeout/assert-time-left)
     (let [bitmap      (.get ^CompletableFuture future)
           cardinality (b/bitmap64-cardinality bitmap)
-          threshold   (double c/sip-ratio-threshold)
-          in-size     (double (long (:in-size step)))
-          tgt-size    (double (long (:tgt-size step)))
-          useful?     (and (pos? cardinality)
-                           (> in-size (* (double cardinality) threshold))
-                           (> tgt-size (* (double cardinality) threshold)))]
+          useful?     (probe/reuse-domain? cardinality (long (:in-size step))
+                                           (long (:tgt-size step)))]
       (timeout/assert-time-left)
       (when explain
         (locking explain
@@ -194,34 +188,17 @@
         n))))
 
 (defn- hash-probe-cost
-  "Use the existing bitmap size to reject expensive seeks before unpacking
-  keys. Keep the priced key rows for the winning lookup."
-  [^DB database {:keys [attr initial-rows]} {:keys [bitmap domain-size]}]
-  (let [n          (long domain-size)
-        probe-cost (* (double n) (double c/magic-cost-link-probe))
-        row-cost   (double c/magic-cost-link-retrieval)
-        limit      (/ (* (double initial-rows) row-cost)
-                      (double c/sip-ratio-threshold))
-        keys       (FastList.)
-        values     (.getLongIterator ^Roaring64Bitmap bitmap)]
-    (loop [i    0
-           rows 0]
-      (timeout/assert-time-left)
-      (let [cost (+ probe-cost (* (double rows) row-cost))]
-        (cond
-          (> cost limit)
-          {:reason :dense-domain :domain-size n :candidate-rows rows
-           :probe-cost cost}
-
-          (= i n)
-          {:keys keys :domain-size n :candidate-rows rows :probe-cost cost}
-
-          :else
-          (let [end (min n (+ i 1024))]
-            (dotimes [_ (- end i)]
-              (.add keys (object-array [(.next values)])))
-            (recur end (+ rows (posting-count (.-store database) attr
-                                              (.subList keys i end))))))))))
+  [^DB database target {:keys [bitmap domain-size]}]
+  (let [keys     (FastList.)
+        values   (.getLongIterator ^Roaring64Bitmap bitmap)
+        measure  (fn [^long i ^long end]
+                   (dotimes [_ (- end i)]
+                     (.add keys (object-array [(.next values)])))
+                   (posting-count (.-store database) (:attr target)
+                                  (.subList keys i end)))
+        decision (probe/decide database target (long domain-size) measure)]
+    (cond-> decision
+      (= :probe (:method decision)) (assoc :keys keys))))
 
 (defn- posting-tuples
   "The keys are already distinct. Stream the requested columns without
@@ -266,10 +243,6 @@
     (probe-hash-target
       database steps (:attr target) (:keys decision) step-execute)))
 
-(def ^:private max-posting-input-rows
-  ;; Limit how long a pipelined target scan can wait for a complete key set.
-  4096)
-
 (defn batched-hash-join-execute-into
   "Price the available input keys before reading the target. A piped secondary
   lookup buffers only a small prefix before reverting to the original scan."
@@ -280,7 +253,7 @@
      step-execute execute-steps explain))
   ([database in-cols tgt-steps target ^List input src sink
     step-execute execute-steps explain]
-   (let [limit (when (:lookup target) (long max-posting-input-rows))]
+   (let [limit (probe/input-limit target)]
      (when src
        (if limit
          (loop []
@@ -295,8 +268,9 @@
                            (>= (.size input) (long limit)))
              domain   (if large? {:reason :input-limit}
                           (hash-probe-domain input (:index target)))
-             decision (if (:reason domain) domain
-                          (hash-probe-cost database target domain))
+             decision (if (:reason domain)
+                        (assoc domain :method :scan :degree-lookups 0)
+                        (hash-probe-cost database target domain))
              tgt-rel  (batched-target-relation
                         database tgt-steps target decision
                         step-execute execute-steps)]

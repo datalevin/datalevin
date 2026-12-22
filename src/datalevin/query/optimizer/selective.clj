@@ -11,10 +11,11 @@
   "Cost-based selection of value lookups and rule anchors to materialize
   before join planning."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.set :as set]
    [datalevin.db :as db]
-   [datalevin.interface
-    :refer [av-size]]
+   [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -157,39 +158,30 @@
 (defn- costed-selective-value-candidates
   [planned ^double base-cost candidates]
   (into []
-        (comp
-          (map
-            (fn [{:keys [source-sym entity-sym source pattern] :as candidate}]
-              (let [fanout
-                    (long (av-size (.-store ^DB source) (second pattern)
-                                   (nth pattern 2)))
-                    delayed-cost (delayed-anchor-cost planned source-sym
-                                                      entity-sym)
-                    anchor-cost  (selective-anchor-cost fanout)]
-                (assoc candidate
-                       :fanout fanout
-                       :delayed-cost delayed-cost
-                       :anchor-cost anchor-cost
-                       :remaining-cost (max 0.0
-                                            (- base-cost delayed-cost))
-                       :saving (- delayed-cost anchor-cost)))))
-          ;; This is the cheap decision boundary. Only a value lookup cheaper
-          ;; than a delayed step which dominates the rest of the plan is
-          ;; allowed to perform speculative materialization. The margin keeps
-          ;; ordinary graph plans from paying execution work merely to reject
-          ;; a close alternative.
-          (filter
-            (fn [candidate]
-              (let [cheaper? (pos? (double (:saving candidate)))
-                    admit?   (and cheaper?
-                                  (< (* selective-anchor-dominance-margin
-                                        (double (:remaining-cost candidate)))
-                                     (double (:delayed-cost candidate))))]
-                (when (and trace/*trace*
-                           (not admit?))
-                  (trace/skip! :value-trial candidate
-                               (if cheaper? :insufficient-margin :no-saving)))
-                admit?))))
+        (keep
+          (fn [{:keys [source-sym entity-sym source pattern] :as candidate}]
+            ;; Even a free anchor cannot clear the search margin if the
+            ;; delayed step is too small. Avoid a count in that case.
+            (let [delayed   (delayed-anchor-cost planned source-sym entity-sym)
+                  remaining (max 0.0 (- base-cost delayed))]
+              (if (and (instance? DB source)
+                       (< (* selective-anchor-dominance-margin remaining)
+                          delayed))
+                (let [fact   (evidence/planner-population
+                               source entity-sym {:attr (second pattern)
+                                                  :val (nth pattern 2)})
+                      fanout (evidence/scan-size fact)
+                      cost   (selective-anchor-cost fanout)
+                      priced (assoc candidate :fanout fanout
+                                    :delayed-cost delayed :anchor-cost cost
+                                    :remaining-cost remaining
+                                    :saving (- delayed cost))]
+                  (if (< cost delayed)
+                    priced
+                    (when trace/*trace*
+                      (trace/skip! :value-trial priced :no-saving))))
+                (when trace/*trace*
+                  (trace/skip! :value-trial candidate :insufficient-margin))))))
         candidates))
 
 (defn- try-selective-value-candidate
@@ -419,6 +411,31 @@
                :eligible? (some? residual)
                :guardrail (:guardrail propagated))))))
 
+(defn- admit-trial?
+  "A policy may decline speculative work. Only a completed trial can
+  supply rows. Keep sources, runtime predicates and plans out of requests."
+  [kind context candidate]
+  (let [anchor (:anchor candidate)
+        sym    (or (:source-sym candidate) (:src anchor)
+                   (shape/clause-source (:clause candidate) '$))
+        source (get (:sources context) sym)]
+    (or (not (instance? DB source))
+        (nil? (acq/policy source))
+        (= :materialize
+           (acq/decide
+             source
+             (merge {:quantity :materialization :kind kind
+                     :revision (evidence/revision source) :source sym
+                     :attribute (or (:attr anchor)
+                                    (second (:pattern candidate)))}
+                    (select-keys candidate [:rule :saving :fanout :anchor-cost
+                                            :rule-plan-cost :input-rows
+                                            :downstream-cost]))
+             :materialize #{:materialize :skip}))
+        (do (when trace/*trace*
+              (trace/skip! kind candidate :policy))
+            false))))
+
 (defn- next-trial [kind context candidates]
   ;; A trial is an evidence request. Its projected saving ranks the
   ;; requests. Only a complete trial can enter the residual comparison.
@@ -431,8 +448,9 @@
                            (seq choices))
                   (trace/trials! kind choices memo))]
     (when-let [trial (schedule/selected-clause memo)]
-      (cond-> (assoc trial :clause-idx (:idx trial))
-        id (assoc ::trace/trial-id id)))))
+      (when (admit-trial? kind context trial)
+        (cond-> (assoc trial :clause-idx (:idx trial))
+          id (assoc ::trace/trial-id id))))))
 
 (defn- decide-rule-trial [planned candidate baseline-size baseline-cost]
   (let [trial     (try-selective-rule-anchor
@@ -601,6 +619,7 @@
                :stages (:stages domain)
                :baseline-cost baseline-cost
                :candidate-cost (:candidate-cost choice)
+               :trial-ir (:physical-ir candidate)
                :physical-ir (:physical-ir choice)
                :selected? (boolean selected?)
                :reason (cond
@@ -613,9 +632,11 @@
 
 (defn- propagate-bounded-domain
   [planned]
-  (if-let [candidate (first (domains/candidates planned))]
-    (trace/with-trial candidate (decide-domain planned candidate))
-    planned))
+  (let [candidate (domains/next-trial planned)]
+    (if (and candidate
+             (admit-trial? :domain-trial planned candidate))
+      (trace/with-trial candidate (decide-domain planned candidate))
+      planned)))
 
 (defn materialize-selective-value-lookups
   "Compare selective anchors with the ordinary plan, then consider one bounded

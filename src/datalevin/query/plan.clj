@@ -496,9 +496,10 @@
   [database {:keys [in-cols tgt-steps tgt-size posting-target]}]
   (when (and c/hash-join-batched-probes?
              (instance? DB database)
-             (instance? Store (.-store ^DB database)))
+             (instance? Store (.-store ^DB database))
+             (not (db/pending-tx-cache? database)))
     (if posting-target
-      (when-not (db/pending-tx-cache? database) posting-target)
+      posting-target
       (when (and (>= (long tgt-size) (long c/hash-join-min-input-size))
                  (< 1 (count in-cols)))
         (let [init (first tgt-steps)]

@@ -112,6 +112,13 @@
     (is (= :column-top-k (get-in (choose offer) [:selected :kind])))
     (is (nil? (memo/compare-window
                 (assoc-in current [:demand :complete?] true) offer)))
+    (doseq [extra '[{:tuple-columns [?v]}
+                    {:basis #{?e ?hidden}}
+                    {:with #{?hidden}}
+                    {:grouping #{?hidden}}
+                    {:capabilities #{:complete}}]]
+      (is (nil? (memo/compare-window
+                  (update current :demand merge extra) offer))))
     (doseq [cost [10 20]]
       (let [result (choose (assoc-in offer [:selected :cost] cost))]
         (is (= base (:selected result) (first (:alternatives result))))))
@@ -121,6 +128,18 @@
                  (assoc-in offer [:selected :plan :delivery :tuple-columns]
                            '[?other])]]
       (is (nil? (choose bad))))))
+
+(deftest a-window-is-a-single-finite-page
+  (let [demand {:offset 0 :limit 2}
+        page   {:window [0 2] :complete? false}]
+    (is (memo/properties-satisfy? page demand))
+    (doseq [bad [(assoc page :complete? true)
+                 (assoc page :capabilities #{:complete})]]
+      (is (not (memo/properties-satisfy? bad demand))))
+    (doseq [bad [[] [0 0] [-1 2] [0 nil] [0 2 3] [0 4]]]
+      (is (not (memo/properties-satisfy?
+                 (assoc page :window bad)
+                 (assoc demand :window bad)))))))
 
 (deftest access-program-validates-each-input-layout
   (let [program '{:input     {:op :access-rows :columns [?p]}
@@ -133,6 +152,7 @@
            (mapv :columns (:steps (ir/analyze program)))))
     (is (nil? (ir/analyze (update program :operators #(vec (rseq %))))))
     (is (nil? (ir/analyze (assoc-in program [:sink :columns] '[?v]))))
+    (is (nil? (ir/analyze (assoc-in program [:operators 1 :clause] 1))))
     (is (nil? (ir/analyze (assoc-in program [:operators 0 :op] :unknown))))))
 
 (def ^:private many

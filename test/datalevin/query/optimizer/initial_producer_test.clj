@@ -3,10 +3,12 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.parser :as dp]
    [datalevin.query :as q]
    [datalevin.query.aggregate :as agg]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
+   [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.producer :as producer]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.test.core :refer [db-fixture]]
@@ -225,13 +227,48 @@
         (is (nil? (scan/group-scan nil many '?order node base '?team)))))
     (is (nil? (::scan/alternative (scan/recount-node node '?order))))))
 
+(deftest deferred-attributes-must-survive-reordering
+  (let [eager  [{:cost 100 :steps [{:cols '[?e ?v]}]}]
+        choose (fn [cols groups]
+                 (#'deferred/choose-component
+                   eager [{:cost 50 :steps (mapv #(hash-map :attribute-group %
+                                                            :cols cols)
+                                                 groups)}]
+                   {:filter {} :project {}} 0.0))]
+    (is (= :deferred (choose '[?v ?e] [:filter :project])))
+    (is (= :eager (choose '[?e] [:filter :project])))
+    (is (= :eager (choose '[?v ?e] [:project])))
+    (is (= :eager (choose '[?v ?e] [:filter :project :filter])))))
+
 (deftest a-rule-seed-must-deliver-its-keys-together
   (let [trial  {:eligible? true :materialization-cost 0.0
                 :context {:rels [{:attrs '{?order 0}} {:attrs '{?team 0}}]}}
         seed   (producer/seed :rule-anchor '#{?order ?team} trial)
         result (producer/choose {} 10.0 seed)]
     (is (false? (:selected? result)))
-    (is (nil? (:candidate-cost result)))))
+    (is (nil? (:candidate-cost result)))
+    (doseq [attrs '[{?order 0 ?team 0}
+                    {?order -1 ?team 0}
+                    {?order 0 ?team nil}]]
+      (is (nil? (producer/relation-covering-vars
+                  [{:attrs attrs}] '[?order ?team]))))))
+
+(deftest a-completed-seed-still-owes-the-original-witness
+  (let [parsed   (dp/parse-query '[:find ?v :with ?e :where [?e :v ?v]])
+        baseline {:parsed-q parsed :rels [{:attrs '{?v 0 ?e 1}}]}
+        choose   (fn [attrs]
+                   (let [context {:parsed-q (assoc parsed :qorig-where []
+                                                   :qwhere [])
+                                  :rels [{:attrs attrs}]}
+                         trial   {:eligible? true :materialization-cost 1.0
+                                  :context context}]
+                     (producer/choose
+                       baseline 100.0
+                       (producer/seed :value-anchor '#{?v} trial))))
+        dropped  (choose '{?v 0})]
+    (is (false? (:selected? dropped)))
+    (is (= (:rels baseline) (get-in dropped [:context :rels])))
+    (is (:selected? (choose '{?v 0 ?e 1})))))
 
 (deftest seed-comparison-excludes-scheduling-priority
   (let [offer (fn [priority]

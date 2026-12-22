@@ -11,6 +11,7 @@
   "Materialization and projected cost of patterns constrained by bound
   input relations."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -864,7 +865,8 @@
             projected-cost (double
                              (bound-scan-projected-cost
                                context group remaining-cost))]
-        (if (<= budget (+ cost projected-cost))
+        (if (or (<= budget (+ cost projected-cost))
+                (not (allowance/admit! :trials :propagation 1)))
           {:context   context
            :cost      cost
            :stages    stages
@@ -908,7 +910,8 @@
               projected-cost (projected-pattern-materialization-cost
                                source (second pattern)
                                probe-count output-count)]
-          (if (<= budget (+ cost projected-cost))
+          (if (or (<= budget (+ cost projected-cost))
+                (not (allowance/admit! :trials :propagation 1)))
             {:context   context
              :cost      cost
              :stages    stages

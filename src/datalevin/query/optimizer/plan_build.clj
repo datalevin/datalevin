@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build
   "Enumerate connected join plans and manage cached plans for query sources."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
@@ -729,7 +730,7 @@
                        ;; fit the existing eager execution allowance.
                        (and checks
                             free?
-                            (or (= 2 (count checks))
+                            (or (< 1 (count checks))
                                 (next finals)
                                 (::memo/rival (first finals)))
                             (some #(> (long (:size %))
@@ -1081,10 +1082,10 @@
                     (<= n 1))]
     (when (and (or scalar
                    (and (empty? late-clauses)
-                        (<= 1 n 2)
+                        (pos? n)
                         (or (< 1 orders)
                             (and (= 1 orders)
-                                 (= 2 n)))))
+                                 (< 1 n)))))
                (= placement/*strategy* :cost)
                (< 1 (count nodes))
                (= 1 (count graph))
@@ -1154,6 +1155,7 @@
                                   group-key check-key]
                   cache          (plan-cache)
                   cacheable?     (and runtime-key
+                                      (not (allowance/constrained?))
                                       (cache-data? k))
                   cached         (when cacheable? (.get ^LRUCache cache k))]
               (if (and cached
@@ -1191,6 +1193,7 @@
                       (if (some #(some nil? %) plans)
                         (reduced (resolve-original-clauses context))
                         (do (when (and cacheable?
+                                       (not (allowance/constrained?))
                                        (placement/cacheable-decision? decision))
                               (pc/put!
                                 cache k

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build.scan
   "Count matching datoms and construct and price native entity scans."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
@@ -383,7 +384,8 @@
                    (storage/sample-ave-rows
                      (.-lmdb ^Store store) ((db/-schema db) attr)
                      measured mcount range pred (< 1 (count vars))
-                     (when requests #(vswap! requests inc))))
+                     (when requests
+                       #(vswap! requests (fn [n] (inc (long n)))))))
         rows     (cond
                    raw
                    (db/-eav-scan-v-list
@@ -450,7 +452,7 @@
     (cond-> sampled
       response (vary-meta update ::acq/sample-work merge (:work response)))))
 
-(defn- sample-base-steps [steps db node]
+(defn- admitted-base-steps [steps db node]
   (let [init (first steps)
         n    (:mcount init)]
     (if (and (> (long n) (long c/init-exec-size-threshold))
@@ -462,6 +464,13 @@
           :skip   steps
           :sample (acquire-sample db steps node request)))
       (native-base-steps steps db node))))
+
+(defn- sample-base-steps [steps db node]
+  (let [limit (long c/init-exec-size-threshold)]
+    (if (or (<= (long (:mcount (first steps))) limit)
+            (allowance/admit! :positions :star-sample limit))
+      (admitted-base-steps steps db node)
+      steps)))
 
 (defn- literal-like?
   [var form]
@@ -754,7 +763,8 @@
   (let [[k _ {:keys [attr] :as clause}] (nth clauses i)]
     (when (and (= k :free)
                (literal-string-filter? clause))
-      (let [n      (db/-count db [nil attr nil])
+      (let [fact   (evidence/planner-population db e {:attr attr})
+            n      (evidence/scan-size fact)
             clause (-> clause
                        (assoc :count n)
                        (dissoc ::count-kind ::population ::prediction))

@@ -10,11 +10,13 @@
 (ns ^:no-doc datalevin.query.optimizer.reference-filters
   "Place reference filters using a bounded sample of their input."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.posting-sample :as posting]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as p]
@@ -82,7 +84,11 @@
                (pos? (.size input))
                (every? #(or (safe-merge? schema % true)
                             (= :link (p/step-type %)))
-                       (next steps)))
+                       (next steps))
+               (evidence/admit-sample? db :reference-filter
+                                       (mapv :attr steps))
+               (allowance/admit! :positions :reference-filter
+                                 (* 128 (count steps))))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]
@@ -317,6 +323,9 @@
                (every? #(and (nil? (:result %))
                              (safe-merge? schema % true))
                        checks)
+               (evidence/admit-sample? db :posting-guard
+                                       [(:attr link) (:attr probe)])
+               (allowance/admit! :positions :posting-guard 256)
                (profitable-probe? (:store db) (peek (:steps (first trace)))
                                   link probe))
       (assoc-in trace [index :steps 0]
