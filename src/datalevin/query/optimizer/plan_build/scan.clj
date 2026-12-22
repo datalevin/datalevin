@@ -514,19 +514,34 @@
                                forms)))))
           (concat (:free node) (:bound node))))
 
+(defn- whole-string-scan?
+  "Only a free AVE scan visits the entire attribute before filtering."
+  [e kind clause]
+  (and (= kind :free)
+       (not (int? e))
+       (nil? (:val clause))
+       (literal-string-filter? clause)))
+
 (defn- value-scan-keys
-  [db {:keys [attr] :as clause}]
-  (when (and (literal-string-filter? clause)
-             (instance? DB db)
+  [db node {:keys [attr] :as clause} population]
+  (when (and (instance? DB db)
              (instance? Store (:store db))
-             (>= (long (or (:count clause) 0)) 4096)
+             (evidence/domain-population? population)
+             (>= (long population) 4096)
              (let [props ((db/-schema db) attr)]
                (and (= :db.type/string (:db/valueType props))
+                    (not (:db/unique props))
                     (not (:db/noindex props))
                     (not= :db.cardinality/many (:db/cardinality props)))))
-    (let [keys (long (or (evidence/distinct-values db attr :value-scan) 0))]
+    ;; Only normalize whole-attribute fanout for an unrestricted star.
+    ;; Compound filters also stay counter-only until we price short-circuiting.
+    (let [forms (::qor/residuals (meta (:pred clause)))
+          rows  (when (and (empty? (:bound node))
+                           (not (next forms)))
+                  population)
+          keys  (long (or (evidence/value-scan-domain db attr rows) 0))]
       (when (and (pos? keys)
-                 (<= (* 8.0 keys) (double (:count clause))))
+                 (<= (* 8.0 keys) (double population)))
         keys))))
 
 (defn- init-steps
@@ -545,18 +560,18 @@
                           (and (not know-e?)
                                (scan-local-scalar?
                                  scalar-schema materialized-vars clause)))
-        value-keys    (when-not know-e?
+        population    (if (::count-kind clause)
+                        (evidence/scan-size (live-population db e clause))
+                        (:count clause))
+        value-keys    (when (whole-string-scan? e (first mpath) clause)
                         (or (:value-scan-keys clause)
-                            (value-scan-keys db clause)))
+                            (value-scan-keys db node clause population)))
         pred          (if (and know-e?
                                var)
                         (add-back-range var clause)
                         (cond-> pred
                           value-keys (vary-meta assoc ::qpred/value-scan true)))
 
-        population    (if (::count-kind clause)
-                        (evidence/scan-size (live-population db e clause))
-                        (:count clause))
         init          (cond-> (qplan/map->InitStep
                                 {:attr attr :vars [e] :out [e]
                                  :mcount population})
@@ -762,14 +777,13 @@
 
 (defn- string-scan [db e node clauses i]
   (let [[k _ {:keys [attr] :as clause}] (nth clauses i)]
-    (when (and (= k :free)
-               (literal-string-filter? clause))
+    (when (whole-string-scan? e k clause)
       (let [fact   (evidence/planner-population db e {:attr attr})
             n      (evidence/scan-size fact)
             clause (-> clause
                        (assoc :count n)
                        (dissoc ::count-kind ::population ::prediction))
-            keys   (value-scan-keys db clause)]
+            keys   (value-scan-keys db node clause n)]
         (when (and keys
                    (< (long keys) (long (:mcount node))))
           (assoc (scan-choice e clauses i)

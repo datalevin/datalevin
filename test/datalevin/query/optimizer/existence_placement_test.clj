@@ -14,7 +14,8 @@
    [datalevin.util :as u])
   (:import
    [datalevin.utl LRUCache]
-   [java.io Closeable]))
+   [java.io Closeable]
+   [java.util.concurrent.atomic AtomicLong]))
 
 (use-fixtures :each db-fixture)
 
@@ -442,6 +443,31 @@
             (is (= (set (for [^long i (range 96) :when (pos? (rem i 13))]
                           [i (/ 1 i)]))
                    (set rows)))))))))
+
+(deftest refused-placement-batches-preserve-shared-and-local-budgets
+  (binding [placement/*max-rows* 8
+            allowance/*limits*   {:positions 5}]
+    (let [^AtomicLong shared (placement/query-budget)
+          local              (volatile! 0)
+          charge             #(#'placement/charge! local :consumed-rows %)]
+      (binding [placement/*budget*  shared
+                allowance/*account* (allowance/account true)]
+        (charge 2)
+        ;; Four rows fit the placement budget, but only three positions
+        ;; remain in the invocation allowance.
+        (is (= :sample-budget
+               (try (charge 4)
+                    (catch clojure.lang.ExceptionInfo ex
+                      (:reason (ex-data ex))))))
+        (is (= 6 (.get shared)))
+        (is (= 2 @local))
+        (is (= 3 (get-in (allowance/report) [:remaining :positions])))
+        (is (= {:positions 2 :declined 1}
+               (get-in (allowance/report) [:charges :placement])))
+        (binding [placement/*budget* (placement/query-budget)]
+          (#'placement/charge! (volatile! 0) :consumed-rows 3))
+        (is (= 3 (.get shared)))
+        (is (= 0 (get-in (allowance/report) [:remaining :positions])))))))
 
 (deftest placement-shares-a-budget-with-nested-planning
   (fixture

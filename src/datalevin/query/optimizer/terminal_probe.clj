@@ -92,6 +92,17 @@
             (or (= walk 7)
                 (recur (inc walk)))))))))
 
+(defn- admit-walks!
+  "Claim the one-shot probe only after its index reads fit. A refusal
+  leaves the slot available to a cheaper walk with a materialized root."
+  [^AtomicBoolean budget root]
+  (locking budget
+    (when (and (.get budget)
+               (allowance/admit! :positions :terminal-walks
+                                 (if (:result root) 24 33)))
+      (.set budget false)
+      true)))
+
 (defn rival-finish
   "Return the cheapest retained different finish only if all eight walks clear
   twice the raw match count needed to double its cost plus the probe allowance."
@@ -148,9 +159,7 @@
                            {:root (:attr root) :point point
                             :middle (:attr middle) :edge (:attr edge)
                             :max-walks 8})
-                         (.compareAndSet budget true false)
-                         (allowance/admit! :positions :terminal-walks
-                                           (if (:result root) 24 33)))
+                         (admit-walks! budget root))
                 ;; Each walk needs at most four index operations. The one
                 ;; uncached point count brings the per-query maximum to 33.
                 ;; Require a twofold modeled advantage after a 160-unit

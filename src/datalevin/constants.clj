@@ -892,6 +892,8 @@ Set to 0 to validate every cached read against the server."}
 
 ;; datalog query engine
 
+(def ^:const ^:no-doc legacy-fanout-limit 256)
+
 (def ^{:dynamic true
        :doc
          "Limit of the number of items hold in global query result cache"}

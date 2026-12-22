@@ -58,9 +58,9 @@
 
 (defn substitute-parsed-vars
   "Apply f to variable positions in a raw clause. Descend into logical
-  bodies, bindings and nested calls. Treat literal arguments and pattern
-  constants as opaque, even when they contain variable-shaped symbols."
-  [f clause parsed]
+  bodies, bindings and nested calls. Plain symbols can name scalar :in
+  bindings only in call position. Keep literal data opaque."
+  [f call-inputs clause parsed]
   (letfn [(term [x] (if (shape/free-var? x) (f x) x))
           (binding-form [x]
             (if (sequential? x) (rebuild x (map binding-form x)) (term x)))
@@ -70,6 +70,10 @@
               (map-indexed
                 (fn [i arg]
                   (cond
+                    (and (zero? (long i))
+                         call-inputs)
+                    (get call-inputs arg arg)
+
                     (and (list? arg)
                          (not (shape/quoted-form? arg)))
                     (call arg)
@@ -103,7 +107,7 @@
 
 (defn substitute-vars
   [f clause]
-  (substitute-parsed-vars f clause (dp/parse-clause clause)))
+  (substitute-parsed-vars f nil clause (dp/parse-clause clause)))
 
 ;; stratification
 

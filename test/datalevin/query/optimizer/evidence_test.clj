@@ -16,8 +16,10 @@
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.population :as pop]
+   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.pipeline :as pipeline]
+   [datalevin.storage.scan :as scans]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -831,6 +833,333 @@
              ((juxt :kind :reason :value) (first (:observations @ledger)))))
       (is (= 300 (d/cardinality db :rank)))
       (is (= 300 (count (d/q '[:find ?r :where [_ :rank ?r]] db)))))))
+
+(defn- position-account [limit]
+  (binding [allowance/*limits* {:positions limit}]
+    (allowance/account true)))
+
+(deftest legacy-fanout-reserves-every-posting-read
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn (mapv (fn [n] {:rank (quot (long n) 2)}) (range 600)))
+    (let [db      @conn
+          kv      (d/datalog-kv conn)
+          schema  (i/schema (:store db))
+          aid     (get-in schema [:rank :db/aid])
+          reads   (atom {:keys 0 :samples 0 :lengths 0})
+          counted (fn [kind visit]
+                    (fn [entry]
+                      (swap! reads update kind inc)
+                      (visit entry)))
+          reader  (reify
+                    i/ILMDB
+                    (visit-key-range [_ table visit span kt raw?]
+                      (i/visit-key-range kv table (counted :keys visit)
+                                         span kt raw?))
+                    i/IList
+                    (visit-list-sample [_ table ranks visit span kt vt raw?]
+                      (i/visit-list-sample
+                        kv table ranks (counted :samples visit)
+                        span kt vt raw?))
+                    (list-count [_ table key kt]
+                      (swap! reads update :lengths inc)
+                      (i/list-count kv table key kt)))]
+      (i/transact-kv kv [[:del c/meta (card/count-key aid) :int-int]])
+      (is (= 2.0 (scans/legacy-fanout reader schema :rank 600)))
+      (is (= {:keys 257 :samples 256 :lengths 256} @reads))
+      ;; The store also checks the counter and reads the row count.
+      (is (= 771 (+ 2 (long (reduce + (vals @reads))))
+             allowance/prior-positions))
+      (doseq [detailed? [false true]]
+        (let [ratios (java.util.HashMap.)
+              ledger (when detailed? (acq/join-context {}))
+              prior  #(ev/fanout-prior db ledger :rank ratios)]
+          (binding [allowance/*account* (position-account 770)]
+            (is (= c/magic-link-ratio (prior)))
+            (is (.isEmpty ratios))
+            (is (= 770 (get-in (allowance/report) [:remaining :positions]))))
+          (binding [allowance/*account* (position-account 771)]
+            (is (= 2.0 (prior)))
+            (is (= 0 (get-in (allowance/report) [:remaining :positions])))
+            (is (= 2.0 (prior)))
+            (is (= 0 (:declines (allowance/report))))))))))
+
+(deftest legacy-string-scan-prices-distinct-keys-with-bounded-work
+  (let [schema {:label {:db/valueType :db.type/string}
+                :code  {:db/valueType :db.type/string}}
+        query  '[:find ?e ?v :where [?e :label ?v] [(like ?v "%-17")]]
+        rows   4608
+        opts   {:wal? false :cache-limit 0}]
+    (with-open [^Closeable conn (d/create-conn nil schema opts)]
+      (d/transact! conn (mapv (fn [id]
+                                {:db/id id :label (str "label-" (mod id 288))
+                                 :code (str "code-" id)})
+                              (range 1 (inc rows))))
+      (let [db       @conn
+            kv       (d/datalog-kv conn)
+            expected (set (for [id (range 17 rows 288)] [id "label-17"]))
+            explain  #(d/explain {:run? true :evidence? true} query %)
+            facts    #(filterv (fn [o] (= :value-scan (:purpose o)))
+                               (get-in % [:evidence :observations]))
+            skip     (ev/with-acquisition-policy
+                       db :counter-only
+                       (fn [{:keys [purpose budget]}]
+                         (when (and (= :value-scan purpose)
+                                    (= :bounded-sample budget))
+                           :skip)))]
+        (is (= [:exact] (mapv :kind (facts (explain db)))))
+        (doseq [attr [:label :code]]
+          (let [aid (get-in (i/schema (:store db)) [attr :db/aid])]
+            (i/transact-kv kv [[:del c/meta (card/count-key aid) :int-int]])))
+        (testing "uniform postings give the same estimate at every rank"
+          (is (= 288 (ev/value-scan-domain db :label rows)))
+          (is (= rows (ev/value-scan-domain db :code rows)))
+          (is (nil? (ev/distinct-values db :label :reverse-sample)))
+          (is (= expected (d/q query db)))
+          (let [plan          (explain db)
+                [miss sample] (facts plan)]
+            (is (= expected (set (:result plan))))
+            (is (re-find #"filtering distinct values" (pr-str (:plan plan))))
+            (is (= :no-counter (:reason miss)))
+            (is (= 771 (get-in sample [:quote :positions])))
+            (is (= (* 771 (double c/magic-cost-link-probe))
+                   (get-in sample [:quote :cost])))
+            (is (= [:estimate :advisory 288 {:default-ratios 1}]
+                   ((juxt :kind :authority :value :work) sample)))))
+        (testing "a scan prediction cannot shrink the sampled population"
+          (let [request (atom nil)
+                view    (ev/with-estimator
+                          db :tiny
+                          (fn [{:keys [quantity purpose] :as r}]
+                            (when (= purpose :value-scan)
+                              (reset! request r))
+                            (when (= quantity :scan-entries) 1)))]
+            (is (= expected (set (:result (explain view)))))
+            (is (= rows (:population @request)))
+            (is (= [:unknown :estimate]
+                   (mapv :kind (:observations @request))))))
+        (testing "compound tests and mostly unique keys keep ordinary scans"
+          (doseq [[q result kinds]
+                  [[(conj query '[(not-like ?v "%omit%")]) expected [:unknown]]
+                   ['[:find ?e ?v :where [?e :code ?v] [(like ?v "%-17")]]
+                    #{[17 "code-17"]} [:unknown :estimate]]]]
+            (let [plan (d/explain {:run? true :evidence? true} q db)]
+              (is (= result (set (:result plan))))
+              (is (not (re-find #"filtering distinct values"
+                                (pr-str (:plan plan)))))
+              (is (= kinds (mapv :kind (facts plan)))))))
+        (testing "cost, policy and allowance can each refuse the sample"
+          ;; The old 514-position quote would buy at this price.
+          (binding [c/magic-cost-link-probe 50.0]
+            (is (nil? (ev/value-scan-domain db :label rows))))
+          (let [plan (explain skip)]
+            (is (= expected (set (:result plan))))
+            (is (not (re-find #"filtering distinct values"
+                              (pr-str (:plan plan)))))
+            (is (= :policy (:source (last (facts plan))))))
+          (doseq [trace? [false true]]
+            (binding [ev/*trace* (when trace?
+                                   (atom {:observations [] :work {}}))]
+              (binding [allowance/*account* (position-account 771)]
+                (is (nil? (ev/value-scan-domain db :label rows)))
+                (is (= 1 (:declines (allowance/report))))
+                (is (= 770 (get-in (allowance/report)
+                                   [:remaining :positions]))))
+              (binding [allowance/*account* (position-account 772)]
+                (is (= 288 (ev/value-scan-domain db :label rows)))
+                (is (= 0 (get-in (allowance/report)
+                                 [:remaining :positions])))))))
+        (testing "a supplied domain needs no native sample"
+          (let [view (ev/with-provider
+                       db :catalog
+                       #(when (= :value-scan (:purpose %))
+                          {:kind :exact :value 288}))]
+            (is (= [:catalog] (mapv :source (facts (explain view)))))))))))
+
+(deftest string-scan-priors-require-a-whole-attribute
+  (let [schema {:label {:db/valueType :db.type/string}
+                :flag  {:db/valueType :db.type/boolean}}
+        pred   (with-meta #(= "hit" %)
+                 {::ranges/residuals '[(like ?v "%hit")]})
+        free   {:attr :label :var '?v :pred pred :count 4608}
+        point  (assoc free :val "hit" :count 4096)
+        span   (assoc free :range [[[:closed "hit"] [:closed "hit"]]]
+                      :count 4096)
+        flag   {:attr :flag :val true}]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? false :cache-limit 0})]
+      (d/transact! conn (mapv (fn [n]
+                                {:label (if (< (long n) 4096) "hit" "miss")
+                                 :flag true})
+                              (range 4608)))
+      (let [calls (atom [])
+            db    (ev/with-provider @conn :observer
+                                    (fn [r] (swap! calls conj r) nil))
+            aid   (get-in (i/schema (:store db)) [:label :db/aid])
+            start (fn [kind clause bound]
+                    (let [node (assoc {:mpath [kind 0] :mcount (:count clause)
+                                       :bound bound}
+                                      kind [clause])]
+                      (first (:steps (scan/base-plan db {'?e node} '?e true)))))
+            rival (fn [clause bound]
+                    (#'scan/string-scan db '?e {:bound bound :mcount 4096}
+                                        [[:free 0 clause]] 0))]
+        (is (= 2 (:value-scan-keys (start :free free [flag]))))
+        (i/transact-kv (d/datalog-kv conn)
+                       [[:del c/meta (card/count-key aid) :int-int]])
+        (reset! calls [])
+        (testing "restricted scans and unknown counts never request a domain"
+          (doseq [[kind clause] [[:bound point] [:free point] [:free span]
+                                 [:free (assoc free :count Long/MAX_VALUE)]
+                                 [:free (assoc point :value-scan-keys 2)]]]
+            (is (nil? (:value-scan-keys (start kind clause [])))))
+          (is (nil? (rival point [])))
+          (is (nil? (rival span [])))
+          (is (empty? @calls)))
+        (testing "additional bound clauses permit only stored counters"
+          (is (nil? (:value-scan-keys (start :free free [flag]))))
+          (is (nil? (rival free [flag])))
+          (is (= [:counter-only :counter-only] (mapv :budget @calls))))
+        (testing "both unrestricted paths normalize by all rows"
+          (reset! calls [])
+          (is (= 2 (:value-scan-keys (start :free free []))))
+          (is (= 2 (get-in (rival free []) [:clause :value-scan-keys])))
+          (is (= [4608 4608] (mapv :population
+                                    (filter #(= :fanout-ratio (:quantity %))
+                                            @calls)))))))))
+
+(deftest domain-estimates-require-a-usable-population-and-mean
+  (let [estimate #'ev/domain-from-ratio]
+    (doseq [ratio [nil 0.0 -1.0 0.5 ##NaN ##Inf ##-Inf Double/MIN_VALUE
+                   Double/MAX_VALUE 4609.0]]
+      (is (nil? (estimate 4608 ratio)) (str ratio)))
+    (doseq [rows [nil 0 -1 ##NaN ##Inf (dec Long/MAX_VALUE) Long/MAX_VALUE]]
+      (is (nil? (estimate rows 1.0)) (str rows)))
+    (is (= 4608 (estimate 4608 1.0)))
+    (is (= 1 (estimate 4608 4608.0)))
+    (is (= 1843 (estimate 4608 2.5)))))
+
+(deftest sampled-domain-preserves-candidate-conditioning
+  (let [schema {:label {:db/valueType :db.type/string}}
+        rows   4608]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? false :cache-limit 0})]
+      (d/transact! conn (mapv (fn [_] {:label "hit"}) (range rows)))
+      (let [db       @conn
+            aid      (get-in (i/schema (:store db)) [:label :db/aid])
+            requests (atom [])
+            model    (fn [request] (swap! requests conj request) nil)
+            provider (fn [{:keys [quantity producer]}]
+                       (when (= :fanout-ratio quantity)
+                         (case producer
+                           :left 4.0
+                           :right 8.0
+                           Double/MAX_VALUE)))
+            view     (-> db
+                         (ev/with-provider :catalog provider)
+                         (ev/with-estimator :model model))]
+        (i/transact-kv (d/datalog-kv conn)
+                       [[:del c/meta (card/count-key aid) :int-int]])
+        (testing "an unknown population cannot buy a sample"
+          (doseq [source [db view]]
+            (binding [allowance/*account* (position-account 1)]
+              (is (nil? (ev/value-scan-domain source :label Long/MAX_VALUE)))
+              (is (zero? (:declines (allowance/report))))))
+          (is (= :counter-only (:budget (last @requests)))))
+        (testing "each candidate keeps its own request and sample quote"
+          (binding [allowance/*account* (position-account 3)]
+            (doseq [[side expected] [[:left 1152] [:right 576] [:invalid nil]]]
+              (let [ledger (acq/join-context
+                             {:revision 7 :producer side :target :labels
+                              :scope {:type :val-eq} :join-key {:var '?v}
+                              :additional-keys [] :witnesses #{:label}})
+                    scope  (acq/conditioning ledger)
+                    result (#'ev/attribute-stat
+                             view ledger :label :distinct-values :value-scan
+                             {:population rows})
+                    input  (last @requests)
+                    sample (second (:observations input))]
+                (is (= expected result))
+                (is (= scope (select-keys input (keys scope))))
+                (is (= [:bounded-sample rows :fanout-prior]
+                       [(:budget input) (:population input)
+                        (get-in input [:native-quote :method])]))
+                (is (= (:quote sample) (:native-quote input)))
+                (when-not expected
+                  (is (= [:unknown :invalid-fanout]
+                         ((juxt :kind :reason) sample))))))
+            (is (zero? (:declines (allowance/report))))))))))
+
+(deftest missing-domain-shares-native-priors-and-keeps-provider-scope
+  (let [schema {:label {:db/valueType :db.type/string}}
+        rows   4608
+        label  #(str "v" (mod (long %) 288))
+        trace  #(atom {:observations [] :omitted 0 :work {}})
+        domain #(ev/value-scan-domain % :label rows)]
+    (doseq [limit [0 512]]
+      (with-open [^Closeable conn
+                  (d/create-conn nil schema {:wal? false :cache-limit limit})]
+        (d/transact! conn (mapv #(hash-map :label (label %)) (range rows)))
+        (let [db    @conn
+              aid   (get-in (i/schema (:store db)) [:label :db/aid])
+              calls (atom [])
+              view  (ev/with-provider
+                      db :catalog
+                      (fn [{:keys [quantity] :as request}]
+                        (swap! calls conj request)
+                        (when (= quantity :fanout-ratio) 4.0)))]
+          (i/transact-kv (d/datalog-kv conn)
+                         [[:del c/meta (card/count-key aid) :int-int]])
+          (testing "provider ratios need no native sampling allowance"
+            (binding [ev/*trace*          (trace)
+                      allowance/*account* (position-account 1)]
+              (is (= 1152 (domain view)))
+              (is (= [:distinct-values :fanout-ratio] (mapv :quantity @calls)))
+              (is (= [:attribute :value-scan :label rows]
+                     ((juxt :scope :purpose :attr :population) (last @calls))))
+              (is (= {:provider-reads 2 :cardinalities 1}
+                     (:work @ev/*trace*)))
+              (is (= 0 (:declines (allowance/report))))))
+          (testing "a declined or zero ratio never triggers a native draw"
+            (let [skip (ev/with-acquisition-policy
+                         view :skip-ratio
+                         #(when (= :fanout-ratio (:quantity %)) :skip))
+                  zero (ev/with-provider
+                         db :zero
+                         #(when (= :fanout-ratio (:quantity %)) 0.0))]
+              (binding [allowance/*account* (position-account 2)]
+                (is (nil? (domain skip)))
+                (is (= :distinct-values (:quantity (last @calls))))
+                (is (nil? (domain zero)))
+                (is (= 0 (:declines (allowance/report)))))))
+          (testing "parallel candidates and a join pay for one native prior"
+            (binding [ev/*trace*          (trace)
+                      allowance/*account* (position-account (+ 771 5))]
+              (let [jobs   (mapv (fn [_] (future (domain db))) (range 4))
+                    ledger (acq/join-context {})]
+                (is (= [288 288 288 288] (mapv deref jobs)))
+                (is (= {:cardinalities 4 :default-ratios 1 :ratio-reuses 3}
+                       (:work @ev/*trace*)))
+                (is (= 16.0 (ev/fanout-prior db ledger :label)))
+                (is (= 1 (get-in @ledger [:work :ratio-reuses])))
+                (is (= 1152 (domain view)))
+                (is (= :catalog (:source (last (:observations @ev/*trace*)))))
+                (is (= 0 (:declines (allowance/report))))
+                (is (= 0 (get-in (allowance/report)
+                                 [:remaining :positions]))))))
+          (testing "native scans reuse the join's prior without tracing"
+            (binding [allowance/*account* (position-account 772)]
+              (is (= 16.0 (ev/fanout-prior db nil :label)))
+              (is (= 288 (domain db)))
+              (is (= 0 (:declines (allowance/report))))))
+          (testing "a retained store prior survives a fresh planning account"
+            (binding [ev/*trace*          (trace)
+                      allowance/*account* (position-account 1)]
+              (if (= limit 512)
+                (do (is (= 288 (domain db)))
+                    (is (= 1 (get-in @ev/*trace* [:work :ratio-reuses])))
+                    (is (= 0 (get-in (last (:observations @ev/*trace*))
+                                     [:quote :positions]))))
+                (is (nil? (domain db)))))))))))
 
 (deftest native-prior-reuse-preserves-conditioned-acquisition
   (with-open [^Closeable conn (database)]

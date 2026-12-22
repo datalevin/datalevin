@@ -405,19 +405,76 @@
               (assoc fact :kind :exact :value n)
               (assoc fact :kind :unknown :reason :no-counter))))))))
 
-(defn- domain-price [model ledger request base fact]
-  (let [answer ((:invoke model) (assoc request :observations [fact]))
+(defn domain-population?
+  "Exclude the unknown count and counts that round to it as doubles."
+  [rows]
+  (and (int? rows)
+       (< 0.0 (double rows) (double Long/MAX_VALUE))))
+
+(defn- domain-from-ratio [rows ratio]
+  ;; Each stored key has at least one posting and at most the whole span.
+  (when (and (domain-population? rows)
+             (number? ratio)
+             (<= 1.0 (double ratio) (double rows)))
+    (Math/round (/ (double rows) (double ratio)))))
+
+(defn- domain-observation [db offer retained]
+  (let [request  (assoc offer :quantity :fanout-ratio :scope :attribute)
+        choices  #{:native :skip}
+        decision (if (= :skip (acq/decide db offer :native choices))
+                   :skip
+                   (acq/decide db request :native choices))
+        fact     (assoc (dissoc offer :native-quote)
+                        :policy (:id (acq/policy db)) :decision decision
+                        :quote (:native-quote offer))]
+    (if (= :skip decision)
+      (assoc fact :source :policy :kind :unknown :work {})
+      (let [prior (acq/fanout db request nil retained)
+            ratio (:value prior)
+            keys  (domain-from-ratio (:population offer) ratio)
+            fact  (merge fact (dissoc prior :value))]
+        (cond
+          keys  (assoc fact :fanout ratio :value keys)
+          ratio (assoc fact :fanout ratio :kind :unknown
+                       :reason (if (zero? (double ratio))
+                                 :zero-fanout :invalid-fanout))
+          :else fact)))))
+
+(defn- sampled-domain
+  "Price only the missing work. A retained mean needs no storage sample.
+  Only a live, unrestricted population can normalize the prior."
+  [db attr rows request]
+  (when (and (domain-population? rows)
+             (not (db/pending-tx-cache? db)))
+    (let [cost (* allowance/prior-positions (double c/magic-cost-link-probe))
+          work (* (double rows) (double c/magic-cost-init-scan-e)
+                  (double c/magic-cost-pred))]
+      (if-not request
+        (domain-from-ratio
+          rows (acq/native-prior db nil attr (< cost work) nil))
+        (let [retained (acq/native-prior db nil attr false nil)]
+          (when (or retained (< cost work))
+            (let [quote {:method :fanout-prior
+                         :positions (if retained 0 allowance/prior-positions)
+                         :cost (if retained 0.0 cost) :scan-cost work}]
+              (domain-observation
+                db (assoc request :budget :bounded-sample :population rows
+                          :native-quote quote)
+                retained))))))))
+
+(defn- domain-price [model ledger request base facts]
+  (let [answer ((:invoke model) (assoc request :observations facts))
         result (when-some [n answer] (price (cardinality n)))]
     (report-stat! ledger
                   (cond-> (assoc base :kind :unknown :source (:id model)
                                  :work {:predictions 1})
                     result (assoc :kind :estimate :value answer :price result)))
-    (or result (:value fact))))
+    (or result (:value (peek facts)))))
 
 (defn- attribute-stat
   "Acquire a cost input for the whole attribute. Keep the consuming
   join's restrictions in the request, outside the measured scope."
-  [db ledger attr quantity purpose variable ratios]
+  [db ledger attr quantity purpose {:keys [variable ratios population]}]
   (validate-scan db nil attr)
   (let [rows?    (= quantity :scan-entries)
         domain?  (= quantity :distinct-values)
@@ -439,31 +496,51 @@
                    (acq/decide db request :count #{:count :probe :skip})
                    (acq/decide db request :native #{:native :skip}))
         base     (assoc base :policy (:id (acq/policy db)) :decision decision)
-        fact     (attribute-fact db request base decision ratios aid)]
+        fact     (attribute-fact db request base decision ratios aid)
+        sample   (when (and population
+                            aid
+                            (= :no-counter (:reason fact)))
+                   (sampled-domain db attr population request))]
     (report-stat! ledger fact)
+    (when sample (report-stat! ledger sample))
     ;; Predictions cannot decide which degree probes or samples to acquire.
     (if-some [model (when (and domain?
                                (not= purpose :reverse-sample))
                       (estimator db))]
-      (domain-price model ledger request base fact)
-      (when-not (= :probe decision) (:value fact)))))
+      (if sample
+        (let [scope {:budget :bounded-sample :population population}
+              input (assoc (merge request scope) :native-quote (:quote sample))]
+          (domain-price model ledger input (merge base scope) [fact sample]))
+        (domain-price model ledger request base [fact]))
+      (when-not (= :probe decision) (:value (or sample fact))))))
 
-(defn- domain-counter [db attr]
+(defn- domain-counter [db attr population]
   (validate-scan db nil attr)
   (when (allowance/admit! :positions :distinct-values 1)
-    (counter db (counter-id db attr))))
+    (when-let [aid (counter-id db attr)]
+      (or (counter db aid)
+          (when population (sampled-domain db attr population nil))))))
+
+(defn value-scan-domain
+  "Price predicate evaluations on distinct AVE keys. The fallback is
+  specific to this choice and cannot establish a domain bound."
+  [db attr population]
+  (if (detailed? db)
+    (attribute-stat db nil attr :distinct-values :value-scan
+                    {:population population})
+    (domain-counter db attr population)))
 
 (defn distinct-values
   "Price a value domain. A skipped observation leaves the caller's prior."
   ([db attr purpose]
    (if (detailed? db)
-     (attribute-stat db nil attr :distinct-values purpose nil nil)
-     (domain-counter db attr)))
+     (attribute-stat db nil attr :distinct-values purpose nil)
+     (domain-counter db attr nil)))
   ([db ledger attr variable]
    (if (or ledger (detailed? db))
-     (attribute-stat db ledger attr :distinct-values :additional-key variable
-                     nil)
-     (domain-counter db attr))))
+     (attribute-stat db ledger attr :distinct-values :additional-key
+                     {:variable variable})
+     (domain-counter db attr nil))))
 
 (defn fanout-prior
   "Share the native attribute mean within one search. Providers and policies
@@ -471,8 +548,8 @@
   (^double [db ledger attr] (fanout-prior db ledger attr nil))
   (^double [db ledger attr ratios]
    (if (or ledger (detailed? db))
-     (double (or (attribute-stat db ledger attr :fanout-ratio :visits nil
-                                 ratios)
+     (double (or (attribute-stat db ledger attr :fanout-ratio :visits
+                                 {:ratios ratios})
                  c/magic-link-ratio))
      (acq/native-fanout db ratios attr))))
 
@@ -480,7 +557,7 @@
   "A missing denominator supplies no selectivity discount."
   ^long [db ledger attr purpose]
   (if (or ledger (detailed? db))
-    (long (or (attribute-stat db ledger attr :scan-entries purpose nil nil) 0))
+    (long (or (attribute-stat db ledger attr :scan-entries purpose nil) 0))
     (if (allowance/admit! :positions :scan-entries 1)
       (long (db/-count db [nil attr nil]))
       0)))

@@ -2,9 +2,12 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.interpret :as i]
    [datalevin.query :as query]
+   [datalevin.query.resolve :as resolve]
    [datalevin.test.core :refer [db-fixture]])
   (:import
+   [clojure.lang ExceptionInfo]
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
@@ -51,6 +54,21 @@
         (is (= #{[id]}
                (d/q '[:find ?e :in $ ?x :where [?e :tag ?x] [?e :tag ?y]]
                     db value)))))))
+
+(deftest plain-symbol-function-inputs
+  (let [q    '[:find ?out ?literal :in $ decorate
+               :where [?e :name ?name]
+               [(decorate ?name) ?out]
+               [(ground [decorate]) ?literal]]
+        rows [[1 :name "Ada"]]
+        host #(str % "!")]
+    (is (= #{["Ada!" '[decorate]]} (d/q q rows host)))
+    (binding [resolve/*resolver-mode* :server-safe]
+      (is (= #{["Ada!" '[decorate]]}
+             (d/q q rows (i/inter-fn [s] (clojure.core/str s "!")))))
+      (is (thrown-with-msg?
+            ExceptionInfo #"Server query cannot call unregistered function"
+            (d/q q rows host))))))
 
 (deftest equality-checks-all-arguments
   (with-open [^Closeable conn

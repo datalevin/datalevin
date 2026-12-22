@@ -14,11 +14,15 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.interface :as i]
    [datalevin.pipe :as pipe]
    [datalevin.query.optimizer.degree :as degree]
-   [datalevin.query.optimizer.population :as pop])
+   [datalevin.query.optimizer.population :as pop]
+   [datalevin.query.snapshot :as snapshot])
   (:import
-   [java.util List Map]))
+   [datalevin.storage Store]
+   [java.util List Map]
+   [java.util.function Function]))
 
 (defn install [database role id f]
   (when-not (and (keyword? id)
@@ -69,47 +73,78 @@
       {:kind kind :value (cardinality value)
        :authority :advisory :source source :work work})))
 
-(defn- read-prior
-  "The search owns the ratio table. Bare attributes identify native
-  population means, separate from the vector keys for observed edges."
-  ^double [database ^Map ratios attr]
-  (let [value (double (db/-default-ratio database attr))]
-    (when ratios (.put ratios attr value))
-    value))
+(defn- read-prior [database attr acquired]
+  (when (allowance/admit-prior!)
+    (when acquired (vreset! acquired true))
+    (db/-default-ratio database attr)))
 
-(defn native-fanout ^double [database ^Map ratios attr]
-  (if-some [prior (when ratios (.get ratios attr))]
-    (double prior)
-    (if (allowance/admit-prior!)
-      (read-prior database ratios attr)
-      (double c/magic-link-ratio))))
+(defn- prior-key [^Store store attr]
+  (if-some [revision (snapshot/revision (.-lmdb store))]
+    [store revision attr]
+    [store :unbound (i/max-tx store) attr]))
 
-(defn fanout [database request ^Map ratios]
-  (let [{:keys [answer source work]} (supply database request)
-        attr                         (:attr request)]
-    ;; Only the native prior is independent of the join population.
-    (cond
-      (some? answer)
-      (do
-        (when-not (and (number? answer)
-                       (Double/isFinite (double answer))
-                       (not (neg? (compare answer 0))))
-          (throw (ex-info "Invalid fanout ratio" {:value answer})))
-        {:kind :estimate :source source
-         :value (double answer) :authority :advisory :work work})
+(defn- store-prior [store attr ^Map shared key]
+  (when-some [ratio (db/retained-default-ratio store attr)]
+    (when shared (.putIfAbsent shared key ratio))
+    ratio))
 
-      (and ratios
-           (.containsKey ratios attr))
-      {:kind :estimate :source :reuse :authority :advisory
-       :value (.get ratios attr) :work (assoc work :ratio-reuses 1)}
+(defn native-prior
+  "Share only native attribute means across scans and join searches on
+  the same reader. A declined acquisition never installs a fallback.
+  Pass false for buy? to quote reuse without admitting storage work."
+  [database ^Map ratios attr buy? acquired]
+  (or (when ratios (.get ratios attr))
+      (let [store      (:store database)
+            shared     (when (and (instance? Store store)
+                                  (not (db/pending-tx-cache? database)))
+                         (:ratios allowance/*account*))
+            ^Map table (or shared ratios)
+            key        (if shared (prior-key store attr) attr)
+            prior      (or (when table (.get table key))
+                           (store-prior store attr shared key)
+                           (when buy?
+                             (if table
+                               (.computeIfAbsent
+                                 table key
+                                 (reify Function
+                                   (apply [_ _]
+                                     (read-prior database attr acquired))))
+                               (read-prior database attr acquired))))]
+        (when (and ratios
+                   prior)
+          (.put ratios attr prior))
+        prior)))
 
-      (not (allowance/admit-prior!))
-      {:kind :unknown :source :budget :work (or work {})}
+(defn native-fanout ^double [database ratios attr]
+  (double (or (native-prior database ratios attr true nil) c/magic-link-ratio)))
 
-      :else
-      {:kind :estimate :source :native :authority :advisory
-       :value (read-prior database ratios attr)
-       :work (assoc work :default-ratios 1)})))
+(defn fanout
+  ([database request ratios] (fanout database request ratios nil))
+  ([database request ratios retained]
+    (let [{:keys [answer source work]} (supply database request)
+          attr                         (:attr request)]
+      ;; Only the native prior is independent of the join population.
+      (cond
+        (some? answer)
+        (do
+          (when-not (and (number? answer)
+                         (Double/isFinite (double answer))
+                         (not (neg? (compare answer 0))))
+            (throw (ex-info "Invalid fanout ratio" {:value answer})))
+          {:kind :estimate :source source
+           :value (double answer) :authority :advisory :work work})
+
+        retained
+        {:kind :estimate :source :reuse :authority :advisory :value retained
+         :work (assoc work :ratio-reuses 1)}
+
+        :else
+        (let [acquired (volatile! false)]
+          (if-some [value (native-prior database ratios attr true acquired)]
+            {:kind :estimate :authority :advisory :value value
+             :source (if @acquired :native :reuse)
+             :work (assoc work (if @acquired :default-ratios :ratio-reuses) 1)}
+            {:kind :unknown :source :budget :work (or work {})}))))))
 
 (defn sample-ranks
   "Validate a provider's ordered, distinct ranks in the live AVE span.

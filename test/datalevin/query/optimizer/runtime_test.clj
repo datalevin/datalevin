@@ -20,6 +20,7 @@
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.runtime :as runtime]
+   [datalevin.query.optimizer.terminal-probe :as terminal]
    [datalevin.query.optimizer.triangle :as triangle]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as plan]
@@ -28,7 +29,8 @@
   (:import
    [datalevin.cpp ColumnLookupJoin]
    [datalevin.storage Store]
-   [java.io Closeable]))
+   [java.io Closeable]
+   [java.util.concurrent.atomic AtomicBoolean]))
 
 (use-fixtures :each db-fixture)
 
@@ -177,6 +179,40 @@
           (is (= {:trials 0 :positions 0} (:remaining report)))
           (is (= 3 (:declines report)))
           (is (= 32 (reduce + (keep :positions (vals (:charges report)))))))))))
+
+(deftest terminal-probe-refusal-allows-a-cheaper-walk
+  (let [schema {:code   {:db/valueType :db.type/long}
+                :parent {:db/valueType :db.type/ref}}]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :code 10}])
+      (let [db     @conn
+            budget (terminal/query-budget [db])
+            root   (plan/map->InitStep '{:attr :code :val 10 :cols [?a]})
+            link   (fn [idx in var]
+                     (plan/map->LinkStep
+                       {:type :_ref :index idx :attr :parent :in in :var var}))
+            prefix {:steps [(link 0 '[?a] '?b)] :cost 1 :size 1}
+            winner {:steps [(link 1 '[?a ?b] '?c)] :cost 100}
+            rival  {:steps [(plan/map->IdentityStep '{:in [?c ?b]})]
+                    :cost 110}
+            probe  #(terminal/rival-finish db [{:steps [%]} prefix winner]
+                                           [winner rival])]
+        (binding [allowance/*limits* {:positions 32}
+                  terminal/*budget*  budget]
+          (binding [allowance/*account* (allowance/account true)]
+            (is (nil? (probe root)))
+            (is (.get ^AtomicBoolean budget))
+            (is (= 32 (get-in (allowance/report) [:remaining :positions])))
+            ;; Materialized roots need 24 positions. The walk reads a
+            ;; degree and finds no children, spending the one-shot probe.
+            (is (nil? (probe (assoc root :result [(object-array [1])]))))
+            (is (false? (.get ^AtomicBoolean budget)))
+            (let [report (allowance/report)
+                  walks  (get-in report [:decisions :terminal-walks])]
+              (is (= 8 (get-in report [:remaining :positions])))
+              (is (= {:positions 24 :declined 1}
+                     (get-in report [:charges :terminal-walks])))
+              (is (= 1 (:degree-read walks))))))))))
 
 (deftest grouped-lookup-remains-available-after-a-refused-sample
   (let [plan  {:root-keys 10 :reference-rows 10000 :ref-attr :ref}

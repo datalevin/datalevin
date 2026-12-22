@@ -11,7 +11,10 @@
   "An invocation shares its admission limits across competing families,
   nested planning and workers. These are search limits. They do not
   replace the cost of the work actually observed."
+  (:require
+   [datalevin.constants :as c])
   (:import
+   [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicLong]))
 
 (set! *warn-on-reflection* true)
@@ -38,6 +41,7 @@
                             (<= 0 (long n)))
                (throw (ex-info "Invalid acquisition limit" {:key k :n n})))))
          {:limits limits
+          :ratios (ConcurrentHashMap.)
           :positions (AtomicLong. (long (:positions limits)))
           :trials (AtomicLong. (long (:trials limits)))
           :declines (AtomicLong.)
@@ -72,11 +76,16 @@
       ok?)
     true))
 
+(def ^:const prior-positions
+  ;; Store.default-ratio checks the counter and counts the attribute rows.
+  ;; legacy-fanout then visits up to limit + 1 distinct keys and reads
+  ;; both a sampled entry and its posting length for each rank.
+  (+ 2 (inc c/legacy-fanout-limit) (* 2 c/legacy-fanout-limit)))
+
 (defn admit-prior!
-  "A cache miss may reach legacy-fanout. Reserve the counter request,
-  the first 257 distinct keys and up to 256 sampled posting positions."
+  "Reserve the worst-case native fanout work before a possible cache miss."
   []
-  (admit! :positions :fanout-prior 514))
+  (admit! :positions :fanout-prior prior-positions))
 
 (defn record!
   "Count outcomes by fixed operation and reason. Never retain query data."

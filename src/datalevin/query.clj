@@ -309,8 +309,10 @@
           (encoded-result parsed-q inputs write execute))))))
 
 (defn query-reader
-  "Compile reusable result processing and eligible access paths. Sources,
-  inputs, cache tokens, deadlines and general plans stay execution-local."
+  "Compile a reader taking [db inputs encoded?]. Pass false for materialized
+  results. With true, the reader may return a deferred Nippy writer. Even
+  when an ordered page needs general execution, each write attempt reads
+  the page on its own snapshot."
   [query]
   (result-reader (prepared-query query)))
 

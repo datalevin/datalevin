@@ -150,7 +150,8 @@
   (if (empty? replacements)
     parsed-q
     (let [replace-var #(get replacements % %)
-          forms       (mapv #(clause/substitute-parsed-vars replace-var %1 %2)
+          forms       (mapv #(clause/substitute-parsed-vars
+                               replace-var replacements %1 %2)
                             (:qorig-where parsed-q) (:qwhere parsed-q))]
       (assoc parsed-q :qorig-where forms :qwhere (dp/parse-where forms)))))
 

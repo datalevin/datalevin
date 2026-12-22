@@ -851,7 +851,7 @@
   A posting of length d is d times as likely to be sampled as a singleton.
   The mean inverse posting length estimates distinct keys divided by rows."
   ^double [lmdb schema attr ^long rows]
-  (let [limit 256
+  (let [limit c/legacy-fanout-limit
         seen  (bounded-attribute-cardinality lmdb schema attr limit)]
     (cond
       (zero? seen)    1.0

@@ -292,6 +292,14 @@
 (defn- cached-default-ratio [store a]
   (wrap-cache store [:default-ratio a] (default-ratio store a)))
 
+(defn ^:no-doc retained-default-ratio
+  "Look up an existing local prior on the current reader without computing it."
+  [store attr]
+  (when (and (instance? Store store)
+             (cache/cache-active? store))
+    (when-let [key (index-cache-key store [:default-ratio attr])]
+      (cache-get store key))))
+
 (defn- full-index-value-match?
   [db ^Datom low]
   (let [schema (-schema db)]

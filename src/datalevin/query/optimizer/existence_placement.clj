@@ -87,6 +87,8 @@
     (when (> n (- (long *max-rows*) used)) (unsupported! :sample-budget))
     (when *budget* (reserve! *budget* n))
     (when-not (allowance/admit! :positions :placement n)
+      ;; Undo just this reservation. Other workers can charge concurrently.
+      (when *budget* (.addAndGet ^AtomicLong *budget* n))
       (unsupported! :sample-budget))
     (when *work* (vswap! *work* update operation (fnil + 0) n))
     (vreset! budget (+ used n))))
