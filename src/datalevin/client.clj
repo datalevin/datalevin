@@ -611,6 +611,12 @@
                       {:error :transaction/snapshot-lost
                        :db-name db-name :retryable? false} t)))))
 
+(defn- check-unreserved-request! [req]
+  ;; Returning a socket with a live reader would pin the next borrower's reads.
+  (when (= :open-read-transaction (:type req))
+    (raise "Use with-read-transaction to reserve a reader"
+           {:error :transaction/invalid-open})))
+
 (deftype ^:no-doc Client [username password host port pool-size time-out
                           ^:volatile-mutable ^UUID id
                           ^:volatile-mutable ^ConnectionPool pool
@@ -643,10 +649,7 @@
   (disposeClient [client] (disconnect-client! client false))
 
   (requestBound [client req]
-    ;; A regular request would hand the live reader back to the pool.
-    (when (= :open-read-transaction (:type req))
-      (raise "Use with-read-transaction to reserve a reader"
-             {:error :transaction/invalid-open}))
+    (check-unreserved-request! req)
     (let [scope (snapshot/current client (ha/request-db-name req))]
       (snapshot/check-request! scope (:type req) (:writing? req))
       (if (:connection scope)
@@ -667,6 +670,7 @@
 
   (copy-in
     [client req data batch-size]
+    (check-unreserved-request! req)
     (when (snapshot/current client (ha/request-db-name req))
       (snapshot/read-only!))
     (with-cache-invalidation client req

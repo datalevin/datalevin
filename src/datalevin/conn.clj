@@ -95,10 +95,7 @@
              {:error :transaction/unsupported-read-source}))))
 
 (defn ^:no-doc assert-writable! [conn]
-  (let [store (:store @conn)]
-    (if (instance? Store store)
-      (l/assert-writable! (.-lmdb ^Store store))
-      (remote-read/assert-writable! store))))
+  (db/assert-store-writable! (:store @conn)))
 
 (deftype ^:private CloseableConn [^clojure.lang.Atom state]
   clojure.lang.IDeref
@@ -291,6 +288,7 @@
   ([db tx-data] (with db tx-data {} false))
   ([db tx-data tx-meta] (with db tx-data tx-meta false))
   ([db tx-data tx-meta simulated?]
+   (when-not simulated? (db/assert-store-writable! (.-store ^DB db)))
    (db/transact-tx-data (db/->TxReport db db [] {} tx-meta)
                         tx-data simulated?)))
 
@@ -758,6 +756,7 @@
 (defn ^:no-doc transact-remote-prepared!
   "Use the remote transaction's ordinary report publication and listener path."
   [conn request input tx-meta]
+  (assert-writable! conn)
   (let [report (locking conn
                  (assert (active-conn-structural? conn))
                  (let [database ^DB @conn
@@ -779,7 +778,8 @@
   ([conn tx-data] (transact-ack! conn tx-data nil))
   ([conn tx-data tx-meta]
    (if (standalone-remote-transaction? conn)
-     (let [report (locking conn
+     (let [_      (assert-writable! conn)
+           report (locking conn
                     (assert (active-conn-structural? conn))
                     (if (seq (some-> (:listeners (meta conn)) deref))
                       (direct-remote-transact! conn tx-data tx-meta)

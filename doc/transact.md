@@ -147,10 +147,11 @@ The client bypasses its ordinary read caches for the duration of the scope.
 
 Each outer read reserves one pooled connection and one server transaction
 slot. Nested reads on the same client and database reuse both. Size the pool
-for simultaneous callbacks and any other requests they wait for. Open other
-clients for the same database before entering the callback. Opening a database
-can change its schema or runtime options and waits for active readers to exit.
-Existing clients can continue reading and writing.
+for simultaneous callbacks and any other requests they wait for. New clients
+can attach to a running database with the default server configuration and
+continue reading and writing. Opens that supply a schema or server options,
+activate a runtime, or require recovery can wait for active readers. Complete
+those opens before entering the callback.
 
 The server releases the reader on close or disconnect. The default maximum
 lifetime is 60 seconds, configurable with `:read-transaction-timeout-ms`.

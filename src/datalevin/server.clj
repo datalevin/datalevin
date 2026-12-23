@@ -582,8 +582,9 @@
           (guard-fn %))
     (constantly new-state)))
 
-(def ^:dynamic *server-runtime-opts-fn*
-  (fn [_ _ _ _] nil))
+(defn- default-runtime-opts [_ _ _ _] nil)
+
+(def ^:dynamic *server-runtime-opts-fn* default-runtime-opts)
 
 (defn- current-runtime-opts
   [m]
@@ -1527,29 +1528,32 @@
               (i/get-dbi lmdb dbi false))
             lmdb))))))
 
+(defn- cleared-store? [^Store store]
+  (let [lmdb (kv/raw-lmdb (.-lmdb store))]
+    (and (nil? (i/get-value lmdb c/meta :last-modified :attr :long))
+         (empty? (i/get-range lmdb c/schema [:all] :attr :data)))))
+
 (defn- reusable-open-store
   [store schema opts]
   (cond
     (instance? Store store)
     (when-not (i/closed? store)
-      (let [lmdb (kv/raw-lmdb (.-lmdb ^Store store))]
-        (if (and (nil? (i/get-value lmdb c/meta :last-modified :attr :long))
-                 (empty? (i/get-range lmdb c/schema [:all] :attr :data)))
-          ;; `conn/clear` can wipe DBIs via a raw KV handle while the server
-          ;; still holds an open Datalog Store. Reopen from disk so runtime
-          ;; schema/meta state matches the cleared LMDB contents.
-          (let [env-dir (i/dir store)]
-            (close-store store)
-            (dha/recover-ha-local-store-dir-if-needed! env-dir)
-            (open-owned-store env-dir schema opts))
-          (do
-            ;; Preserve the legacy remote open-with-schema behavior for plain
-            ;; stores, but never synthesize follower-local schema rows on HA
-            ;; databases.
-            (when (and schema
-                       (nil? (:ha-mode (i/opts store))))
-              (i/set-schema store schema))
-            store))))
+      (if (cleared-store? store)
+        ;; `conn/clear` can wipe DBIs via a raw KV handle while the server
+        ;; still holds an open Datalog Store. Reopen from disk so runtime
+        ;; schema/meta state matches the cleared LMDB contents.
+        (let [env-dir (i/dir store)]
+          (close-store store)
+          (dha/recover-ha-local-store-dir-if-needed! env-dir)
+          (open-owned-store env-dir schema opts))
+        (do
+          ;; Preserve the legacy remote open-with-schema behavior for plain
+          ;; stores, but never synthesize follower-local schema rows on HA
+          ;; databases.
+          (when (and schema
+                     (nil? (:ha-mode (i/opts store))))
+            (i/set-schema store schema))
+          store)))
 
     (some? store)
     (when-not (i/closed-kv? store)
@@ -1663,12 +1667,81 @@
     (when (store-schema/schema-update-required? installed effective)
       (raise "Don't have permission to alter the database schema" {}))))
 
+(defn- attach-client-store!
+  [server client-id db-name store activate-runtime?]
+  (let [datalog? (instance? Store store)
+        entry    {:datalog? datalog? :dbis #{}
+                  :consensus-ha? (and datalog?
+                                      (some? (*consensus-ha-opts-fn* store)))}]
+    (update-client server client-id
+                   #(cond-> (assoc-in % [:stores db-name] entry)
+                      (and datalog?
+                           activate-runtime?)
+                      (update :dt-dbs conj db-name)))))
+
+(defn- reply-open!
+  [skey {:keys [return-db-info? respond?] :or {respond? true}} store]
+  (let [info (when (and return-db-info?
+                        (instance? Store store))
+               ;; A writer can commit while a new client attaches.
+               (d/with-read-transaction [_ (.-lmdb ^Store store)]
+                 (let [{:keys [schema revision]} (i/schema-snapshot store)]
+                   (assoc (fresh-runtime-db-info store)
+                          :opts (i/opts store)
+                          :schema schema
+                          :schema-revision revision))))]
+    (when respond?
+      (write-message skey (cond-> {:type :command-complete}
+                            info (assoc :result info))))
+    info))
+
+(defn- shareable-store
+  "Return a live store and its session mode if no initialization is needed."
+  [^Server server db-name requested-type]
+  (let [state   (get (.-dbs server) db-name)
+        store   (usable-store (:store state))
+        db-type (:database/type (pull-db (.-sys-conn server) db-name))]
+    (when (and store
+               (db-exists? server db-name)
+               (or (= db-type requested-type)
+                   (= requested-type c/kv-type))
+               (case db-type
+                 :datalog
+                 (and (instance? Store store)
+                      (or (identical? store (runtime-db-store (:dt-db state)))
+                          (and (= requested-type c/kv-type)
+                               (nil? (:dt-db state))))
+                      (not (u/file-exists
+                             (dha/ha-snapshot-install-marker-path
+                               (i/dir store))))
+                      (not (cleared-store? store)))
+                 :key-value
+                 (and (not (instance? Store store))
+                      (i/dbi-opts store c/ha-client-ops))
+                 false))
+      [store (activate-runtime-on-open? requested-type db-type)])))
+
+(defn- with-store-open
+  "Release shared access before taking the exclusive lock for creation,
+  recovery or reconfiguration. An attachment can succeed and return nil."
+  [^Server server db-name requested-type attach! open!]
+  (let [attached
+        (when (and attach!
+                   (get (.-dbs server) db-name))
+          (with-db-runtime-store-read-access server db-name
+            (fn []
+              (when-let [[store activate?]
+                         (shareable-store server db-name requested-type)]
+                [(attach! store activate?)]))))]
+    (if attached
+      (first attached)
+      (with-db-runtime-store-swap server db-name open!))))
+
 (defn- open-server-store
   "Open a store. NB. stores are left open"
   [^Server server ^SelectionKey skey
-   {:keys [db-name schema opts return-db-info? respond? existing-only?
-           ha-peer-open?] :as message
-    :or   {respond? true}} requested-db-type]
+   {:keys [db-name schema opts existing-only? ha-peer-open?] :as message}
+   requested-db-type]
   (wrap-error
     (let [{:keys [client-id]} @(.attachment skey)
           {:keys [username
@@ -1692,9 +1765,18 @@
                                        message))
         (require-control-for-privileged-server-options! permissions opts)
         (locking (db-open-lock server db-name)
-          (with-db-runtime-store-swap
-            server
-            db-name
+          (with-store-open
+            server db-name requested-db-type
+            (when (and existing-db?
+                       (not guarded?)
+                       (not ha-peer-open?)
+                       (empty? schema)
+                       (empty? (dissoc opts :db-name))
+                       (identical? *server-runtime-opts-fn*
+                                   default-runtime-opts))
+              (fn [store activate?]
+                (attach-client-store! server client-id db-name store activate?)
+                (reply-open! skey message store)))
             (fn []
               (let [existing-db-now? (db-exists? server db-name)
                     _
@@ -1849,44 +1931,18 @@
                             (some? store)
                             (not (store-closed? store)))
                           (close-store store))
-                        (throw t)))
-                    datalog?         (instance? Store store)
-                    consensus-ha?
-                    (and
-                      datalog?
-                      (some?
-                        (*consensus-ha-opts-fn* store)))]
+                        (throw t)))]
                 (when guarded?
                   (check-maintenance-identity!
                     db-name (auth/pull-db sys-conn db-name) message))
-                (update-client server client-id
-                               #(cond-> %
-                                  true     (update :stores assoc db-name
-                                                   {:datalog? datalog?
-                                                    :dbis     #{}
-                                                    :consensus-ha?
-                                                      consensus-ha?})
-                                  (and datalog?
-                                       activate-runtime?)
-                                  (update :dt-dbs conj db-name)))
+                (attach-client-store! server client-id db-name store
+                                      activate-runtime?)
                 (when-not existing-db-now?
                   (transact-new-db sys-conn username db-type db-name)
                   (update-client server client-id
                                  #(assoc % :permissions
                                          (user-permissions sys-conn username))))
-                (let [db-info (when (and return-db-info?
-                                         datalog?)
-                                (let [{:keys [schema revision]}
-                                      (i/schema-snapshot store)]
-                                  (assoc (fresh-runtime-db-info store)
-                                         :opts (i/opts store)
-                                         :schema schema
-                                         :schema-revision revision)))]
-                  (when respond?
-                    (write-message skey
-                                   (cond-> {:type :command-complete}
-                                     db-info (assoc :result db-info))))
-                  db-info)))))))))
+                (reply-open! skey message store)))))))))
 
 (def ^:private default-password-env-var "DATALEVIN_DEFAULT_PASSWORD")
 

@@ -330,17 +330,21 @@
   ([db cache tuples attr index floor]
    (degree/summary-cached db cache tuples attr index floor nil)))
 
+(defn sampled-match-upper
+  "One-sided 95% Wilson upper match rate for a nonempty sample."
+  ^double [^long n ^long hits]
+  (let [p (/ (double hits) n)
+        z 1.645
+        q (/ (* z z) n)]
+    (/ (+ p (* 0.5 q)
+          (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
+       (+ 1.0 q))))
+
 (defn sampled-link-ratio
   "Floor the observed mean by the one-sided 95% Wilson upper match rate
   times the attribute-wide mean degree of a matching key."
   ^double [^long n ^long hits ^double mean ^double matching-degree]
-  (let [p     (/ (double hits) n)
-        z     1.645
-        q     (/ (* z z) n)
-        upper (/ (+ p (* 0.5 q)
-                    (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
-                 (+ 1.0 q))]
-    (max mean (* upper matching-degree))))
+  (max mean (* (sampled-match-upper n hits) matching-degree)))
 
 (defn estimate-link-cost
   [^long outer-size ^long result-size]

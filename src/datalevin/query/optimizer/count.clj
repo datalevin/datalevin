@@ -174,7 +174,8 @@
     :else
     (let [e (when know-e? (first vars))
           n (if (or know-e? (some? val) (= range :empty-range))
-              1 (count range))]
+              1
+              (long (count range)))]
       (when (and (or (not know-e?) (int? e))
                  (pos? n)
                  (evidence/admit-positions? database :count-hash-target attr n))

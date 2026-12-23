@@ -2,6 +2,8 @@
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.client :as cl]
+   [datalevin.client.request :as cr]
+   [datalevin.client.session :as session]
    [datalevin.client.snapshot :as snapshot]
    [datalevin.core :as d]
    [datalevin.interpret :refer [inter-fn]]
@@ -13,12 +15,63 @@
 
 (use-fixtures :once server-fixture)
 
-(defn- uri []
-  (str "dtlv://datalevin:datalevin@localhost/" (random-uuid)))
+(defn- uri
+  ([] (uri (random-uuid)))
+  ([db-name] (str "dtlv://datalevin:datalevin@localhost/" db-name)))
 
 (defn- error-code [f]
   (try (f) nil
        (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+
+(defn- check-concurrent-open [reader write! read!]
+  (let [job (d/with-read-transaction [view reader]
+              (let [writer (future (write!))]
+                (is (= :committed (deref writer 5000 ::blocked)))
+                (is (= 10 (read! view)))
+                writer))]
+    ;; Join even when opening the second client waited for the first reader.
+    (is (= :committed (deref job 10000 ::timeout)))
+    (is (= 20 (d/with-read-transaction [view reader] (read! view))))))
+
+(defn- check-concurrent-kv-open [address reader]
+  (d/open-dbi reader "items")
+  (d/transact-kv reader "items" [[:put 1 10]])
+  (check-concurrent-open
+    reader
+    #(d/with-kv [writer address]
+       (d/open-dbi writer "items")
+       (d/transact-kv writer "items" [[:put 1 20]])
+       :committed)
+    #(d/get-value % "items" 1)))
+
+(deftest new-clients-can-attach-during-a-read
+  (let [address (uri)]
+    (with-open [^java.io.Closeable reader (d/create-conn address)]
+      (d/transact! reader [{:db/id 1 :balance 10}])
+      (check-concurrent-open
+        reader
+        #(with-open [^java.io.Closeable writer (d/create-conn address)]
+           (d/transact! writer [{:db/id 1 :balance 20}])
+           :committed)
+        #(:balance (d/pull % [:balance] 1)))
+      (check-concurrent-kv-open address (d/datalog-kv reader))))
+  (let [address (uri)]
+    (d/with-kv [reader address]
+      (check-concurrent-kv-open address reader))))
+
+(deftest kv-reader-before-datalog-runtime-starts
+  (let [db-name (str (random-uuid))
+        address (uri db-name)
+        admin   (cl/new-client address {:pool-size 1})]
+    (try
+      (with-open [^java.io.Closeable conn (d/create-conn address)]
+        (d/transact! conn [{:db/id 1 :balance 10}]))
+      (cl/close-database admin db-name)
+      (d/with-kv [reader address]
+        (check-concurrent-kv-open address reader))
+      (with-open [^java.io.Closeable conn (d/create-conn address)]
+        (is (= {:balance 10} (d/pull @conn [:balance] 1))))
+      (finally (cl/disconnect admin)))))
 
 (deftest concurrent-readers-and-lazy-pages
   (d/with-kv [kv (uri) {:client-opts {:pool-size 3 :time-out 5000}}]
@@ -91,6 +144,41 @@
     (is (= 20 (d/get-value kv "later" 1)))
     (d/drop-dbi kv "items")))
 
+(deftest failed-reader-open-releases-the-connection
+  (doseq [reply [(java.io.IOException. "lost reply")
+                 (AssertionError. "failed to decode reply")
+                 {:type :copy-out-response}
+                 {:type :unexpected}
+                 nil]]
+    (let [events (atom [])
+          req    {:type :open-read-transaction :args ["items"]}
+          send!  (fn [_ _] (if (instance? Throwable reply) (throw reply) reply))
+          ops    {:reserve-reader?    true
+                  :get-pool           (constantly :pool)
+                  :checkout           (constantly :socket)
+                  :send-n-receive     send!
+                  :close              #(swap! events conj [:close %])
+                  :release-connection #(swap! events conj [:release %1 %2])}
+          result
+          (try
+            (cr/with-budget (cr/budget 5000 0 nil req)
+              (session/request-bound! nil req "localhost" 0 ops))
+            (catch Throwable t t))]
+      (if (instance? Throwable reply)
+        (is (identical? reply result))
+        (is (= :transaction/invalid-open (:error (ex-data result)))))
+      (is (= [[:close :socket] [:release :pool :socket]] @events)))))
+
+(deftest only-reserved-requests-can-open-a-reader
+  (d/with-kv [kv (uri) {:client-opts {:pool-size 1 :time-out 5000}}]
+    (let [client (.-client ^datalevin.remote.KVStore kv)
+          db     (.-db-name ^datalevin.remote.KVStore kv)
+          req    {:type :open-read-transaction :args [db]}]
+      (is (= :transaction/invalid-open (error-code #(cl/request client req))))
+      (is (= :transaction/invalid-open
+             (error-code #(cl/copy-in client req [] 1))))
+      (is (= :ok (d/with-read-transaction [_ kv] :ok))))))
+
 (deftest reader-cleanup-and-transport-loss
   (d/with-kv [kv (uri) {:client-opts {:pool-size 1 :time-out 5000}}]
     (d/open-dbi kv "items")
@@ -118,8 +206,20 @@
              #(d/with-read-transaction [_ kv]
                 (cl/close (:connection (snapshot/read-scope kv)))
                 :unconfirmed))))
+    (let [primary (ex-info "callback failed" {})
+          result
+          (try
+            (d/with-read-transaction [_ kv]
+              (cl/close (:connection (snapshot/read-scope kv)))
+              (throw primary))
+            (catch Throwable t t))]
+      (is (identical? primary result))
+      (is (= [:transaction/snapshot-lost]
+             (mapv #(-> % ex-data :error) (.getSuppressed ^Throwable primary))))
+      (is (nil? (snapshot/read-scope kv))))
     (d/transact-kv kv "items" [[:put 1 2]])
-    (is (= 2 (d/get-value kv "items" 1)))))
+    (is (= 2 (d/with-read-transaction [view kv]
+               (d/get-value view "items" 1))))))
 
 (defn- with-single-slot-server [timeout-ms f]
   (let [dir (u/tmp-dir (str "read-timeout-" (random-uuid)))

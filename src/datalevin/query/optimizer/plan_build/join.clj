@@ -14,7 +14,7 @@
    [datalevin.db :as db]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost sampled-link-ratio
+    :refer [add-plan-cost sampled-link-ratio sampled-match-upper
             estimate-hash-join-cost estimate-link-cost
             estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -474,7 +474,7 @@
   "Estimate the fraction of source postings pointing into a target range.
   A complete target enumeration gives the posting total directly. Scale a
   sample by its range population only when several sampled keys have hits."
-  [db build-cache attr init rows ledger side]
+  [db ratios build-cache attr init rows ledger side]
   (let [schema (db/-schema db)]
     (if (or (:db/noindex (schema attr))
             (= :db.cardinality/many (:db/cardinality (schema (:attr init)))))
@@ -489,8 +489,21 @@
           (zero? total)  1.0
           (:result init) (min 1.0 (/ (double sum) total))
           (>= (long hits) min-dimension-hits)
-          (min 1.0 (* (/ (double sum) (long n)) (/ (double (:mcount init))
-                                                   total)))
+          (let [n          (long n)
+                hits       (long hits)
+                population (double (:mcount init))
+                scale      (/ population total)
+                mean       (/ (double sum) n)]
+            ;; Keep the observed posting mass. Price only the extra matches
+            ;; allowed by sampling uncertainty at the attribute-wide degree.
+            (if (and (< hits n)
+                     (< n population)
+                     (< (* mean scale) 1.0))
+              (let [extra (max 0.0 (- (sampled-match-upper n hits)
+                                      (/ (double hits) n)))
+                    prior (evidence/fanout-prior db ledger attr ratios)]
+                (min 1.0 (* (+ mean (* extra prior)) scale)))
+              (min 1.0 (* mean scale))))
           :else          1.0)))))
 
 (defn- source-posting-prefix?
@@ -541,7 +554,8 @@
             (if-some [cached (.get ratios k)]
               (acq/reused-fraction ledger attr :coverage cached)
               (let [f (covered-reference-fraction
-                        db build-cache attr (first steps) rows ledger side)]
+                        db ratios build-cache attr (first steps) rows ledger
+                        side)]
                 (.put ratios k f)
                 f))]
         ;; The fraction prices the initial restriction. Scalar lookups later

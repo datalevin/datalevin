@@ -14,6 +14,7 @@
    [clojure.walk]
    [datalevin.bits :as b]
    [datalevin.client-op :as cop]
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.constants :as c :refer [e0 emax v0 vmax]]
    [datalevin.datom :as d :refer [datom datom?]]
    [datalevin.custom-datalog :as cd]
@@ -1112,10 +1113,16 @@
 #_{:clj-kondo/ignore [:unused-private-var]}
 (def ^:private pour store/pour)
 
+(defn ^:no-doc assert-store-writable!
+  "Reject writes before taking writer locks or changing shared state."
+  [store]
+  (if (instance? Store store)
+    (l/assert-writable! (.-lmdb ^Store store))
+    (remote-read/assert-writable! store)))
+
 (defn close-db [^DB db]
   (let [store ^IStore (.-store db)]
-    (when (instance? Store store)
-      (l/assert-writable! (.-lmdb ^Store store)))
+    (assert-store-writable! store)
     (remove-cache store)
     (swap! dbs dissoc (db-name store))
     (close store)
@@ -1176,6 +1183,7 @@
 (defn fill-db
   [db datoms]
   (let [store (.-store ^DB db)]
+    (assert-store-writable! store)
     (try
       (let [loaded-store (store/quick-fill store datoms)
             target       (last-modified loaded-store)]

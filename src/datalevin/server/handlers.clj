@@ -2469,11 +2469,13 @@
   (let [store   (dt-store deps server skey db-name false)
         db      (when (instance? Store store)
                   ((:get-db deps) server db-name false))
+        ;; A KV-only open of a Datalog database leaves its runtime inactive.
+        source  (or db (if (instance? Store store) (.-lmdb ^Store store) store))
         release ((:acquire-transaction-slot! deps) server)]
     (try
       (connection/with-snapshot-deadline skey
         (fn []
-          (d/with-read-transaction [_ (or db store)]
+          (d/with-read-transaction [_ source]
             (with-ha-read-floor deps server db-name false message store
               (fn []
                 (binding [connection/*read-db*   db-name

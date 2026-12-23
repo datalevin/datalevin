@@ -221,15 +221,17 @@
          (= (or (:db-name request) (nth (:args request) 0 nil))
             (or (:db-name message) (nth (:args message) 0 nil))))))
 
+(defn- mutation? [{:keys [type]}]
+  ;; Snapshot controls cannot be replayed on another connection, but losing
+  ;; their response never leaves a database write in doubt.
+  (and (not (cmd/read-only? type))
+       (not (#{:open-read-transaction :close-read-transaction} type))))
+
 (defn sending!
   []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
-      ;; Snapshot controls are connection-specific and cannot be replayed.
-      ;; Losing their response never leaves a database write in doubt.
-      (when (and (not (cmd/read-only? (:type message)))
-                 (not (#{:open-read-transaction :close-read-transaction}
-                        (:type message)))
+      (when (and (mutation? message)
                  (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 
@@ -258,7 +260,7 @@
   progress. Conservatively retain uncertainty when their exchange fails."
   [request]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request)))
+    (when (and (mutation? request)
                (original? b request)
                (not (.get ^AtomicBoolean (.-tracked? b))))
       (.set ^AtomicBoolean (.-uncertain? b) true)))
@@ -267,7 +269,7 @@
 (defn response!
   [request response]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request)))
+    (when (and (mutation? request)
                (original? b request))
       (when-not (#{:copy-in-response :copy-out-response} (:type response))
         (.set ^AtomicBoolean (.-sent? b) false))

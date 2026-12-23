@@ -5,7 +5,8 @@
    [datalevin.core :as d]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.test.core :refer [server-fixture]]))
+   [datalevin.test.core :refer [server-fixture]]
+   [datalevin.util :as u]))
 
 (use-fixtures :once server-fixture)
 
@@ -92,6 +93,65 @@
               (is (= (repeat 4 "second") (read))))))
         (is (= {:renamed "third"} (d/pull db [:renamed] 1)))
         (is (= "third" (d/get-value kv "app" :version)))))))
+
+(deftest rejected-remote-writes-preserve-live-state
+  (with-connections
+    (fn [reader _]
+      (d/transact! reader [{:db/id 1 :name "old"}])
+      (let [store    (:store @reader)
+            db-name  (i/db-name store)
+            prepared (d/prepare-tx reader [[:db/add 1 :name (d/tx-param :v)]])
+            datoms   (lazy-seq [(d/datom 1 :name "new")])]
+        (d/with-read-transaction [view reader]
+          (doseq [[op write]
+                  [[:ack #(d/transact-ack! reader [[:db/add 1 :name "new"]])]
+                   [:prepared #(prepared {:v "new"})]
+                   [:db-with #(d/db-with view [[:db/add 1 :name "new"]])]
+                   [:fill #(d/fill-db view datoms)]
+                   [:empty-fill #(d/fill-db view [])]
+                   [:close #(d/close-db view)]]]
+            (testing (str op)
+              (let [token      (db/cache-token store)
+                    registered (get @db/dbs db-name)]
+                (is (= :transaction/read-only (error-code write)))
+                (is (= token (db/cache-token store)))
+                (is (identical? registered (get @db/dbs db-name))))))
+          (is (not (realized? datoms)))
+          (is (= {:name "old"} (d/pull view [:name] 1))))
+        (is (= {:name "old"} (d/pull @reader [:name] 1)))))))
+
+(deftest remote-read-rejects-submissions-before-waiting-for-the-writer
+  (with-connections
+    (fn [conn _]
+      (let [prepared (d/prepare-tx conn [[:db/add 1 :name (d/tx-param :v)]])
+            ;; The writer owns the connection lock until its body returns.
+            reader
+            (d/with-transaction [_ conn]
+              (let [job (future
+                          (d/with-read-transaction [_ conn]
+                            [(error-code #(prepared {:v "new"}))
+                             (error-code #(d/transact-ack! conn []))]))]
+                (is (= [:transaction/read-only :transaction/read-only]
+                       (deref job 5000 ::timeout)))
+                job))]
+        ;; Also join the reader if it was waiting on the writer.
+        (is (not= ::timeout (deref reader 5000 ::timeout)))))))
+
+(deftest remote-datalog-copy-requires-an-independent-snapshot
+  (with-connections
+    (fn [reader _]
+      (let [dest (u/tmp-dir (str "remote-copy-" (random-uuid)))]
+        (try
+          (d/transact! reader [{:db/id 1 :name "saved"}])
+          (d/with-read-transaction [view reader]
+            (doseq [compact? [false true]]
+              (is (= :transaction/unsupported-copy
+                     (error-code #(d/copy view dest compact?)))))
+            (is (not (u/file-exists dest))))
+          (d/copy @reader dest)
+          (with-open [^java.io.Closeable restored (d/create-conn dest)]
+            (is (= {:name "saved"} (d/pull @restored [:name] 1))))
+          (finally (when (u/file-exists dest) (u/delete-files dest))))))))
 
 (deftest remote-snapshot-inside-a-write-sees-staged-data
   (with-connections

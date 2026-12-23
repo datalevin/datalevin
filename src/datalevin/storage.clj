@@ -4241,7 +4241,7 @@
        ;; An option setter can start on an older reader and acquire the
        ;; writer monitor after its replacement. Keep the same options for
        ;; that open handle, but isolate each writer's snapshot.
-       :read-opts (let [cell (.-read-opts old)]
+       :read-opts (let [^AtomicReference cell (.-read-opts old)]
                     (if (and same-index-lmdb?
                              (or writing? (identical? opts* (.get cell))))
                       cell
@@ -4305,8 +4305,8 @@
   "Publish the writer's options only after the batch commits. A setter
   waiting on the writer must merge its changes with this committed map."
   [^Store writer]
-  (let [cell    (.-read-opts writer)
-        current (opts writer)]
+  (let [^AtomicReference cell (.-read-opts writer)
+        current               (opts writer)]
     (when-not (identical? current (.get cell))
       (.set cell current))))
 

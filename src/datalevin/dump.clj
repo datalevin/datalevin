@@ -451,9 +451,7 @@
   ([db dest]
    (copy db dest false))
   ([db dest compact?]
-   (let [lmdb (if (instance? DB db)
-                (.-lmdb ^Store (.-store ^DB db))
-                db)]
+   (let [lmdb (if (instance? DB db) (conn/datalog-kv db) db)]
      (i/copy lmdb dest compact?))))
 
 (defn re-index
