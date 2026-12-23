@@ -24,39 +24,11 @@
    [datalevin.db DB]
    [datalevin.storage Store]
    [java.util List]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
 
 (def ^:private ^:const max-scan-rows 1000000)
 (def ^:private ^:const posting-sample-size 64)
-
-(defn- hash-branch
-  [step step-type]
-  (let [target       (:tgt-steps step)
-        input-attrs  (cols/cols->attrs (:in-cols step))
-        target-attrs (cols/cols->attrs (:cols (peek target)))
-        shared       (set/intersection (set (keys input-attrs))
-                                       (set (keys target-attrs)))]
-    (when (and (= 1 (count shared))
-               (<= 1 (long (or (:tgt-size step) 0)) max-scan-rows)
-               (<= 1 (long (or (:mcount (first target)) 0)) max-scan-rows)
-               (every?
-                 (fn [s]
-                   (case (step-type s)
-                     :init     (nil? (:pred s))
-                     :merge    (every?
-                                 (comp terminal/independent-scan-predicate?
-                                       second)
-                                 (:attrs-v s))
-                     :identity true
-                     false))
-                 target))
-      (let [key (first shared)]
-        {:access       :hash
-         :index        (input-attrs key)
-         :key          key
-         :target-rows  (:mcount (first target))
-         :input-attrs  input-attrs
-         :target-steps target}))))
 
 (defn- long-range-filter
   [range]
@@ -185,18 +157,101 @@
       (when (allowance/admit! :positions quantity 1)
         (read-rows component attr)))))
 
+(defn- hash-init-rows
+  "Bound the actual initialization. A range count includes open endpoints.
+  A cached scan price cannot bound a new reader."
+  [{:keys [database] :as component}
+   {:keys [attr know-e? vars val range result] :as init}]
+  (cond
+    result (when (instance? List result) (.size ^List result))
+    (nil? attr) nil
+    (and know-e?
+         (= 1 (count vars))) 1
+    (and (not know-e?)
+         (nil? val)
+         (nil? range))
+    (attr-rows component :count-hash-target attr)
+    :else
+    (let [e (when know-e? (first vars))
+          n (if (or know-e? (some? val) (= range :empty-range))
+              1 (count range))]
+      (when (and (or (not know-e?) (int? e))
+                 (pos? n)
+                 (evidence/admit-positions? database :count-hash-target attr n))
+        (evidence/index-count database e init (inc max-scan-rows))))))
+
+(defn- hash-build-rows
+  "An emitted many-valued field can multiply every incoming row. Bound
+  each occurrence separately, even when its population is shared.
+  Skipped fields only test existence."
+  [{:keys [database] :as component} init merges]
+  (let [schema (db/-schema database)]
+    (when-some [size (hash-init-rows component init)]
+      (when (<= 1 (long size) max-scan-rows)
+        (reduce
+          (fn [rows [attr {:keys [skip?]}]]
+            (cond
+              (or skip? (scalar-attr? schema attr)) rows
+              (or (nil? (schema attr))
+                  (:db/noindex (schema attr))) (reduced nil)
+              :else
+              (let [n (attr-rows component :count-hash-values attr)]
+                (if (and n
+                         (<= 1 (long n) (quot max-scan-rows (long rows))))
+                  (* (long rows) (long n))
+                  (reduced nil)))))
+          size (mapcat :attrs-v merges))))))
+
+(defn- hash-branch
+  [component step step-type]
+  (let [target       (filterv #(not= :identity (step-type %)) (:tgt-steps step))
+        init         (first target)
+        merges       (next target)
+        input-attrs  (cols/cols->attrs (:in-cols step))
+        target-attrs (cols/cols->attrs (:cols (peek target)))
+        shared       (set/intersection (set (keys input-attrs))
+                                       (set (keys target-attrs)))]
+    (when (and (= 1 (count shared))
+               init
+               (= :init (step-type init))
+               (nil? (:pred init))
+               (every? (fn [s]
+                         (and (= :merge (step-type s))
+                              (nil? (:result s))
+                              (every? (comp terminal/independent-scan-predicate?
+                                            second)
+                                      (:attrs-v s))))
+                       merges))
+      (when-some [rows (hash-build-rows component init merges)]
+        (let [key (first shared)]
+          {:access       :hash
+           :index        (input-attrs key)
+           :key          key
+           :target-rows  rows
+           :input-attrs  input-attrs
+           :target-steps target})))))
+
+(defn- admit-targets? [database attrs retained]
+  (when (evidence/admit-sample? database :count-targets attrs)
+    (let [missing (count (remove retained attrs))]
+      (or (zero? missing)
+          (allowance/admit! :positions :count-targets missing)))))
+
 (defn- populations
   "A shorter prefix changes the number of probes, but each target still
   has the same rows and distinct keys. Admit only the missing observations
   together, including branches skipped over an unpriced prefix."
-  [{:keys [database counters] :as component} known branches]
-  (let [attrs (into [] (comp (keep :attr) (remove known) (distinct)) branches)]
+  [{:keys [database counters rows] :as component} known branches]
+  (let [attrs    (into [] (comp (keep :attr) (remove known) (distinct))
+                       branches)
+        retained (if rows @rows {})]
     (when (or (empty? attrs)
-              (evidence/admit-positions?
-                database :count-targets attrs (count attrs)))
+              (admit-targets? database attrs retained))
       (reduce
         (fn [facts attr]
-          (let [rows (long (read-rows component attr))
+          (let [rows (long (if-some [n (retained attr)]
+                             (do (allowance/record! :count-targets :reused) n)
+                             (read-rows component attr)))
                 keys (evidence/price-domain database attr :posting-count
                                             counters)
                 n    (max 1 (long (or keys rows)))]
@@ -222,33 +277,118 @@
                            (+ (double c/magic-cost-init-scan-e) check-cost)))
       (double input-size) degree)))
 
+(defn- posting-sample
+  ^List [^List keys]
+  (let [n (.size keys)]
+    (if (<= n posting-sample-size)
+      keys
+      (let [sample (FastList. (int posting-sample-size))]
+        (dotimes [i posting-sample-size]
+          (.add sample (.get keys (int (quot (* i n) posting-sample-size)))))
+        sample))))
+
+(defn bind-posting-samples
+  "Bind raw posting lengths to one execution, including both bridge sides.
+  Each consumer selects and prices its own live keys."
+  [database {:keys [branches sides directions] :as plan}]
+  (if-let [revision (when (or sides (next branches))
+                      (evidence/revision database))]
+    (let [leaves (if sides (mapcat :branches sides) branches)
+          attrs  (keep #(when (#{:indexed :dense :probe} (:access %))
+                          (:attr %))
+                       leaves)
+          shared (into {}
+                       (keep (fn [[attr n]]
+                               (when (< 1 (long n))
+                                 [attr {:degrees  (LongLongHashMap.)
+                                        :revision revision
+                                        :store    (:store database)}])))
+                       (frequencies (concat attrs (map :attr directions))))
+          bind   (fn [{:keys [attr] :as branch}]
+                   (if-let [sample (shared attr)]
+                     (assoc branch ::sample sample)
+                     branch))
+          attach (fn [side] (update side :branches #(mapv bind %)))]
+      (cond
+        (empty? shared) plan
+        sides           (assoc plan :sides (mapv attach sides)
+                               :directions (mapv bind directions))
+        :else           (attach plan)))
+    plan))
+
+(defn- bound-degrees
+  [database branch]
+  (when-let [{:keys [degrees revision store]} (::sample branch)]
+    (when (and (identical? store (:store database))
+               (= revision (evidence/revision database)))
+      degrees)))
+
+(defn- missing-postings
+  ^List [^LongLongHashMap degrees ^List sample]
+  (if-not degrees
+    sample
+    (let [missing (FastList.)]
+      (loop [i 0]
+        (if (< i (.size sample))
+          (let [row (.get sample i)
+                k   (aget ^objects row 0)]
+            ;; Match the native cursor's key contract without coercion.
+            (when (instance? Long k)
+              (when-not (.containsKey degrees (long k)) (.add missing row))
+              (recur (inc i))))
+          missing)))))
+
+(defn- fill-postings
+  [^DB database attr ^LongLongHashMap degrees ^List missing]
+  (let [n (.size missing)]
+    (or (zero? n)
+        (let [values (long-array n)]
+          (when (storage/long-key-fanout-summary-into
+                  (.-store database) attr missing 0 values)
+            (dotimes [i n]
+              (.put degrees (long (aget ^objects (.get missing i) 0))
+                    (aget values i)))
+            true)))))
+
 (defn- read-degree
-  [^DB database attr ^List keys]
-  (let [n      (.size keys)
-        sample (if (<= n posting-sample-size)
-                 keys
-                 (let [sample (FastList. (int posting-sample-size))]
-                   (dotimes [i posting-sample-size]
-                     (.add sample
-                           (.get keys
-                                 (int (quot (* i n) posting-sample-size)))))
-                   sample))]
+  [^DB database attr ^LongLongHashMap degrees ^List sample ^List missing]
+  (if degrees
+    (when (fill-postings database attr degrees missing)
+      (let [n (.size sample)]
+        (when (< (.size missing) n)
+          (allowance/record! :count-postings :reused))
+        (loop [i 0 sum 0.0]
+          (if (< i n)
+            (let [k (long (aget ^objects (.get sample i) 0))]
+              (recur (inc i) (+ sum (.get degrees k))))
+            (/ sum n)))))
     (when-let [summary (storage/long-key-fanout-summary
                          (.-store database) attr sample 0)]
       (/ (double (:sum summary)) (long (:n summary))))))
 
-(defn- sample-degree [database attr ^List keys]
-  (let [n (min (.size keys) posting-sample-size)]
-    (when (and (pos? n)
-               (evidence/admit-positions? database :count-postings attr n))
-      (read-degree database attr keys))))
+(defn- reserve-postings? [^long n]
+  (or (zero? n) (allowance/admit! :positions :count-postings n)))
+
+(defn- sample-degree
+  [database {:keys [attr] :as branch} ^List keys]
+  (when (and (pos? (.size keys))
+             (evidence/admit-sample? database :count-postings attr))
+    (if-let [degrees (bound-degrees database branch)]
+      ;; Parallel anchor jobs reserve and publish missing positions together.
+      (let [sample (posting-sample keys)]
+        (locking degrees
+          (when-let [missing (missing-postings degrees sample)]
+            (when (reserve-postings? (.size missing))
+              (read-degree database attr degrees sample missing)))))
+      (when (reserve-postings? (min (.size keys) posting-sample-size))
+        (read-degree database attr nil (posting-sample keys) nil)))))
 
 (defn hash-postings-cheaper?
   "Price the first batch's actual distinct keys and sample their posting
   lengths."
-  [database {:keys [attr input-size scan-cost] :as branch} ^List keys
+  [database {:keys [input-size scan-cost] :as branch} ^List keys
    batch-size]
-  (when-let [degree (sample-degree database attr keys)]
+  (when-let [degree (sample-degree database branch keys)]
     (let [batches (if (< (long batch-size) (long c/query-pipe-batch-size))
                     1.0
                     (max 1.0 (/ (double input-size) (long batch-size))))]
@@ -257,8 +397,8 @@
 
 (defn refine-anchor-access
   "Price one branch over the complete set of anchor keys."
-  [database {:keys [attr scan-access scan-cost] :as branch} ^List keys]
-  (let [degree (when (pos? (.size keys)) (sample-degree database attr keys))]
+  [database {:keys [scan-access scan-cost] :as branch} ^List keys]
+  (let [degree (when (pos? (.size keys)) (sample-degree database branch keys))]
     (if (and degree
              (<= (* (.size keys) (double degree)) max-scan-rows)
              (< (indexed-cost branch (.size keys) (double degree))
@@ -271,32 +411,43 @@
   (indexed-cost access (.size keys)
                 (if degree (double degree) (/ (double rows) (long domain)))))
 
+(defn- bridge-degrees
+  [database [left right] [^List xs ^List ys]]
+  (let [a (:attr left)
+        b (:attr right)]
+    (when (and (pos? (.size xs))
+               (pos? (.size ys))
+               (evidence/admit-sample? database :count-postings a)
+               (evidence/admit-sample? database :count-postings b))
+      ;; Both side builds have finished. The connector uses distinct
+      ;; attributes, so the two missing sets cannot overlap.
+      (let [dx (bound-degrees database left)
+            dy (bound-degrees database right)
+            x  (posting-sample xs)
+            y  (posting-sample ys)
+            mx (missing-postings dx x)
+            my (missing-postings dy y)]
+        (when (and mx
+                   my
+                   (reserve-postings? (+ (.size mx) (.size my))))
+          (when-let [px (read-degree database a dx x mx)]
+            (when-let [py (read-degree database b dy y my)]
+              [px py])))))))
+
 (defn bridge-direction
-  "Both directions count the same pairs. Reserve both samples together
-  or compare both using their original populations and live key counts."
-  ^long [database [left right] [^List xs ^List ys]]
-  (let [a       (:attr left)
-        b       (:attr right)
-        nx      (min (.size xs) posting-sample-size)
-        ny      (min (.size ys) posting-sample-size)
-        [dx dy] (when (and (pos? nx)
-                           (pos? ny)
-                           (evidence/admit-sample? database :count-postings a)
-                           (evidence/admit-sample? database :count-postings b)
-                           (allowance/admit! :positions :count-postings
-                                             (+ nx ny)))
-                  (when-let [x (read-degree database a xs)]
-                    (when-let [y (read-degree database b ys)]
-                      [x y])))]
+  "Reserve both remaining samples together or use both original populations."
+  ^long [database [left right :as paths] [xs ys :as domains]]
+  (let [[dx dy] (bridge-degrees database paths domains)]
     (if (<= (probe-work left xs dx) (probe-work right ys dy)) 0 1)))
 
 (defn refine-access
   "Reprice a posting branch using the first batch's surviving, distinct keys.
   Each later batch pays for its own probes, even when it repeats a key."
-  [database {:keys [access attr degree target-rows input-size scan-cost]
-             :as   branch}
+  [database {:keys [access degree target-rows input-size scan-cost]
+             :as   request}
    ^List keys batch-size live-size]
-  (let [batch-size (long batch-size)
+  (let [branch     (dissoc request ::sample)
+        batch-size (long batch-size)
         complete?  (< batch-size (long c/query-pipe-batch-size))]
     (if (and (pos? (.size keys))
              (<= (long target-rows) max-scan-rows)
@@ -305,7 +456,7 @@
                        1.0
                        (max 1.0 (/ (double input-size) batch-size)))
             probes   (* batches (.size keys))
-            degree   (double (or (sample-degree database attr keys) degree))
+            degree   (double (or (sample-degree database request keys) degree))
             choice   (choose-posting-access branch probes degree)
             original (if (= :dense access)
                        (double scan-cost)
@@ -336,6 +487,11 @@
     {:prefix prefix :branches branches :size size
      :cost (+ (double cost) (double (reduce + (map :cost branches))))}))
 
+(defn- hash-probe? [step]
+  ;; Reverse-reference targets already have SIP.
+  (and (= :val-eq (get-in step [:link :type]))
+       (nil? (:sip-domain-id step))))
+
 (defn- offer
   "An ordinary indexed lookup or hash sink already counts in the stream.
   Only a dense scan, independent product or eligible hash probe replaces it."
@@ -346,22 +502,44 @@
                     (or (< 1 (count branches))
                         (= :dense (:access branch))) choice
 
-                    ;; Reverse-reference targets already have SIP.
                     (and (= :hash (:access branch))
-                         (= :val-eq (get-in last-step [:link :type]))
-                         (nil? (:sip-domain-id last-step)))
+                         (hash-probe? last-step))
                     (when-let [probe (hash-posting-plan
                                        database branch size step-type)]
                       (assoc choice :branches [probe])))]
     (if plan
-      {:kind :suffix :plan plan :cost cost}
+      {:kind :suffix :cost cost
+       :plan (cond-> plan
+               (= :hash-join (step-type last-step))
+               (assoc :hash-steps steps
+                      :hash-revision (evidence/revision database)
+                      :hash-store (:store database)))}
       {:kind :steps :plan {:steps steps :size size} :cost cost})))
+
+(defn current-hash-target?
+  "A target bound only covers the reader that supplied it."
+  [database {:keys [hash-store hash-revision]}]
+  (if (and (some? hash-revision)
+           (identical? hash-store (:store database))
+           (= hash-revision (evidence/revision database)))
+    true
+    (do (allowance/record! :count-hash-target :stale) false)))
 
 (defn- extendable?
   "Every later key must still exist before the proposed expansion."
   [earlier branches]
   (let [width (count (:cols (peek earlier)))]
     (every? #(< (long (:index %)) width) branches)))
+
+(defn- hash-terminal
+  [{:keys [database] :as component} steps estimates step-type]
+  (let [prefix (pop steps)
+        step   (peek steps)]
+    (when (and (get estimates (:out (peek prefix)))
+               (or (hash-probe? step)
+                   (posting-branch database prefix step-type)))
+      (when-let [branch (hash-branch component step step-type)]
+        (assoc branch :prefix prefix)))))
 
 (defn component-alternatives
   "Enumerate exact suffix counts from shortest to longest. Losing an
@@ -376,8 +554,7 @@
     (let [last-step (peek steps)
           hash?     (= :hash-join (step-type last-step))
           terminal  (if hash?
-                      (when-let [branch (hash-branch last-step step-type)]
-                        (assoc branch :prefix (pop steps)))
+                      (hash-terminal component steps estimates step-type)
                       (posting-branch database steps step-type))
           initial   (get estimates (:out (peek (:prefix terminal))))]
       (when (and terminal initial)
@@ -416,7 +593,12 @@
 (defn alternatives
   "Enumerate suffixes without any other component consumers."
   [database steps estimates step-type]
-  (component-alternatives {:database database} steps estimates step-type))
+  (when (and (instance? DB database)
+             (instance? Store (.-store ^DB database)))
+    (db/with-read-view
+      database
+      #(component-alternatives {:database database :rows (volatile! {})}
+                               steps estimates step-type))))
 
 (defn choose-plan
   "Step-only callers already implement the ordinary streaming sink."

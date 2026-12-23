@@ -53,6 +53,11 @@
   ^LRUCache [store]
   (.get ^ConcurrentHashMap caches (dir store)))
 
+(defn cache-for-kv
+  "Find an existing Datalog cache before pinning the KV reader."
+  ^LRUCache [lmdb]
+  (.get ^ConcurrentHashMap caches (i/env-dir lmdb)))
+
 (defn writing-view?
   [store]
   (if (instance? Store store)

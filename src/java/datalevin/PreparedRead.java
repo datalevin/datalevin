@@ -16,21 +16,21 @@ public final class PreparedRead {
     private final Function<Object, Object> input;
     private final boolean query;
     private final UdfCallbackScope callbackScope;
-
-    PreparedRead(Object prepared, Function<Object, Object> input, boolean query) {
-        this(prepared, input, query, null);
-    }
+    private final HandleResource readView;
 
     PreparedRead(Object prepared, Function<Object, Object> input, boolean query,
-                 UdfCallbackScope callbackScope) {
+                 Object source) {
         this.prepared = Objects.requireNonNull(prepared, "prepared");
         this.input = input;
         this.query = query;
-        this.callbackScope = callbackScope;
+        this.callbackScope = DatabaseValue.callbackScope(source);
+        this.readView = source instanceof HandleResource handle && handle.isReadView()
+                ? handle : null;
     }
 
     /** Executes with an entity id/lookup ref, query input list, or KV key. */
     public Object execute(Object value) {
+        if (readView != null) readView.handle();
         return UdfCallbackScope.call(callbackScope, () ->
                 ClojureRuntime.core("execute-prepared", prepared, input.apply(value)));
     }
@@ -40,6 +40,7 @@ public final class PreparedRead {
      * Remote preparations and prepared queries reject explicit views.
      */
     public Object execute(Object view, Object value) {
+        if (readView != null) readView.handle();
         return UdfCallbackScope.call(scope(view), () ->
                 ClojureRuntime.core("execute-prepared", prepared, view(view), input.apply(value)));
     }

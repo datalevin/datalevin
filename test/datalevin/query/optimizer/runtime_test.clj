@@ -231,16 +231,17 @@
         run   #(first (grouped/choose-access
                         plan 5000 (fn [] (swap! reads conj :bounds) nil)
                         (fn [_ n] (swap! reads conj n) [1.0 10.0 nil])))]
-    (doseq [[budget expected calls] [[0 :lookup []]
-                                     [2 :lookup [:bounds]]
-                                     [130 :scan [:bounds 128]]]]
+    (doseq [[budget expected calls left] [[0 :lookup [] 0]
+                                          [2 :lookup [:bounds] 0]
+                                          [257 :lookup [:bounds] 255]
+                                          [258 :scan [:bounds 128] 0]]]
       (reset! reads [])
       (binding [allowance/*limits* {:positions budget}]
         (binding [allowance/*account* (allowance/account true)]
           (is (= expected (:access (run))))
           (is (= calls @reads))
-          (is (zero? (long (get-in (allowance/report)
-                                   [:remaining :positions])))))))))
+          (is (= left (get-in (allowance/report)
+                              [:remaining :positions]))))))))
 
 (defn- control [database quantity]
   (evidence/with-acquisition-policy
@@ -447,7 +448,7 @@
 (deftest count-suffixes-share-populations-and-reprice-each-prefix
   (let [ref    {:db/valueType :db.type/ref}
         scalar {:db/valueType :db.type/long}
-        schema {:left ref :right ref :day scalar :tag scalar}
+        schema {:left ref :right ref :third ref :day scalar :tag scalar}
         init   (plan/map->InitStep {:cols '[?k] :out '[?k]
                                     :result (mapv object-array [[1] [1] [2]])})
         extend (fn [steps attr v check]
@@ -466,9 +467,29 @@
                 '[?k ?a]    {:size 500 :cost 10000}
                 '[?k ?a ?b] {:size 500 :cost 100000}}]
     (with-open [conn (d/create-conn nil schema)]
-      (d/transact! conn [{:left 1 :right 1 :day 5 :tag 1}
-                         {:left 1 :right 1 :day 5}
-                         {:left 2 :right 2 :day 5 :tag 2}])
+      (d/transact! conn [{:left 1 :right 1 :third 1 :day 5 :tag 1}
+                         {:left 1 :right 1 :third 1 :day 5}
+                         {:left 2 :right 2 :third 2 :day 5 :tag 2}])
+      ;; Skip the intermediate price. The next reservation needs both
+      ;; :third and :right, but the base scan already measured :right.
+      (d/with-read-transaction [db conn]
+        (doseq [[budget widths] [[2 [1]] [3 [1 3]]]]
+          (binding [allowance/*account* (positions budget)]
+            (let [rows   (volatile! {:right 3})
+                  offers (counts/component-alternatives
+                           {:database db :rows rows}
+                           (assoc-in steps [1 :attr] :third)
+                           (dissoc costs '[?k ?a]) plan/step-type)
+                  paid   (get-in (allowance/report) [:charges :count-targets])]
+              (is (= widths (mapv #(count (get-in % [:plan :branches]))
+                                  offers)))
+              (is (= (if (= 2 budget)
+                         {:positions 1 :declined 1}
+                         {:positions 2})
+                     paid))
+              (is (= (= 3 budget) (contains? @rows :third)))
+              (is (= 9 (execute/count-component
+                         db {:selected (peek offers)})))))))
       ;; The repeated :left uses a different check and contributes its
       ;; own multiplicity. Each distinct attribute needs two observations.
       (doseq [[budget prices widths] [[4 costs [1 2 3]]
@@ -529,6 +550,43 @@
           (is (= 2 (get-in (allowance/report)
                            [:charges :distinct-values :positions]))))))))
 
+(deftest posting-samples-price-only-the-current-live-keys
+  (let [schema {:ref {:db/valueType :db.type/ref}}
+        branch {:access :indexed :attr :ref :degree 100.0 :target-rows 12
+                :input-size 3 :posting-cost 1.0 :scan-cost 7.5}
+        price  (fn [db branch keys]
+                 (:access (counts/refine-access
+                            db branch (mapv #(object-array [%]) keys)
+                            3 (count keys))))]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn (into [{:ref 2} {:ref 4}] (repeat 10 {:ref 1})))
+      (d/with-read-transaction [db conn]
+        (let [plan  (counts/bind-posting-samples db {:branches [branch branch]})
+              [a b] (:branches plan)
+              veto  (control db :count-postings)]
+          (binding [allowance/*account* (positions 4)]
+            (is (= :dense (price db a [1 2 3])))
+            ;; The hot key is gone. The remaining sample includes a zero.
+            (is (= :indexed (price db b [2 3])))
+            (is (= :dense (price veto b [2 3])))
+            ;; Two missing keys cannot fit. Neither can be retained.
+            (is (= :dense (price db b [4 5])))
+            (is (= :indexed (price db b [3 4])))
+            (is (= :dense (price db b [5])))
+            (is (= {:positions 4 :declined 2}
+                   (get-in (allowance/report) [:charges :count-postings])))
+            (is (= {:reused 2 :skipped 1}
+                   (get-in (allowance/report) [:decisions :count-postings]))))
+          (is (= :done (deref (future
+                                (d/transact! conn (vec (repeat 10 {:ref 2})))
+                                :done)
+                              10000 ::timeout)))
+          (is (= :indexed (price db b [2 3])))
+          (is (= :dense (deref (future
+                                 (d/with-read-transaction [after conn]
+                                   (price after b [2 3])))
+                               10000 ::timeout))))))))
+
 (deftest anchor-schedules-preserve-admission-conditions
   (let [base   (fn [n] {:size n :steps [{:mcount n :cols '[?k]}]})
         shape  {:anchor '[?k] :keys '{?a ?k ?b ?k}}
@@ -561,6 +619,22 @@
         keys   [[(object-array [1])] [(object-array [2])]]]
     (with-open [conn (d/create-conn nil {:a ref :b ref})]
       (d/transact! conn [{:a 1 :b 2} {:a 1 :b 3} {:a 1 :b 3} {:b 3}])
+      (d/with-read-transaction [db conn]
+        (let [probe (fn [path] (assoc path :access :probe :scan-cost 100.0))
+              plan  {:sides (mapv #(hash-map :branches [(probe %)]) paths)
+                     :directions paths}
+              bound (counts/bind-posting-samples db plan)
+              [a b] (map #(first (:branches %)) (:sides bound))
+              price #(counts/bridge-direction % (:directions bound) keys)]
+          (binding [allowance/*account* (positions 1)]
+            (is (= :probe (counts/refine-anchor-access db a (first keys))))
+            (is (zero? (price db))))
+          (binding [allowance/*account* (positions 1)]
+            (is (= :probe (counts/refine-anchor-access db b (second keys))))
+            (is (= 1 (price db)))
+            (is (zero? (price (control db :count-postings))))
+            (is (= {:positions 1}
+                   (get-in (allowance/report) [:charges :count-postings]))))))
       (doseq [[budget direction charge] [[1 0 {:declined 1}]
                                          [2 1 {:positions 2}]]]
         (binding [allowance/*account* (positions budget)]
@@ -571,6 +645,23 @@
         (is (zero? (counts/bridge-direction
                      (control @conn :count-postings) paths keys)))
         (is (empty? (:charges (allowance/report))))))))
+
+(deftest grouped-reference-partitions-reserve-all-interior-ranks
+  (let [choice {:scan-workers 2 :scan-range {:reference-rows 100}}
+        plan   {:ref-attr :ref :ordered? true}]
+    (binding [allowance/*account* (positions 30)]
+      (is (= 1 (grouped/partition-count plan choice)))
+      (is (= 2 (grouped/partition-count (assoc plan :ordered? false) choice)))
+      (is (= {:declined 1 :positions 1}
+             (get-in (allowance/report)
+                     [:charges :group-reference-partitions]))))
+    (binding [allowance/*account* (positions 31)]
+      (is (= 32 (grouped/partition-count plan choice))))
+    (with-open [conn (d/create-conn nil)]
+      (let [db (control @conn :group-reference-partitions)]
+        (binding [allowance/*account* (positions 31)]
+          (is (= 1 (grouped/partition-count (assoc plan :database db) choice)))
+          (is (empty? (:charges (allowance/report)))))))))
 
 (deftest grouped-reference-window-can-decline-before-pricing
   (let [schema {:ref   {:db/valueType :db.type/ref}

@@ -153,11 +153,16 @@
             size (evidence/scan-size fact)]
         (if (and (= :exact kind)
                  (zero? size))
-          (assoc node :mcount 0)
+          (assoc node :mpath nil :mcount 0)
           ;; Deferring attributes can change the winning clause later.
           (let [live     (when (= :estimate kind)
                            (::evidence/live (meta fact)))
                 measured (evidence/exact-count (or live fact))
+                ;; A recount can change both the price and its authority.
+                clause   (if (::count-kind clause)
+                           (dissoc clause ::count-kind ::population
+                                   ::prediction)
+                           clause)
                 priced   (cond-> (assoc clause :count size)
                            (not= :exact kind) (assoc ::count-kind kind)
                            (and live
@@ -187,15 +192,36 @@
                        (evidence/planner-population db e clause)))
       priced)))
 
+(defn- exact-clause-count [clause]
+  (if (::count-kind clause)
+    (some-> (::population clause) evidence/exact-count)
+    (:count clause)))
+
 (defn exact-root-count
   "Return the exact size of the selected scan span, if established."
   [{:keys [mpath] :as node}]
   (when mpath
-    (let [clause (get-in node mpath)
-          fact   (::population clause)]
-      (if (::count-kind clause)
-        (evidence/exact-count fact)
-        (:count clause)))))
+    (exact-clause-count (get-in node mpath))))
+
+(defn attribute-rows
+  "Collect whole-attribute counts from freshly priced nodes, including
+  clauses that lost the initial scan choice. A prediction can carry a
+  separate live measurement. Never promote the prediction itself."
+  [nodes]
+  (reduce-kv
+    (fn [rows e {:keys [mcount] :as node}]
+      ;; An empty clause ends pricing before later clauses are visited.
+      (if (or (int? e) (not (pos? (long mcount))))
+        rows
+        (reduce
+          (fn [rows [_ _ {:keys [attr] :as clause}]]
+            (if (filtering-clause? clause)
+              rows
+              (if-some [n (exact-clause-count clause)]
+                (assoc rows attr n)
+                rows)))
+          rows (scan-clauses node))))
+    {} nodes))
 
 (defn- live-population [db e clause]
   ;; A deferred alternative can pick a different clause after count-node.

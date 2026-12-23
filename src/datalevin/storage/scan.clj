@@ -29,10 +29,9 @@
    [datalevin.scan :as scan :refer [visit-list*]]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [java.util ArrayList List Comparator Collection Map Arrays Iterator]
+   [java.util List Comparator Collection Map Arrays Iterator]
    [datalevin.utl QueryKey QueryKey$KeyMap TupleSort]
-   [java.util.concurrent Callable ExecutionException ForkJoinPool
-    ForkJoinWorkerThread Future]
+   [java.util.concurrent ExecutionException ForkJoinPool ForkJoinWorkerThread]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
    [java.lang.reflect Array]
@@ -617,36 +616,14 @@
         participants (long (max 1 (min requested-participants (max 1 n))))]
     (if (== 1 participants)
       (f in)
-      (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
-            active             (snapshot/current)
-            bindings           (get-thread-bindings)
-            futures            (ArrayList. (dec participants))]
-        (dotimes [offset (dec participants)]
-          (let [i     (inc offset)
-                start (quot (* i n) participants)
-                end   (quot (* (inc i) n) participants)
-                chunk (.subList in (int start) (int end))]
-            (.add futures
-                  (.submit
-                    pool
-                    ^Callable
-                    (reify Callable
-                      (call [_]
-                        (with-bindings bindings
-                          (snapshot/task active #(f chunk)))))))))
-        (try
-          (let [first-end   (quot n participants)
-                first-chunk (.subList in 0 (int first-end))
-                out         (FastList. n)]
-            (.addAll out ^Collection (f first-chunk))
-            (dotimes [i (.size futures)]
-              (.addAll out ^Collection
-                       (snapshot/complete (.get ^Future (.get futures i)))))
-            out)
-          (catch Throwable e
-            (dotimes [i (.size futures)]
-              (.cancel ^Future (.get futures i) true))
-            (throw e)))))))
+      (let [chunks (mapv (fn [^long i]
+                           (let [start (quot (* i n) participants)
+                                 end   (quot (* (inc i) n) participants)]
+                             (.subList in (int start) (int end))))
+                         (range participants))
+            out    (FastList. n)]
+        (snapshot/run-chunks! chunks f #(.addAll out ^Collection %))
+        out))))
 
 (defn- avg-bytes
   ^bytes [x]
@@ -796,31 +773,12 @@
                     (ave-tuple-visitor
                       lmdb out (qpred/fork-predicate vpred) get-v?)
                     k-range :raw :id true)
-                  out))
-              ^ForkJoinPool pool (ForkJoinPool/commonPool)
-              active             (snapshot/current)
-              bindings           (get-thread-bindings)
-              futures            (ArrayList.)]
+                  out))]
           (try
-            (dotimes [i (dec (.size chunks))]
-              (let [k-range (.get chunks (inc i))]
-                (.add futures
-                      (.submit pool
-                               ^Callable
-                               (reify Callable
-                                 (call [_]
-                                   (with-bindings bindings
-                                     (snapshot/task
-                                       active #(scan-chunk k-range)))))))))
-            (emit (scan-chunk (.get chunks 0)))
-            (dotimes [i (.size futures)]
-              (emit (snapshot/complete (.get ^Future (.get futures i)))))
+            (snapshot/run-chunks! chunks scan-chunk emit)
             true
             (catch ExecutionException e
-              (throw (or (.getCause e) e)))
-            (finally
-              (dotimes [i (.size futures)]
-                (.cancel ^Future (.get futures i) true)))))))))
+              (throw (or (.getCause e) e)))))))))
 
 (defn group-counts
   [aids]

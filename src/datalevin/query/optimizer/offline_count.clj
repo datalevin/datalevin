@@ -16,6 +16,7 @@
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.count-bitmap :as bitmap]
    [datalevin.query.optimizer.count-bridge :as bridge]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as plan]
@@ -30,6 +31,7 @@
   parser's scope for local variables in negation and disjunction."
   [parsed]
   (assoc parsed
+         ::scan/retain? true
          :qfind (dp/->FindRel (dp/collect-vars-distinct (:qwhere parsed)))
          :qwith nil :qhaving nil :qreturn-map nil
          :qorder nil :qoffset nil :qlimit nil))
@@ -75,41 +77,61 @@
   {:kind kind :properties (properties entities) :plan choice
    :cost (/ (double cost) (if (= kind :bridge) 0.9 0.8))})
 
+(defn- fresh-nodes [database graph scans entities]
+  (when (and (:revision scans)
+             (identical? graph (:graph scans))
+             (identical? database (:database scans))
+             (= (evidence/revision database) (:revision scans)))
+    (select-keys (:nodes scans) entities)))
+
+(defn- component
+  "Reuse base measurements from this invocation. A cached plan supplies
+  no observations. Reprice its scans only for eligible build shapes."
+  [database graph steps scans]
+  (let [entities (:out (peek steps))
+        raw      (select-keys graph entities)
+        fresh    (fresh-nodes database graph scans entities)
+        schema   (when (and (<= 3 (count raw) 8)
+                            (= (count raw) (count entities))
+                            (every? #(#{:init :merge :link :hash-join}
+                                       (plan/step-type %))
+                                    steps))
+                   (db/-schema database))
+        families (when schema (seq (shapes database schema raw)))
+        nodes    (or fresh (when families (scan/update-nodes database raw)))]
+    {:database database :nodes nodes :schema schema :families families
+     :rows (volatile! (scan/attribute-rows nodes)) :counters (volatile! {})}))
+
 (defn- alternatives
-  [{:keys [database] :as component} nodes steps estimates original]
-  (when (and (<= 3 (count nodes) 8)
-             (= (count nodes) (count (:out (peek steps))))
-             (every? #(#{:init :merge :link :hash-join} (plan/step-type %))
-                     steps))
-    (let [schema (db/-schema database)]
-      (when-let [families (seq (shapes database schema nodes))]
-        (let [nodes     (scan/update-nodes database nodes)
-              component (assoc component :nodes nodes :schema schema)]
-          (when (scan/within-scan-limit? database nodes anchor/scan-row-limit)
-            (into []
-                  (mapcat
-                    (fn [[kind generate shapes]]
-                      (map #(offer kind %)
-                           (generate component estimates original shapes))))
-                  families)))))))
+  [{:keys [database nodes families] :as component} estimates original]
+  (when (and families
+             (scan/within-scan-limit? database nodes anchor/scan-row-limit))
+    (into []
+          (mapcat
+            (fn [[kind generate shapes]]
+              (map #(offer kind %)
+                   (generate component estimates original shapes))))
+          families)))
 
 (defn- compare-plans
-  [{:keys [database] :as component} graph steps estimates local?]
+  [database graph steps estimates scans local?]
   (let [entities (:out (peek steps))
         demand   (properties entities)
         steps    (filterv #(not= :identity (plan/step-type %)) steps)
-        suffixes (when local?
+        original (ordinary database steps estimates local?)
+        ;; Every alternative needs a priced prefix before the final join.
+        ;; Avoid acquiring base scans if no comparison is possible.
+        search   (when (get-in original [:plan :size])
+                   (component database graph steps scans))
+        suffixes (when search
                    (suffix/component-alternatives
-                     component steps estimates plan/step-type))
+                     search steps estimates plan/step-type))
         counts   (mapv #(assoc % :properties demand)
-                       (if (seq suffixes)
-                         suffixes
-                         [(ordinary database steps estimates local?)]))
+                       (if (seq suffixes) suffixes [original]))
         base     (memo/choose-realized demand (first counts) (rest counts) 0.0)
-        rivals   (when (and local?
+        rivals   (when (and search
                             (:cost base))
-                   (alternatives component (select-keys graph entities)
-                                 steps estimates
+                   (alternatives search estimates
                                  (assoc (:plan base) :cost (:cost base))))
         selected (memo/choose-realized demand base rivals 0.0)]
     {:demand demand :alternatives (into counts rivals)
@@ -118,14 +140,13 @@
 (defn plan
   "Retain the original executable count for a declined build. Acquiring
   its suffix evidence again could exhaust the remaining allowance."
-  [database graph steps estimates]
-  (if (and (instance? DB database)
-           (instance? Store (.-store ^DB database))
-           (not (scan/writing? database))
-           (not (db/pending-tx-cache? database)))
-    (db/with-read-view
-      database
-      #(compare-plans {:database database :rows (volatile! {})
-                       :counters (volatile! {})}
-                      graph steps estimates true))
-    (compare-plans {:database database} graph steps estimates false)))
+  ([database graph steps estimates]
+   (plan database graph steps estimates nil))
+  ([database graph steps estimates scans]
+   (if (and (instance? DB database)
+            (instance? Store (.-store ^DB database))
+            (not (scan/writing? database))
+            (not (db/pending-tx-cache? database)))
+     (db/with-read-view
+       database #(compare-plans database graph steps estimates scans true))
+     (compare-plans database graph steps estimates nil false))))

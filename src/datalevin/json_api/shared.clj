@@ -25,9 +25,7 @@
 
 (def default-limits
   {:max-result-items   10000
-  :max-response-bytes 8388608})
-
-(def ^:const default-page-limit request/default-page-limit)
+   :max-response-bytes 8388608})
 
 (def ^:dynamic *json-api-limits*
   default-limits)
@@ -55,7 +53,7 @@
 (def ^:dynamic *session-state*
   nil)
 
-(defn- current-session-state
+(defn ^:no-doc current-session-state
   []
   (or *session-state* default-session-state))
 
@@ -82,12 +80,6 @@
    (resolve-handle (current-session-state) h))
   ([session h]
    (handles/resolve-handle session h)))
-
-(defn ^:no-doc release!
-  ([h]
-   (release! (current-session-state) h))
-  ([session h]
-   (handles/release! session h)))
 
 (defn ^:no-doc unregister!
   ([h]
@@ -168,59 +160,58 @@
 
 (declare raw-result-for-request)
 
-(defn- aborted-transaction?
-  [t]
-  (true? (get (ex-data t) aborted-transaction-key)))
+(defn- abort!
+  [op]
+  (raise "Transaction aborted."
+         {:code :transaction-aborted :op op aborted-transaction-key true}))
 
 (defn- handle-abort-transact
   [_args context]
   (when-not (:in-transaction? context)
     (raise "abort-transact is only valid inside with-transaction."
-                    {:code :invalid-op-context
-                     :op   "abort-transact"}))
+           {:code :invalid-op-context :op "abort-transact"}))
   (d/abort-transact (:transaction-conn context))
-  (raise "Transaction aborted."
-                  {:code                    :transaction-aborted
-                   :op                      "abort-transact"
-                   aborted-transaction-key  true}))
+  (abort! "abort-transact"))
 
 (defn- handle-abort-transact-kv
   [_args context]
   (when-not (:in-kv-transaction? context)
     (raise "abort-transact-kv is only valid inside with-transaction-kv."
-                    {:code :invalid-op-context
-                     :op   "abort-transact-kv"}))
+           {:code :invalid-op-context :op "abort-transact-kv"}))
   (d/abort-transact-kv (:transaction-kv context))
-  (raise "Transaction aborted."
-                  {:code                    :transaction-aborted
-                   :op                      "abort-transact-kv"
-                   aborted-transaction-key  true}))
+  (abort! "abort-transact-kv"))
+
+(defn- transaction-result
+  "Let the transaction unwind before translating an explicit abort to nil."
+  [run]
+  (try
+    (run)
+    (catch clojure.lang.ExceptionInfo e
+      (when-not (true? (get (ex-data e) aborted-transaction-key))
+        (throw e)))))
+
+(defn- run-ops
+  [ops context]
+  (loop [pending ops
+         result  nil]
+    (if-let [request (first pending)]
+      (recur (next pending) (raw-result-for-request request context))
+      result)))
 
 (defn- handle-with-transaction
   [args context]
   (when (:in-transaction? context)
     (raise "Nested with-transaction is not supported."
-                    {:code :invalid-op-context
-                     :op   "with-transaction"}))
+           {:code :invalid-op-context :op "with-transaction"}))
   (let [h   (get args "conn")
         ops (request/require-vector (get args "ops") "ops")
         c   (handles/resolve-conn context h)]
-    (try
-      (d/with-transaction [tx-conn c]
-        (loop [pending ops
-               result  nil]
-          (if-let [op-request (first pending)]
-            (recur (next pending)
-                   (raw-result-for-request
-                     op-request
-                     {:in-transaction? true
-                      :conn-handle     h
-                      :transaction-conn tx-conn}))
-            result)))
-      (catch clojure.lang.ExceptionInfo e
-        (if (aborted-transaction? e)
-          nil
-          (throw e))))))
+    (transaction-result
+      #(d/with-transaction [tx-conn c]
+         (run-ops ops {:session          (:session context)
+                       :in-transaction?  true
+                       :conn-handle      h
+                       :transaction-conn tx-conn})))))
 
 (defn- handle-with-transaction-kv
   [args context]
@@ -228,29 +219,16 @@
         ops (request/require-vector (get args "ops") "ops")]
     (when (and (:in-kv-transaction? context)
                (not= (:kv-handle context) h))
-      (raise
-               "Nested with-transaction-kv is only supported on the active k"
-               "v handle."
-               {:code :invalid-op-context
-                :op   "with-transaction-kv"}))
+      (raise "Nested with-transaction-kv is only supported on the active "
+             "kv handle."
+             {:code :invalid-op-context :op "with-transaction-kv"}))
     (let [kv (handles/resolve-kv context h)]
-      (try
-        (d/with-transaction-kv [tx-kv kv]
-          (loop [pending ops
-                 result  nil]
-            (if-let [op-request (first pending)]
-              (recur (next pending)
-                     (raw-result-for-request
-                       op-request
-                       (assoc context
+      (transaction-result
+        #(d/with-transaction-kv [tx-kv kv]
+           (run-ops ops (assoc context
                               :in-kv-transaction? true
-                              :kv-handle          h
-                              :transaction-kv     tx-kv)))
-              result)))
-        (catch clojure.lang.ExceptionInfo e
-          (if (aborted-transaction? e)
-            nil
-            (throw e)))))))
+                              :kv-handle h
+                              :transaction-kv tx-kv)))))))
 
 (def ^:private op-registry
   (merge datalog/ops store/ops search/ops admin/ops handles/ops
@@ -279,14 +257,15 @@
       (raise "Request op must be a string."
                       {:code :invalid-request}))
     (let [handler (or (get op-registry op) (unsupported-op op))]
-      (handler args (assoc context :session (current-session-state))))))
+      (handler args context))))
 
 (defn ^:no-doc exec-request
   ([request]
    (exec-request (current-session-state) request))
   ([session request]
    (binding [*session-state* session]
-     (let [raw-result  (raw-result-for-request request nil)
+     (let [context     {:session (current-session-state)}
+           raw-result  (raw-result-for-request request context)
            json-result (-> raw-result
                            jc/json-ready
                            enforce-result-item-limit!)]

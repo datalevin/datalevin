@@ -52,17 +52,17 @@ public final class Connection extends HandleResource {
 
     /** Prepares a pull using this connection's current database view. */
     public PreparedRead preparePull(Object selector) {
-        return Datalevin.preparePull(db(), selector);
+        return Datalevin.preparePull(this, selector);
     }
 
     /** Prepares a pull with options using this connection's current database view. */
     public PreparedRead preparePull(Object selector, Map<?, ?> opts) {
-        return Datalevin.preparePull(db(), selector, opts);
+        return Datalevin.preparePull(this, selector, opts);
     }
 
     /** Prepares a query using this connection's current database view. */
     public PreparedRead prepareQuery(Object query) {
-        return Datalevin.prepareQuery(db(), query);
+        return Datalevin.prepareQuery(this, query);
     }
 
     /** Transacts synchronously and returns :transacted instead of a report. */
@@ -796,10 +796,13 @@ public final class Connection extends HandleResource {
      * Returns the KV handle backing this Datalog connection.
      *
      * <p>The returned handle is borrowed from the connection. Closing it does
-     * not close the underlying store; close this connection instead.
+     * not close the underlying store. In a read callback it stays on the
+     * calling thread and closes with the borrowed connection.
      */
     public KV datalogKV() {
-        return new KV(ClojureRuntime.core("datalog-kv", resource()), false);
+        KV kv = new KV(ClojureRuntime.core("datalog-kv", resource()), false);
+        bindReadChild(kv);
+        return kv;
     }
 
     /**

@@ -166,6 +166,7 @@
           changed?     (some #(not (identical? (i/schema (:store (:before %)))
                                               (i/schema store)))
                              (.values connections))
+          _            (s/publish-batch-opts! store)
           committed-store
           (if changed?
             (s/transfer-after-schema-change store raw)
@@ -321,9 +322,8 @@
         same-writer? (identical? (kv/raw-lmdb (.-lmdb store)) native)
         tx-store     (if same-writer?
                        store (s/transfer store lmdb))
-        ;; Option publication can race the earlier queue checks. Transfer owns
-        ;; the options snapshot this writer will use; validate that exact Store
-        ;; before user code or secondary indexing can mutate external state.
+        ;; Validate the writer's actual options, including changes made
+        ;; by earlier members, before invoking user code.
         _            (check-store-isolation! (:batch context) request tx-store)
         tx-db
         (cond-> (cond

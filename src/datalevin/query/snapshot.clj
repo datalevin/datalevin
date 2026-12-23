@@ -10,7 +10,10 @@
   (:import
    [datalevin.cpp Txn]
    [datalevin.lmdb ReadContext]
-   [datalevin.utl LRUCache]))
+   [datalevin.utl LRUCache]
+   [java.util ArrayList]
+   [java.util.concurrent Callable ExecutorService ForkJoinPool ForkJoinTask
+    Future Phaser]))
 
 ;; Never convey a native handle through a future. Workers borrow their own
 ;; readers and compare transaction IDs before doing any work.
@@ -25,7 +28,7 @@
 
 (defn schema-view ^SchemaView [lmdb]
   (when-let [^ReadContext view (l/read-context lmdb)]
-    (.-schema-view view)))
+    @(.-schema-view view)))
 
 (defn revision
   "The pinned reader's transaction ID for this environment, if any."
@@ -69,24 +72,25 @@
   (.id ^Txn (iter/rtx-txn rtx)))
 
 (defn- inherit-reader [^ReadContext ctx read-schema explicit? f]
-  ;; A KV reader can acquire its schema on the first Datalog call. An
-  ;; explicit body inside a query restricts writes only until it returns.
-  (let [attach? (and read-schema
-                     (nil? (.-schema-view ctx))
-                     (not (neg? (.-version ctx))))
-        guard?  (and explicit?
-                     (not (.-explicit? ctx)))]
-    (if (or attach? guard?)
-      (let [lmdb (.-lmdb ctx)
-            rtx  (when attach? (i/get-rtx lmdb))]
-        (try
-          (let [nested (cond-> ctx
-                         attach? (assoc :schema-view (read-schema rtx))
-                         guard?  (assoc :explicit? true))]
-            (l/with-read-contexts
-              (mapv #(if (identical? ctx %) nested %) (current)) f))
-          (finally (when rtx (i/return-rtx lmdb rtx)))))
-      (f))))
+  ;; Share immutable metadata, never the native reader used to load it.
+  (let [schema (.-schema-view ctx)]
+    (when (and read-schema
+               (nil? @schema)
+               (not (neg? (.-version ctx))))
+      (locking schema
+        (when-not @schema
+          (let [lmdb (.-lmdb ctx)
+                rtx  (i/get-rtx lmdb)]
+            (try
+              (vreset! schema (read-schema rtx))
+              (finally (i/return-rtx lmdb rtx))))))))
+  ;; A nested explicit body only restricts writes until it returns.
+  (if (and explicit?
+           (not (.-explicit? ctx)))
+    (let [nested (assoc ctx :explicit? true)]
+      (l/with-read-contexts
+        (mapv #(if (identical? ctx %) nested %) (current)) f))
+    (f)))
 
 (defn with-reader
   "Bind one read context per environment. Ordinary reads and explicit
@@ -116,8 +120,8 @@
                                         read-schema)
                                (read-schema rtx))
                      ctx     (l/->ReadContext env lmdb version eligible
-                                              generation schema indexes
-                                              explicit?)]
+                                              generation (volatile! schema)
+                                              indexes explicit?)]
                  (l/with-read-contexts (cons ctx (current)) f))
                (finally (when rtx (i/return-rtx lmdb rtx)))))))))))
 
@@ -164,16 +168,75 @@
     ((.-run ^Deferred result))
     result))
 
+(defn run-chunks!
+  "Process the first chunk on the owner and emit results in input order.
+  A failed submission, read or consumer must drain all started workers
+  before the owner releases its catalog lock and private indexes."
+  [chunks f emit]
+  (when-let [inputs (seq chunks)]
+    (let [pool     (ForkJoinPool/commonPool)
+          active   (current)
+          bindings (get-thread-bindings)
+          tasks    (ArrayList.)]
+      (try
+        (doseq [chunk (next inputs)]
+          (.add tasks
+                (.submit pool
+                         ^Callable
+                         (fn []
+                           (with-bindings bindings
+                             (task active #(f chunk)))))))
+        (emit (f (first inputs)))
+        (doseq [^ForkJoinTask worker tasks]
+          (emit (complete (.get worker))))
+        (catch Throwable error
+          ;; Cancellation can mark a future done while it is still reading.
+          (doseq [^ForkJoinTask worker tasks] (.quietlyJoin worker))
+          (throw error))))))
+
+(defn with-task-scope
+  "Cancellation can complete a future while its worker still owns a reader.
+  Wait for running calls and prevent late starts after teardown."
+  [tasks run]
+  (let [scope (Phaser. 1)
+        wrap  (fn [^Callable job]
+                (fn []
+                  (when-not (neg? (.register scope))
+                    (try (.call job)
+                         (finally (.arriveAndDeregister scope))))))]
+    (try
+      (run (mapv wrap tasks))
+      (finally
+        (.awaitAdvance scope (.arriveAndDeregister scope))))))
+
+(def ^:private ^ThreadLocal worker-pool (ThreadLocal.))
+
 (defn map-tasks
-  "Evaluate independent tasks on matching readers or the original thread."
-  [mapper f coll]
-  (if-let [active (current)]
-    (mapv complete (mapper (fn [x] (task active #(f x))) coll))
-    (mapper f coll)))
+  "Run independent calls on matching readers or the original thread.
+  Nested plans must never wait for more workers from their own pool."
+  [^ExecutorService pool f inputs]
+  (if (identical? pool (.get worker-pool))
+    (mapv f inputs)
+    (let [active   (current)
+          bindings (get-thread-bindings)
+          job      (fn [input]
+                     (fn []
+                       (let [previous (.get worker-pool)]
+                         (.set worker-pool pool)
+                         (try
+                           (with-bindings bindings
+                             (task active #(f input)))
+                           (finally
+                             (if previous
+                               (.set worker-pool previous)
+                               (.remove worker-pool)))))))
+          futures  (with-task-scope (mapv job inputs) #(.invokeAll pool %))]
+      (mapv #(complete (.get ^Future %)) futures))))
 
 (defn map+
   [f coll]
   ;; util/map+ already runs one or two tasks on the calling thread.
-  (if (< 2 (count coll))
-    (map-tasks u/map+ f coll)
+  (if (and (< 2 (count coll))
+           (current))
+    (map-tasks (u/get-worker-thread-pool) f coll)
     (u/map+ f coll)))

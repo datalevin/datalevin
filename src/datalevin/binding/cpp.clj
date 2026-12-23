@@ -493,7 +493,7 @@
   ;; Cleanup remains callable after fencing so existing borrows can drain.
   (let [guarded '#{apply-native-once! apply-native-range! open-dbi clear-dbi
                    drop-dbi copy transact-kv set-env-flags get-env-flags sync}]
-    `(deftype ~name ~fields
+    `(u/deftype+ ~name ~fields
        ~@(map (fn [method]
                 (if (and (seq? method)
                          (guarded (first method)))
@@ -1033,132 +1033,52 @@
   (sync [_] (.sync env 1))
   (sync [_ force] (.sync env force))
 
-  (get-value
-    [this dbi-name k]
-    (.get-value this dbi-name k :data :data true))
-  (get-value
-    [this dbi-name k k-type]
-    (.get-value this dbi-name k k-type :data true))
-  (get-value
-    [this dbi-name k k-type v-type]
-    (.get-value this dbi-name k k-type v-type true))
+  (i/def-kv-read-defaults)
+
   (get-value
     [this dbi-name k k-type v-type ignore-key?]
     (scan/get-value this dbi-name k k-type v-type ignore-key?))
 
-  (get-rank [this dbi-name k] (.get-rank this dbi-name k :data))
   (get-rank
     [this dbi-name k k-type]
     (scan/get-rank this dbi-name k k-type))
 
   (get-by-rank
-    [this dbi-name rank]
-    (.get-by-rank this dbi-name rank :data :data true))
-  (get-by-rank
-    [this dbi-name rank k-type]
-    (.get-by-rank this dbi-name rank k-type :data true))
-  (get-by-rank
-    [this dbi-name rank k-type v-type]
-    (.get-by-rank this dbi-name rank k-type v-type true))
-  (get-by-rank
     [this dbi-name rank k-type v-type ignore-key?]
     (scan/get-by-rank this dbi-name rank k-type v-type ignore-key?))
 
-  (sample-kv
-    [this dbi-name n]
-    (.sample-kv this dbi-name n :data :data true))
-  (sample-kv
-    [this dbi-name n k-type]
-    (.sample-kv this dbi-name n k-type :data true))
-  (sample-kv
-    [this dbi-name n k-type v-type]
-    (.sample-kv this dbi-name n k-type v-type true))
   (sample-kv
     [this dbi-name n k-type v-type ignore-key?]
     (scan/sample-kv this dbi-name n k-type v-type ignore-key?))
 
   (get-first
-    [this dbi-name k-range]
-    (.get-first this dbi-name k-range :data :data false))
-  (get-first
-    [this dbi-name k-range k-type]
-    (.get-first this dbi-name k-range k-type :data false))
-  (get-first
-    [this dbi-name k-range k-type v-type]
-    (.get-first this dbi-name k-range k-type v-type false))
-  (get-first
     [this dbi-name k-range k-type v-type ignore-key?]
     (scan/get-first this dbi-name k-range k-type v-type ignore-key?))
 
-  (get-first-n
-    [this dbi-name n k-range]
-    (.get-first-n this dbi-name n k-range :data :data false))
-  (get-first-n
-    [this dbi-name n k-range k-type]
-    (.get-first-n this dbi-name n k-range k-type :data false))
-  (get-first-n
-    [this dbi-name n k-range k-type v-type]
-    (.get-first-n this dbi-name n k-range k-type v-type false))
   (get-first-n
     [this dbi-name n k-range k-type v-type ignore-key?]
     (scan/get-first-n this dbi-name n k-range k-type v-type ignore-key?))
 
   (get-range
-    [this dbi-name k-range]
-    (.get-range this dbi-name k-range :data :data false))
-  (get-range
-    [this dbi-name k-range k-type]
-    (.get-range this dbi-name k-range k-type :data false))
-  (get-range
-    [this dbi-name k-range k-type v-type]
-    (.get-range this dbi-name k-range k-type v-type false))
-  (get-range
     [this dbi-name k-range k-type v-type ignore-key?]
     (scan/get-range this dbi-name k-range k-type v-type ignore-key?))
 
-  (key-range
-    [this dbi-name k-range]
-    (.key-range this dbi-name k-range :data))
   (key-range
     [this dbi-name k-range k-type]
     (scan/key-range this dbi-name k-range k-type))
 
   (visit-key-range
-    [this dbi-name visitor k-range]
-    (.visit-key-range this dbi-name visitor k-range :data true))
-  (visit-key-range
-    [this dbi-name visitor k-range k-type]
-    (.visit-key-range this dbi-name visitor k-range k-type true))
-  (visit-key-range
     [this dbi-name visitor k-range k-type raw-pred?]
     (scan/visit-key-range this dbi-name visitor k-range k-type raw-pred?))
 
-  (key-range-count
-    [lmdb dbi-name k-range]
-    (.key-range-count lmdb dbi-name k-range :data))
   (key-range-count
     [lmdb dbi-name k-range k-type]
     (count-key-range lmdb dbi-name k-range k-type :keys))
 
   (range-seq
-    [this dbi-name k-range]
-    (.range-seq this dbi-name k-range :data :data false nil))
-  (range-seq
-    [this dbi-name k-range k-type]
-    (.range-seq this dbi-name k-range k-type :data false nil))
-  (range-seq
-    [this dbi-name k-range k-type v-type]
-    (.range-seq this dbi-name k-range k-type v-type false nil))
-  (range-seq
-    [this dbi-name k-range k-type v-type ignore-key?]
-    (.range-seq this dbi-name k-range k-type v-type ignore-key? nil))
-  (range-seq
     [this dbi-name k-range k-type v-type ignore-key? opts]
     (scan/range-seq this dbi-name k-range k-type v-type ignore-key? opts))
 
-  (range-count
-    [this dbi-name k-range]
-    (.range-count this dbi-name k-range :data))
   (range-count
     [lmdb dbi-name k-range k-type]
     (let [dupsort? (.-dupsort? ^DBI (.get dbis dbi-name))]
@@ -1167,88 +1087,28 @@
         (.key-range-count lmdb dbi-name k-range k-type))))
 
   (get-some
-    [this dbi-name pred k-range]
-    (.get-some this dbi-name pred k-range :data :data false true))
-  (get-some
-    [this dbi-name pred k-range k-type]
-    (.get-some this dbi-name pred k-range k-type :data false true))
-  (get-some
-    [this dbi-name pred k-range k-type v-type]
-    (.get-some this dbi-name pred k-range k-type v-type false true))
-  (get-some
-    [this dbi-name pred k-range k-type v-type ignore-key?]
-    (.get-some this dbi-name pred k-range k-type v-type ignore-key? true))
-  (get-some
     [this dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
     (scan/get-some this dbi-name pred k-range k-type v-type ignore-key?
                    raw-pred?))
 
-  (range-filter
-    [this dbi-name pred k-range]
-    (.range-filter this dbi-name pred k-range :data :data false true))
-  (range-filter
-    [this dbi-name pred k-range k-type]
-    (.range-filter this dbi-name pred k-range k-type :data false true))
-  (range-filter
-    [this dbi-name pred k-range k-type v-type]
-    (.range-filter this dbi-name pred k-range k-type v-type false true))
-  (range-filter
-    [this dbi-name pred k-range k-type v-type ignore-key?]
-    (.range-filter this dbi-name pred k-range k-type v-type ignore-key? true))
   (range-filter
     [this dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
     (scan/range-filter this dbi-name pred k-range k-type v-type ignore-key?
                        raw-pred?))
 
   (range-keep
-    [this dbi-name pred k-range]
-    (.range-keep this dbi-name pred k-range :data :data true))
-  (range-keep
-    [this dbi-name pred k-range k-type]
-    (.range-keep this dbi-name pred k-range k-type :data true))
-  (range-keep
-    [this dbi-name pred k-range k-type v-type]
-    (.range-keep this dbi-name pred k-range k-type v-type true))
-  (range-keep
     [this dbi-name pred k-range k-type v-type raw-pred?]
     (scan/range-keep this dbi-name pred k-range k-type v-type raw-pred?))
 
-  (range-some
-    [this dbi-name pred k-range]
-    (.range-some this dbi-name pred k-range :data :data true))
-  (range-some
-    [this dbi-name pred k-range k-type]
-    (.range-some this dbi-name pred k-range k-type :data true))
-  (range-some
-    [this dbi-name pred k-range k-type v-type]
-    (.range-some this dbi-name pred k-range k-type v-type true))
   (range-some
     [this dbi-name pred k-range k-type v-type raw-pred?]
     (scan/range-some this dbi-name pred k-range k-type v-type raw-pred?))
 
   (range-filter-count
-    [this dbi-name pred k-range]
-    (.range-filter-count this dbi-name pred k-range :data :data true))
-  (range-filter-count
-    [this dbi-name pred k-range k-type]
-    (.range-filter-count this dbi-name pred k-range k-type :data true))
-  (range-filter-count
-    [this dbi-name pred k-range k-type v-type]
-    (.range-filter-count this dbi-name pred k-range k-type v-type true))
-  (range-filter-count
     [this dbi-name pred k-range k-type v-type raw-pred?]
     (scan/range-filter-count this dbi-name pred k-range k-type v-type
                              raw-pred?))
 
-  (visit
-    [this dbi-name visitor k-range]
-    (.visit this dbi-name visitor k-range :data :data true))
-  (visit
-    [this dbi-name visitor k-range k-type]
-    (.visit this dbi-name visitor k-range k-type :data true))
-  (visit
-    [this dbi-name visitor k-range k-type v-type]
-    (.visit this dbi-name visitor k-range k-type v-type true))
   (visit
     [this dbi-name visitor k-range k-type v-type raw-pred?]
     (scan/visit this dbi-name visitor k-range k-type v-type raw-pred?))

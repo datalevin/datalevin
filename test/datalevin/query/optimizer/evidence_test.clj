@@ -215,6 +215,51 @@
         (is (seq (:sample init)))
         (is (= 23 (:size plan)))))))
 
+(deftest whole-attribute-evidence-needs-an-unrestricted-live-count
+  (with-open [^Closeable conn (database)]
+    (d/transact! conn [{:db/id 1 :rank 1 :score 10}
+                       {:db/id 2 :rank 2 :score 20}
+                       {:db/id 3 :rank 2 :score 30}])
+    (let [db      @conn
+          graph   '{?e {:bound [{:attr :rank :val 1}]
+                        :free  [{:attr :score :var ?s}]}}
+          price   #(scan/update-nodes % graph)
+          model   (ev/with-estimator
+                    db :high #(when (= :score (:attr %)) 100))
+          catalog (ev/with-provider
+                    db :catalog
+                    #(when (= :score (:attr %)) {:kind :exact :value 100}))
+          probe   (ev/with-acquisition-policy
+                    db :probe #(when (= :score (:attr %)) :probe))
+          priced  (price model)]
+      (testing "a losing scan's live count survives an advisory price"
+        (is (= 100 (get-in priced '[?e :free 0 :count])))
+        (is (= {:score 3} (scan/attribute-rows priced)
+               (scan/attribute-rows (price db)))))
+      (testing "a supplied price or a presence probe cannot supply rows"
+        (is (empty? (scan/attribute-rows (price catalog))))
+        (is (empty? (scan/attribute-rows (price probe))))
+        (is (empty? (scan/attribute-rows (scan/update-nodes catalog priced)))))
+      (testing "entity, point, residual and capped range scopes"
+        (let [span    [[[:closed 0] [:closed 40]]]
+              bounded (scan/update-nodes
+                        db (assoc-in graph '[?e :free 0 :range] span))
+              entity  (scan/update-nodes db {1 (graph '?e)})
+              checked (scan/update-nodes
+                        db (assoc-in graph '[?e :free 0 :pred] pos?))]
+          (is (= :lower-bound (get-in bounded ['?e :free 0 ::scan/count-kind])))
+          (is (every? (comp empty? scan/attribute-rows)
+                      [bounded entity checked]))))
+      (testing "recounting replaces the previous proof"
+        (d/transact! conn [{:score 40}])
+        (is (= {:score 4} (scan/attribute-rows
+                            (scan/update-nodes @conn priced))))
+        (d/transact! conn [[:db/retract 1 :rank 1]])
+        (let [empty-node (scan/update-nodes @conn priced)]
+          (is (empty? (scan/attribute-rows empty-node)))
+          (is (nil? (scan/exact-root-count (empty-node '?e))))
+          (is (not (scan/within-scan-limit? @conn empty-node 4))))))))
+
 (deftest projection-sampling-needs-live-counts
   (with-open [^Closeable conn (database)]
     (let [n     (+ 11 (long c/init-exec-size-threshold))

@@ -7,6 +7,7 @@
    [datalevin.protocol :as protocol]
    [datalevin.pull-api :as pull]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -347,6 +348,33 @@
                  (d/pull @conn [:balance] 2)
                  (d/q balance @conn))]
     (is (= n (deref writer 10000 ::timeout)))))
+
+(deftest kv-scope-reuses-datalog-metadata-until-reader-release
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? wal? :cache-limit 64})]
+      (let [kv    (d/datalog-kv conn)
+            db    @conn
+            store (:store db)
+            query (d/prepare-q db balance)]
+        (d/open-dbi kv "app")
+        (commit! conn 70)
+        (d/with-read-transaction [_ kv]
+          (is (nil? (snapshot/schema-view kv)))
+          (is (snapshot/cache-current? kv (cache/cache-for-store store)))
+          (is (= {:balance 70} (d/pull db [:balance] 1)))
+          (let [view (snapshot/schema-view kv)]
+            (is (some? view))
+            (d/with-read-transaction [_ db]
+              (is (identical? view (snapshot/schema-view kv)))
+              (is (= 70 (query []))))
+            (concurrent-commit! conn 60)
+            (is (not (snapshot/cache-current?
+                       kv (cache/cache-for-store store))))
+            (is (= 70 (query [])))
+            (is (identical? view (snapshot/schema-view kv)))))
+        (is (nil? (snapshot/schema-view kv)))
+        (is (= 60 (query [])))))))
 
 (deftest shared-read-transaction
   (doseq [wal? [false true]

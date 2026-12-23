@@ -17,6 +17,7 @@
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.count-bitmap :as optimizer]
    [datalevin.query.parallel :as parallel]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan])
@@ -97,10 +98,11 @@
       (into [] (map second) (sort-by first (mapcat identity results))))))
 
 (defn execute
-  "Return the exact count, or nil when concurrent publication invalidates it."
+  "Return nil on partition refusal or concurrent publication."
   [^DB database
    {:keys [steps root-index dimension attr rows postings presence-attr
-           presence-rows presence workers schema-revision]} step-execute]
+           presence-rows presence workers schema-revision] :as plan}
+   step-execute]
   (let [store (.-store database)
         lmdb  (.-lmdb ^Store store)
         raw   (kv/raw-lmdb lmdb)
@@ -109,7 +111,8 @@
     (try
       (let [snapshot (parallel/snapshot-id rtx)]
         (when (and (= (long schema-revision) (metadata/schema-revision lmdb))
-                   (= snapshot (cpp/committed-txn-id raw)))
+                   (= snapshot (cpp/committed-txn-id raw))
+                   (optimizer/admit-partitions? database plan))
           (let [scan      (fn [steps]
                             (reduce #(step-execute %2 database %1) nil steps))
                 id-ranges (ranges

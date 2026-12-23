@@ -506,7 +506,8 @@
                 ^:volatile-mutable idoc-indices
                 embedding-providers
                 column-pool
-                ^:volatile-mutable opts
+                ^AtomicReference read-opts
+                ^:volatile-mutable writer-opts
                 ^:volatile-mutable schema
                 ^:volatile-mutable rschema
                 ^:volatile-mutable attrs    ; aid -> attr
@@ -594,13 +595,13 @@
               ;; unchanged writes skip the schema-wide discovery.
               (set! idoc-indices
                     (merge-missing-idoc-indices lmdb idoc-indices schema*
-                                                opts)))
+                                                (opts this))))
             (mark-state-current! this last-modified-ms)))))
     this)
 
   IStore
 
-  (opts [_] opts)
+  (opts [_] (or writer-opts (.get read-opts)))
 
   (assoc-opt [this k v]
     (i/assoc-opts this {k v}))
@@ -608,12 +609,15 @@
   (assoc-opts [this kvs]
     (lmdb/assert-writable! lmdb)
     (locking (lmdb/write-txn lmdb)
-      (let [new-opts (apply-option-mutations opts kvs)]
+      (let [current  (opts this)
+            new-opts (apply-option-mutations current kvs)]
         (vld/validate-ha-store-opts new-opts)
-        (if (= opts new-opts)
-          opts
+        (if (= current new-opts)
+          current
           (let [res (transact-opts lmdb new-opts)]
-            (set! opts new-opts)
+            (if writer-opts
+              (set! writer-opts new-opts)
+              (.set read-opts new-opts))
             (when (contains? kvs :columnar-memory-mib)
               (columns/configure! column-pool new-opts))
             (when (some async-secondary-index-option-keys
@@ -621,7 +625,7 @@
               (enqueue-secondary-index-work! this))
             res)))))
 
-  (db-name [_] (:db-name opts))
+  (db-name [this] (:db-name (opts this)))
 
   (dir [_] (env-dir lmdb))
 
@@ -743,7 +747,8 @@
         ;; only after the outermost LMDB write transaction has committed.
         (when-not (lmdb/writing? lmdb)
           (set! idoc-indices
-                (merge-missing-idoc-indices lmdb idoc-indices schema* opts)))
+                (merge-missing-idoc-indices lmdb idoc-indices schema*
+                                            (opts this))))
         (mark-state-current! this (init-state-sync-ms lmdb))
         (if (some? expected-revision)
           (select-keys @committed-state [:schema :revision])
@@ -1425,13 +1430,15 @@
   (assert (map? fields) "make-store requires a literal field map")
   (let [{:keys [lmdb index-lmdb writer-indexes
                search-engines vector-indices embedding-indices idoc-indices
-               embedding-providers column-pool opts schema rschema
+               embedding-providers column-pool read-opts writer-opts
+               schema rschema
                attrs read-schema max-aid max-gt
                max-tx state-sync-ms write-txn lifecycle-lock
                local-closed? shared-dir-key]} fields]
     `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
              ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
-             ~embedding-providers ~column-pool ~opts ~schema ~rschema
+             ~embedding-providers ~column-pool ~read-opts ~writer-opts
+             ~schema ~rschema
              ~attrs ~(or read-schema `(AtomicReference.)) ~max-aid
              ~max-gt nil ~max-tx ~state-sync-ms ~write-txn
              ~lifecycle-lock ~local-closed? ~shared-dir-key)))
@@ -4047,7 +4054,7 @@
                        :idoc-indices (init-idoc-indices lmdb i-domains)
                        :embedding-providers e-providers
                        :column-pool (columns/pool store-opts)
-                       :opts store-opts
+                       :read-opts (AtomicReference. store-opts)
                        :schema schema
                        :rschema (schema->rschema schema)
                        :attrs (init-attrs schema)
@@ -4231,7 +4238,15 @@
        :read-schema (if same-index-lmdb?
                       (.-read-schema old)
                       (AtomicReference.))
-       :opts opts*
+       ;; An option setter can start on an older reader and acquire the
+       ;; writer monitor after its replacement. Keep the same options for
+       ;; that open handle, but isolate each writer's snapshot.
+       :read-opts (let [cell (.-read-opts old)]
+                    (if (and same-index-lmdb?
+                             (or writing? (identical? opts* (.get cell))))
+                      cell
+                      (AtomicReference. opts*)))
+       :writer-opts (when writing? opts*)
        :schema schema*
        :rschema (if reuse-derived-schema-state?
                   (live-rschema old)
@@ -4286,6 +4301,15 @@
                           (if (= schema* live) live schema*)
                           false)))
 
+(defn ^:no-doc publish-batch-opts!
+  "Publish the writer's options only after the batch commits. A setter
+  waiting on the writer must merge its changes with this committed map."
+  [^Store writer]
+  (let [cell    (.-read-opts writer)
+        current (opts writer)]
+    (when-not (identical? current (.get cell))
+      (.set cell current))))
+
 (defn with-open-opts
   "Return a Store wrapper over the same open LMDB state but with different
   in-memory opts. This does not persist opts back into LMDB."
@@ -4314,7 +4338,7 @@
                                   (.-embedding-providers old))
          :column-pool (.-column-pool old)
          :read-schema (.-read-schema old)
-         :opts new-opts*
+         :read-opts (AtomicReference. new-opts*)
          :schema schema*
          :rschema (schema->rschema schema*)
          :attrs (init-attrs schema*)

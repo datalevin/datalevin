@@ -21,7 +21,6 @@
   (:import
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util BitSet List]
-   [java.util.concurrent Callable ExecutorService Future]
    [org.eclipse.collections.api.iterator LongIterator]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
@@ -199,8 +198,9 @@
       0 step-execute-pipe)))
 
 (defn- execute-factored
-  [database {:keys [prefix branches]} execute-steps step-execute-pipe]
-  (let [branches (sort-by #(if (= :hash (:access %)) 0 1) branches)
+  [database plan execute-steps step-execute-pipe]
+  (let [{:keys [prefix branches]} (optimizer/bind-posting-samples database plan)
+        branches (sort-by #(if (= :hash (:access %)) 0 1) branches)
         single?  (= 1 (count branches))
         prepared (volatile! nil)]
     (pipeline/reduce-step-batches
@@ -265,15 +265,7 @@
 
 (defn- run-builds
   [jobs]
-  (let [active   (snapshot/current)
-        bindings (get-thread-bindings)
-        tasks    (mapv (fn [job]
-                         ^Callable
-                         #(with-bindings bindings (snapshot/task active job)))
-                       jobs)
-        results  (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
-                             tasks)]
-    (mapv #(snapshot/complete (.get ^Future %)) results)))
+  (snapshot/map-tasks (pipeline/get-pipe-thread-pool) (fn [job] (job)) jobs))
 
 (defn- anchored-inputs
   [database {:keys [steps branches]} scan]
@@ -301,7 +293,8 @@
 (defn execute-anchored
   "Build independent branch counts and weight each anchor tuple by its matches."
   ^long [database plan step-execute]
-  (let [scan    (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+  (let [plan    (optimizer/bind-posting-samples database plan)
+        scan    (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
         [^List rows ^objects counts ^ints indexes]
         (anchored-inputs database plan scan)
         matches (long-array (alength counts))
@@ -347,8 +340,10 @@
 
 (defn execute-bridge
   "Count both sides and weight each qualifying connecting row by its matches."
-  ^long [database {:keys [sides directions]} step-execute]
-  (let [scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+  ^long [database plan step-execute]
+  (let [{:keys [sides directions]}
+        (optimizer/bind-posting-samples database plan)
+        scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
         [^LongLongHashMap left ^LongLongHashMap right :as counts]
         (run-builds (mapv (fn [side] #(side-counts database side scan)) sides))]
     (if (or (.isEmpty left) (.isEmpty right))

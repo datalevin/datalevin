@@ -286,6 +286,11 @@
                            {:error :admin/unsupported-server} e))
            (throw e)))))))
 
+(defn- error-outcome
+  [e]
+  {:error {:message (ex-message e) :data (ex-data e)}
+   :stop? (terminal-error? e)})
+
 (defn- status-outcome
   [request connection target]
   (try
@@ -295,13 +300,12 @@
         {:result (validate-status target (:result batch-outcome))})
       {:result (read-status request connection target)})
     (catch Exception e
-      {:error {:message (ex-message e) :data (ex-data e)}
-       :stop? (terminal-error? e)})))
+      (error-outcome e))))
 
-(defn- emit-status
-  [emit target outcome]
-  (emit (merge {:db-name (:db-name target) :operation :status}
-               (dissoc outcome :stop?))))
+(defn- emit-outcome
+  [emit op target outcome]
+  (emit (merge {:db-name (:db-name target) :operation op}
+               (select-keys outcome [:result :error]))))
 
 (defn- sweep
   [request connection targets emit]
@@ -309,7 +313,7 @@
          failed? false]
     (if-let [target (first targets)]
       (let [outcome (status-outcome request connection target)]
-        (emit-status emit target outcome)
+        (emit-outcome emit :status target outcome)
         (if (:stop? outcome)
           1
           (recur (next targets) (or failed? (contains? outcome :error)))))
@@ -363,7 +367,7 @@
              failed?   false]
         (if-let [[target ^Future task] (peek pending)]
           (let [outcome (.get task)]
-            (when outcome (emit-status emit target outcome))
+            (when outcome (emit-outcome emit :status target outcome))
             (if (:stop? outcome)
               1
               (let [pending (pop pending)]
@@ -383,13 +387,39 @@
         (.set stopped? true)
         (stop-status-workers! executor)))))
 
-(defn- require-gc-support!
-  [discovery dry-run?]
-  (let [required (cond-> #{:guarded-maintenance}
-                   dry-run? (conj :wal-gc-dry-run))]
-    (when-not (every? #(contains? (:admin-capabilities discovery) %) required)
-      (throw (ex-info "Server does not support guarded WAL GC"
-                      {:error :admin/unsupported-server :required required})))))
+(defn- maintenance-sweep
+  "Discover and verify each database immediately before maintenance.
+  Unsupported servers give exit 2 only before the first request is sent."
+  [request connection targets emit op success? perform!]
+  (let [attempted? (volatile! false)
+        sent!      #(vreset! attempted? true)]
+    (loop [remaining (seq targets)
+           failed?   false]
+      (if-let [target (first remaining)]
+        (let [outcome
+              (try
+                (let [status (read-status request connection target false)
+                      db     (select-keys status [:db-name :db-id :db-type])]
+                  {:result (perform! db (:admin-capabilities status) sent!)})
+                (catch Exception e
+                  (when (:admin/maintenance-sent? (ex-data e)) (sent!))
+                  (error-outcome e)))
+              error (:error outcome)]
+          (emit-outcome emit op target outcome)
+          (if (:stop? outcome)
+            (if (and (not @attempted?)
+                     (= :admin/unsupported-server (error-code (:data error))))
+              2
+              1)
+            (recur (next remaining)
+                   (or failed? error (not (success? (:result outcome)))))))
+        (if failed? 1 0)))))
+
+(defn- require-capabilities!
+  [available required message]
+  (when-not (every? available required)
+    (throw (ex-info message
+                    {:error :admin/unsupported-server :required required}))))
 
 (defn- gc-success? [result]
   (or (true? (:ok? result))
@@ -398,44 +428,21 @@
 
 (defn- gc-sweep
   [request maintenance connection targets options emit]
-  (loop [targets    (seq targets)
-         failed?    false
-         attempted? false]
-    (if-let [target (first targets)]
-      (let [sent?      (volatile! false)
-            outcome
-            (try
-              (let [discovery (read-status request connection target false)
-                    _         (require-gc-support! discovery (:dry-run options))
-                    result    (maintenance
-                                connection
-                                (select-keys discovery
-                                             [:db-name :db-id :db-type])
-                                {:dry-run? (boolean (:dry-run options))})]
-                (vreset! sent? true)
-                (when-not (and (map? result)
-                               (boolean? (:ok? result)))
-                  (throw (ex-info "Invalid WAL GC result"
-                                  {:error :admin/invalid-result})))
-                {:result result})
-              (catch Exception e
-                (when (:admin/maintenance-sent? (ex-data e))
-                  (vreset! sent? true))
-                {:error        {:message (ex-message e) :data (ex-data e)}
-                 :stop?        (terminal-error? e)
-                 :unsupported? (= :admin/unsupported-server
-                                  (error-code (ex-data e)))}))
-            attempted? (or attempted? @sent?)]
-        (emit (merge {:db-name (:db-name target) :operation :wal-gc}
-                     (select-keys outcome [:result :error])))
-        (if (:stop? outcome)
-          (if (and (:unsupported? outcome)
-                   (not attempted?)) 2 1)
-          (recur (next targets)
-                 (or failed? (:error outcome)
-                     (not (gc-success? (:result outcome))))
-                 attempted?)))
-      (if failed? 1 0))))
+  (let [dry-run? (boolean (:dry-run options))
+        required (cond-> #{:guarded-maintenance}
+                   dry-run? (conj :wal-gc-dry-run))]
+    (maintenance-sweep
+      request connection targets emit :wal-gc gc-success?
+      (fn [db capabilities sent!]
+        (require-capabilities! capabilities required
+                               "Server does not support guarded WAL GC")
+        (let [result (maintenance connection db {:dry-run? dry-run?})]
+          (sent!)
+          (when-not (and (map? result)
+                         (boolean? (:ok? result)))
+            (throw (ex-info "Invalid WAL GC result"
+                            {:error :admin/invalid-result})))
+          result)))))
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
@@ -502,66 +509,85 @@
                    (.addSuppressed failure cleanup))))
           (throw failure))))))
 
+(defn- publish-backup!
+  [^Path stage ^Path final result]
+  (when-not (and (:verified? result)
+                 (= :binary-chunks (:copy-format result)))
+    (throw (ex-info "Backup requires a verified binary transfer"
+                    {:error :copy/missing-integrity})))
+  (when (or (Files/exists final no-follow)
+            (not (Files/isDirectory stage no-follow))
+            (not (Files/isRegularFile (.resolve stage "data.mdb") no-follow))
+            (not (Files/isRegularFile (.resolve stage "VERSION") no-follow)))
+    (throw (ex-info "Backup destination changed during transfer"
+                    {:error :admin/invalid-destination})))
+  (file-copy/with-local-io
+    (Files/move stage final (make-array CopyOption 0)))
+  (dissoc result :type :result))
+
 (defn- backup-sweep
   [request backup create-directory! connection targets ^Path destination emit]
-  (loop [targets    (seq targets)
-         failed?    false
-         attempted? false]
-    (if-let [target (first targets)]
-      (let [sent?      (volatile! false)
-            outcome
+  (maintenance-sweep
+    request connection targets emit :backup (constantly true)
+    (fn [db capabilities sent!]
+      (require-capabilities! capabilities
+                             #{:guarded-maintenance :standalone-copy}
+                             "Server does not support standalone backup")
+      (let [^String name (:db-name db)
+            stage        (.resolve (.resolve destination ".incomplete") name)
+            final        (.resolve destination name)]
+        (create-directory! stage)
+        (let [result (backup connection db (.resolve stage "data.mdb"))]
+          (sent!)
+          (publish-backup! stage final result))))))
+
+(defn- run-connected!
+  [connection uri options [op dest]
+   {:keys [request maintenance backup create-directory! emit diagnostic]}]
+  (let [started? (volatile! false)
+        output   #(emit (sanitize uri %))]
+    (try
+      (let [targets     (if (:all-databases options)
+                          (all-targets request connection (= op "status"))
+                          (mapv #(hash-map :db-name %) (:database options)))
+            destination (when (and (= op "backup")
+                                   (seq targets))
+                          (backup-destination! create-directory! dest targets))]
+        (vreset! started? true)
+        (case op
+          "wal-gc"
+          (gc-sweep request maintenance connection targets options output)
+
+          "backup"
+          (if destination
             (try
-              (let [discovery (read-status request connection target false)
-                    required  #{:guarded-maintenance :standalone-copy}]
-                (when-not (every? (:admin-capabilities discovery) required)
-                  (throw (ex-info "Server does not support standalone backup"
-                                  {:error    :admin/unsupported-server
-                                   :required required})))
-                (let [name  (:db-name discovery)
-                      stage (.resolve (.resolve destination ".incomplete")
-                                      ^String name)
-                      final (.resolve destination ^String name)]
-                  (create-directory! stage)
-                  (let [result (backup
-                                 connection
-                                 (select-keys discovery
-                                              [:db-name :db-id :db-type])
-                                 (.resolve stage "data.mdb"))]
-                    (vreset! sent? true)
-                    (when-not (and (:verified? result)
-                                   (= :binary-chunks (:copy-format result)))
-                      (throw
-                        (ex-info "Backup requires a verified binary transfer"
-                                 {:error :copy/missing-integrity})))
-                    (when (or (Files/exists final no-follow)
-                              (not (Files/isDirectory stage no-follow))
-                              (not (Files/isRegularFile
-                                     (.resolve stage "data.mdb") no-follow))
-                              (not (Files/isRegularFile
-                                     (.resolve stage "VERSION") no-follow)))
-                      (throw
-                        (ex-info "Backup destination changed during transfer"
-                                 {:error :admin/invalid-destination})))
-                    (file-copy/with-local-io
-                      (Files/move stage final (make-array CopyOption 0)))
-                    {:result (dissoc result :type :result)})))
-              (catch Exception e
-                (when (:admin/maintenance-sent? (ex-data e))
-                  (vreset! sent? true))
-                {:error        {:message (ex-message e) :data (ex-data e)}
-                 :stop?        (terminal-error? e)
-                 :unsupported? (= :admin/unsupported-server
-                                  (error-code (ex-data e)))}))
-            attempted? (or attempted? @sent?)]
-        (emit (merge {:db-name (:db-name target) :operation :backup}
-                     (select-keys outcome [:result :error])))
-        (if (:stop? outcome)
-          (if (and (:unsupported? outcome)
-                   (not attempted?)) 2 1)
-          (recur (next targets)
-                 (or failed? (contains? outcome :error))
-                 attempted?)))
-      (if failed? 1 0))))
+              (backup-sweep request backup create-directory! connection
+                            targets destination output)
+              (finally (cleanup-backup-destination! destination)))
+            0)
+
+          "status"
+          (let [concurrency (min (long (get options :status-concurrency 1))
+                                 (count targets))]
+            (if (and (> concurrency 1)
+                     (not-every? ::status-outcome targets))
+              (parallel-status-sweep request connection targets
+                                     concurrency output)
+              (sweep request connection targets output)))))
+      (catch Exception e
+        (diagnostic (str "Admin command failed: "
+                         (safe-string uri (or (ex-message e) "Error"))))
+        (if @started? 1 2)))))
+
+(defn- connect-options
+  [options op]
+  {:pool-size (if (= op "status")
+                (min (long (get options :status-concurrency 1))
+                     (long (if (:all-databases options)
+                             16
+                             (count (:database options)))))
+                1)
+   :time-out  (or (:timeout-ms options) 60000)})
 
 (defn run!
   "Execute an admin sweep, returning an exit code. Dependencies are injectable
@@ -569,8 +595,7 @@
   real client."
   ([options arguments] (run! options arguments {}))
   ([options arguments dependencies]
-   (let [{:keys [getenv connect disconnect request maintenance backup
-                 create-directory! emit diagnostic]}
+   (let [{:keys [getenv connect disconnect diagnostic] :as deps}
          (merge {:getenv            u/env
                  :connect           client/new-client
                  :disconnect        client/close-client
@@ -584,74 +609,22 @@
          validation (validate-options options arguments)]
      (if-let [message (:exit-message validation)]
        (do (diagnostic message) 2)
-       (let [options            (:options validation)
-             status-concurrency (long (get options :status-concurrency 1))
-             uri                (getenv (or (:uri-env options)
-                                            "DATALEVIN_URI"))]
+       (let [options (:options validation)
+             uri     (getenv (or (:uri-env options) "DATALEVIN_URI"))]
          (if (str/blank? uri)
            (do (diagnostic
                  "The server URI environment variable is missing or blank")
                2)
-           (let [connection
+           (if-let [connection
+                    (try
+                      (connect uri (connect-options options (first arguments)))
+                      (catch Exception _ nil))]
+             (try
+               (run-connected! connection uri options arguments deps)
+               (finally
                  (try
-                   (connect uri
-                            {:pool-size (if (= "status" (first arguments))
-                                          (min status-concurrency
-                                               (long
-                                                 (if (:all-databases options)
-                                                   16
-                                                   (count
-                                                     (:database options)))))
-                                          1)
-                             :time-out  (or (:timeout-ms options) 60000)})
-                   (catch Exception _ nil))]
-             (if-not connection
-               (do (diagnostic
-                     "Unable to connect or authenticate to the server")
-                   2)
-               (let [started? (volatile! false)]
-                 (try
-                   (let [targets     (if (:all-databases options)
-                                       (all-targets
-                                         request connection
-                                         (= "status" (first arguments)))
-                                       (mapv #(hash-map :db-name %)
-                                             (:database options)))
-                         destination (when (and (= "backup" (first arguments))
-                                                (seq targets))
-                                       (backup-destination!
-                                         create-directory!
-                                         (second arguments) targets))]
-                     (vreset! started? true)
-                     (case (first arguments)
-                       "wal-gc"
-                       (gc-sweep request maintenance connection targets options
-                                 #(emit (sanitize uri %)))
-                       "backup"
-                       (if destination
-                         (try
-                           (backup-sweep request backup create-directory!
-                                         connection targets destination
-                                         #(emit (sanitize uri %)))
-                           (finally
-                             (cleanup-backup-destination! destination)))
-                         0)
-                       (let [concurrency (min status-concurrency
-                                              (count targets))
-                             emit        #(emit (sanitize uri %))]
-                         (if (and (> concurrency 1)
-                                  (not-every? ::status-outcome targets))
-                           (parallel-status-sweep request connection targets
-                                                  concurrency emit)
-                           (sweep request connection targets emit)))))
-                   (catch Exception e
-                     (diagnostic (str "Admin command failed: "
-                                      (safe-string uri (or (ex-message e)
-                                                           "Error"))))
-                     (if @started? 1 2))
-                   (finally
-                     (try
-                       (disconnect connection)
-                       (catch Exception _
-                         (diagnostic
-                           "Unable to close admin client session"))))))))))))))
+                   (disconnect connection)
+                   (catch Exception _
+                     (diagnostic "Unable to close admin client session")))))
+             (do (diagnostic "Unable to connect or authenticate to the server")
+                 2))))))))

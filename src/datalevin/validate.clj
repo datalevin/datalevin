@@ -24,8 +24,6 @@
    [datalevin.bits :as b]
    [datalevin.lmdb :as lmdb])
   (:import
-   [java.nio.charset StandardCharsets]
-   [java.security MessageDigest]
    [datalevin.bits Retrieved CustomReference]
    [java.util Arrays]
    [datalevin.datom Datom]
@@ -448,7 +446,7 @@
             :index idx
             :value v}))
   (validate-peer-id (:peer-id v) :ha-control-plane-voter)
-  (when-not (or (true? (:promotable? v)) (false? (:promotable? v)))
+  (when-not (boolean? (:promotable? v))
     (raise "HA control-plane voter :promotable? must be boolean"
            {:error :ha/validation
             :where :ha-control-plane
@@ -470,84 +468,82 @@
   true)
 
 (defn- validate-ha-control-plane-shape
-  ([cp]
-   (validate-ha-control-plane-shape cp true))
-  ([cp require-local-runtime?]
-   (when-not (map? cp)
-     (raise "Option :ha-control-plane expects a map"
-            {:error  :ha/validation
-             :option :ha-control-plane
-             :value  cp}))
-   (when-not (= :sofa-jraft (:backend cp))
-     (raise "Option :ha-control-plane :backend must be :sofa-jraft in V2"
-            {:error   :ha/validation
-             :option  :ha-control-plane
-             :backend (:backend cp)}))
-   (when-not (u/non-blank-string? (:group-id cp))
-     (raise "Option :ha-control-plane :group-id must be a non-blank string"
-            {:error    :ha/validation
-             :option   :ha-control-plane
-             :group-id (:group-id cp)}))
-   (when (or require-local-runtime?
-             (contains? cp :local-peer-id))
-     (validate-peer-id (:local-peer-id cp) :ha-control-plane-local-peer))
-   (when (or require-local-runtime?
-             (contains? cp :raft-dir))
-     (when-not (u/non-blank-string? (:raft-dir cp))
-       (raise
-         "Option :ha-control-plane :raft-dir must be a non-blank durable path"
-         {:error  :ha/validation
-          :option :ha-control-plane
-          :field  :raft-dir
-          :value  (:raft-dir cp)})))
-   (doseq [[k v] [[:rpc-timeout-ms (:rpc-timeout-ms cp)]
-                  [:election-timeout-ms (:election-timeout-ms cp)]
-                  [:operation-timeout-ms (:operation-timeout-ms cp)]]]
-     (when-not (u/positive-int? v)
-       (raise "HA control-plane timeout must be a positive integer"
-              {:error  :ha/validation
-               :option :ha-control-plane
-               :field  k
-               :value  v})))
-   (let [voters (:voters cp)]
-     (when-not (vector? voters)
-       (raise "Option :ha-control-plane :voters must be a vector"
-              {:error  :ha/validation
-               :option :ha-control-plane
-               :voters voters}))
-     (when (< (count voters) 3)
-       (raise "Consensus HA requires at least 3 control-plane voters"
-              {:error       :ha/validation
-               :option      :ha-control-plane
-               :voter-count (count voters)}))
-     (doseq [[idx v] (map-indexed vector voters)]
-       (validate-ha-voter v idx))
-     (let [peer-ids            (mapv :peer-id voters)
-           local-peer-id       (:local-peer-id cp)
-           local-peer-present? (contains? cp :local-peer-id)
-           local-count         (count (filter #(= local-peer-id %) peer-ids))
-           promotable-voters   (filter :promotable? voters)
-           promotable-node-ids (mapv :ha-node-id promotable-voters)]
-       (when-not (= (count peer-ids) (count (set peer-ids)))
-         (raise "HA control-plane voter :peer-id values must be unique"
-                {:error    :ha/validation
-                 :option   :ha-control-plane
-                 :peer-ids peer-ids}))
-       (when (or require-local-runtime? local-peer-present?)
-         (when-not (= local-count 1)
-           (raise
-             "HA local control-plane peer must appear exactly once in :voters"
-             {:error         :ha/validation
-              :option        :ha-control-plane
-              :local-peer-id local-peer-id
-              :matches       local-count})))
-       (when-not (= (count promotable-node-ids)
-                    (count (set promotable-node-ids)))
-         (raise "Promotable HA voters must map one-to-one by :ha-node-id"
-                {:error               :ha/validation
-                 :option              :ha-control-plane
-                 :promotable-node-ids promotable-node-ids}))))
-   cp))
+  [cp require-local-runtime?]
+  (when-not (map? cp)
+    (raise "Option :ha-control-plane expects a map"
+           {:error  :ha/validation
+            :option :ha-control-plane
+            :value  cp}))
+  (when-not (= :sofa-jraft (:backend cp))
+    (raise "Option :ha-control-plane :backend must be :sofa-jraft in V2"
+           {:error   :ha/validation
+            :option  :ha-control-plane
+            :backend (:backend cp)}))
+  (when-not (u/non-blank-string? (:group-id cp))
+    (raise "Option :ha-control-plane :group-id must be a non-blank string"
+           {:error    :ha/validation
+            :option   :ha-control-plane
+            :group-id (:group-id cp)}))
+  (when (or require-local-runtime?
+            (contains? cp :local-peer-id))
+    (validate-peer-id (:local-peer-id cp) :ha-control-plane-local-peer))
+  (when (or require-local-runtime?
+            (contains? cp :raft-dir))
+    (when-not (u/non-blank-string? (:raft-dir cp))
+      (raise
+        "Option :ha-control-plane :raft-dir must be a non-blank durable path"
+        {:error  :ha/validation
+         :option :ha-control-plane
+         :field  :raft-dir
+         :value  (:raft-dir cp)})))
+  (doseq [[k v] [[:rpc-timeout-ms (:rpc-timeout-ms cp)]
+                 [:election-timeout-ms (:election-timeout-ms cp)]
+                 [:operation-timeout-ms (:operation-timeout-ms cp)]]]
+    (when-not (u/positive-int? v)
+      (raise "HA control-plane timeout must be a positive integer"
+             {:error  :ha/validation
+              :option :ha-control-plane
+              :field  k
+              :value  v})))
+  (let [voters (:voters cp)]
+    (when-not (vector? voters)
+      (raise "Option :ha-control-plane :voters must be a vector"
+             {:error  :ha/validation
+              :option :ha-control-plane
+              :voters voters}))
+    (when (< (count voters) 3)
+      (raise "Consensus HA requires at least 3 control-plane voters"
+             {:error       :ha/validation
+              :option      :ha-control-plane
+              :voter-count (count voters)}))
+    (doseq [[idx v] (map-indexed vector voters)]
+      (validate-ha-voter v idx))
+    (let [peer-ids            (mapv :peer-id voters)
+          local-peer-id       (:local-peer-id cp)
+          local-peer-present? (contains? cp :local-peer-id)
+          local-count         (count (filter #(= local-peer-id %) peer-ids))
+          promotable-voters   (filter :promotable? voters)
+          promotable-node-ids (mapv :ha-node-id promotable-voters)]
+      (when-not (= (count peer-ids) (count (set peer-ids)))
+        (raise "HA control-plane voter :peer-id values must be unique"
+               {:error    :ha/validation
+                :option   :ha-control-plane
+                :peer-ids peer-ids}))
+      (when (or require-local-runtime? local-peer-present?)
+        (when-not (= local-count 1)
+          (raise
+            "HA local control-plane peer must appear exactly once in :voters"
+            {:error         :ha/validation
+             :option        :ha-control-plane
+             :local-peer-id local-peer-id
+             :matches       local-count})))
+      (when-not (= (count promotable-node-ids)
+                   (count (set promotable-node-ids)))
+        (raise "Promotable HA voters must map one-to-one by :ha-node-id"
+               {:error               :ha/validation
+                :option              :ha-control-plane
+                :promotable-node-ids promotable-node-ids}))))
+  cp)
 
 (defn- canonical-ha-membership-payload
   [opts]
@@ -592,6 +588,11 @@
 (def ^:private non-persistable-ha-control-plane-option-keys
   #{:local-peer-id
     :raft-dir})
+
+(defn- invalid-ha-node-id!
+  [node-id]
+  (raise "Option :ha-node-id must be a positive integer in consensus mode"
+         {:error :ha/validation :option :ha-node-id :value node-id}))
 
 (defn validate-ha-store-opts
   "Validate the persistable/shared portion of consensus-lease HA options.
@@ -742,11 +743,7 @@
                     :promotable-voters         (sort promotable-node-id-set)})))
         (when (some? node-id)
           (when-not (u/positive-int? node-id)
-            (raise
-              "Option :ha-node-id must be a positive integer in consensus mode"
-              {:error  :ha/validation
-               :option :ha-node-id
-               :value  node-id}))
+            (invalid-ha-node-id! node-id))
           (when-not (contains? member-id-set node-id)
             (raise "Option :ha-node-id must exist in :ha-members"
                    {:error      :ha/validation
@@ -784,48 +781,20 @@
   opts)
 
 (defn validate-ha-options
-  "Validate consensus-lease HA options as a coherent set.
-   Returns `opts` unchanged on success."
+  "Validate consensus-lease HA options including required node-local fields.
+  Returns `opts` unchanged on success."
   [opts]
-  (let [opts (validate-ha-store-opts opts)
-        mode (:ha-mode opts)]
-    (when (= mode :consensus-lease)
-      (let [node-id       (:ha-node-id opts)
-            members       (:ha-members opts)
-            member-ids    (mapv :node-id members)
-            member-id-set (set member-ids)
-            cp            (validate-ha-control-plane-shape
-                            (:ha-control-plane opts))
-            voters        (:voters cp)
-            local-peer-id (:local-peer-id cp)
-            local-voter   (first (filter #(= local-peer-id (:peer-id %))
-                                         voters))]
-        (validate-ha-fencing-hook-shape
-          (validate-ha-fencing-hook-required
-            (:ha-fencing-hook opts)))
-        (when-not (u/positive-int? node-id)
-          (raise
-            "Option :ha-node-id must be a positive integer in consensus mode"
-            {:error  :ha/validation
-             :option :ha-node-id
-             :value  node-id}))
-        (when-not (contains? member-id-set node-id)
-          (raise "Option :ha-node-id must exist in :ha-members"
-                 {:error      :ha/validation
-                  :option     :ha-node-id
-                  :ha-node-id node-id
-                  :ha-members member-ids}))
-        (when-not (:promotable? local-voter)
-          (raise
-            "Local control-plane voter must be promotable in consensus mode"
-            {:error         :ha/validation
-             :local-peer-id local-peer-id
-             :voter         local-voter}))
-        (when-not (= node-id (:ha-node-id local-voter))
-          (raise "Local control-plane voter :ha-node-id must match :ha-node-id"
-                 {:error       :ha/validation
-                  :ha-node-id  node-id
-                  :local-voter local-voter})))))
+  (validate-ha-store-opts opts)
+  ;; Shared settings and any supplied local fields have already passed.
+  ;; Report missing startup fields only after those checks, in startup order.
+  (when (= :consensus-lease (:ha-mode opts))
+    (let [cp (:ha-control-plane opts)]
+      (when-not (and (contains? cp :local-peer-id)
+                     (contains? cp :raft-dir))
+        (validate-ha-control-plane-shape cp true)))
+    (validate-ha-fencing-hook-required (:ha-fencing-hook opts))
+    (when (nil? (:ha-node-id opts))
+      (invalid-ha-node-id! nil)))
   opts)
 
 (defn validate-option-mutation
@@ -881,7 +850,7 @@
                {:option k :value v}))
 
       (boolean-opts k)
-      (when-not (or (true? v) (false? v))
+      (when-not (boolean? v)
         (raise "Option " k " expects a boolean, got " v
                {:option k :value v}))
 
@@ -980,21 +949,20 @@
     (validate-kv-key k kt validate-data?)
     (validate-key-size k kt)
     (case op
-      :put      (validate-kv-value v vt validate-data?)
-      :put-list (do (when-not (or (sequential? v) (instance? java.util.List v))
-                      (raise "List value must be a sequential collection, got "
-                               (if (nil? v) "nil" (type v)) {:input v}))
-                    (doseq [vi v]
-                      (validate-kv-value vi vt validate-data?)))
-      :del-list (do (when-not (or (sequential? v) (instance? java.util.List v))
-                      (raise "List value must be a sequential collection, got "
-                               (if (nil? v) "nil" (type v)) {:input v}))
-                    (when validate-data?
-                      (doseq [vi v]
-                        (when-not (b/valid-data? vi vt)
-                          (raise "Invalid data, expecting " vt " got " vi
-                                   {:input vi})))))
-      :del      nil)))
+      :put (validate-kv-value v vt validate-data?)
+      (:put-list :del-list)
+      (do
+        (when-not (or (sequential? v) (instance? java.util.List v))
+          (raise "List value must be a sequential collection, got "
+                 (if (nil? v) "nil" (type v)) {:input v}))
+        (if (= op :put-list)
+          (doseq [vi v] (validate-kv-value vi vt validate-data?))
+          (when validate-data?
+            (doseq [vi v]
+              (when-not (b/valid-data? vi vt)
+                (raise "Invalid data, expecting " vt " got " vi
+                       {:input vi}))))))
+      :del nil)))
 
 (defn validate-encoded-key
   "LMDB keys and duplicate values contain between 1 and 511 encoded bytes."

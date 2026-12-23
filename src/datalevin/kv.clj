@@ -286,21 +286,19 @@
 (declare wrap-lmdb)
 
 (defmacro def-read-kv-forwarders
-  "Expand to KVLMDB methods that forward to `custom-kv/read-kv`.
-
-  `store` is the receiver symbol and `lmdb` the wrapped LMDB expression
-  passed to `read-kv`. Each spec is `(method-name [args...])`, with the
-  receiver omitted, and expands to
-  `(method-name [store args...] (custom-kv/read-kv :method-name store lmdb
-  args...))`."
+  "List each full signature once. Forward the arguments supplied at each
+  protocol arity to custom-kv/read-kv without inserting optional arguments."
   [store lmdb & specs]
   (cons 'do
-        (map (fn [[mname args]]
-               (list mname (into [store] args)
-                     (concat ['custom-kv/read-kv (keyword (name mname))
-                              store lmdb]
-                             args)))
-             specs)))
+        (for [[method params] specs
+              :let [op      (keyword method)
+                    arities (i/kv-read-arities op)
+                    _       (assert (= (inc (count params))
+                                       (count (last arities))) (str op))]
+              signature arities
+              :let [args (subvec params 0 (dec (count signature)))]]
+          (list method (into [store] args)
+                (concat ['custom-kv/read-kv op store lmdb] args)))))
 
 (defn- refresh-dbi-options! [db dbi-name]
   (when-not (= dbi-name c/kv-info)
@@ -355,27 +353,18 @@
     (list-count [list-name k k-type])
     (list-range [list-name k-range k-type v-range v-type])
     (list-range-count [list-name k-range k-type])
-    (list-range-filter [list-name pred k-range k-type v-range v-type])
     (list-range-filter [list-name pred k-range k-type v-range v-type raw-pred?])
-    (list-range-filter-count [list-name pred k-range k-type v-range v-type])
     (list-range-filter-count
       [list-name pred k-range k-type v-range v-type raw-pred?])
     (list-range-first [list-name k-range k-type v-range v-type])
     (list-range-first-n [list-name n k-range k-type v-range v-type])
-    (list-range-keep [list-name pred k-range k-type v-range v-type])
     (list-range-keep [list-name pred k-range k-type v-range v-type raw-pred?])
-    (list-range-some [list-name pred k-range k-type v-range v-type])
     (list-range-some [list-name pred k-range k-type v-range v-type raw-pred?])
     (near-list [list-name k v k-type v-type])
-    (visit-list [list-name visitor k k-type])
-    (visit-list [list-name visitor k k-type v-type])
     (visit-list [list-name visitor k k-type v-type raw-pred?])
-    (visit-list-key-range [list-name visitor k-range k-type v-type])
     (visit-list-key-range [list-name visitor k-range k-type v-type raw-pred?])
-    (visit-list-range [list-name visitor k-range k-type v-range v-type])
     (visit-list-range [list-name visitor k-range k-type v-range v-type
                        raw-pred?])
-    (visit-list-sample [list-name indices visitor k-range k-type v-type])
     (visit-list-sample
       [list-name indices visitor k-range k-type v-type raw-pred?]))
 
@@ -760,74 +749,25 @@
   (val-compressor [_] (i/val-compressor db))
 
   (def-read-kv-forwarders this db
-    (get-by-rank [dbi-name rank])
-    (get-by-rank [dbi-name rank k-type])
-    (get-by-rank [dbi-name rank k-type v-type])
     (get-by-rank [dbi-name rank k-type v-type ignore-key?])
-    (get-first [dbi-name k-range])
-    (get-first [dbi-name k-range k-type])
-    (get-first [dbi-name k-range k-type v-type])
     (get-first [dbi-name k-range k-type v-type ignore-key?])
-    (get-first-n [dbi-name n k-range])
-    (get-first-n [dbi-name n k-range k-type])
-    (get-first-n [dbi-name n k-range k-type v-type])
     (get-first-n [dbi-name n k-range k-type v-type ignore-key?])
-    (get-range [dbi-name k-range])
-    (get-range [dbi-name k-range k-type])
-    (get-range [dbi-name k-range k-type v-type])
     (get-range [dbi-name k-range k-type v-type ignore-key?])
-    (get-rank [dbi-name k])
     (get-rank [dbi-name k k-type])
-    (get-some [dbi-name pred k-range])
-    (get-some [dbi-name pred k-range k-type])
-    (get-some [dbi-name pred k-range k-type v-type])
-    (get-some [dbi-name pred k-range k-type v-type ignore-key?])
     (get-some [dbi-name pred k-range k-type v-type ignore-key? raw-pred?])
-    (get-value [dbi-name k])
-    (get-value [dbi-name k k-type])
-    (get-value [dbi-name k k-type v-type])
     (get-value [dbi-name k k-type v-type ignore-key?])
-    (key-range [dbi-name k-range])
     (key-range [dbi-name k-range k-type])
-    (key-range-count [dbi-name k-range])
     (key-range-count [dbi-name k-range k-type])
     (key-range-list-count [dbi-name k-range k-type])
-    (range-count [dbi-name k-range])
     (range-count [dbi-name k-range k-type])
-    (range-filter [dbi-name pred k-range])
-    (range-filter [dbi-name pred k-range k-type])
-    (range-filter [dbi-name pred k-range k-type v-type])
-    (range-filter [dbi-name pred k-range k-type v-type ignore-key?])
     (range-filter [dbi-name pred k-range k-type v-type ignore-key? raw-pred?])
-    (range-filter-count [dbi-name pred k-range])
-    (range-filter-count [dbi-name pred k-range k-type])
-    (range-filter-count [dbi-name pred k-range k-type v-type])
     (range-filter-count [dbi-name pred k-range k-type v-type raw-pred?])
-    (range-keep [dbi-name pred k-range])
-    (range-keep [dbi-name pred k-range k-type])
-    (range-keep [dbi-name pred k-range k-type v-type])
     (range-keep [dbi-name pred k-range k-type v-type raw-pred?])
-    (range-seq [dbi-name k-range])
-    (range-seq [dbi-name k-range k-type])
-    (range-seq [dbi-name k-range k-type v-type])
-    (range-seq [dbi-name k-range k-type v-type ignore-key?])
     (range-seq [dbi-name k-range k-type v-type ignore-key? opts])
-    (range-some [dbi-name pred k-range])
-    (range-some [dbi-name pred k-range k-type])
-    (range-some [dbi-name pred k-range k-type v-type])
     (range-some [dbi-name pred k-range k-type v-type raw-pred?])
-    (sample-kv [dbi-name n])
-    (sample-kv [dbi-name n k-type])
-    (sample-kv [dbi-name n k-type v-type])
     (sample-kv [dbi-name n k-type v-type ignore-key?])
-    (visit [dbi-name visitor k-range])
-    (visit [dbi-name visitor k-range k-type])
-    (visit [dbi-name visitor k-range k-type v-type])
     (visit [dbi-name visitor k-range k-type v-type raw-pred?])
-    (visit-key-range [dbi-name visitor k-range])
-    (visit-key-range [dbi-name visitor k-range k-type])
     (visit-key-range [dbi-name visitor k-range k-type raw-pred?])
-    (visit-key-sample [dbi-name indices visitor k-range k-type])
     (visit-key-sample [dbi-name indices visitor k-range k-type raw-pred?])))
 
 (defn raw-lmdb

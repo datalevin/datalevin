@@ -473,6 +473,16 @@ public final class JavaSmoke {
         }).orTimeout(10, TimeUnit.SECONDS).join();
     }
 
+    private static void expectClosedRead(Runnable operation) {
+        try {
+            operation.run();
+        } catch (IllegalStateException expected) {
+            if (expected.getMessage().contains("is closed")) return;
+            throw expected;
+        }
+        throw new AssertionError("Prepared read escaped its read callback");
+    }
+
     private static void readTransactions(Path dir) {
         String path = dir.resolve("read-transactions").toString();
         String query = "[:find ?v . :where [1 :balance ?v]]";
@@ -482,7 +492,21 @@ public final class JavaSmoke {
             conn.transact(List.of(List.of(":db/add", 1L, ":balance", 70L)));
             kv.transact(List.of(List.of(":put", "app", "balance", 70L)));
             Object token = new Object();
+            List<KV> children = new ArrayList<>();
+            List<Runnable> scoped = new ArrayList<>();
+            PreparedRead reusable = conn.prepareQuery(query);
             Object result = Datalevin.withReadTransaction(conn, view -> {
+                KV child = view.datalogKV();
+                children.add(child);
+                Datalevin.datalogKV(view).close();
+                PreparedRead lookup = child.prepareGetValue("app");
+                PreparedRead balance = view.prepareQuery(query);
+                PreparedRead pull = Datalevin.preparePull(view,
+                        Datalevin.pull().attr("balance"));
+                scoped.add(() -> lookup.execute("balance"));
+                scoped.add(() -> lookup.execute(kv, "balance"));
+                scoped.add(() -> balance.execute(List.of()));
+                scoped.add(() -> pull.execute(1L));
                 CompletableFuture.runAsync(() -> {
                     conn.transact(List.of(
                             List.of(":db/add", 1L, ":balance", 60L)));
@@ -491,6 +515,14 @@ public final class JavaSmoke {
                 }).orTimeout(10, TimeUnit.SECONDS).join();
                 expectReadOnly(conn::close);
                 expectWrongThread(() -> view.query(query));
+                expectWrongThread(() -> child.getValue("app", "balance"));
+                scoped.forEach(JavaSmoke::expectWrongThread);
+                preparedEquals(70L, lookup.execute("balance"));
+                preparedEquals(70L, balance.execute(List.of()));
+                preparedEquals(70L, reusable.execute(List.of()));
+                preparedEquals(Map.of(Datalevin.kw("balance"), 70L),
+                        pull.execute(1L));
+                preparedEquals(70L, child.getValue("app", "balance"));
                 expectReadOnly(() -> view.transact(List.of(
                         List.of(":db/add", 1L, ":balance", 0L))));
                 preparedEquals(70L, view.query(query));
@@ -501,6 +533,10 @@ public final class JavaSmoke {
                 });
             });
             preparedEquals(token, result);
+            scoped.forEach(JavaSmoke::expectClosedRead);
+            preparedEquals(60L, reusable.execute(List.of()));
+            preparedEquals(true, children.get(0).closed());
+            preparedEquals(false, children.get(0).isOpen());
             preparedEquals(60L, conn.query(query));
             preparedEquals(60L, Datalevin.withReadTransaction(kv,
                     view -> view.getValue("app", "balance")));
@@ -518,11 +554,18 @@ public final class JavaSmoke {
             }
             preparedEquals(true, conn.withReadTransaction(v -> v).closed());
             preparedEquals(true, kv.withReadTransaction(v -> v).closed());
+            PreparedRead escaped = kv.withReadTransaction(
+                    v -> Datalevin.prepareGetValue(v, "app"));
+            expectClosedRead(() -> escaped.executeBridge("balance"));
             List<Connection> borrowed = new ArrayList<>();
             var failure = new IllegalArgumentException("stop");
             try {
                 conn.withReadTransaction(view -> {
                     borrowed.add(view);
+                    children.add(view.datalogKV());
+                    children.add(Datalevin.datalogKV(view));
+                    PreparedRead read = view.preparePull(Datalevin.pull().attr("balance"));
+                    scoped.add(() -> read.execute(conn, 1L));
                     throw failure;
                 });
                 throw new AssertionError("Missing callback failure");
@@ -530,6 +573,10 @@ public final class JavaSmoke {
                 preparedEquals(failure, e);
             }
             preparedEquals(true, borrowed.get(0).closed());
+            preparedEquals(true, children.get(1).closed());
+            preparedEquals(true, children.get(2).closed());
+            scoped.forEach(JavaSmoke::expectClosedRead);
+            preparedEquals(false, kv.closed());
             conn.withTransaction(tx -> {
                 tx.transact(List.of(List.of(":db/add", 1L, ":balance", 50L)));
                 preparedEquals(50L, tx.withReadTransaction(

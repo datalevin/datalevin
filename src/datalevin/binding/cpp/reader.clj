@@ -15,7 +15,7 @@
    [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp Env]
+   [datalevin.cpp Env Util$ReaderFullException]
    [java.lang AutoCloseable]
    [java.util ArrayList Map$Entry]
    [java.util.concurrent ConcurrentHashMap]))
@@ -80,8 +80,15 @@
                  "Virtual-thread reads require :notls. Close and reopen the "
                  "database with :notls in its LMDB flags.")
                {:reason :virtual-thread-requires-notls})))
-    (sweep-dead-reader-rtxs! reader-registry)
-    (let [rtx (new-reader lmdb env)]
+    ;; Virtual threads release their slots on return and never register.
+    ;; Only sweep platform readers on that path if the table fills up.
+    (when-not virtual? (sweep-dead-reader-rtxs! reader-registry))
+    (let [rtx (try
+                (new-reader lmdb env)
+                (catch Util$ReaderFullException e
+                  (when-not virtual? (throw e))
+                  (sweep-dead-reader-rtxs! reader-registry)
+                  (new-reader lmdb env)))]
       (.set tl-reader rtx)
       (when-not virtual?
         (when-let [old (.put reader-registry thread rtx)]

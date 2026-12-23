@@ -16,6 +16,7 @@
    [datalevin.conn.transaction :as transaction]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.template :as txtemplate]
@@ -84,7 +85,7 @@
     (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
       (if db?
         (db/with-read-view view true run)
-        (snapshot/with-reader lmdb nil nil true run)))))
+        (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))))
 
 (defn ^:no-doc assert-writable! [conn]
   (let [store (:store @conn)]

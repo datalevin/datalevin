@@ -39,7 +39,6 @@
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:private ^:const batch-size 16384)
-(def ^:private ^:const ranges-per-reader 16)
 
 (defn- date-ids ^Roaring64Bitmap [lmdb {:keys [db/aid db/valueType]} window]
   (let [ids     (Roaring64Bitmap.)
@@ -318,9 +317,7 @@
         workers (long (:scan-workers choice))
         split?  (and ordered?
                      (< 1 workers))
-        n       (if split?
-                  (min rows (* workers ranges-per-reader))
-                  workers)
+        n       (optimizer/partition-count plan choice)
         ranks   (long-array (map #(range-cut 0 rows (long %) n) (range 1 n)))
         cuts    (sample-refs lmdb reference window ranks)
         ranges  (half-open-ranges window cuts)]

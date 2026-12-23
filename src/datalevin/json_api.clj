@@ -12,6 +12,7 @@
    [datalevin.client :as dc]
    [datalevin.core :as d]
    [datalevin.interface :as i]
+   [datalevin.json-api.handles :as handles]
    [datalevin.json-api.shared :as shared]))
 
 (def ^:const json-api-version
@@ -43,44 +44,20 @@
   ([session h]
    (shared/unregister! session h)))
 
-(defn- current-session-state
-  []
-  (or shared/*session-state*
-      (var-get #'shared/default-session-state)))
-
-(defn- close-handle-resource!
+(defn- resource-open?
   [{:keys [type obj]}]
   (case type
-    :conn          (when-not (d/closed? obj)
-                     (d/close obj))
-    :kv            (when-not (d/closed-kv? obj)
-                     (d/close-kv obj))
-    :vec           (when-not (i/vec-closed? obj)
-                     (d/close-vector-index obj))
-    :client        (when-not (dc/disconnected? obj)
-                     (dc/disconnect obj))
-    :search-writer nil
-    :search        nil
-    nil))
-
-(defn- release!
-  ([h]
-   (release! (current-session-state) h))
-  ([session h]
-   (let [handles ^java.util.Map (:handles session)]
-     (when-let [entry (.get handles h)]
-       (shared/unregister! session h)
-       (close-handle-resource! entry))
-     true)))
+    :conn   (not (d/closed? obj))
+    :kv     (not (d/closed-kv? obj))
+    :vec    (not (i/vec-closed? obj))
+    :client (not (dc/disconnected? obj))
+    false))
 
 (defn ^:no-doc clear-handles!
   ([]
-   (clear-handles! (current-session-state)))
+   (clear-handles! (shared/current-session-state)))
   ([session]
-   (let [handles ^java.util.Map (:handles session)]
-     (doseq [h (vec (.keySet handles))]
-       (release! session h))
-     true)))
+   (handles/clear-handles! session resource-open?)))
 
 (defn- with-limits
   [f]

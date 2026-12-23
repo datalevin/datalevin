@@ -1963,8 +1963,7 @@
   (letfn [(run [{:keys [kind plan]}]
             (case kind
               :steps (qplan/count-steps source (:steps plan))
-              :suffix (plan-count/execute source plan qplan/execute-steps
-                                          qplan/step-execute-pipe)
+              :suffix (qplan/count-suffix source plan)
               :bitmap (plan-count-bitmap/execute source plan qplan/step-execute)
               :bridge (plan-count/execute-bridge source plan qplan/step-execute)
               :anchor (plan-count/execute-anchored
@@ -1995,7 +1994,8 @@
                 (for [[src components] plan
                       plans            components]
                   [(sources src) (vec (mapcat :steps plans))
-                   plans (get graph src)]))]
+                   plans (get graph src)
+                   (get-in context [::build/base-scans src])]))]
           (cond
             (= result-set #{}) 0
 
@@ -2032,12 +2032,12 @@
               (fn [^long total ^long component-count]
                 (Math/multiplyExact total component-count))
               1
-              (for [[source steps stages nodes] component-plans]
+              (for [[source steps stages nodes scans] component-plans]
                 (let [estimates (into {}
                                       (map (fn [{:keys [steps size cost]}]
                                              [(:out (peek steps))
                                               {:size size :cost cost}]))
                                       stages)
-                      choice    (offline-count/plan source nodes steps
-                                                    estimates)]
+                      choice    (offline-count/plan
+                                  source nodes steps estimates scans)]
                   (count-component source choice))))))))))

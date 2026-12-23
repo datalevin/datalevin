@@ -16,6 +16,7 @@
    [datalevin.kv :as kv]
    [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.count-anchor :as anchor]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan.columns :as cols])
   (:import
@@ -25,6 +26,15 @@
 
 (def ^:private ^:const min-rows-per-worker 65536)
 (def ^:private ^:const max-scan-rows 1000000)
+
+(defn admit-partitions?
+  "Reserve both scans before starting either. Each worker gets one
+  presence range and two posting ranges."
+  [database {:keys [attr presence-attr workers]}]
+  (let [n (long workers)]
+    (evidence/admit-positions?
+      database :count-bitmap-partitions [presence-attr attr]
+      (+ (dec n) (dec (* 2 n))))))
 
 (defn- reference-to?
   [schema node target]

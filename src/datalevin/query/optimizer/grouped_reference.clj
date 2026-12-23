@@ -162,14 +162,18 @@
                   (bounds))
         floor   (scan-costs full bounded n 0.0 0.0)
         scope   (or bounded full)
-        draws   (min 128 (long (:reference-rows scope)))]
+        draws   (min 128 (long (:reference-rows scope)))
+        ;; Each distinct sampled root also needs its posting length.
+        ;; Only the bounded range counted keys on the execution reader.
+        degrees (if bounded (min draws (long (:root-keys bounded))) draws)]
     (cond
       (or (zero? n)
           (zero? (long reference-rows))
           (<= (double (:lookup-upper-bound floor)) (double (:scan floor))))
       [(assoc floor :access :lookup :scan-lower-bound? true)]
 
-      (not (evidence/admit-positions? database :group-postings ref-attr draws))
+      (not (evidence/admit-positions?
+             database :group-postings ref-attr (+ draws degrees)))
       [(assoc floor :access :lookup :sample-declined? true)]
 
       :else
@@ -179,6 +183,21 @@
                 :access (if (< (double (:scan costs)) (double (:lookup costs)))
                           :scan :lookup))
          (when (= scope (:scan-range costs)) samples)]))))
+
+(def ^:private ^:const ranges-per-reader 16)
+
+(defn partition-count
+  "Reserve one rank per interior boundary. A single range needs no sample."
+  ^long [{:keys [database ref-attr ordered?]} choice]
+  (let [workers (long (:scan-workers choice))
+        rows    (long (get-in choice [:scan-range :reference-rows]))
+        n       (min rows (if ordered? (* workers ranges-per-reader) workers))]
+    (if (and (< 1 workers)
+             (< 1 n)
+             (evidence/admit-positions?
+               database :group-reference-partitions ref-attr (dec n)))
+      n
+      1)))
 
 (defn dynamic-ranges?
   "Estimate the busiest round-robin reader's share of qualifying roots.

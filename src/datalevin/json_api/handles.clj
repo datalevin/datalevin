@@ -48,30 +48,30 @@
 
 (defn register!
   [session prefix type obj]
-  (let [^ConcurrentHashMap handles         (session-handles session)
-        ^IdentityHashMap   reverse-handles (session-reverse-handles session)]
-    (locking reverse-handles
-      (if-let [h (.get ^IdentityHashMap reverse-handles obj)]
+  (let [handles   (session-handles session)
+        by-object (session-reverse-handles session)]
+    (locking by-object
+      (if-let [h (.get by-object obj)]
         h
         (let [h (gen-handle prefix)]
           (.put handles h {:type type :obj obj})
-          (.put ^IdentityHashMap reverse-handles obj h)
+          (.put by-object obj h)
           h)))))
 
 (defn rebind!
   [session h type new-obj]
-  (let [^ConcurrentHashMap handles         (session-handles session)
-        ^IdentityHashMap   reverse-handles (session-reverse-handles session)]
-    (locking reverse-handles
+  (let [handles   (session-handles session)
+        by-object (session-reverse-handles session)]
+    (locking by-object
       (when-let [{:keys [obj]} (.get handles h)]
-        (.remove ^IdentityHashMap reverse-handles obj))
+        (.remove by-object obj))
       (.put handles h {:type type :obj new-obj})
-      (.put ^IdentityHashMap reverse-handles new-obj h)
+      (.put by-object new-obj h)
       h)))
 
 (defn resolve-entry
   [session h]
-  (or (.get ^ConcurrentHashMap (session-handles session) h)
+  (or (.get (session-handles session) h)
       (invalid-handle h)))
 
 (defn resolve-handle
@@ -85,42 +85,48 @@
       obj
       (invalid-handle h expected-type type))))
 
+(defn- detach!
+  "Remove both mappings under the same lock used for registration. Return
+  the entry so the caller can close it outside the lock."
+  [session h]
+  (let [handles   (session-handles session)
+        by-object (session-reverse-handles session)]
+    (locking by-object
+      (when-let [entry (.remove handles h)]
+        (.remove by-object (:obj entry))
+        entry))))
+
+(defn- close-entry!
+  [{:keys [type obj]}]
+  (case type
+    :conn   (d/close obj)
+    :kv     (d/close-kv obj)
+    :vec    (d/close-vector-index obj)
+    :client (dc/disconnect obj)
+    nil))
+
 (defn release!
   [session h]
-  (let [^ConcurrentHashMap handles         (session-handles session)
-        ^IdentityHashMap   reverse-handles (session-reverse-handles session)]
-    (when-let [{:keys [type obj]} (.remove handles h)]
-      (locking reverse-handles
-        (.remove ^IdentityHashMap reverse-handles obj))
-      (case type
-        :conn          (d/close obj)
-        :kv            (d/close-kv obj)
-        :vec           (d/close-vector-index obj)
-        :client        (dc/disconnect obj)
-        :search-writer nil
-        :search        nil
-        nil))
-    true))
+  (when-let [entry (detach! session h)]
+    (close-entry! entry))
+  true)
 
 (defn unregister!
   [session h]
-  (let [^ConcurrentHashMap handles         (session-handles session)
-        ^IdentityHashMap   reverse-handles (session-reverse-handles session)]
-    (when-let [{:keys [obj]} (.remove handles h)]
-      (locking reverse-handles
-        (.remove ^IdentityHashMap reverse-handles obj)))
-    true))
+  (detach! session h)
+  true)
 
 (defn clear-handles!
-  [session]
-  (let [^ConcurrentHashMap handles         (session-handles session)
-        ^IdentityHashMap   reverse-handles (session-reverse-handles session)]
-    (doseq [h (vec (.keySet handles))]
-      (release! session h))
-    (locking reverse-handles
-      (.clear ^IdentityHashMap reverse-handles))
-    (.clear handles)
-    true))
+  ([session]
+   (clear-handles! session (constantly true)))
+  ([session open?]
+   ;; Only remove handles in this snapshot. A final clear would discard
+   ;; concurrently registered resources without closing them.
+   (doseq [h (vec (.keySet (session-handles session)))]
+     (when-let [entry (detach! session h)]
+       (when (open? entry)
+         (close-entry! entry))))
+   true))
 
 (defn resolve-conn
   [{:keys [session in-transaction? conn-handle transaction-conn]} h]

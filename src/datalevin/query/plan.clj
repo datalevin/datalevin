@@ -1014,33 +1014,51 @@
                  (save-intermediates context steps pipes sink)
                  {:operator :pipeline})))))))))
 
+(defn- ordinary-count [db steps]
+  (if-let [{:keys [prefix] :as posting-plan}
+           (terminal/posting-count-plan db steps -type)]
+    (pipeline/reduce-step-batches
+      db prefix c/query-pipe-batch-size
+      (fn [total rows]
+        (terminal/count-posting-batch db posting-plan total rows))
+      0 step-execute-pipe)
+    (let [n (count steps)]
+      (if (and (< 1 n)
+               (instance? HashJoinStep (peek steps))
+               (not (pipeline/writing? db)))
+        (let [total (volatile! 0)]
+          (pipeline/execute-into
+            db steps n (hash-join/->HashJoinCountSink total) false
+            step-execute-pipe)
+          @total)
+        (pipeline/count-steps db steps step-execute-pipe)))))
+
+(defn count-suffix
+  "Decline a stale hash build before consuming the first prefix batch."
+  [db {:keys [hash-steps] :as choice}]
+  (if hash-steps
+    (db/with-read-view
+      db
+      #(if (count-optimizer/current-hash-target? db choice)
+         (plan-count/execute db choice execute-steps step-execute-pipe)
+         (ordinary-count db hash-steps)))
+    (plan-count/execute db choice execute-steps step-execute-pipe)))
+
 (defn count-steps
   "Execute a component plan and count its output without retaining the final
   tuples. This is intended for offline exact-cardinality measurements."
   ([db steps] (count-steps db steps nil))
   ([db steps estimates]
-   (let [steps (executable-steps steps)
-         n     (count steps)]
-     (if-let [choice (when (and estimates
-                                (not (pipeline/writing? db)))
-                       (count-optimizer/choose-plan db steps estimates -type))]
-       (plan-count/execute db choice execute-steps step-execute-pipe)
-       (if-let [{:keys [prefix] :as posting-plan}
-                (terminal/posting-count-plan db steps -type)]
-         (pipeline/reduce-step-batches
-           db prefix c/query-pipe-batch-size
-           (fn [total rows] (terminal/count-posting-batch db posting-plan total
-                                                          rows))
-           0 step-execute-pipe)
-         (if (and (< 1 n)
-                  (instance? HashJoinStep (peek steps))
-                  (not (pipeline/writing? db)))
-           (let [total (volatile! 0)]
-             (pipeline/execute-into
-               db steps n (hash-join/->HashJoinCountSink total) false
-               step-execute-pipe)
-             @total)
-           (pipeline/count-steps db steps step-execute-pipe)))))))
+   (let [steps (executable-steps steps)]
+     (if (and estimates
+              (not (pipeline/writing? db)))
+       (db/with-read-view
+         db
+         #(if-let [choice (count-optimizer/choose-plan
+                            db steps estimates -type)]
+            (plan-count/execute db choice execute-steps step-execute-pipe)
+            (ordinary-count db steps)))
+       (ordinary-count db steps)))))
 
 (defn step-attrs
   "Return the relation attributes produced by the final step in `steps`."

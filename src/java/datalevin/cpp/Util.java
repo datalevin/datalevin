@@ -60,6 +60,9 @@ public class Util {
         } else {
             BytePointer p = DTLV.mdb_strerror(code);
             msg = p.getString();
+            if (code == DTLV.MDB_READERS_FULL) {
+                throw new ReaderFullException(msg);
+            }
             throw new DTLVException(msg);
         }
     }

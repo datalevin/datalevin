@@ -1151,7 +1151,17 @@
                   (:attribute-group-planning cached)
                   (some-> (:decision cached) (assoc :cache-hit? true)))
                 (let [source-state (plan-sources sources)
-                      nodes        (scan/update-nodes db nodes src group)]
+                      nodes        (scan/update-nodes db nodes src group)
+                      ;; Pass fresh observations to the offline counter
+                      ;; through this invocation, outside the plan cache.
+                      revision     (when (::scan/retain? parsed-q)
+                                     (evidence/revision db))
+                      c            (cond-> c
+                                     revision
+                                     (assoc-in [::base-scans src]
+                                               {:database db :revision revision
+                                                :graph (graph src)
+                                                :nodes nodes}))]
                   ;; A zero count has already been verified against the actual
                   ;; index by scan-evidence. Since every graph node is
                   ;; conjunctive, no base sampling or join enumeration can make

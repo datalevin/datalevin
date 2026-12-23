@@ -44,10 +44,12 @@
                 (when-let [rel (evaluate! context rule-id)]
                   (when (relation/rel-not-empty rel) [rule-id rel]))))
             next-deltas
-            (into {} (keep identity)
-                  (if parallel?
-                    (snapshot/map-tasks pmap evaluate-one rule-ids)
-                    (map evaluate-one rule-ids)))
+            (if parallel?
+              (let [results (FastList.)]
+                (snapshot/run-chunks! rule-ids evaluate-one
+                                      #(when % (.add results %)))
+                (into {} results))
+              (into {} (keep evaluate-one) rule-ids))
             next-totals (merge! totals next-deltas)]
         (when growth! (growth! next-totals))
         (when after! (after! totals deltas next-totals next-deltas))

@@ -271,6 +271,48 @@ values;")
     [db dbi-name indices visitor k-range k-type raw-pred?]
     "visit a key range, presumably for side effects of vistor call"))
 
+(defn kv-read-arities
+  "Declared argument vectors for generating KV read methods at compile time."
+  [op]
+  (let [sig (or (get (:sigs ILMDB) op) (get (:sigs IList) op))]
+    (when-not sig
+      (throw (ex-info "Unknown KV read method" {:operation op})))
+    (sort-by count (:arglists sig))))
+
+(defmacro def-kv-read-defaults
+  "Implement the shorter ILMDB read arities for both native and remote
+  stores. Each vector supplies the trailing defaults in protocol order.
+  Emit direct calls to the full methods so only those need backend logic."
+  []
+  (let [defaults {:get-value          [:data :data true]
+                  :get-rank           [:data]
+                  :get-by-rank        [:data :data true]
+                  :sample-kv          [:data :data true]
+                  :get-first          [:data :data false]
+                  :get-first-n        [:data :data false]
+                  :get-range          [:data :data false]
+                  :range-seq          [:data :data false nil]
+                  :key-range          [:data]
+                  :key-range-count    [:data]
+                  :range-count        [:data]
+                  :visit-key-range    [:data true]
+                  :get-some           [:data :data false true]
+                  :range-filter       [:data :data false true]
+                  :range-keep         [:data :data true]
+                  :range-some         [:data :data true]
+                  :range-filter-count [:data :data true]
+                  :visit              [:data :data true]}]
+    (cons 'do
+          (for [[op values] defaults
+                :let [arities (kv-read-arities op)
+                      full    (count (last arities))
+                      n       (- full (count (first arities)))
+                      _       (assert (= n (count values)) (str op))]
+                args (butlast arities)]
+            (list (symbol op) args
+                  (concat [(symbol (str "." (name op)))] args
+                          (take-last (- full (count args)) values)))))))
+
 (defprotocol ITxLog
   (txlog-watermarks [db]
     "Return txn-log runtime watermarks and related metadata.")

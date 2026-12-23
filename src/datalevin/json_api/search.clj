@@ -37,14 +37,12 @@
 
 (defn- handle-add-doc
   [args context]
-  (if (contains? args "check-exist?")
-    (d/add-doc (resolve-search context (get args "search"))
-               (get args "doc-ref")
-               (request/require-string (get args "doc-text") "doc-text")
-               (get args "check-exist?"))
-    (d/add-doc (resolve-search context (get args "search"))
-               (get args "doc-ref")
-               (request/require-string (get args "doc-text") "doc-text")))
+  (let [search (resolve-search context (get args "search"))
+        ref    (get args "doc-ref")
+        text   (request/require-string (get args "doc-text") "doc-text")]
+    (if (contains? args "check-exist?")
+      (d/add-doc search ref text (get args "check-exist?"))
+      (d/add-doc search ref text)))
   true)
 
 (defn- handle-remove-doc
@@ -68,22 +66,19 @@
   [args context]
   (d/doc-count (resolve-search context (get args "search"))))
 
-(defn- handle-search
-  [args context]
-  (vec
-    (if (contains? args "opts")
-      (d/search (resolve-search context (get args "search"))
-                (get args "query")
-                (get args "opts"))
-      (d/search (resolve-search context (get args "search"))
-                (get args "query")))))
+(defn- search-index
+  [type f field args {:keys [session]}]
+  (let [index (handles/resolve-typed-handle session (get args (name type)) type)
+        query (get args field)]
+    (vec (if (contains? args "opts")
+           (f index query (get args "opts"))
+           (f index query)))))
 
-(defn- handle-search-re-index
-  [args {:keys [session] :as context}]
-  (let [h (get args "search")]
-    (handles/rebind! session h :search
-      (d/re-index (resolve-search context h) (get args "opts" {})))
-    h))
+(defn- re-index
+  [type args {:keys [session]}]
+  (let [h     (get args (name type))
+        index (handles/resolve-typed-handle session h type)]
+    (handles/rebind! session h type (d/re-index index (get args "opts" {})))))
 
 (defn- handle-search-index-writer
   [args {:keys [session] :as context}]
@@ -158,23 +153,6 @@
     (i/vec-indexed? (resolve-vec context (get args "vec"))
                     (get args "vec-ref"))))
 
-(defn- handle-search-vec
-  [args context]
-  (vec
-    (if (contains? args "opts")
-      (d/search-vec (resolve-vec context (get args "vec"))
-                    (get args "query-vec")
-                    (get args "opts"))
-      (d/search-vec (resolve-vec context (get args "vec"))
-                    (get args "query-vec")))))
-
-(defn- handle-vec-re-index
-  [args {:keys [session] :as context}]
-  (let [h (get args "vec")]
-    (handles/rebind! session h :vec
-      (d/re-index (resolve-vec context h) (get args "opts" {})))
-    h))
-
 (def ops
   {"new-search-engine"        handle-new-search-engine
    "add-doc"                  handle-add-doc
@@ -182,11 +160,11 @@
    "clear-docs"               handle-clear-docs
    "doc-indexed?"             handle-doc-indexed?
    "doc-count"                handle-doc-count
-   "search"                   handle-search
+   "search"                   (partial search-index :search d/search "query")
    "search-index-writer"      handle-search-index-writer
    "search-write"             handle-search-write
    "search-commit"            handle-search-commit
-   "search-re-index"          handle-search-re-index
+   "search-re-index"          (partial re-index :search)
    "new-vector-index"         handle-new-vector-index
    "close-vector-index"       handle-close-vector-index
    "close-vecs"               handle-close-vector-index
@@ -200,5 +178,6 @@
    "add-vec"                  handle-add-vec
    "remove-vec"               handle-remove-vec
    "vec-indexed?"             handle-vec-indexed?
-   "search-vec"               handle-search-vec
-   "vec-re-index"             handle-vec-re-index})
+   "search-vec"               (partial search-index :vec d/search-vec
+                                      "query-vec")
+   "vec-re-index"             (partial re-index :vec)})

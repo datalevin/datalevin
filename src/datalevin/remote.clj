@@ -1631,50 +1631,7 @@
             (cl/retry-ha-write-request client req message err-data request-fn)
             (raise "Error transacting kv to server:" message {:uri uri}))))))))
 
-  (get-value [db dbi-name k]
-    (.get-value db dbi-name k :data :data true))
-  (get-value [db dbi-name k k-type]
-    (.get-value db dbi-name k k-type :data true))
-  (get-value [db dbi-name k k-type v-type]
-    (.get-value db dbi-name k k-type v-type true))
-
-  (get-rank [db dbi-name k]
-    (.get-rank db dbi-name k :data))
-
-  (get-by-rank [db dbi-name rank]
-    (.get-by-rank db dbi-name rank :data :data true))
-  (get-by-rank [db dbi-name rank k-type]
-    (.get-by-rank db dbi-name rank k-type :data true))
-  (get-by-rank [db dbi-name rank k-type v-type]
-    (.get-by-rank db dbi-name rank k-type v-type true))
-
-  (sample-kv [db dbi-name n]
-    (.sample-kv db dbi-name n :data :data true))
-  (sample-kv [db dbi-name n k-type]
-    (.sample-kv db dbi-name n k-type :data true))
-  (sample-kv [db dbi-name n k-type v-type]
-    (.sample-kv db dbi-name n k-type v-type true))
-
-  (get-first [db dbi-name k-range]
-    (.get-first db dbi-name k-range :data :data false))
-  (get-first [db dbi-name k-range k-type]
-    (.get-first db dbi-name k-range k-type :data false))
-  (get-first [db dbi-name k-range k-type v-type]
-    (.get-first db dbi-name k-range k-type v-type false))
-
-  (get-first-n [this dbi-name n k-range]
-    (.get-first-n this dbi-name n k-range :data :data false))
-  (get-first-n [this dbi-name n k-range k-type]
-    (.get-first-n this dbi-name n k-range k-type :data false))
-  (get-first-n [this dbi-name n k-range k-type v-type]
-    (.get-first-n this dbi-name n k-range k-type v-type false))
-
-  (get-range [db dbi-name k-range]
-    (.get-range db dbi-name k-range :data :data false))
-  (get-range [db dbi-name k-range k-type]
-    (.get-range db dbi-name k-range k-type :data false))
-  (get-range [db dbi-name k-range k-type v-type]
-    (.get-range db dbi-name k-range k-type v-type false))
+  (i/def-kv-read-defaults)
 
   (defremote-forward (cl/normal-request client)
     (get-value [_ dbi-name k k-type v-type ignore-key?] :chatty true)
@@ -1683,87 +1640,19 @@
     (sample-kv [_ dbi-name n k-type v-type ignore-key?])
     (get-first [_ dbi-name k-range k-type v-type ignore-key?])
     (get-first-n [_ dbi-name n k-range k-type v-type ignore-key?])
-    (get-range [_ dbi-name k-range k-type v-type ignore-key?]))
-
-  (key-range [db dbi-name k-range]
-    (.key-range db dbi-name k-range :data))
-
-  (key-range-count [db dbi-name k-range]
-    (.key-range-count db dbi-name k-range :data))
-
-  (visit-key-range [db dbi-name visitor k-range]
-    (.visit-key-range db dbi-name visitor k-range :data true))
-  (visit-key-range [db dbi-name visitor k-range k-type]
-    (.visit-key-range db dbi-name visitor k-range k-type true))
-
-  (defremote-forward (cl/normal-request client)
+    (get-range [_ dbi-name k-range k-type v-type ignore-key?])
     (key-range [_ dbi-name k-range k-type])
     (key-range-count [_ dbi-name k-range k-type])
     (key-range-list-count [_ dbi-name k-range k-type])
     (visit-key-range [_ dbi-name visitor k-range k-type raw-pred?]
       :serialize visitor))
 
-  (range-seq [db dbi-name k-range]
-    (.range-seq db dbi-name k-range :data :data false nil))
-  (range-seq [db dbi-name k-range k-type]
-    (.range-seq db dbi-name k-range k-type :data false nil))
-  (range-seq [db dbi-name k-range k-type v-type]
-    (.range-seq db dbi-name k-range k-type v-type false nil))
-  (range-seq [db dbi-name k-range k-type v-type ignore-key?]
-    (.range-seq db dbi-name k-range k-type v-type ignore-key? nil))
   (range-seq [_ dbi-name k-range k-type v-type ignore-key? opts]
     (remote-range-seq*
       (fn [& call]
         (first (cl/normal-request client :batch-kv [db-name [(vec call)]]
                                   writing?)))
       dbi-name k-range k-type v-type ignore-key? opts))
-
-  (range-count [db dbi-name k-range]
-    (.range-count db dbi-name k-range :data))
-
-  (get-some [db dbi-name pred k-range]
-    (.get-some db dbi-name pred k-range :data :data false true))
-  (get-some [db dbi-name pred k-range k-type]
-    (.get-some db dbi-name pred k-range k-type :data false true))
-  (get-some [db dbi-name pred k-range k-type v-type]
-    (.get-some db dbi-name pred k-range k-type v-type false true))
-  (get-some [db dbi-name pred k-range k-type v-type ignore-key?]
-    (.get-some db dbi-name pred k-range k-type v-type  ignore-key? true))
-
-  (range-filter [db dbi-name pred k-range]
-    (.range-filter db dbi-name pred k-range :data :data false true))
-  (range-filter [db dbi-name pred k-range k-type]
-    (.range-filter db dbi-name pred k-range k-type :data false true))
-  (range-filter [db dbi-name pred k-range k-type v-type]
-    (.range-filter db dbi-name pred k-range k-type v-type false true))
-  (range-filter [db dbi-name pred k-range k-type v-type ignore-key?]
-    (.range-filter db dbi-name pred k-range k-type v-type  ignore-key? true))
-
-  (range-keep [this dbi-name pred k-range]
-    (.range-keep this dbi-name pred k-range :data :data true))
-  (range-keep [this dbi-name pred k-range k-type]
-    (.range-keep this dbi-name pred k-range k-type :data true))
-  (range-keep [this dbi-name pred k-range k-type v-type]
-    (.range-keep this dbi-name pred k-range k-type v-type true))
-
-  (range-some [this dbi-name pred k-range]
-    (.range-some this dbi-name pred k-range :data :data true))
-  (range-some [this dbi-name pred k-range k-type]
-    (.range-some this dbi-name pred k-range k-type :data true))
-  (range-some [this dbi-name pred k-range k-type v-type]
-    (.range-some this dbi-name pred k-range k-type v-type true))
-
-  (range-filter-count [db dbi-name pred k-range]
-    (.range-filter-count db dbi-name pred k-range :data :data true))
-  (range-filter-count [db dbi-name pred k-range k-type]
-    (.range-filter-count db dbi-name pred k-range k-type :data true))
-  (range-filter-count [db dbi-name pred k-range k-type v-type]
-    (.range-filter-count db dbi-name pred k-range k-type v-type true))
-
-  (visit [db dbi-name visitor k-range]
-    (.visit db dbi-name visitor k-range :data :data true))
-  (visit [db dbi-name visitor k-range k-type]
-    (.visit db dbi-name visitor k-range k-type :data true))
 
   (defremote-forward (cl/normal-request client)
     (range-count [_ dbi-name k-range k-type])

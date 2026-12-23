@@ -19,9 +19,9 @@
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [java.util Collection List]
-   [java.util.concurrent Callable ExecutionException ExecutorService Executors
-    Future Phaser TimeUnit]
+   [java.util ArrayList Collection List]
+   [java.util.concurrent Callable ExecutionException ExecutorCompletionService
+    ExecutorService Executors Future Phaser TimeUnit]
    [datalevin.db DB]
    [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -66,13 +66,21 @@
   [db]
   (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 
-(defn- worker-result
-  [^Future worker]
-  (try
-    (.get worker)
-    (catch ExecutionException e
-      (let [cause (.getCause e)]
-        (throw (if (= :query/timeout (:type (ex-data cause))) cause e))))))
+(defn- run-stages! [tasks]
+  ;; A failed consumer can strand a producer on a full pipe. Observe
+  ;; completions in any order and interrupt peers before draining readers.
+  (let [done    (ExecutorCompletionService. (get-pipe-thread-pool))
+        workers (ArrayList. (count tasks))]
+    (try
+      (doseq [^Callable task tasks]
+        (.add workers (.submit done task)))
+      (dotimes [_ (.size workers)]
+        (.get (.take done)))
+      (catch Throwable error
+        (doseq [^Future worker workers] (.cancel worker true))
+        (throw (if (instance? ExecutionException error)
+                 (.getCause error)
+                 error))))))
 
 (defn- run-stage [active ^Phaser ready work]
   ;; A bounded pipe cannot start unless every stage has a matching reader.
@@ -101,9 +109,8 @@
         work     (fn [step ^long i]
                    (let [src (if (zero? i) input (aget pipes (dec i)))
                          out (if (= i last-idx) sink (aget pipes i))]
-                     (try
-                       (step-execute-pipe step db src out)
-                       (finally (when (< i last-idx) (p/finish out))))))
+                     (step-execute-pipe step db src out)
+                     (when (< i last-idx) (p/finish out))))
         tasks    (mapv (fn [step i]
                          ^Callable
                          #(with-bindings bindings
@@ -113,8 +120,7 @@
       (aset pipes i (if counting?
                       (p/counted-tuple-pipe deadline)
                       (p/tuple-pipe deadline))))
-    (doseq [worker (.invokeAll ^ExecutorService (get-pipe-thread-pool) tasks)]
-      (worker-result worker))
+    (snapshot/with-task-scope tasks run-stages!)
     (or (nil? ready) (not (.isTerminated ready)))))
 
 (defn- serial-pipeline!

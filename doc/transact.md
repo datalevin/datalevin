@@ -108,6 +108,8 @@ Object revision = kv.withReadTransaction(view ->
 
 These examples open separate snapshots. To combine Datalog and KV reads
 in one Java callback, use `view.datalogKV()` on the connection view.
+The returned KV handle belongs to the callback thread and closes with
+the connection view, even if the callback throws.
 
 Nested reads in the same environment reuse the snapshot. The body runs on
 the calling thread and releases its reader on return or exception. Create
