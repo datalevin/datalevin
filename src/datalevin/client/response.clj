@@ -77,6 +77,10 @@
   (raise "Request to Datalevin server failed: "
            message
            (merge req
+                  ;; Match the error codes of embedded read transactions.
+                  (when (#{:transaction/active-readers :transaction/read-only
+                           :transaction/snapshot-lost} (:error err-data))
+                    (select-keys err-data [:error]))
                   {:err-data (sanitize-error-data err-data)
                    :server-message message}
                   extra-data)))

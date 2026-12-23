@@ -9,6 +9,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as ev]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.plan :as plan]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -37,11 +38,43 @@
         view  (db/map->DB {:store store :max-eid 10 :max-tx 1})
         node  {:free [{:attr :v :var '?v :pred even? :count 10}]
                :mpath [:free 0] :mcount 10}]
-    (binding [c/init-exec-size-threshold 4]
-      (let [init (first (:steps (scan/base-plan view {'?e node} '?e)))]
-        (is (= 1 @draws))
-        (is (= 4 (:sample-input-size init)))
-        (is (= [[2] [4]] (:sample init)))))))
+    (binding [c/init-exec-size-threshold 4
+              allowance/*limits* {:positions 8}]
+      (binding [allowance/*account* (allowance/account true)]
+        (is (nil? (get-in (scan/base-plan view {'?e node} '?e)
+                          [:steps 0 :sample])))
+        (is (zero? @draws))))
+    (binding [c/init-exec-size-threshold 4
+              allowance/*limits* {:positions 9}]
+      (binding [allowance/*account* (allowance/account true)]
+        (let [init (first (:steps (scan/base-plan view {'?e node} '?e)))]
+          (is (= 1 @draws))
+          (is (= 4 (:sample-input-size init)))
+          (is (= [[2] [4]] (:sample init))))))))
+
+(deftest advisory-population-still-honors-sample-policy
+  (with-open [^Closeable conn (d/create-conn
+                               nil {:v {:db/valueType :db.type/long}})]
+    (d/transact! conn (mapv #(hash-map :v %) (range 10)))
+    (let [calls (atom [])
+          ranks (atom 0)
+          view  (ev/with-provider @conn :ranks
+                  (fn [_] (swap! ranks inc) [0]))
+          skip  (ev/with-acquisition-policy view :skip
+                  (fn [request]
+                    (swap! calls conj (select-keys request
+                                                   [:quantity :population]))
+                    :skip))
+          node  {:free [{:attr :v ::scan/count-kind :estimate :count 10}]
+                 :mpath [:free 0]}
+          steps [(plan/map->InitStep {:attr :v :vars '[?e ?v] :mcount 10})]
+          draw  (fn [database]
+                  (#'scan/sample-base-steps steps database node))]
+      (binding [c/init-exec-size-threshold 4]
+        (is (= steps (draw skip)))
+        (is (= [{:quantity :star-sample :population nil}] @calls))
+        (is (= 4 (count (:sample (first (draw view))))))
+        (is (zero? @ranks))))))
 
 (deftest ranks-address-the-concatenated-scan
   (let [schema {:v {:db/valueType :db.type/long}
@@ -79,7 +112,8 @@
                     work  (:work (root-fact info :star-rows))]
                 (is (= 64 (count (:result info)) (:range-requests work)))
                 (is (= 32 (:acquired-rows work) (:sample-rows work)))
-                (is (= 128 (get-in info [:evidence :allowance :charges
+                ;; The other root draws 32 entities and checks their values.
+                (is (= 161 (get-in info [:evidence :allowance :charges
                                          :star-sample :positions])))))))))))
 
 (deftest open-range-prices-use-the-population-actually-sampled
@@ -100,7 +134,7 @@
                  (set (:result info))))
           (is (= 105 (:value (root-fact info :scan-entries))))
           (is (= 2 (get-in root [:work :range-requests])))
-          (is (= 34 (get-in info [:evidence :allowance :charges
+          (is (= 51 (get-in info [:evidence :allowance :charges
                                   :star-sample :positions])))
           (is (= 5 (:value root) (get-in root [:observations 0 :population])
                  (get-in root [:work :acquired-rows])))

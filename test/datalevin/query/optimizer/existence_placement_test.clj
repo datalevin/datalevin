@@ -44,6 +44,13 @@
         (binding [placement/*max-rows* 32
                   placement/*sample-size* 32
                   u/*reservoir-sampling-seed* 396]
+          (testing "reserve the population check before drawing seeds"
+            (binding [allowance/*limits* {:positions 32}]
+              (binding [allowance/*account* (allowance/account true)]
+                (is (= [:sample-budget 0 0] (probe '[?e ?v] nil true 0)))
+                (is (= {:declined 1}
+                       (get-in (allowance/report)
+                               [:charges :placement-seeds]))))))
           (doseq [vars ['[?e ?v] '[?e]]
                   keep? [true false]]
             (is (= [:sample-budget 32 32] (probe vars nil keep? 0))))

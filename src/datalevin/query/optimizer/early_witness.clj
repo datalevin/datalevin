@@ -73,6 +73,8 @@
                (= :link (qplan/step-type link))
                (symbol? (:var link))
                (nil? (:fidx link))
+               ;; A second input key cannot move with this single-key chain.
+               (nil? (:posting-guard-index link))
                (local-lookup? lookup width)
                (local-lookup? check (inc width)))
       (let [[_ ref-opts]   (first (:attrs-v lookup))
@@ -249,8 +251,9 @@
                  (long (:size (peek prefix))))
              (evidence/admit-positions?
                database :witness-sites key
-               (* sampling/sample-limit
-                  (+ (count prefix) (count (mapcat :steps prefix))))))
+               (+ 1 (sampling/prefix-positions (mapcat :steps prefix)
+                                               sampling/sample-limit)
+                  (* sampling/sample-limit (count prefix)))))
       (let [sites     (witness-sites prefix key)
             evidence  (sample-sites database prefix sites chain)
             late-work (get evidence late)

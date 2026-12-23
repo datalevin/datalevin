@@ -83,6 +83,52 @@
       (is (= #{[1] [2]} (d/q query rows) (d/q query @conn)
              ((d/prepare-q @conn query) []))))))
 
+(deftest independent-string-filters-reach-their-scans
+  (let [schema {:kind {:db/valueType :db.type/string}
+                :name {:db/valueType :db.type/string}
+                :tag  {:db/valueType :db.type/string}}
+        rows   [[1 :kind "film"] [1 :name "Alice"] [1 :tag "drama"]
+                [2 :kind "film"] [2 :name "Bob"] [2 :tag "drama"]
+                [3 :kind "film"] [3 :name "Amy"] [3 :tag "news"]]
+        query  '[:find ?e :where
+                 [?e :kind ?k] [(in ?k ["film" "series"])]
+                 [?e :name ?n] [(like ?n "A%")]
+                 [?e :tag ?t] [(in ?t ["drama" "comedy"])]]]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(into [:db/add] %) rows))
+      (let [db   @conn
+            info (d/explain {:run? true} query db)]
+        (is (= #{[1]} (d/q query rows) (d/q query db)
+               ((d/prepare-q db query) []) (:result info)))
+        (is (empty? (:late-clauses info)))
+        (doseq [filter ['[(not-in ?t ["news"])]
+                        '[(and (not-like ?t "n%")
+                               (or (like ?t "d%") (like ?t "c%")))]]]
+          (let [q (conj (pop query) filter)
+                p (d/explain {:run? true} q db)]
+            (is (empty? (:late-clauses p)))
+            (is (= #{[1]} (:result p) (d/q q rows)))))))))
+
+(deftest partial-tests-still-need-their-guards
+  (let [schema {:flag {:db/valueType :db.type/boolean}
+                :text {:db/valueType :db.type/string}}
+        prefix '[:find ?e :where [?e :flag ?f] [(= ?f true)]
+                 [?e :text ?s] [?e :value ?v]]]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :flag false :text "a" :value 1}
+                         {:db/id 2 :flag true :text "b" :value "b"}])
+      (let [db @conn
+            q  (conj prefix '[(like ?v "b%")])]
+        (is (= #{[2]} (d/q q db) ((d/prepare-q db q) [])))
+        (doseq [call ['[(like ?s "bad!x")]
+                      '[(in ?s "bad")]
+                      '[(or (like ?s "a%") (odd? ?s))]]]
+          (is (some #{call} (:late-clauses (d/explain {} (conj prefix call)
+                                                       db)))))
+        (let [q (conj prefix '[(= (/ 1 (- ?e 2)) 1)]
+                      '[(in ?s ["absent"])])]
+          (is (thrown? ArithmeticException (d/q q db))))))))
+
 (deftest lower-sentinel-covers-leading-nul-bytes
   (let [schema {:v {:db/valueType :db.type/string}
                 :k {:db/valueType :db.type/keyword}

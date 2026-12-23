@@ -797,6 +797,12 @@
                 (d/datom e a c/v0)
                 (d/datom e a c/vmax))))
 
+(defn ^:no-doc native-tuples?
+  "Native tuple scans need a local store with no simulated datoms to merge."
+  [^DB db]
+  (and (instance? Store (.-store db))
+       (not (pending-tx-cache? db))))
+
 (defn ^:no-doc local-ref-attr-adjacency?
   [^DB db]
   (instance? Store (.-store db)))

@@ -16,6 +16,10 @@
    [java.util.concurrent ConcurrentHashMap Semaphore]
    [java.util.concurrent.atomic AtomicBoolean AtomicLong]))
 
+(def ^:dynamic *serve-read* nil)
+(def ^:dynamic *read-db* nil)
+(def ^:dynamic *read-view* nil)
+
 (defn limits
   "Validate and normalize finite connection limits before acquiring resources."
   [opts]
@@ -25,11 +29,14 @@
                          :authentication-timeout-ms
                            c/default-server-authentication-timeout-ms
                          :read-timeout-ms c/default-server-read-timeout-ms
+                         :read-transaction-timeout-ms
+                           c/default-server-read-transaction-timeout-ms
                          :write-timeout-ms c/default-server-write-timeout-ms}
                         (select-keys opts [:max-connections
                                            :max-unauthenticated-connections
                                            :authentication-timeout-ms
                                            :read-timeout-ms
+                                           :read-transaction-timeout-ms
                                            :write-timeout-ms]))]
     (doseq [[option value] settings]
       (when-not (and (pos-int? value)
@@ -49,11 +56,12 @@
                   ^AtomicBoolean pending? ^AtomicBoolean released?
                   ^long authentication-deadline ^long read-timeout-ns
                   ^AtomicLong read-deadline ^long write-timeout-ns
-                  ^AtomicLong write-deadline])
+                  ^AtomicLong write-deadline ^long snapshot-timeout-ns
+                  ^AtomicLong snapshot-deadline])
 
 (defn- acquire! [{:keys [^Semaphore slots ^Semaphore unauthenticated-slots
                          authentication-timeout-ms read-timeout-ms
-                         write-timeout-ms]}]
+                         write-timeout-ms read-transaction-timeout-ms]}]
   (when (.tryAcquire slots)
     (if (.tryAcquire unauthenticated-slots)
       (try
@@ -62,7 +70,9 @@
                  (+ (System/nanoTime)
                     (* 1000000 (long authentication-timeout-ms)))
                  (* 1000000 (long read-timeout-ms)) (AtomicLong. 0)
-                 (* 1000000 (long write-timeout-ms)) (AtomicLong. 0))
+                 (* 1000000 (long write-timeout-ms)) (AtomicLong. 0)
+                 (* 1000000 (long read-transaction-timeout-ms))
+                 (AtomicLong. 0))
         (catch Throwable t
           (.release unauthenticated-slots)
           (.release slots)
@@ -100,6 +110,21 @@
                      (>= (System/nanoTime) (.-authentication-deadline lease))))
         (timeout! key :authentication))
       (release-unauthenticated! lease))))
+
+(defn with-snapshot-deadline
+  "Bound total reader lifetime even when requests keep arriving."
+  [key f]
+  (let [^Lease owner (lease key)
+        deadline     ^AtomicLong (.-snapshot-deadline owner)
+        end          (+ (System/nanoTime) (.-snapshot-timeout-ns owner))]
+    (.set deadline end)
+    (try
+      (let [result (f)]
+        (when (or (>= (System/nanoTime) end)
+                  (not (.compareAndSet deadline end 0)))
+          (timeout! key :read-transaction))
+        result)
+      (finally (.compareAndSet deadline end 0)))))
 
 (defn begin-read!
   "Start one absolute deadline for an entire incoming frame. Additional bytes
@@ -189,6 +214,7 @@
                       (.set ref Long/MIN_VALUE)
                       true)))]
             (when (or auth-expired?
+                      (expire-deadline! (.-snapshot-deadline lease) now)
                       (expire-deadline! ref now)
                       (expire-deadline! (.-write-deadline lease) now))
               (close! key)))))

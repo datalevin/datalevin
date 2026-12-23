@@ -27,7 +27,7 @@
             point-scan-value]]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.range :as qor]
-   [datalevin.query.optimizer.sampling :refer [-sample]]
+   [datalevin.query.optimizer.sampling :refer [-sample initial-positions]]
    [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :as cols]
@@ -361,8 +361,10 @@
                      (long c/init-exec-size-threshold))]
           ;; A short draw restarts the root sample. Reserve this attempt
           ;; separately so the remaining allowance covers that restart.
-          (when-let [rows (when (allowance/admit! :positions :dimension-point k)
-                            (sample-point-rows store init value k))]
+          (when-let [rows
+                     (when (evidence/admit-positions?
+                             db :dimension-point (:attr init) (* 2 k))
+                       (sample-point-rows store init value k))]
             (let [n         (.size ^List rows)
                   projected (when (= k n) (-sample step db rows))
                   kept      (when projected (.size ^List projected))]
@@ -477,7 +479,8 @@
     (if step (merge-sample first step db) [first])))
 
 (defn- acquire-sample [^DB db [init :as steps] node request]
-  (let [response (when (and (acq/provider db)
+  (let [response (when (and (:population request)
+                            (acq/provider db)
                             (instance? Store (.-store db))
                             (not (db/pending-tx-cache? db))
                             (not (:know-e? init))
@@ -490,32 +493,24 @@
     (cond-> sampled
       response (vary-meta update ::acq/sample-work merge (:work response)))))
 
-(defn- sample-positions
-  "Reserve the draw and its optional range counts together. Each selected
-  open start may also need one posting length to locate the first rank."
-  ^long [ranges ^long limit]
-  (if (and (seq ranges)
-           (scans/measure-spans? ranges))
-    (let [open (count (filter #(= :open (ffirst %)) ranges))]
-      (+ limit (count ranges) (min limit open)))
-    limit))
-
 (defn- sample-base-steps [steps db node]
   (let [init  (first steps)
         n     (long (:mcount init))
         limit (long c/init-exec-size-threshold)]
     (if (<= n limit)
       (native-base-steps steps db node)
-      (let [request (when (and (acq/configured? db)
-                               (exact-root-count node))
+      (let [request (when (acq/configured? db)
                       (acq/star-request db (first (:vars init)) node
-                                        (evidence/revision db) n))]
+                                        (evidence/revision db)
+                                        (exact-root-count node)))]
         (cond
           (and request
                (= :skip (acq/decide db request :sample #{:sample :skip})))
           steps
-          (not (allowance/admit! :positions :star-sample
-                                 (sample-positions (:range init) limit)))
+          (not (allowance/admit!
+                 :positions :star-sample
+                 (+ (initial-positions db init limit)
+                    (if (next steps) limit 0))))
           steps
           request (acquire-sample db steps node request)
           :else (native-base-steps steps db node))))))

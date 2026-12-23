@@ -21,6 +21,18 @@
 
 (def ^:const sample-limit 256)
 
+(defn prefix-positions
+  "Reserve the root cohort and one input per scalar lookup. Each reverse
+  expansion first reads a degree per input, then samples output ranks.
+  Callers add any initial population read and the tests at candidate sites."
+  ^long [steps ^long limit]
+  (reduce (fn [^long n step]
+            (case (qplan/step-type step)
+              :identity n
+              :link (+ n (* 2 limit))
+              (+ n limit)))
+          0 steps))
+
 (defn- sample-postings
   [store attr value ranks]
   (let [out   (FastList.)

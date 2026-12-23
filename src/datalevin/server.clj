@@ -2649,13 +2649,11 @@
   [^Server server]
   (let [{:keys [connection-keys connection-limits event-loop-stop]}
         (.-execution server)
-        interval (max 1
-                      (min 100 (quot (min (long (:authentication-timeout-ms
-                                                  connection-limits))
-                                         (long
-                                           (:read-timeout-ms connection-limits))
-                                         (long (:write-timeout-ms
-                                                 connection-limits))) 4)))]
+        shortest (min (long (:authentication-timeout-ms connection-limits))
+                      (long (:read-timeout-ms connection-limits))
+                      (long (:read-transaction-timeout-ms connection-limits))
+                      (long (:write-timeout-ms connection-limits)))
+        interval (max 1 (min 100 (quot shortest 4)))]
     (try
       (while (.get ^AtomicBoolean (.-running server))
         (connection/expire! connection-keys)

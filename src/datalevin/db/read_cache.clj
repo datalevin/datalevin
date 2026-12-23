@@ -12,6 +12,7 @@
   (:refer-clojure :exclude [update assoc])
   (:require
    [datalevin.client.request :as cr]
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
@@ -175,7 +176,7 @@
 
 (defn refresh-remote-cache!
   [store]
-  (when-not (writing-view? store)
+  (when-not (or (writing-view? store) (remote-read/active? store))
     (let [cache (cache-for-store store)]
       (when (should-check-remote-cache? store cache)
         (let [{:keys [last-modified max-tx schema-revision]}

@@ -20,6 +20,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.partition :as partition]
@@ -178,7 +179,7 @@
 (defn reference-membership
   "Build the reference domain and project candidates under one read snapshot.
   Return nil when the conventional joins should run."
-  [db ^List input {:keys [key aids index revision]} make-predicate]
+  [db ^List input {:keys [key attr aids index revision]} make-predicate]
   (let [n            (.size input)
         ^Store store (:store db)
         lmdb         (.-lmdb store)]
@@ -188,6 +189,7 @@
       (let [rtx (i/get-rtx lmdb)]
         (try
           (when (and (= (long revision) (metadata/schema-revision lmdb))
+                     (admission/positions? db :reference-membership attr 1)
                      (< (long (i/list-count lmdb c/ave key :avg)) n))
             (let [domain  (b/bitmap64)
                   visited (long-array 1)

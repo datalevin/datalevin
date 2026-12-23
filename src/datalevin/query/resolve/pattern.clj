@@ -248,7 +248,7 @@
   (let [[_ a _]    pattern
         value-type (get-in (db/-schema db) [a :db/valueType])
         ref-attr?  (identical? :db.type/ref value-type)
-        native?    (not (db/pending-tx-cache? db))
+        native?    (db/native-tuples? db)
         acc        (FastList.)]
     (doseq [v value-set]
       (when-some [v' (if (and ref-attr?
@@ -435,14 +435,14 @@
                                   (resolve-entity-pairs database entity-values)
                                   [[bound-entity (first search-pattern)]])
         exact?
-        (and (not (db/pending-tx-cache? database))
+        (and (db/native-tuples? database)
              (exact-index-key?
                (get-in (db/-schema database) [attr :db/valueType])
                resolved-value))
         rows                    (FastList.)]
     (if (and entity-values
              (keyword? attr)
-             (not (db/pending-tx-cache? database)))
+             (db/native-tuples? database))
       ;; A scalar value is a one-element domain. Retain the bounded-side cost
       ;; choice instead of issuing one EAV probe for every input entity.
       (let [^List tuples ((if (get-in (db/-schema database) [attr :db/noindex])
@@ -542,7 +542,7 @@
       (lookup-bound-value
         context db pattern @search-pattern entity-values bound-value)
 
-      (db/pending-tx-cache? db)
+      (not (db/native-tuples? db))
       (lookup-overlay context db pattern entity-values)
 
       (and (= e v)
@@ -624,7 +624,7 @@
         eid-idx        (when tuples (long ((:attrs rel) e)))
         bound-count    (when tuples (.size tuples))]
     (when (and bound-count
-               (not (db/pending-tx-cache? db))
+               (db/native-tuples? db)
                (> ^long bound-count 1)
                (integer-tuple-column? tuples eid-idx)
                (or (get-in (db/-schema db) [a :db/noindex])

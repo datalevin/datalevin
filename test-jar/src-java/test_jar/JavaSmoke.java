@@ -564,7 +564,8 @@ public final class JavaSmoke {
                     borrowed.add(view);
                     children.add(view.datalogKV());
                     children.add(Datalevin.datalogKV(view));
-                    PreparedRead read = view.preparePull(Datalevin.pull().attr("balance"));
+                    PreparedRead read = view.preparePull(
+                            Datalevin.pull().attr("balance"));
                     scoped.add(() -> read.execute(conn, 1L));
                     throw failure;
                 });

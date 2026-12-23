@@ -449,7 +449,7 @@
                      (every? symbol? (keys right))
                      (every? keyword? attrs)
                      (apply distinct? attrs))
-            {:store store :attrs attrs :width (count left)
+            {:database database :store store :attrs attrs :width (count left)
              :left-key (left key) :right-key (right key)
              :explain *explain*}))))))
 

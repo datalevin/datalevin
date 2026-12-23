@@ -225,7 +225,11 @@
   []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
+      ;; Snapshot controls are connection-specific and cannot be replayed.
+      ;; Losing their response never leaves a database write in doubt.
       (when (and (not (cmd/read-only? (:type message)))
+                 (not (#{:open-read-transaction :close-read-transaction}
+                        (:type message)))
                  (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 

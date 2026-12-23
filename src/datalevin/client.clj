@@ -21,6 +21,7 @@
    [datalevin.client.response :as response]
    [datalevin.client.routing :as routing]
    [datalevin.client.session :as session]
+   [datalevin.client.snapshot :as snapshot]
    [datalevin.client.transport :as transport]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
@@ -592,6 +593,24 @@
 
 (declare exchange-ops)
 
+(defn- snapshot-exchange!
+  "Never reopen, replay or switch endpoints after borrowing the reader."
+  [{:keys [connection db-name]} req]
+  (try
+    (let [{:keys [type] :as reply} (send-n-receive connection req)]
+      (cr/response! req reply)
+      (case type
+        :copy-out-response (copy-out connection req reply)
+        (:command-complete :error-response) reply
+        (raise "Remote read session ended" {:type type})))
+    (catch Throwable t
+      (cr/cleanup-after-failure! t #(close connection))
+      (cr/rethrow-interrupted! t)
+      (when (or (instance? Error t) (nv/decoding-error? t)) (throw t))
+      (throw (ex-info "Remote read snapshot lost"
+                      {:error :transaction/snapshot-lost
+                       :db-name db-name :retryable? false} t)))))
+
 (deftype ^:no-doc Client [username password host port pool-size time-out
                           ^:volatile-mutable ^UUID id
                           ^:volatile-mutable ^ConnectionPool pool
@@ -624,7 +643,15 @@
   (disposeClient [client] (disconnect-client! client false))
 
   (requestBound [client req]
-    (session/request-bound! client req host port exchange-ops))
+    ;; A regular request would hand the live reader back to the pool.
+    (when (= :open-read-transaction (:type req))
+      (raise "Use with-read-transaction to reserve a reader"
+             {:error :transaction/invalid-open}))
+    (let [scope (snapshot/current client (ha/request-db-name req))]
+      (snapshot/check-request! scope (:type req) (:writing? req))
+      (if (:connection scope)
+        (snapshot-exchange! scope req)
+        (session/request-bound! client req host port exchange-ops))))
 
   IClient
   (request
@@ -640,6 +667,8 @@
 
   (copy-in
     [client req data batch-size]
+    (when (snapshot/current client (ha/request-db-name req))
+      (snapshot/read-only!))
     (with-cache-invalidation client req
       (call-with-request
         client req
@@ -811,6 +840,9 @@
   "Share one budget and mutation outcome across routing and nested opens. HA's
   extra allowance is allocated once, and activated only when HA retry begins."
   [client req f]
+  ;; Reject writes before mutation retry or copy-in can select a new client.
+  (snapshot/check-request! (snapshot/current client (ha/request-db-name req))
+                           (:type req) (:writing? req))
   (with-request client req (f)))
 
 (defn- renew-client-session!
@@ -1231,18 +1263,15 @@
       new-client-for-endpoint)))
 
 (defn- retry-ha-read-reject
-  [client req message err-data]
-  (when-let [db-name (ha/request-db-name req)]
-    (when-let [routing-context (client-routing-context client)]
-      (retry-ha-write-request*
-        req
-        message
-        err-data
-        routing-context
-        request
-        disconnect
-        new-client-for-endpoint
-        #(set-preferred-ha-read-endpoint! client db-name %)))))
+  ([client req message err-data]
+   (retry-ha-read-reject client req message err-data request))
+  ([client req message err-data send!]
+   (when-let [db-name (ha/request-db-name req)]
+     (when-let [routing-context (client-routing-context client)]
+       (retry-ha-write-request*
+         req message err-data routing-context send! disconnect
+         new-client-for-endpoint
+         #(set-preferred-ha-read-endpoint! client db-name %))))))
 
 (def ^:private routing-ops
   {:request #'request
@@ -1262,6 +1291,70 @@
    :retry-ha-read-reject retry-ha-read-reject
    :retry-ha-read-request retry-ha-read-request})
 
+(defn- checked-result [req {:keys [type result message err-data]}]
+  (if (= type :command-complete)
+    result
+    (response/raise-request-error req message err-data nil)))
+
+(defn- reserve-reader! [^Client client req]
+  (session/request-bound! client req (.-host client) (.-port client)
+                          (assoc exchange-ops :reserve-reader? true)))
+
+(defn- open-snapshot! [client db-name db-type floor]
+  ;; Session recovery and HA routing end before the callback starts.
+  (let [req (cond-> {:type :open-read-transaction :args [db-name]
+                     :db-type db-type :writing? false}
+              floor (assoc :ha-read-min-tx floor))]
+    (with-request client req
+      (let [preferred
+            (when (preferred-ha-read-endpoint client db-name)
+              (try-preferred-ha-read-request*
+                client req (client-routing-context client)
+                reserve-reader! disconnect new-client-for-endpoint))]
+        (if (:handled? preferred)
+          (:result preferred)
+          (let [{:keys [message err-data] :as reply}
+                (reserve-reader! client req)]
+            (or (when (ha/retryable-ha-read-reject? err-data)
+                  (retry-ha-read-reject client req message err-data
+                                        reserve-reader!))
+                (checked-result req reply))))))))
+
+(defn- close-snapshot! [{:keys [client db-name] :as scope}]
+  (let [req {:type :close-read-transaction :args [db-name] :writing? false}]
+    (with-request client req
+      (cr/check! :request)
+      (checked-result req (snapshot-exchange! scope req)))))
+
+(defn- run-snapshot! [{:keys [pool connection] :as scope} f]
+  (let [failure (volatile! nil)]
+    (try
+      (snapshot/with-scope scope f)
+      (catch Throwable t
+        (vreset! failure t)
+        (throw t))
+      (finally
+        (try
+          (close-snapshot! scope)
+          (catch Throwable t
+            ;; Never return an unconfirmed reader to the pool.
+            (cr/cleanup-after-failure! t #(close connection))
+            (if-let [^Throwable primary @failure]
+              (when-not (identical? primary t) (.addSuppressed primary t))
+              (throw t)))
+          (finally (release-connection pool connection)))))))
+
+(defn ^:no-doc with-read-transaction [client db-name db-type writing? floor f]
+  (let [active (snapshot/current client db-name)
+        scope  {:client client :db-name db-name}]
+    (cond
+      active (snapshot/with-scope active f)
+      ;; A writer already owns a session and includes staged changes.
+      writing? (snapshot/with-scope scope f)
+      :else
+      (let [reader (open-snapshot! client db-name db-type floor)]
+        (run-snapshot! (merge scope reader) f)))))
+
 (defn- normal-request-impl
   [client call args writing? prepared-request]
   (routing/normal-request client call args writing? prepared-request
@@ -1273,7 +1366,10 @@
   ([client call args writing? prepared-request]
    (with-request client {:type call :args args :writing? writing?}
      (cr/check! :request)
-     (let [cache   (when (and
+     (let [scope   (snapshot/current client (first args))
+           _       (snapshot/check-request! scope call writing?)
+           cache   (when (and
+                           (nil? scope)
                            (not writing?)
                            (read-cache/cacheable-call? call args)
                            ;; Receiver bindings can change without storage
@@ -1282,14 +1378,21 @@
                      (request-read-cache client (first args)))
            execute #(normal-request-impl client call args writing?
                                          prepared-request)]
-       (if (and cache
-                (not (disconnected? client)))
+       (cond
+         (:connection scope)
+         (let [req (cond-> {:type call :args args :writing? false}
+                     prepared-request
+                     (with-meta (.-metadata ^Request prepared-request)))]
+           (checked-result req (request client req)))
+
+         (and cache
+              (not (disconnected? client)))
          (read-cache/read-result
            cache [call args] c/*remote-db-last-modified-check-interval-ms*
            #(normal-request-impl client :kv-read-cache-token [(first args)]
                                  false nil)
            execute)
-         (execute))))))
+         :else (execute))))))
 
 (defn ^:no-doc normal-prepared-request
   "Use normal routing and replay rules with connection-local preparation."

@@ -65,25 +65,37 @@
             (recur ids left right pairs)))
         [left right pairs]))))
 
+(defn- sample-positions
+  "Two sets of ranks. Each rank can expose a fresh parent requiring
+  one value lookup and two posting lengths."
+  ^long [^long draws]
+  (* 2 draws 4))
+
 (defn- expansion-floors
   [database root a b]
-  (let [store (:store database)
-        n     (long (i/a-size store a))
-        m     (long (i/a-size store b))]
-    (when (and (<= (long c/hash-join-min-input-size) (min n m))
-               (evidence/admit-positions? database :fanout-screen [a b] 16))
-      (let [seen               (HashSet.)
-            [left right pairs] (posting-work store root a b n m 8 seen)]
-        ;; This prices raw candidate pairs before the second equality or any
-        ;; child filters. It screens for risk; only the separate posting
-        ;; totals below become bounds on the two first expansions.
-        (when (and (> (* (double pairs) (double c/magic-cost-link-retrieval))
-                      (* 2.0 (double (estimate-hash-join-cost n m))))
-                   (evidence/admit-positions? database :fanout-floor [a b] 128))
-          (let [[more-left more-right _]
-                (posting-work store root a b n m 64 seen)]
-            {a (+ (long left) (long more-left))
-             b (+ (long right) (long more-right))}))))))
+  (let [store  (:store database)
+        screen 8
+        refine 64]
+    (when (evidence/admit-positions?
+            database :fanout-screen [a b] (+ 2 (sample-positions screen)))
+      (let [n (long (i/a-size store a))
+            m (long (i/a-size store b))]
+        (when (<= (long c/hash-join-min-input-size) (min n m))
+          (let [seen (HashSet.)
+                [left right pairs]
+                (posting-work store root a b n m screen seen)]
+            ;; Raw pairs screen for risk. Only the two distinct parent
+            ;; totals bound the first expansions.
+            (when (and (> (* (double pairs)
+                             (double c/magic-cost-link-retrieval))
+                          (* 2.0 (double (estimate-hash-join-cost n m))))
+                       (evidence/admit-positions?
+                         database :fanout-floor [a b]
+                         (sample-positions refine)))
+              (let [[more-left more-right _]
+                    (posting-work store root a b n m refine seen)]
+                {a (+ (long left) (long more-left))
+                 b (+ (long right) (long more-right))}))))))))
 
 (defn- child-cols
   [bases link]

@@ -24,15 +24,111 @@
       (is (not= (i/dir (:store @reader)) (i/dir (:store @writer))))
       (f reader writer))))
 
-(deftest remote-handles-reject-embedded-read-transactions
+(defn- write-version! [conn value]
+  (d/with-transaction [tx conn]
+    (d/transact! tx [{:db/id 1 :name value}])
+    (d/transact-kv (d/datalog-kv tx) "app" [[:put :version value]])))
+
+(defn- error-code [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+
+(deftest remote-reads-pin-pulls-queries-and-kv-on-one-connection
+  (with-connections
+    (fn [reader writer]
+      (let [db     @reader
+            kv     (d/datalog-kv reader)
+            query  '[:find ?v . :where [1 :name ?v]]
+            lookup (d/prepare-pull db [:name])
+            plan   (d/prepare-q db query)]
+        (d/open-dbi kv "app")
+        (d/open-dbi (d/datalog-kv writer) "app")
+        (doseq [source [reader db kv]]
+          (write-version! writer "old")
+          (d/with-read-transaction [_ source]
+            ;; Even the first read must predate the commit.
+            (write-version! writer "new")
+            (is (= "old" (d/q query db) (plan [])))
+            (is (= {:name "old"} (d/pull db [:name] 1) (lookup 1)))
+            (is (= "old" (d/get-value kv "app" :version)))
+            (d/with-read-transaction [view reader]
+              (is (= [{:name "old"}] (d/pull-many view [:name] [1])))
+              (is (= [[:version "old"]]
+                     (d/get-range (d/datalog-kv view) "app" [:all]))))
+            (doseq [write [#(d/transact! reader [{:db/id 1 :name "x"}])
+                           #(d/transact-kv kv "app" [[:put :version "x"]])
+                           #(d/with-transaction-kv [_ kv] :entered)
+                           #(d/close reader)
+                           #(d/close-kv kv)]]
+              (is (= :transaction/read-only (error-code write))))
+            (is (= "old" (d/q query db))))
+          (is (= "new" (plan []) (d/get-value kv "app" :version)))
+          (is (= {:name "new"} (lookup 1))))))))
+
+(deftest remote-snapshot-is-independent-of-the-live-client-cache
+  (with-connections
+    (fn [reader writer]
+      (let [db    @reader
+            kv    (d/datalog-kv reader)
+            query '[:find ?v . :where [1 :name ?v]]
+            read  (fn []
+                    [(d/q query db)
+                     (:name (d/pull db [:name] 1))
+                     (:v (first (d/datoms db :eav 1 :name)))
+                     (d/get-value kv "app" :version)])]
+        (d/open-dbi kv "app")
+        (d/open-dbi (d/datalog-kv writer) "app")
+        (write-version! writer "first")
+        (binding [c/*remote-db-last-modified-check-interval-ms* 60000]
+          (is (= (repeat 4 "first") (read)))
+          (write-version! writer "second")
+          (d/with-read-transaction [_ kv]
+            (let [schema (d/schema-snapshot reader)]
+              (write-version! writer "third")
+              (is (= (repeat 4 "second") (read)))
+              (d/update-schema writer {} nil {:name :renamed})
+              (is (= schema (d/schema-snapshot reader)))
+              (is (contains? (d/schema reader) :name))
+              (is (= (repeat 4 "second") (read))))))
+        (is (= {:renamed "third"} (d/pull db [:renamed] 1)))
+        (is (= "third" (d/get-value kv "app" :version)))))))
+
+(deftest remote-snapshot-inside-a-write-sees-staged-data
   (with-connections
     (fn [conn _]
-      (doseq [source [conn @conn (d/datalog-kv conn)]]
-        (is (= :transaction/unsupported-read-source
-               (try
-                 (d/with-read-transaction [_ source] ::entered)
-                 (catch clojure.lang.ExceptionInfo e
-                   (:error (ex-data e))))))))))
+      (d/open-dbi (d/datalog-kv conn) "app")
+      (d/with-transaction [tx conn]
+        (d/transact! tx [{:db/id 1 :name "staged"}])
+        (d/transact-kv (d/datalog-kv tx) "app" [[:put :version "staged"]])
+        (d/with-read-transaction [view tx]
+          (is (= {:name "staged"} (d/pull view [:name] 1)))
+          (is (= "staged" (d/get-value (d/datalog-kv view) "app" :version)))
+          (is (= :transaction/read-only
+                 (error-code #(d/transact! tx [{:db/id 1 :name "x"}])))))
+        (d/abort-transact tx))
+      (is (nil? (d/get-value (d/datalog-kv conn) "app" :version))))))
+
+(deftest remote-snapshot-counters-and-multiple-query-sources
+  (with-connections
+    (fn [reader writer]
+      (let [store (:store @reader)
+            query '[:find ?e ?name
+                    :in $ $other
+                    :where [?e :name ?name]
+                           [$other ?e :name ?name]]]
+        (d/transact! writer [{:db/id 1 :name "one"}
+                             {:db/id 2 :name "two"}])
+        (d/with-read-transaction [db reader]
+          (let [before (i/db-info store)]
+            (d/transact! writer [{:db/id 1 :name "changed"}
+                                 {:db/id 3 :name "three"}])
+            (is (= (:max-tx before) (i/max-tx store)))
+            (is (= before (i/db-info store)))
+            (is (= #{[1 "one"] [2 "two"]} (d/q query db db)))
+            ;; A separate client still reads its own revision.
+            (is (= #{[2 "two"]} (d/q query db @writer)))))
+        (is (= #{[1 "changed"] [2 "two"] [3 "three"]}
+               (d/q query @reader @reader)))))))
 
 (deftest limited-index-reads-on-a-remote-store
   (with-connections

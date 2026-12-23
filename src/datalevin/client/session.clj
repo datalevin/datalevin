@@ -55,7 +55,8 @@
 (defn request-bound!
   [client req host port
    {:keys [get-pool checkout release-connection send-n-receive close copy-out
-           renew! open-database admin-support-for-pool? ensure-admin-support!]}]
+           renew! open-database admin-support-for-pool? ensure-admin-support!
+           reserve-reader?]}]
   (let [success? (volatile! false)
         read?    (and (not (:writing? req))
                       (cmd/read-only? (:type req)))]
@@ -104,8 +105,17 @@
                 (cr/response! req result)
                 (vreset! success? true)
                 (case type
-                  :copy-out-response (copy-out conn req result)
-                  :command-complete  result
+                  :copy-out-response
+                  (if reserve-reader?
+                    (do
+                      (close conn)
+                      (raise "Unexpected data while opening a read transaction"
+                             {:error :transaction/invalid-open}))
+                    (copy-out conn req result))
+                  :command-complete
+                  (if reserve-reader?
+                    (assoc result :result {:pool pool' :connection conn})
+                    result)
                   :error-response    result
                   :reopen
                   (let [{:keys [db-name db-type]} result]
@@ -116,7 +126,9 @@
                     (vreset! success? false)
                     {:request-status :reopen
                      :db-name        db-name
-                     :db-type        db-type})
+                     :db-type        (if reserve-reader?
+                                       (:db-type req)
+                                       db-type)})
                   :reconnect
                   (do
                     (close conn)
@@ -128,7 +140,12 @@
                   req (str host ":" port) e)
                 (throw e))
               (finally
-                (when conn (release-connection pool' conn))))
+                ;; Only a successful open transfers the socket to the reader.
+                ;; Recovery must be able to use a one-slot pool.
+                (when (and conn
+                           (not (and reserve-reader?
+                                     (= :command-complete (:type response)))))
+                  (release-connection pool' conn))))
             res'
             (case (:request-status res)
               :reconnect
@@ -154,7 +171,10 @@
         (when (= :command-complete (:type res)) (cr/response! req res))
         ;; The deadline limits retries, not an already completed response.
         (cond
-          (and (not (:admin-required-capabilities req))
+          ;; A reader may already be holding the last slot while it waits
+          ;; for this open. Preserve the explicit admission error.
+          (and (not reserve-reader?)
+               (not (:admin-required-capabilities req))
                (retryable-server-busy? res'))
           (do
             (vreset! success? false)

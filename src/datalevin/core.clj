@@ -518,7 +518,7 @@ Only usable for debug output.
   (conn/read-transaction source f))
 
 (defmacro with-read-transaction
-  "Read one consistent revision of an embedded database on the current
+  "Read one consistent revision of a local or remote database on the current
   thread. A connection or DB binds a DB. A KV handle binds a KV handle.
 
       (with-read-transaction [db conn]
@@ -539,7 +539,12 @@ Only usable for debug output.
   Realize lazy results and access entity attributes inside the body. The
   scope closes its range cursors on return or exception. Handles do not
   retain the snapshot. Keep scopes short so old pages can be reclaimed.
-  Each environment has its own snapshot. Remote handles are unsupported."
+  Each environment has its own snapshot.
+
+  Remote reads reserve one pooled connection for the callback. Use the same
+  client and database for all reads. Loss of the connection or expiration
+  of the server's reader ends the snapshot with :transaction/snapshot-lost.
+  The body is never replayed."
   [[view source] & body]
   `(with-read-transaction-fn ~source (fn [~view] ~@body)))
 (u/import-macro conn/with-conn)

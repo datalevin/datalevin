@@ -277,6 +277,11 @@
     :default c/default-server-read-timeout-ms
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
+   [nil "--read-transaction-timeout-ms MS"
+    "Maximum lifetime of an explicit read transaction"
+    :default c/default-server-read-transaction-timeout-ms
+    :parse-fn #(Integer/parseInt %)
+    :validate [pos-int? "Must be positive"]]
    [nil "--write-timeout-ms MS"
     "Deadline for sending a response, including copy-out"
     :default c/default-server-write-timeout-ms

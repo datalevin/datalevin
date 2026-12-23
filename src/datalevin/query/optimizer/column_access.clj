@@ -16,6 +16,14 @@
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.plan.columns :as cols]))
 
+(defn broad-sip-range?
+  "A narrow first-column interval favors the ordinary indexed hash target."
+  [database attr low high rows]
+  (when (admission/positions? database :column-range
+                              {:attribute attr :bounds [low high]} 1)
+    (allowance/record! :column-range :scan-count)
+    (cols/broad-scan? rows (i/av-range-size (:store database) attr low high))))
+
 (defn witness-owner
   "Use the leased reference column only for one live owner with a broad
   reverse posting. An advisory count cannot establish uniqueness."

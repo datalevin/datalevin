@@ -11,6 +11,7 @@
   "Sampling helpers"
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
@@ -21,6 +22,7 @@
     :refer [estimate-link-cost estimate-round materialized-output-cost
             relation-size]]
    [datalevin.storage :as storage]
+   [datalevin.storage.scan :as scans]
    [datalevin.util :as u])
   (:import
    [java.nio ByteBuffer]
@@ -59,6 +61,20 @@
   (evidence/admit-positions?
     database :aggregate-population {:attribute attr :scalar? scalar?}
     (if scalar? 1 (+ 2 (* 2 entity-sample-limit)))))
+
+(defn initial-positions
+  "Reserve the inputs to init-sample. Open starts may need a posting length.
+  A whole scalar attribute draws entities then reads each entity's value."
+  ^long [database {:keys [attr val range know-e?]} ^long limit]
+  (cond
+    know-e? 1
+    (some? val) limit
+    (and (seq range)
+         (scans/measure-spans? range))
+    (let [open (count (filter #(= :open (ffirst %)) range))]
+      (+ limit (count range) (min limit open)))
+    (or range (db/multival? database attr)) limit
+    :else (inc (* 2 limit))))
 
 (defn -sample [step db source] (qplan/step-sample step db source))
 

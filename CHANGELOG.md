@@ -20,8 +20,8 @@
 - [Datalog] remove background sampler, collecting during txn instead.
 
 ### Improved
-- [Datalog] use DEO decision-theoretical optimizer framework that considers the
-  cost of planning.
+- [Datalog] developed Demand-Evidence Optimization (DEO) decision-theoretical
+  optimizer framework that considers the cost of planning.
 - [Datalog] avoid slow down when transacting values containing
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
 

@@ -20,6 +20,7 @@
    [datalevin.join :as j]
    [datalevin.pipe :as p]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.column-access :as column]
    [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan.columns :as cols]
@@ -392,7 +393,8 @@
 (defn- with-column-sip
   "A merge puts the target in entity order. Preserve narrow AVE ranges
   and small probes. Consume selected offsets under the projection lease."
-  [{:keys [^Store store attrs right-key]} attr bitmap cardinality consume]
+  [{:keys [database ^Store store attrs right-key]} attr bitmap cardinality
+   consume]
   (when (and store
              (< 1 (count attrs))
              (pos? (long right-key))
@@ -412,8 +414,8 @@
           (fn [parts slots rows snapshot]
             (when (and (< (- high low) (long rows))
                        (or (not= attr (first attrs))
-                           (cols/broad-scan?
-                             rows (i/av-range-size store attr low high))))
+                           (column/broad-sip-range? database attr low high
+                                                    rows)))
               (let [test {:op :membership :slot right-key :domain :sip}
                     scan (pipeline/leased-scan (cons nil attrs)
                                                slots parts [test])]

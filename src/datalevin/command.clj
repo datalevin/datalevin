@@ -127,6 +127,8 @@
    :tx-data+db-info client-op-write
    :tx-data-prepared (assoc client-op-write :db-type "datalog")
    :tx-data-ack client-op-write
+   :open-read-transaction unguarded-write
+   :close-read-transaction unguarded-write
    :open-transact transaction-open
    :close-transact transaction-close
    :abort-transact transaction-abort
@@ -280,6 +282,15 @@
   "Return :open, :close, or :abort for transaction control commands."
   [type]
   (:transaction (properties type)))
+
+(defn snapshot-read?
+  "Only database reads may run on a leased reader connection."
+  [type]
+  (and (read-only? type)
+       (not (:runtime-read-access-exempt? (properties type)))
+       (not (#{:list-users :list-roles :list-databases-in-use
+               :list-user-roles :list-role-permissions :list-user-permissions
+               :query-system :show-clients} type))))
 
 (defn supports-client-op?
   "Whether the handler deduplicates writes carrying client operation metadata."

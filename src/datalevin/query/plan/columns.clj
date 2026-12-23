@@ -34,6 +34,17 @@
   [rows visits]
   (>= (double visits) (* 0.05 (double rows))))
 
+(defn lookup-inputs
+  "Tuple slots read by an indexed lookup, including an independent
+  posting guard. A guard on the expansion key already uses index."
+  [{:keys [index fidx posting-guard-index attrs-v]}]
+  (when (some? index)
+    (if attrs-v
+      (cons index (keep (comp :fidx second) attrs-v))
+      (cond-> [index]
+        (some? fidx) (conj fidx)
+        (some? posting-guard-index) (conj posting-guard-index)))))
+
 (defn column-var
   "Return the relation key used for a plan column."
   [col]

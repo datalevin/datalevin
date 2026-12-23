@@ -403,6 +403,7 @@
 (def ^:const default-server-max-unauthenticated-connections 64)
 (def ^:const default-server-authentication-timeout-ms 10000)
 (def ^:const default-server-read-timeout-ms 60000)
+(def ^:const default-server-read-transaction-timeout-ms 60000)
 (def ^:const default-server-write-timeout-ms 60000)
 
 (def ^:const default-connection-pool-size

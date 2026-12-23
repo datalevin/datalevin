@@ -1023,19 +1023,62 @@
           context producers))
       context)))
 
+(defn- total-string-test?
+  "A literal pattern or membership test cannot throw on a string scan.
+  An invalid escape must still wait for its guard before reporting an error."
+  [graph sites type-of form]
+  (when (seq? form)
+    (let [[op v arg] form]
+      (case op
+        (and or) (and (next form)
+                      (every? #(total-string-test? graph sites type-of %)
+                              (rest form)))
+        (in not-in like not-like)
+        (and (= 3 (count form))
+             (shape/binding-var? v)
+             (if (#{'in 'not-in} op)
+               (and (or (vector? arg) (set? arg))
+                    (not (sorted? arg))
+                    (every? string? arg))
+               (and (string? arg)
+                    (try (LikeFSM/isValid ^String arg \!)
+                         (catch IllegalStateException _ false))))
+             type-of
+             (seq (get @sites v))
+             (every? #(#{:string :db.type/string}
+                        (type-of (first %) (:attr (get-in graph %))))
+                     (get @sites v)))
+        false))))
+
+(defn- independent-prefix
+  "Prove the prefix once. A later filter must not suppress an error
+  from an earlier call, even when the later filter is itself total."
+  [graph sites helpers forms]
+  (let [type-of (:attr-value-type helpers)]
+    (count
+      (take-while
+        #(or (shape/eav-pattern? (shape/pattern-form %))
+             (shape/scalar-comparison-predicate? %)
+             (and (shape/predicate-clause? %)
+                  (total-string-test? graph sites type-of (first %))))
+        forms))))
+
 (defn pushdown-predicates
   "Push unary predicates and implied scalar restrictions into value scans.
   Multi-variable predicates remain late to enforce correlations between vars."
   [{:keys [parsed-q graph] :as context} helpers]
   (let [sites   (delay (predicate-sites graph))
+        forms   (:qorig-where parsed-q)
+        prefix  (delay (independent-prefix graph sites helpers forms))
         context (pushdown-prefix-expressions context helpers sites)]
     (u/reduce-indexed
       (fn [c where i]
         (if (and (instance? Predicate where)
-                 (not (req/guarded-predicate? c i))
-                 (not (source-form? (:args where))))
+                 (not (source-form? (:args where)))
+                 (or (not (req/guarded-predicate? c i))
+                     (< (long i) (long @prefix))))
           (let [vars   (shape/collect-vars (:args where))
-                clause (nth (:qorig-where parsed-q) i)]
+                clause (nth forms i)]
             (case (count vars)
               0 c
               1 (let [v (first vars)]

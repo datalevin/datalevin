@@ -18,13 +18,14 @@ public final class PreparedRead {
     private final UdfCallbackScope callbackScope;
     private final HandleResource readView;
 
-    PreparedRead(Object prepared, Function<Object, Object> input, boolean query,
-                 Object source) {
+    PreparedRead(Object prepared, Function<Object, Object> input,
+                 boolean query, Object source) {
         this.prepared = Objects.requireNonNull(prepared, "prepared");
         this.input = input;
         this.query = query;
         this.callbackScope = DatabaseValue.callbackScope(source);
-        this.readView = source instanceof HandleResource handle && handle.isReadView()
+        this.readView = source instanceof HandleResource handle
+                && handle.isReadView()
                 ? handle : null;
     }
 

@@ -85,10 +85,10 @@
                (every? #(or (safe-merge? schema % true)
                             (= :link (p/step-type %)))
                        (next steps))
-               (evidence/admit-sample? db :reference-filter
-                                       (mapv :attr steps))
-               (allowance/admit! :positions :reference-filter
-                                 (* 128 (count steps))))
+               ;; The proposed check runs once more on the sampled prefix.
+               (evidence/admit-positions?
+                 db :reference-filter (mapv :attr steps)
+                 (+ 128 (posting/prefix-positions steps 128))))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]

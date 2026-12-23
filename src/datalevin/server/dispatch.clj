@@ -332,7 +332,8 @@
           {:keys [type] :as message}
           (p/read-request fmt msg wire-opts (or request-decoder
                                                 (p/request-decoder)))]
-      (if (= type :set-client-id)
+      (if (and (= type :set-client-id)
+               (nil? connection/*read-db*))
         (do (dispatch-message deps server skey message) ::handled)
         message))
     (catch InterruptedException e (throw e))
@@ -350,6 +351,13 @@
   (when-not (= ::handled message)
     (let [message (prepared/expand-message skey message)]
       (log/debug "Message received:" (dissoc message :password :args :value))
+      (when-let [db connection/*read-db*]
+        (when-not (and (= db (first (:args message)))
+                       (= db (or (:db-name message) db))
+                       (not (:writing? message))
+                       (cmd/snapshot-read? (:type message)))
+          (raise "Only reads of the pinned database are allowed"
+                 {:error :transaction/read-only})))
       (set-last-active deps server skey)
       (if-let [err (when-not (and (not (:writing? message))
                                   (cmd/deferred-write? (:type message)))
@@ -388,6 +396,29 @@
       (log/warn "Client connection cleanup failed" {:message (ex-message e)})
       (log/debug e "Client connection cleanup failure"))))
 
+(defn- receive-frame!
+  "Read more bytes into an incomplete frame on the connection owner."
+  [^SelectionKey skey ^ByteBuffer buffer]
+  (let [state (.attachment skey)
+        bf    (if (.hasRemaining buffer)
+                buffer
+                ;; Grow with received bytes, bounded by the wire policy.
+                (let [limit (+ (p/message-size-limit (:wire-opts @state))
+                               c/message-header-size)
+                      size  (bf/grown-capacity (.capacity buffer)
+                                               (inc (.capacity buffer)))
+                      next  (bf/resize-buffer! buffer (min limit size) limit)]
+                  (vswap! state assoc :read-bf next)
+                  next))
+        ;; The snapshot deadline continues to run between read requests.
+        idle? (and (zero? (.position ^ByteBuffer bf))
+                   (or connection/*read-db*
+                       (seq (:transaction-owners @state))))]
+    (when-not idle? (connection/begin-read! skey))
+    (when (pos? ^int (p/read-ch (.channel skey) bf))
+      (when idle? (connection/begin-read! skey))
+      true)))
+
 (defn handle-read
   "Serve a blocking connection until EOF or cancellation. Process buffered
   frames in order, finishing each handler (including bulk transfers) before
@@ -404,55 +435,38 @@
         read-message!     (fn [fmt message]
                             (connection/end-read! skey)
                             (read-message deps server skey fmt message))
-        handle-message!   (fn [_ message]
-                            (handle-message deps server skey message))]
-    ;; Binding only the cache context leaves handler/storage serialization
-    ;; policy
-    ;; and native readers untouched. Copy-in/out uses the same connection owner.
-    (binding [codec/*context*        codec-context
-              inter/*inter-fn-cache* (inter/inter-fn-cache)]
+        ;; After the open frame is compacted, serve subsequent frames on
+        ;; this same thread inside the embedded reader until its close.
+        serve!
+        (fn [db-name]
+          (let [done? (volatile! false)
+                handle-message!
+                (fn [_ message]
+                  (if (and db-name
+                           (= :close-read-transaction (:type message))
+                           (= [db-name] (:args message)))
+                    (vreset! done? true)
+                    (handle-message deps server skey message)))]
+            (loop []
+              (when (and (not @done?)
+                         (.isOpen ch)
+                         (not (.isInterrupted (Thread/currentThread))))
+                (let [^ByteBuffer read-bf (:read-bf @state)]
+                  (if (p/extract-message read-bf read-message! handle-message!
+                                         (:wire-opts @state))
+                    ;; Copy-in may have replaced the shared buffer.
+                    (do
+                      (vswap! state update :read-bf bf/trim-buffer!
+                              c/+buffer-size+)
+                      (recur))
+                    (when (receive-frame! skey read-bf)
+                      (recur))))))
+            @done?))]
+    (binding [codec/*context*         codec-context
+              inter/*inter-fn-cache*  (inter/inter-fn-cache)
+              connection/*serve-read* serve!]
       (try
-        (loop []
-          (when (and (.isOpen ch)
-                     (not (.isInterrupted (Thread/currentThread))))
-            (let [^ByteBuffer read-bf (:read-bf @state)]
-              (if (p/extract-message read-bf read-message! handle-message!
-                                     (:wire-opts @state))
-                ;; Copy-in may have grown the shared buffer. Fetch it afresh.
-                (do
-                  (vswap! state update :read-bf bf/trim-buffer! c/+buffer-size+)
-                  (recur))
-                (let [^ByteBuffer read-bf
-                      (if (.hasRemaining read-bf)
-                        read-bf
-                        ;; Grow with bytes actually received, rather than
-                        ;; allocating an entire request from its header alone.
-                        (let [buffer (bf/resize-buffer!
-                                       read-bf
-                                       (min (+ (p/message-size-limit
-                                                 (:wire-opts @state))
-                                               c/message-header-size)
-                                            (bf/grown-capacity
-                                              (.capacity read-bf)
-                                              (inc (.capacity read-bf))))
-                                       (+ (p/message-size-limit
-                                            (:wire-opts @state))
-                                          c/message-header-size))]
-                          (vswap! state assoc :read-bf buffer)
-                          buffer))
-                      ;; An explicit transaction has no default body timeout.
-                      ;; Leave its socket idle between requests, but bound any
-                      ;; partial frame already buffered on that same socket.
-                      idle-transaction? (and (zero? (.position read-bf))
-                                             (seq (:transaction-owners @state)))
-                      _                 (when-not idle-transaction?
-                                          (connection/begin-read! skey))
-                      ^int readn        (p/read-ch ch read-bf)]
-                  (when (pos? readn)
-                    ;; The first bytes end a transaction's idle exemption.
-                    ;; Further progress shares this absolute frame deadline.
-                    (when idle-transaction? (connection/begin-read! skey))
-                    (recur)))))))
+        (serve! nil)
         (catch InterruptedException _ nil)
         (catch Exception e
           (when-not (client-disconnect? e)

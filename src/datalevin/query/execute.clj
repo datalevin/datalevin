@@ -278,13 +278,17 @@
       (qaccess/complete-demand
         ordering (:qoffset parsed-q) finite-limit :exact required-vars))))
 
-(defn- pending-inputs?
+(defn- requires-datom-resolution?
   [inputs]
-  (some #(and (db/db? %) (db/pending-tx-cache? %)) inputs))
+  ;; Native tuple plans require direct access to every input's local store.
+  ;; Resolve remote inputs on the thread that owns their connection.
+  (some #(and (db/db? %)
+              (not (db/native-tuples? %)))
+        inputs))
 
 (defn- discover-access-plans
   [parsed-q inputs]
-  (when-not (pending-inputs? inputs)
+  (when-not (requires-datom-resolution? inputs)
     (let [root-demand  (root-access-demand parsed-q)
           input-values (delay (qaccess/scalar-input-values parsed-q inputs))
           planning-context
@@ -1527,9 +1531,7 @@
                     (qresolve/resolve-ins inputs)
                     (existence/key-negations))]
     (u/cond+
-      (pending-inputs? inputs)
-      ;; Native tuple plans and their statistics see only the store. Resolve
-      ;; simulated changes through the DB's merged datoms instead.
+      (requires-datom-resolution? inputs)
       (let [context (rules/rewrite context)
             _       (build-explain)
             clauses (sort-late-clauses

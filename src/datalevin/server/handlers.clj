@@ -176,10 +176,19 @@
     (when (integer? tx)
       (long tx))))
 
+(defn- read-max-tx [^Store store]
+  ;; The live allocator can advance after this connection pins its reader.
+  (if connection/*read-db*
+    (st/transaction-max-tx (.-lmdb store))
+    (i/max-tx store)))
+
 (defn- durable-dt-store-max-tx ^long
   [dt-store]
   (long
-   (or (when (instance? Store dt-store)
+   (or (when (and connection/*read-db*
+                  (instance? Store dt-store))
+         (read-max-tx dt-store))
+       (when (instance? Store dt-store)
          (try
            (when-let [durable-max-tx
                       (i/get-value (kv/raw-lmdb (.-lmdb ^Store dt-store))
@@ -315,7 +324,8 @@
                       (get-in state [:ha-authority-lease :leader-endpoint])
                       :ha-retry-endpoints
                       (ha-read-retry-endpoints state)}))))
-      (when (ha-runtime-read-state? state)
+      (when (and (instance? Store dt-store)
+                 (ha-runtime-read-state? state))
         (db/refresh-cache-if-stale dt-store))
       (when (:ha-authority state) state))))
 
@@ -350,7 +360,11 @@
 (defn- with-ha-read-floor
   [deps server db-name writing? message store f]
   (let [expected (ensure-ha-read-floor! deps server db-name writing? message store)]
-    (if (and expected (cmd/read-only? (:type message)))
+    (if (and expected
+             (nil? connection/*read-db*)
+             (instance? Store store)
+             (or (cmd/read-only? (:type message))
+                 (= :open-read-transaction (:type message))))
       ;; Prepared reads can access storage during encoding. Check each finished
       ;; frame before sending any bytes, including streamed result batches.
       (binding [connection/*before-response-send*
@@ -2451,6 +2465,49 @@
           (run-batch-kv-call kv-store call))
         calls))))
 
+(defn- serve-read-transaction! [deps server skey db-name message]
+  (let [store   (dt-store deps server skey db-name false)
+        db      (when (instance? Store store)
+                  ((:get-db deps) server db-name false))
+        release ((:acquire-transaction-slot! deps) server)]
+    (try
+      (connection/with-snapshot-deadline skey
+        (fn []
+          (d/with-read-transaction [_ (or db store)]
+            (with-ha-read-floor deps server db-name false message store
+              (fn []
+                (binding [connection/*read-db*   db-name
+                          connection/*read-view* db]
+                  (write-complete! deps skey)
+                  ;; Never resume ordinary dispatch after a failed read loop.
+                  (try
+                    (when-not (connection/*serve-read* db-name)
+                      (connection/close! skey))
+                    (catch Throwable t
+                      (connection/close! skey)
+                      (throw t)))))))))
+      (finally (release)))))
+
+(defn- open-read-transaction
+  [deps server skey {:keys [args] :as message}]
+  (let [[db-name] args]
+    (when (or (not (string? db-name))
+              (not= db-name (or (:db-name message) db-name))
+              (seq (:transaction-owners @(skey-state skey))))
+      (raise "Invalid read transaction" {:error :transaction/invalid-open}))
+    (with-permission!
+      deps server skey view-act database-obj
+      (auth/db-eid (sys-conn deps server) db-name)
+      "Don't have permission to read the database"
+      (fn []
+        (serve-read-transaction! deps server skey db-name message)
+        ;; A successful close acknowledges that the reader has been released.
+        (write-complete! deps skey)))))
+
+(defn- missing-read-transaction [_ _ _ _]
+  (raise "No read transaction on this connection"
+         {:error :transaction/snapshot-lost}))
+
 (defn- open-transaction!
   [deps server skey db-name datalog?]
   (db-alter-permission!
@@ -3187,7 +3244,7 @@
    :index-attr index-attr
    :datalog-register-type register-type
    :init-max-eid (normal-dt-handler i/init-max-eid)
-   :max-tx (normal-dt-handler i/max-tx)
+   :max-tx (normal-dt-handler read-max-tx)
    :swap-attr (require-db-alter (deserialized-normal-dt-handler
                                   2 i/swap-attr true))
    :del-attr (require-db-alter (normal-dt-handler i/del-attr true))
@@ -3199,6 +3256,8 @@
    :tx-data+db-info tx-data+db-info
    :tx-data-prepared tx-data-prepared
    :tx-data-ack tx-data-ack
+   :open-read-transaction open-read-transaction
+   :close-read-transaction missing-read-transaction
    :open-transact open-transact
    :close-transact close-transact
    :abort-transact abort-transact

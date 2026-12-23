@@ -380,12 +380,13 @@
                {:type type :ranges range :population mcount :limit size
                 :charge! #(charge! budget :range-requests 1)}))
       (do
-        ;; Bound seed reads too. An estimated mcount can be smaller than
-        ;; the actual population used by the entity sampler.
+        ;; The entity sampler reads its population and then the ranks.
+        ;; A tight local limit needs a separate population check first.
+        (when-not (allowance/admit! :positions :placement-seeds
+                                    (+ size (if (< left size) 2 1)))
+          (unsupported! :sample-budget))
         (when (and (< left size)
                    (< left (long (i/a-size (:store database) attr))))
-          (unsupported! :sample-budget))
-        (when-not (allowance/admit! :positions :placement-seeds size)
           (unsupported! :sample-budget))
         (let [seeds (binding [c/init-exec-size-threshold size]
                       (scan/sort-tuples-by-eid (db/-e-sample database attr) 0))

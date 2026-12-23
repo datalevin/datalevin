@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.conn
   "Datalog DB connection"
   (:require
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.conn.executor :as executor]
    [datalevin.conn.lifecycle :as lifecycle]
    [datalevin.conn.local :as local]
@@ -70,27 +71,34 @@
                {:store store}))))
 
 (defn read-transaction
-  "Call f with a DB or KV handle under an embedded read transaction."
+  "Call f with a DB or KV handle under one read transaction."
   [source f]
   (let [view  (if (instance? clojure.lang.IDeref source) @source source)
         db?   (instance? DB view)
         store (when db? (.-store ^DB view))
-        lmdb  (if db?
-                (when (instance? Store store) (.-lmdb ^Store store))
-                view)]
-    (when-not (instance? CppLMDB (kv/raw-lmdb lmdb))
-      (raise "A read transaction requires an embedded connection, DB or KV"
-             {:error :transaction/unsupported-read-source}))
-    (i/check-ready lmdb)
-    (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
-      (if db?
-        (db/with-read-view view true run)
-        (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))))
+        lmdb  (if (instance? Store store) (.-lmdb ^Store store)
+                  (or store view))
+        raw   (kv/raw-lmdb lmdb)]
+    (cond
+      (instance? datalevin.client.snapshot.RemoteView raw)
+      (r/read-transaction raw #(f view))
+
+      (instance? CppLMDB raw)
+      (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
+        (i/check-ready lmdb)
+        (if db?
+          (db/with-read-view view true run)
+          (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))
+
+      :else
+      (raise "A read transaction requires a connection, DB or KV"
+             {:error :transaction/unsupported-read-source}))))
 
 (defn ^:no-doc assert-writable! [conn]
   (let [store (:store @conn)]
-    (when (instance? Store store)
-      (l/assert-writable! (.-lmdb ^Store store)))))
+    (if (instance? Store store)
+      (l/assert-writable! (.-lmdb ^Store store))
+      (remote-read/assert-writable! store))))
 
 (deftype ^:private CloseableConn [^clojure.lang.Atom state]
   clojure.lang.IDeref
@@ -857,7 +865,8 @@
   [conn]
   (let [store (.-store ^DB @conn)
         opts  (i/opts store)]
-    (when (instance? DatalogStore store)
+    (when (and (instance? DatalogStore store)
+               (not (remote-read/active? store)))
       (alter-conn-meta! conn assoc
                         :remote-store-opts-cache
                         (c/canonicalize-wal-opts opts)))

@@ -18,6 +18,7 @@
    [taoensso.nippy :as nippy]
    [datalevin.async :as a]
    [datalevin.bits :as b]
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.util :as u :refer [raise]]
    [datalevin.constants :as c]
    [datalevin.interface
@@ -325,6 +326,7 @@
         (try (f indexes) (finally (.unlock guard)))))))
 
 (defn assert-writable! [kv]
+  (remote-read/assert-writable! kv)
   (when (some #(and (.-explicit? ^ReadContext %)
                     (identical? (kv-info kv) (.-env ^ReadContext %)))
               (read-contexts))

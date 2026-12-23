@@ -21,7 +21,8 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
-   [datalevin.query.plan :as qplan :refer [find-index]])
+   [datalevin.query.plan :as qplan :refer [find-index]]
+   [datalevin.query.plan.columns :as columns])
   (:import
    [datalevin.storage Store]))
 
@@ -189,9 +190,7 @@
         (mapcat
           (fn [step]
             (case (qplan/step-type step)
-              :link            [(:index step) (:fidx step)]
-              :merge           (cons (:index step) (map (comp :fidx second)
-                                                        (:attrs-v step)))
+              (:link :merge)   (columns/lookup-inputs step)
               :tuple-predicate (map #(find-index % cols)
                                     (shape/collect-vars (:clause step)))))
           steps)))
@@ -319,6 +318,7 @@
                   (qplan/->ReferenceMembershipStep
                     [projection comparison test-step]
                     {:key      key
+                     :attr     attr
                      :index    (:index projection)
                      :aids     (int-array aids)
                      :revision revision}

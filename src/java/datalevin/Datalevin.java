@@ -48,7 +48,8 @@ public final class Datalevin {
             Object prepared = opts == null
                 ? ClojureRuntime.core("prepare-pull", view, pattern)
                 : ClojureRuntime.core("prepare-pull", view, pattern, DatalevinForms.optionsInput(opts));
-            return new PreparedRead(prepared, DatalevinForms::lookupRefInput, false, db);
+            return new PreparedRead(prepared, DatalevinForms::lookupRefInput,
+                                    false, db);
         });
     }
 
@@ -61,8 +62,10 @@ public final class Datalevin {
         return UdfCallbackScope.call(scope, () -> {
             Object form = query instanceof DatalogQuery typed
                 ? typed.buildForm() : DatalevinForms.queryFormInput(query);
-            return new PreparedRead(ClojureRuntime.core("prepare-q", PreparedRead.view(db), form),
-                                    PreparedRead.queryInput(query), true, db);
+            Object prepared = ClojureRuntime.core(
+                    "prepare-q", PreparedRead.view(db), form);
+            return new PreparedRead(prepared, PreparedRead.queryInput(query),
+                                    true, db);
         });
     }
 
@@ -88,7 +91,8 @@ public final class Datalevin {
         Object valueType = DatalevinForms.typeInput(vType == null ? "data" : vType);
         Object prepared = ClojureRuntime.core("prepare-get-value", PreparedRead.view(kv),
                                               dbi, keyType, valueType, ignoreKey);
-        return new PreparedRead(prepared, key -> DatalevinForms.kvInput(key, keyType), false, kv);
+        return new PreparedRead(prepared,
+                key -> DatalevinForms.kvInput(key, keyType), false, kv);
     }
 
     /** Executes a prepared pull, query, or KV point read. */

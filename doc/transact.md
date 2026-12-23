@@ -134,10 +134,34 @@ commit, submitting asynchronous writes, re-indexing, processing index jobs,
 rotating WAL snapshots and deleting WAL segments. A WAL GC dry run is allowed.
 WAL diagnostics and file listings report live operational state.
 
-Each embedded environment has its own snapshot. Remote handles fail with
-`:transaction/unsupported-read-source` before the callback runs. For remote
-databases, use an explicit server-side write transaction if several calls
-must see the same state.
+### Remote read transactions
+
+The same examples work with a remote connection or KV store. The server
+pins its reader before the callback starts. Use the same client and database
+throughout the callback. A connection and its `d/datalog-kv` handle share
+the snapshot, including prepared reads and successive pages of a range.
+An independently opened client has its own view, even for the same URI.
+If a query joins multiple databases, open a read transaction for each one
+whose revision must remain stable. Each snapshot starts separately.
+The client bypasses its ordinary read caches for the duration of the scope.
+
+Each outer read reserves one pooled connection and one server transaction
+slot. Nested reads on the same client and database reuse both. Size the pool
+for simultaneous callbacks and any other requests they wait for. Open other
+clients for the same database before entering the callback. Opening a database
+can change its schema or runtime options and waits for active readers to exit.
+Existing clients can continue reading and writing.
+
+The server releases the reader on close or disconnect. The default maximum
+lifetime is 60 seconds, configurable with `:read-transaction-timeout-ms`.
+
+The client can renew an expired session before the callback starts.
+After opening, it stays on one server and socket. If the connection breaks
+or the reader expires, the transaction fails with
+`:transaction/snapshot-lost`. The client never replays the callback. Retry
+the whole operation only if its application effects are safe to repeat.
+Upgrade the server before using this API. An older server rejects the open
+before the callback starts.
 
 ## Empty and unchanged Datalog transactions
 

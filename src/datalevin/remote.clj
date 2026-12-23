@@ -12,6 +12,7 @@
   (:refer-clojure :exclude [sync])
   (:require
    [datalevin.client-op :as cop]
+   [datalevin.client.snapshot :as snapshot]
    [datalevin.util :as u :refer [ deftype+ raise]]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
@@ -29,6 +30,7 @@
    [clojure.string :as str])
   (:import
    [datalevin.client Client]
+   [datalevin.client.snapshot RemoteView]
    [datalevin.interface ICustomTypes ILMDB ITxLog IList IAdmin IStore
     ISearchEngine IVectorIndex IRemoteDB IRemoteKV IRemoteReadLifecycle
     IRemoteReadCache
@@ -700,6 +702,9 @@
                        ^AtomicLong read-floor-tx
                        owns-client?
                        ^AtomicBoolean closed?]
+  RemoteView
+  (read-scope [_] (snapshot/current client db-name))
+
   IRemoteReadLifecycle
   (check-remote-read-open! [_]
     (when (cl/disconnected? client)
@@ -711,12 +716,14 @@
 
   IRemoteReadCache
   (prepare-remote-read-cache! [this]
-    (when (and (not (cl/native-reader-bound? client db-name))
+    (when (and (nil? (snapshot/current client db-name))
+               (not (cl/native-reader-bound? client db-name))
                (nil? (:schema @metadata-cache)))
       (i/schema-snapshot this)))
 
   (remote-read-cacheable? [_]
-    (and (not (cl/native-reader-bound? client db-name))
+    (and (nil? (snapshot/current client db-name))
+         (not (cl/native-reader-bound? client db-name))
          ;; Server-side codecs can be rebound without a storage transaction.
          ;; A custom value decoded into an immutable map is still not stable.
          (let [schema (:schema @metadata-cache)]
@@ -744,20 +751,22 @@
 
   IStore
   (opts [_]
-    (let [state @metadata-cache
-          state (if (and (not writing?)
-                         (:opts state)
-                         (not (fresh-metadata? state :opts-checked-at)))
-                  (:state (read-db-info! metadata-cache state read-floor-tx
-                                         client db-name false))
-                  state)]
-      (or (:opts state)
-          (:value (read-metadata! metadata-cache state
-                                  #(datalog-request read-floor-tx client :opts
-                                                    [db-name] writing?)
-                                  #(assoc %1 :opts %2
-                                          :opts-checked-at
-                                          (System/nanoTime)))))))
+    (if (snapshot/current client db-name)
+      (cl/normal-request client :opts [db-name] writing?)
+      (let [state @metadata-cache
+            state (if (and (not writing?)
+                           (:opts state)
+                           (not (fresh-metadata? state :opts-checked-at)))
+                    (:state (read-db-info! metadata-cache state read-floor-tx
+                                           client db-name false))
+                    state)]
+        (or (:opts state)
+            (:value (read-metadata! metadata-cache state
+                                    #(datalog-request read-floor-tx client :opts
+                                                      [db-name] writing?)
+                                    #(assoc %1 :opts %2
+                                            :opts-checked-at
+                                            (System/nanoTime))))))))
 
   (defremote-forward (metadata-request metadata-cache read-floor-tx client)
     (assoc-opt [_ k v])
@@ -767,7 +776,8 @@
 
   (dir [_] uri)
 
-  (close [_]
+  (close [this]
+    (snapshot/assert-writable! this)
     (when (.compareAndSet closed? false true)
       ;; Closing detaches the session's DB view, outside the write-runner path.
       (try
@@ -789,16 +799,22 @@
     (max-tx [_]))
 
   (schema [_]
-    (:schema (schema-state metadata-cache read-floor-tx client db-name
-                           writing?)))
+    (if (snapshot/current client db-name)
+      (cl/normal-request client :schema [db-name] writing?)
+      (:schema (schema-state metadata-cache read-floor-tx client db-name
+                             writing?))))
 
   (schema-snapshot [_]
-    (:value (read-schema! metadata-cache read-floor-tx client db-name
-                          writing?)))
+    (if (snapshot/current client db-name)
+      (cl/normal-request client :schema-snapshot [db-name] writing?)
+      (:value (read-schema! metadata-cache read-floor-tx client db-name
+                            writing?))))
 
   (rschema [_]
-    (:rschema (schema-state metadata-cache read-floor-tx client db-name
-                            writing?)))
+    (if (snapshot/current client db-name)
+      (cl/normal-request client :rschema [db-name] writing?)
+      (:rschema (schema-state metadata-cache read-floor-tx client db-name
+                              writing?))))
 
   (set-schema [this new-schema]
     (.set-schema this new-schema nil nil))
@@ -915,22 +931,24 @@
     (fulltext-datoms [_ query opts]))
 
   (db-info [_]
-    (let [{:keys [state cached?]}
-          (locking metadata-cache
-            (let [opening @open-db-info
-                  _       (when opening (vreset! open-db-info nil))
-                  state   @metadata-cache
-                  cached? (or (and opening
-                                   (= (dissoc opening :schema)
-                                      (:db-info state)))
-                              (and (not writing?)
-                                   (fresh-metadata? state)))]
-              {:state state :cached? cached?}))
-          info (if cached? (:db-info state)
-                   (:value (read-db-info! metadata-cache state read-floor-tx
-                                         client db-name writing?)))]
-      (update-read-floor-tx! read-floor-tx (:max-tx info))
-      info))
+    (if (snapshot/current client db-name)
+      (cl/normal-request client :db-info [db-name] writing?)
+      (let [{:keys [state cached?]}
+            (locking metadata-cache
+              (let [opening @open-db-info
+                    _       (when opening (vreset! open-db-info nil))
+                    state   @metadata-cache
+                    cached? (or (and opening
+                                     (= (dissoc opening :schema)
+                                        (:db-info state)))
+                                (and (not writing?)
+                                     (fresh-metadata? state)))]
+                {:state state :cached? cached?}))
+            info (if cached? (:db-info state)
+                     (:value (read-db-info! metadata-cache state read-floor-tx
+                                           client db-name writing?)))]
+        (update-read-floor-tx! read-floor-tx (:max-tx info))
+        info)))
 
   (tx-data [_ data simulated?]
     (let [execute #(let [result (load-datoms* client db-name data :txs+info
@@ -954,7 +972,8 @@
                         result)
                      #(with-db-info %1 (:db-info %2)) false))
 
-  (open-transact [_]
+  (open-transact [this]
+    (snapshot/assert-writable! this)
     (#'cl/sync-ha-routing! client tx-client)
     (#'request-ha-open tx-client {:type :open-transact
                                   :args [db-name]
@@ -971,12 +990,14 @@
                      owns-client?
                      closed?)))
 
-  (abort-transact [_]
+  (abort-transact [this]
+    (snapshot/assert-writable! this)
     (metadata-write! metadata-cache
                      #(abort-ha-transaction! tx-client :abort-transact
                                              db-name)))
 
-  (close-transact [_]
+  (close-transact [this]
+    (snapshot/assert-writable! this)
     (let [result (metadata-write! metadata-cache
                                   #(close-ha-transaction!
                                     tx-client :close-transact db-name))]
@@ -1323,8 +1344,9 @@
 
   `:last-key` and `:last-value` of a page's state are in vectors, so that nil
   and false items are not taken for missing ones."
-  [read-kv dbi-name k-range k-type v-type ignore-key? opts]
+  [read-kv dbi-name k-range k-type v-type ignore-key? opts & [check-scope!]]
   (let [batch-size (max 1 (long (or (:batch-size opts) 100)))
+        closed?    (volatile! false)
         ;; Asked only when there is a second page.
         tie?       (delay (positions-tie? read-kv dbi-name))
         read-page  (fn [state]
@@ -1344,6 +1366,10 @@
                        (read-key-page read-kv dbi-name batch-size k-range
                                       k-type v-type tie? state)))
         fetch      (fn [state]
+                     (when @closed?
+                       (throw (IllegalStateException.
+                                "Range cursor is closed")))
+                     (when check-scope! (check-scope!))
                      (let [{:keys [chunk next]} (read-page state)]
                        ;; The rest of a list can be gone by now. The keys
                        ;; after it are still to be read.
@@ -1379,7 +1405,7 @@
             acc)))
 
       AutoCloseable
-      (close [_] nil)
+      (close [_] (vreset! closed? true))
 
       Object
       (toString [this] (str (apply list this))))))
@@ -1428,7 +1454,11 @@
                   writing?
                   open-db-opts
                   owns-client?
-                  ^AtomicBoolean closed?]
+                  ^AtomicBoolean closed?
+                  read-floor-tx]
+  RemoteView
+  (read-scope [_] (snapshot/current client db-name))
+
   IRemotePrepared
   (prepare-remote-read [_ operation args]
     (when-not (= operation :get-value)
@@ -1483,7 +1513,8 @@
 
   ILMDB
 
-  (close-kv [_]
+  (close-kv [this]
+    (snapshot/assert-writable! this)
     (when (.compareAndSet closed? false true)
       (close-remote-store! client tx-client owns-client? db-name
                            #(cl/normal-request client :close-kv [db-name]))))
@@ -1513,7 +1544,10 @@
     (list-dbis [_]))
 
   (copy [db dest] (.copy db dest false))
-  (copy [_ dest compact?]
+  (copy [this dest compact?]
+    (when (snapshot/active? this)
+      (raise "Cannot copy inside a read transaction"
+             {:error :transaction/unsupported-copy}))
     (u/create-dirs dest)
     (let [dir   (Paths/get dest (make-array String 0))
           file  (.resolve dir ^String c/data-file-name)
@@ -1552,7 +1586,8 @@
   ITxLog
   (defremote-txlog-methods)
 
-  (open-transact-kv [_]
+  (open-transact-kv [this]
+    (snapshot/assert-writable! this)
     (#'cl/sync-ha-routing! client tx-client)
     (#'request-ha-open tx-client {:type :open-transact-kv
                                :args [db-name]
@@ -1565,10 +1600,12 @@
                  owns-client?
                  closed?)))
 
-  (close-transact-kv [_]
+  (close-transact-kv [this]
+    (snapshot/assert-writable! this)
     (close-ha-transaction! tx-client :close-transact-kv db-name))
 
-  (abort-transact-kv [_]
+  (abort-transact-kv [this]
+    (snapshot/assert-writable! this)
     (abort-ha-transaction! tx-client :abort-transact-kv db-name))
 
   (transact-kv [this txs] (.transact-kv this nil txs))
@@ -1652,7 +1689,8 @@
       (fn [& call]
         (first (cl/normal-request client :batch-kv [db-name [(vec call)]]
                                   writing?)))
-      dbi-name k-range k-type v-type ignore-key? opts))
+      dbi-name k-range k-type v-type ignore-key? opts
+      (snapshot/range-guard client db-name)))
 
   (defremote-forward (cl/normal-request client)
     (range-count [_ dbi-name k-range k-type])
@@ -1739,49 +1777,48 @@
 #_{:clj-kondo/ignore [:redefined-var]}
 (defn ->KVStore
   ([uri db-name client]
-   (KVStore. uri db-name client client
-             (volatile! :remote-kv-mutex)
-             false
-             (volatile! nil)
-             false
-             (AtomicBoolean. false)))
+   (->KVStore uri db-name client (volatile! :remote-kv-mutex)))
   ([uri db-name client write-txn]
-   (KVStore. uri db-name client client
-             write-txn
-             false
-             (volatile! nil)
-             false
-             (AtomicBoolean. false)))
+   (->KVStore uri db-name client write-txn false))
   ([uri db-name client write-txn writing?]
-   (KVStore. uri db-name client client
-             write-txn
-             writing?
-             (volatile! nil)
-             false
-             (AtomicBoolean. false)))
+   (->KVStore uri db-name client write-txn writing? (volatile! nil)))
   ([uri db-name client write-txn writing? open-db-opts]
-   (KVStore. uri db-name client client write-txn writing? open-db-opts
-             false (AtomicBoolean. false)))
+   (->KVStore uri db-name client write-txn writing? open-db-opts false))
   ([uri db-name client write-txn writing? open-db-opts owns-client?]
-   (KVStore. uri db-name client client write-txn writing? open-db-opts
-             owns-client? (AtomicBoolean. false)))
+   (->KVStore uri db-name client write-txn writing? open-db-opts
+              owns-client? (AtomicBoolean. false)))
   ([uri db-name client write-txn writing? open-db-opts owns-client? closed?]
-   (KVStore. uri db-name client client write-txn writing? open-db-opts
-             owns-client?
-             closed?))
+   (->KVStore uri db-name client client write-txn writing? open-db-opts
+              owns-client? closed?))
   ([uri db-name client tx-client write-txn writing? open-db-opts owns-client?
     closed?]
    (KVStore. uri db-name client tx-client write-txn writing? open-db-opts
-             owns-client?
-             closed?)))
+             owns-client? closed? nil)))
+
+(defn read-transaction [store f]
+  (if (instance? DatalogStore store)
+    (let [^DatalogStore s store]
+      (i/check-remote-read-open! s)
+      (cl/with-read-transaction
+        (.-client s) (.-db-name s) c/db-store-datalog (.-writing? s)
+        (current-read-floor-tx (.-read-floor-tx s)) f))
+    (let [^KVStore s store]
+      (when (.get ^AtomicBoolean (.-closed? s))
+        (raise "Database is closed" {:type :lmdb/closed}))
+      (cl/with-read-transaction
+        (.-client s) (.-db-name s)
+        (if (.-read-floor-tx s) c/db-store-datalog c/db-store-kv)
+        (.-writing? s)
+        (some-> (.-read-floor-tx s) current-read-floor-tx) f))))
 
 (defn datalog-kv
   "Return a KV view sharing a remote Datalog store's clients and transaction."
   [^DatalogStore store]
-  (->KVStore (.-uri store) (.-db-name store)
+  (KVStore. (.-uri store) (.-db-name store)
              (.-client store) (.-tx-client store)
              (.-write-txn store) (.-writing? store)
-             (.-open-db-info store) false (.-closed? store)))
+             (.-open-db-info store) false (.-closed? store)
+             (.-read-floor-tx store)))
 
 (defn listen-db
   "Start a dedicated database change subscription. Return its stop function."
