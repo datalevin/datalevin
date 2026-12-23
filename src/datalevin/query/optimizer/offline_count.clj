@@ -75,37 +75,32 @@
   {:kind kind :properties (properties entities) :plan choice
    :cost (/ (double cost) (if (= kind :bridge) 0.9 0.8))})
 
-(defn- alternatives [database nodes steps estimates original]
+(defn- alternatives
+  [{:keys [database] :as component} nodes steps estimates original]
   (when (and (<= 3 (count nodes) 8)
              (= (count nodes) (count (:out (peek steps))))
              (every? #(#{:init :merge :link :hash-join} (plan/step-type %))
                      steps))
     (let [schema (db/-schema database)]
       (when-let [families (seq (shapes database schema nodes))]
-        (let [nodes (scan/update-nodes database nodes)]
+        (let [nodes     (scan/update-nodes database nodes)
+              component (assoc component :nodes nodes :schema schema)]
           (when (scan/within-scan-limit? database nodes anchor/scan-row-limit)
             (into []
                   (mapcat
                     (fn [[kind generate shapes]]
                       (map #(offer kind %)
-                           (generate database schema nodes estimates
-                                     original shapes))))
+                           (generate component estimates original shapes))))
                   families)))))))
 
-(defn plan
-  "Retain the original executable count for a declined build. Acquiring
-  its suffix evidence again could exhaust the remaining allowance."
-  [database graph steps estimates]
+(defn- compare-plans
+  [{:keys [database] :as component} graph steps estimates local?]
   (let [entities (:out (peek steps))
         demand   (properties entities)
         steps    (filterv #(not= :identity (plan/step-type %)) steps)
-        local?   (and (instance? DB database)
-                      (instance? Store (.-store ^DB database))
-                      (not (scan/writing? database))
-                      (not (db/pending-tx-cache? database)))
         suffixes (when local?
-                   (suffix/alternatives database steps estimates
-                                        plan/step-type))
+                   (suffix/component-alternatives
+                     component steps estimates plan/step-type))
         counts   (mapv #(assoc % :properties demand)
                        (if (seq suffixes)
                          suffixes
@@ -113,9 +108,24 @@
         base     (memo/choose-realized demand (first counts) (rest counts) 0.0)
         rivals   (when (and local?
                             (:cost base))
-                   (alternatives database (select-keys graph entities)
+                   (alternatives component (select-keys graph entities)
                                  steps estimates
                                  (assoc (:plan base) :cost (:cost base))))
         selected (memo/choose-realized demand base rivals 0.0)]
     {:demand demand :alternatives (into counts rivals)
      :selected selected :fallback base}))
+
+(defn plan
+  "Retain the original executable count for a declined build. Acquiring
+  its suffix evidence again could exhaust the remaining allowance."
+  [database graph steps estimates]
+  (if (and (instance? DB database)
+           (instance? Store (.-store ^DB database))
+           (not (scan/writing? database))
+           (not (db/pending-tx-cache? database)))
+    (db/with-read-view
+      database
+      #(compare-plans {:database database :rows (volatile! {})
+                       :counters (volatile! {})}
+                      graph steps estimates true))
+    (compare-plans {:database database} graph steps estimates false)))

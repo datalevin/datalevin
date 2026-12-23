@@ -132,13 +132,12 @@ public class KV extends HandleResource {
 
     /**
      * Reads one embedded snapshot on the calling thread. Nested reads
-     * reuse it. Finish consuming cursors before the callback exits.
+     * reuse it. The borrowed view closes on callback exit.
      * Remote stores are unsupported.
      */
     public <T> T withReadTransaction(Function<KV, T> fn) {
-        Objects.requireNonNull(fn, "fn");
         return ClojureFns.readTransaction(resource(),
-                view -> fn.apply(new KV(view, false)));
+                view -> new KV(view, false), fn);
     }
 
     /**

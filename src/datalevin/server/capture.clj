@@ -161,9 +161,9 @@
                 (locking (l/write-txn raw)
                   (observer :lmdb-locked {:source source})
                   (check-source! source true)
-                  ;; A cold domain needs the store initialization monitor, which
-                  ;; clients acquire before the LMDB monitor. Open it on retry
-                  ;; outside write exclusion to preserve that lock order.
+                  ;; Vector opens share the LMDB write monitor. If a new
+                  ;; domain appeared, retry so checkpoint loading happens
+                  ;; before acquiring the server writer slot.
                   (let [indices (vector-indices source false)
                         writes? (index-writes? (:status checked) indices)
                         locks   (volatile! [])]

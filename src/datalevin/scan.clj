@@ -19,7 +19,7 @@
   (:import
    [clojure.lang Seqable IReduceInit]
    [java.nio ByteBuffer]
-   [java.util Iterator]
+   [java.util IdentityHashMap Iterator]
    [java.lang AutoCloseable Iterable]))
 
 (defn record-native-read-failure!
@@ -300,12 +300,19 @@
       (throw e))))
 
 (defn- range-seq*
-  [lmdb dbi rtx cur k-range k-type v-type ignore-key?
+  [lmdb dbi rtx cur ^IdentityHashMap cursors k-range k-type v-type ignore-key?
    {:keys [batch-size] :or {batch-size 100} :as opts}]
   (assert (not (and (= v-type :ignore)
                     ignore-key?))
           "Cannot ignore both key and value")
-  (let [iter  (.iterator
+  (let [owner (Thread/currentThread)
+        check-owner!
+        (fn []
+          (when-not (identical? owner (Thread/currentThread))
+            (throw (IllegalStateException.
+                     "Range cursor belongs to another thread"))))
+        done? (volatile! false)
+        iter  (.iterator
                 ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))
         item  (if-let [mapper (:datalevin.scan/map-kv opts)]
                 #(mapper % rtx)
@@ -316,6 +323,9 @@
                       (if v v true)
                       [(b/read-buffer (l/k kv) k-type) v]))))
         fetch (fn [^long k]
+                (check-owner!)
+                (when @done?
+                  (throw (IllegalStateException. "Range cursor is closed")))
                 (loop [i      0
                        holder (transient [])]
                   (if (.hasNext ^Iterator iter)
@@ -349,12 +359,21 @@
             acc)))
 
       AutoCloseable
-      (close [_]
-        (.close ^AutoCloseable iter)
-        (if (l/read-only? rtx)
-          (l/return-cursor dbi cur)
-          (l/close-cursor dbi cur))
-        (when-not (l/writing? lmdb) (i/return-rtx lmdb rtx)))
+      (close [this]
+        (check-owner!)
+        (when-not @done?
+          (vreset! done? true)
+          (when cursors (.remove cursors this))
+          (try
+            (.close ^AutoCloseable iter)
+            (finally
+              (try
+                (if (l/read-only? rtx)
+                  (l/return-cursor dbi cur)
+                  (l/close-cursor dbi cur))
+                (finally
+                  (when-not (l/writing? lmdb)
+                    (i/return-rtx lmdb rtx))))))))
 
       Object
       (toString [this] (str (apply list this))))))
@@ -364,7 +383,12 @@
    (range-seq lmdb dbi-name k-range k-type v-type ignore-key? nil))
   ([lmdb dbi-name k-range k-type v-type ignore-key? opts]
    (scan lmdb dbi-name
-     (range-seq* lmdb dbi rtx cur k-range k-type v-type ignore-key? opts)
+     (let [cursors (l/read-cursors lmdb)
+           rows    (range-seq* lmdb dbi rtx cur cursors k-range k-type
+                               v-type ignore-key? opts)]
+       (when cursors
+         (.put cursors rows [rows #(.close ^AutoCloseable %)]))
+       rows)
      (raise "Fail in range-seq: " e
             {:dbi    dbi-name :k-range k-range
              :k-type k-type   :v-type  v-type})

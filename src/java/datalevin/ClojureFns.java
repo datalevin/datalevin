@@ -25,12 +25,17 @@ final class ClojureFns {
 
     /** Pass the callback result through without converting Java values. */
     @SuppressWarnings("unchecked")
-    static <T> T readTransaction(Object source, Function<Object, T> fn) {
+    static <H extends HandleResource, T> T readTransaction(
+            Object source, Function<Object, H> borrow, Function<H, T> fn) {
+        Objects.requireNonNull(fn, "fn");
         return (T) ClojureRuntime.core("with-read-transaction-fn", source,
                 new AFn() {
                     @Override
                     public Object invoke(Object view) {
-                        return fn.apply(view);
+                        try (H handle = borrow.apply(view)) {
+                            handle.bindReadThread();
+                            return fn.apply(handle);
+                        }
                     }
                 });
     }

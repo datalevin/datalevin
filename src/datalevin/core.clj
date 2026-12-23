@@ -537,9 +537,9 @@ Only usable for debug output.
   Other threads may write but cannot drop DBIs while the scope is open.
 
   Realize lazy results and access entity attributes inside the body. The
-  snapshot ends on return or exception. Handles do not retain it. Keep
-  scopes short so old pages can be reclaimed. Each environment has its own
-  snapshot. Remote handles are unsupported."
+  scope closes its range cursors on return or exception. Handles do not
+  retain the snapshot. Keep scopes short so old pages can be reclaimed.
+  Each environment has its own snapshot. Remote handles are unsupported."
   [[view source] & body]
   `(with-read-transaction-fn ~source (fn [~view] ~@body)))
 (u/import-macro conn/with-conn)
@@ -2424,10 +2424,10 @@ The returned data structure implements `Seqable` and `IReduceInit`. It
 represents only one pass over the data range, and `seq` function needs to be
 called to obtain a persistent collection.
 
-Be aware that the returned structure holds an open read transaction. It
-implements `AutoCloseable`, and `close` should be invoked on it after done with
-data access, otherwise an open read transaction may blow up the database size
-and return stale data. It is strongly recommended to use it in `with-open`.
+Use `with-open` to close the range promptly. An embedded range holds a reader
+that can prevent page reuse and cause stale reads. Consume and close it on
+the opening thread. [[with-read-transaction]] closes any remaining ranges
+opened in its environment when the body exits.
 
 `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
 `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,

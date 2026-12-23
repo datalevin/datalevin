@@ -264,36 +264,65 @@
           (.put indexes key [index release])
           index)))))
 
-(defn- release-read-indexes! [indexes primary]
-  (let [failure
+(defn- release-read-resources! [resources primary]
+  ;; Snapshot the entries since closing a range removes it from the registry.
+  (let [entries (when (realized? resources)
+                  (.toArray (.values ^IdentityHashMap @resources)))
+        failure
         (reduce
-          (fn [^Throwable error [index release]]
+          (fn [^Throwable error [resource release]]
             (try
-              (release index)
+              (release resource)
               error
               (catch Throwable t
                 (when (and error
                            (not (identical? error t)))
                   (.addSuppressed error t))
                 (or error t))))
-          primary (.values ^IdentityHashMap @indexes))]
+          primary entries)]
     (when failure (throw failure))))
+
+(defn- with-read-registry [f]
+  (let [resources (delay (IdentityHashMap.))
+        result    (try
+                    (f resources)
+                    (catch Throwable t
+                      (release-read-resources! resources t)))]
+    (when (realized? resources)
+      (release-read-resources! resources nil))
+    result))
+
+(def ^:private ^ThreadLocal cursor-scopes (ThreadLocal.))
+
+(defn read-cursors
+  "Return the innermost cursor registry for this thread and environment."
+  ^IdentityHashMap [kv]
+  (when-let [scopes (.get cursor-scopes)]
+    (let [env (kv-info kv)]
+      (some (fn [[owner cursors]] (when (identical? env owner) @cursors))
+            scopes))))
+
+(defn with-read-cursors
+  "Release any unclosed ranges before returning this thread's reader."
+  [lmdb f]
+  (with-read-registry
+    (fn [cursors]
+      (let [previous (.get cursor-scopes)]
+        (.set cursor-scopes (cons [(kv-info lmdb) cursors] previous))
+        (try (f)
+             (finally
+               (if previous
+                 (.set cursor-scopes previous)
+                 (.remove cursor-scopes))))))))
 
 (defn with-read-resources
   "Protect the catalog from DBI drops for the lifetime of the outer reader."
   [env f]
-  (let [guard   (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
-        indexes (delay (IdentityHashMap.))]
-    (.lock guard)
-    (let [result (try
-                   (try (f indexes) (finally (.unlock guard)))
-                   (catch Throwable t
-                     (when (realized? indexes)
-                       (release-read-indexes! indexes t))
-                     (throw t)))]
-      (when (realized? indexes)
-        (release-read-indexes! indexes nil))
-      result)))
+  (with-read-registry
+    (fn [indexes]
+      (let [guard (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))]
+        (.lock guard)
+        (try (f indexes) (finally (.unlock guard)))))))
 
 (defn assert-writable! [kv]
   (when (some #(and (.-explicit? ^ReadContext %)

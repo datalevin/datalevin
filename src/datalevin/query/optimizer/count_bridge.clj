@@ -66,14 +66,14 @@
         (pos? (long (reduce quot Long/MAX_VALUE bounds))))))
 
 (defn- side-plans
-  [database schema nodes bases estimates endpoint members]
+  [{:keys [database schema nodes] :as component}
+   bases estimates endpoint members]
   (let [leaves (remove #{endpoint} members)
         accesses
         (into {}
               (keep
                 (fn [e]
-                  (when-let [access (anchor/key-access
-                                      database schema nodes e endpoint)]
+                  (when-let [access (anchor/key-access component e endpoint)]
                     [[e endpoint] access])))
               leaves)
         roots  (into [[endpoint]]
@@ -81,23 +81,19 @@
                         (map #(vector % endpoint)))
                      leaves)]
     (when (side-count-fits? leaves endpoint accesses)
-      (into []
-            (keep
-              (fn [root]
-                (let [keys (zipmap (remove (set root) leaves)
-                                   (repeat endpoint))]
-                  (when-let [side (anchor/price-shape
-                                    database nodes #{endpoint} bases estimates
-                                    accesses {:anchor root :keys keys})]
-                    (when-some [index (cols/find-index
-                                        endpoint (:cols (peek (:steps side))))]
-                      (assoc side :key-index index))))))
-            roots))))
+      (for [root roots
+            :let [keys (zipmap (remove (set root) leaves) (repeat endpoint))]
+            side (anchor/price-shape database nodes #{endpoint} bases
+                                     estimates accesses
+                                     {:anchor root :keys keys} nil)
+            :let [index (cols/find-index endpoint (:cols (peek (:steps side))))]
+            :when (some? index)]
+        (assoc side :key-index index)))))
 
 (defn- direction
   "Compile the bridge checks once for each possible probe key."
-  [database schema nodes entity key other-key]
-  (when-let [access (anchor/key-access database schema nodes entity key)]
+  [{:keys [schema nodes] :as component} entity key other-key]
+  (when-let [access (anchor/key-access component entity key)]
     (let [other (reference-attr schema (nodes entity) other-key)]
       (assoc access
              :attrs-v (mapv (fn [[a opts]]
@@ -113,24 +109,24 @@
                            (* candidates (double posting-cost))))))
 
 (defn- combinations
-  [database schema nodes estimates original {:keys [entity join-keys sides]}]
-  (let [bases (anchor/base-scans database nodes (set join-keys))
-        [xs ys]
-        (mapv #(side-plans database schema nodes bases estimates %1 %2)
-              join-keys sides)
-        [a b] join-keys]
+  [{:keys [database nodes] :as component} estimates original
+   {:keys [entity join-keys sides]}]
+  (let [bases   (anchor/base-scans database nodes (set join-keys))
+        [a b]   join-keys
+        [xs ys] (mapv #(side-plans component bases estimates %1 %2)
+                      join-keys sides)]
     (when (and (seq xs)
                (seq ys))
-      (when-let [ab (direction database schema nodes entity a b)]
-        (when-let [ba (direction database schema nodes entity b a)]
+      (when-let [ab (direction component entity a b)]
+        (when-let [ba (direction component entity b a)]
           ;; A slower build can shrink the probe. Price it once per root,
           ;; then compare complete plans under the combined work limit.
-          (let [left     (mapv #(price-direction ab %) xs)
-                right    (mapv #(price-direction ba %) ys)
+          (let [left     (mapv #(vector % (price-direction ab %)) xs)
+                right    (mapv #(vector % (price-direction ba %)) ys)
                 entities (into [entity] cat sides)
                 limit    (* 1.5 (double (:cost original)))]
-            (for [[x l] (map vector xs left)
-                  [y r] (map vector ys right)
+            (for [[x l] left
+                  [y r] right
                   :let [probe (min (double (:cost l)) (double (:cost r)))
                         work  (+ (double (:work x)) (double (:work y)) probe)
                         cx    (double (:cost x))
@@ -141,7 +137,6 @@
                :cost (+ (max cx cy) (* 0.5 (min cx cy)) probe)})))))))
 
 (defn plans
-  "Offer every legal pair of side builds. Five to seven entities give
-  at most nine combinations for a two-key bridge."
-  [database schema nodes estimates original shapes]
-  (mapcat #(combinations database schema nodes estimates original %) shapes))
+  "Combine the retained schedules for each legal pair of side roots."
+  [component estimates original shapes]
+  (mapcat #(combinations component estimates original %) shapes))

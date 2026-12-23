@@ -23,6 +23,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.column-access :as access]
    [datalevin.query.optimizer.count :as counts]
+   [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.offline-count :as offline]
@@ -442,6 +443,116 @@
             (is (= 3 (execute/count-component @conn decision)))
             (is (= charge (get-in (allowance/report)
                                   [:charges :count-targets])))))))))
+
+(deftest count-suffixes-share-populations-and-reprice-each-prefix
+  (let [ref    {:db/valueType :db.type/ref}
+        scalar {:db/valueType :db.type/long}
+        schema {:left ref :right ref :day scalar :tag scalar}
+        init   (plan/map->InitStep {:cols '[?k] :out '[?k]
+                                    :result (mapv object-array [[1] [1] [2]])})
+        extend (fn [steps attr v check]
+                 (let [cols (conj (:cols (peek steps)) v)]
+                   (conj steps
+                         (plan/map->LinkStep
+                           {:type :_ref :index 0 :attr attr :var v :cols cols})
+                         (plan/map->MergeScanStep
+                           {:index (dec (count cols)) :cols cols :out cols
+                            :attrs-v [[check {:skip? true}]]}))))
+        steps  (-> [init]
+                   (extend :left '?a :day)
+                   (extend :right '?b :day)
+                   (extend :left '?c :tag))
+        costs  {'[?k]       {:size 1 :cost 1}
+                '[?k ?a]    {:size 500 :cost 10000}
+                '[?k ?a ?b] {:size 500 :cost 100000}}]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:left 1 :right 1 :day 5 :tag 1}
+                         {:left 1 :right 1 :day 5}
+                         {:left 2 :right 2 :day 5 :tag 2}])
+      ;; The repeated :left uses a different check and contributes its
+      ;; own multiplicity. Each distinct attribute needs two observations.
+      (doseq [[budget prices widths] [[4 costs [1 2 3]]
+                                      [4 (dissoc costs '[?k ?a]) [1 3]]
+                                      [2 costs [1]]]]
+        (binding [allowance/*account* (positions budget)]
+          (let [{:keys [selected alternatives]}
+                (offline/plan @conn {} steps prices)
+                charges (:charges (allowance/report))
+                width   #(count (get-in % [:plan :branches]))]
+            (is (= widths (mapv width alternatives)))
+            (is (= (peek widths) (width selected)))
+            (is (= (quot budget 2)
+                   (get-in charges [:count-targets :positions])
+                   (get-in charges [:distinct-values :positions])))
+            (is (= (if (= budget 2) 1 0)
+                   (get-in charges [:count-targets :declined] 0)))
+            (doseq [choice alternatives]
+              (is (= 9 (execute/count-component @conn {:selected choice})))
+              (is (every? #(= (if (= 3 (width choice)) 1 500)
+                              (:input-size %))
+                          (get-in choice [:plan :branches]))))))))))
+
+(deftest count-prices-share-only-native-observations
+  (with-open [conn (d/create-conn nil {:ref {:db/valueType :db.type/ref}})]
+    (d/transact! conn [{:ref 1} {:ref 1} {:ref 2}])
+    (d/with-read-transaction [db conn]
+      (let [rows     {:database db :rows (volatile! {})}
+            facts    (volatile! {})
+            price    #(evidence/price-domain %1 :ref %2 facts)
+            seen     (atom [])
+            model    (evidence/with-estimator
+                       db :prices
+                       (fn [{:keys [purpose observations]}]
+                         (swap! seen conj
+                                (select-keys (first observations)
+                                             [:source :value]))
+                         (when (= purpose :posting-count) 9)))
+            supplied (evidence/with-provider
+                       db :external
+                       #(when (= :count-anchor (:purpose %))
+                          {:kind :exact :value 7}))]
+        (binding [allowance/*account* (positions 2)]
+          (is (= 3 (counts/attr-rows rows :count-key :ref)))
+          (is (= 9 (price model :posting-count)))
+          (is (= 3 (counts/attr-rows rows :count-presence :ref)))
+          (is (nil? (counts/attr-rows
+                      (update rows :database control :count-presence)
+                      :count-presence :ref)))
+          (is (= 2 (price model :count-anchor) (price db :count-anchor)))
+          (is (= [{:source :index :value 2} {:source :reuse :value 2}]
+                 @seen))
+          (is (nil? (price (control db :distinct-values) :count-anchor)))
+          (is (zero? (:declines (allowance/report)))))
+        (binding [allowance/*account* (positions 2)]
+          (is (= 7 (price supplied :count-anchor)))
+          (is (= 2 (price supplied :posting-count)))
+          (is (= 2 (get-in (allowance/report)
+                           [:charges :distinct-values :positions]))))))))
+
+(deftest anchor-schedules-preserve-admission-conditions
+  (let [base   (fn [n] {:size n :steps [{:mcount n :cols '[?k]}]})
+        shape  {:anchor '[?k] :keys '{?a ?k ?b ?k}}
+        access {:attr :x :domain 8 :rows 8
+                :posting-cost 14.2 :key-scan-cost 88.0}
+        plans  (fn [rows method size cost]
+                 (anchor/price-shape
+                   nil {} '#{?k}
+                   {'?k (base 5) '?a (base rows) '?b (base 7)}
+                   {} {['?a '?k] method} shape
+                   {:size size :cost cost :branches [{} {}]}))
+        modes  (fn [plans]
+                 (into #{} (map #(get-in % [:branches 0 :access])) plans))]
+    ;; The probe needs less work but finishes later than the key scan.
+    (is (= #{:probe :key-scan} (modes (plans 20 access 100 500))))
+    (is (= #{:probe} (modes (plans 20 access 100 86))))
+    ;; With less than a twofold reduction, a keyed branch is required.
+    (let [keyed (assoc access :domain 1 :key-scan-cost 20.0)]
+      (is (= #{:scan} (modes (plans 4 keyed 10 500))))
+      (is (= #{:key-scan} (modes (plans 4 keyed 8 500)))))
+    ;; At 41 rows the cheaper key scan crosses the sparse-build limit.
+    (let [keyed (assoc access :domain 1 :key-scan-cost 80.0)]
+      (is (= #{:key-scan} (modes (plans 20 (assoc keyed :rows 40) 10 200))))
+      (is (= #{:scan} (modes (plans 20 (assoc keyed :rows 41) 10 200)))))))
 
 (deftest bridge-count-prices-both-directions-together
   (let [ref    {:db/valueType :db.type/ref}

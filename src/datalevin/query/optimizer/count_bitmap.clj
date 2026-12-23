@@ -12,11 +12,10 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
+   [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.count-anchor :as anchor]
-   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan.columns :as cols])
   (:import
@@ -41,7 +40,7 @@
   (when (and (= 3 (count nodes))
              (not (.isVirtual (Thread/currentThread)))
              (instance? CppLMDB
-                        (kv/raw-lmdb (.-lmdb ^Store (.-store database)))))
+                        (kv/raw-lmdb (.-lmdb ^Store (.-store ^DB database)))))
     (for [[root node] nodes
           dimension   (keys nodes)
           :when       (and
@@ -61,9 +60,9 @@
       [root dimension fact])))
 
 (defn- bitmap-access
-  [database schema nodes fact root]
+  [{:keys [schema] :as component} fact root]
   (when-let [{:keys [attr attrs-v] :as access}
-             (anchor/key-access database schema nodes fact root)]
+             (anchor/key-access component fact root)]
     (let [[[presence options]] attrs-v
           props                (schema presence)]
       (when (and (= 1 (count attrs-v))
@@ -71,21 +70,20 @@
                  (nil? (:pred options))
                  (nil? (:fidx options))
                  (#{:db.type/long :db.type/ref} (:db/valueType props))
-                 (not (:db/noindex props))
-                 (evidence/admit-positions?
-                   database :count-presence presence 1))
-        (assoc access
-               :postings (select-keys (schema attr) [:db/aid :db/valueType])
-               :presence (select-keys props [:db/aid :db/valueType])
-               :presence-attr presence
-               :presence-rows (db/-count database [nil presence nil]))))))
+                 (not (:db/noindex props)))
+        (when-some [n (counts/attr-rows component :count-presence presence)]
+          (assoc access
+                 :postings (select-keys (schema attr) [:db/aid :db/valueType])
+                 :presence (select-keys props [:db/aid :db/valueType])
+                 :presence-attr presence
+                 :presence-rows n))))))
 
 (defn- price-plan
-  [database schema nodes estimates incumbent surviving-size
+  [{:keys [database nodes] :as component} estimates incumbent surviving-size
    [root dimension fact]]
   (when-let [{:keys [attr rows domain presence-attr presence-rows postings
                      presence]}
-             (bitmap-access database schema nodes fact root)]
+             (bitmap-access component fact root)]
     (let [rows          (long rows)
           presence-rows (long presence-rows)
           workers       (parallel/participants
@@ -106,8 +104,8 @@
               bases    (anchor/base-scans
                          database (select-keys nodes required) required)]
           (when-let [{:keys [steps branches cost work]}
-                     (anchor/price-shape
-                       database nodes required bases estimates {}
+                     (anchor/scan-pair
+                       database nodes required bases estimates
                        {:anchor [root] :keys {dimension dimension}})]
             (let [posting-work (* rows (+ init (* 2.0 cell)))
                   filter-work  (* (+ rows surviving) cell)
@@ -139,7 +137,7 @@
 
 (defn plans
   "Bind the schema revision only after pricing both scans."
-  [^DB database schema nodes estimates original shapes]
+  [{:keys [schema database] :as component} estimates original shapes]
   (let [offers
         (keep
           (fn [[root dimension :as shape]]
@@ -147,11 +145,11 @@
                                     (when (= #{root dimension} (set out))
                                       (:size estimate)))
                                   estimates)]
-              (when-let [choice (price-plan database schema nodes estimates
+              (when-let [choice (price-plan component estimates
                                             (:cost original) size shape)]
                 (assoc choice :entities shape))))
           shapes)]
     (when (seq offers)
-      (let [snapshot (i/schema-snapshot (.-store database))]
+      (let [snapshot (i/schema-snapshot (.-store ^DB database))]
         (when (= schema (:schema snapshot))
           (map #(assoc % :schema-revision (:revision snapshot)) offers))))))

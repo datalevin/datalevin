@@ -89,6 +89,19 @@
         (is (d/closed-kv? kv)))
       (finally (u/delete-files dir)))))
 
+(deftest rejected-option-changes-leave-the-live-store-unchanged
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? wal? :cache-limit 64})]
+      (d/with-read-transaction [db conn]
+        (doseq [limit [64 5]]
+          (is (= :transaction/read-only
+                 (error-code #(d/datalog-index-cache-limit db limit)))))
+        (is (= 64 (d/datalog-index-cache-limit db))))
+      (is (= 64 (:cache-limit (d/opts conn))))
+      (d/datalog-index-cache-limit @conn 5)
+      (is (= 5 (d/datalog-index-cache-limit @conn))))))
+
 (deftest direct-index-reads-follow-the-pinned-revision
   (doseq [wal? [false true]]
     (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
@@ -521,6 +534,49 @@
           (is (= keys (d/key-range-count view "items" bounds :long)))
           (is (= values (d/key-range-list-count view "items" bounds :long)))
           (is (= values (d/list-range-count view "items" bounds :long))))))))
+
+(deftest closing-a-range-twice-releases-only-its-own-reader
+  (d/with-kv [kv nil]
+    (d/open-dbi kv "data")
+    (d/transact-kv kv "data" [[:put :v 1]])
+    (d/with-read-transaction [view kv]
+      (with-open [^AutoCloseable rows (d/range-seq view "data" [:all])]
+        (let [attempt (future
+                        (try (.close rows) false
+                             (catch IllegalStateException _ true)))]
+          (is (deref attempt 10000 false)))
+        (is (= [[:v 1]] (vec (seq rows))))
+        (.close rows)
+        (is (thrown? IllegalStateException (seq rows)))
+        (is (thrown? IllegalStateException (reduce into [] rows))))
+      (is (= :transacted
+             (deref (future (d/transact-kv kv "data" [[:put :v 2]]))
+                    10000 ::timeout)))
+      (is (= 1 (d/get-value view "data" :v))))
+    (is (= 2 (d/get-value kv "data" :v)))))
+
+(deftest unfinished-ranges-release-the-reader-on-return-and-exception
+  (d/with-kv [kv nil]
+    (d/open-dbi kv "data")
+    (d/transact-kv kv "data" [[:put :v 1]])
+    (let [open #(d/range-seq kv "data" [:all])
+          read #(d/get-value kv "data" :v)
+          rows (d/with-read-transaction [_ kv]
+                 (let [outer (open)]
+                   (is (thrown-with-msg? Exception #"interrupted"
+                         (d/with-read-transaction [_ kv]
+                           (open)
+                           (throw (ex-info "interrupted" {})))))
+                   (is (= :transacted
+                          (deref (future
+                                   (d/transact-kv kv "data" [[:put :v 2]]))
+                                 10000 ::timeout)))
+                   (is (= [[:v 1]] (vec (seq outer))))
+                   (is (= 1 (read)))
+                   outer))]
+      (is (= 2 (read)))
+      (is (thrown? IllegalStateException (seq rows)))
+      (.close ^AutoCloseable rows))))
 
 (deftest nested-scans-retain-their-bounds
   (d/with-kv [kv nil]

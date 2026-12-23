@@ -20,6 +20,7 @@ abstract class HandleResource implements AutoCloseable {
     private final Object jsonLock;
     private String jsonHandle;
     private int inFlightJsonCalls;
+    private Thread readThread;
 
     HandleResource(Object resource,
                    ResourceCloser closer,
@@ -81,7 +82,20 @@ abstract class HandleResource implements AutoCloseable {
         }
     }
 
+    // Called before handing a borrowed read view to user code.
+    final void bindReadThread() {
+        readThread = Thread.currentThread();
+    }
+
+    private void checkReadThread() {
+        if (readThread != null && readThread != Thread.currentThread()) {
+            throw new IllegalStateException(
+                    "Read transaction view belongs to another thread.");
+        }
+    }
+
     private Object requireResource() {
+        checkReadThread();
         Object current = resource.get();
         if (current == null) {
             throw new IllegalStateException(getClass().getSimpleName() + " is closed.");
@@ -129,6 +143,7 @@ abstract class HandleResource implements AutoCloseable {
 
     @Override
     public void close() {
+        checkReadThread();
         Object current = resource.getAndSet(null);
         if (current == null) {
             return;
@@ -148,7 +163,7 @@ abstract class HandleResource implements AutoCloseable {
                 closer.close(current);
             } catch (DatalevinException e) {
                 // A read-only rejection happens before native teardown.
-                if (":transaction/read-only".equals(e.getErrorType())) {
+                if (e.isReadOnlyTransaction()) {
                     resource.compareAndSet(null, current);
                 }
                 throw e;

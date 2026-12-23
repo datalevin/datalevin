@@ -366,13 +366,22 @@
   (when aid
     (storage/stored-cardinality (.-lmdb ^Store (.-store db)) aid)))
 
+(defn- read-counter [db aid attr counters]
+  ;; A provider's reply, a model price and a missing counter are all
+  ;; specific to the request. Only the native value is a reader fact.
+  (when-some [n (counter db aid)]
+    (when counters (vswap! counters assoc attr n))
+    n))
+
 (defn- attribute-fact
-  [db {:keys [quantity attr] :as request} base decision ratios aid]
+  [db {:keys [quantity attr] :as request} base decision
+   {:keys [ratios counters]} aid retained]
   (cond
     (= :skip decision)
     (assoc base :source :policy :kind :unknown :work {})
 
     (and (not= :fanout-ratio quantity)
+         (or (nil? retained) (acq/provider db))
          (not (allowance/admit! :positions quantity 1)))
     (assoc base :source :budget :kind :unknown :work {})
 
@@ -386,12 +395,20 @@
     (let [response (acq/supply db request)]
       (if-some [given (acq/supplied-count response)]
         (merge base given)
-        (if (= quantity :scan-entries)
+        (cond
+          (some? retained)
+          (assoc base :kind :exact :source :reuse :value retained
+                 :quote (:native-quote request)
+                 :work (assoc (:work response) :counter-reuses 1))
+
+          (= quantity :scan-entries)
           (counted-fact db nil {:attr attr} Long/MAX_VALUE base response)
+
+          :else
           (let [quote (:native-quote request)
                 fact  (assoc base :source :index :quote quote
                              :work (merge (:work response) (:work quote)))]
-            (if-some [n (counter db aid)]
+            (if-some [n (read-counter db aid attr counters)]
               (assoc fact :kind :exact :value n)
               (assoc fact :kind :unknown :reason :no-counter))))))))
 
@@ -464,7 +481,8 @@
 (defn- attribute-stat
   "Acquire a cost input for the whole attribute. Keep the consuming
   join's restrictions in the request, outside the measured scope."
-  [db ledger attr quantity purpose {:keys [variable ratios population]}]
+  [db ledger attr quantity purpose
+   {:keys [variable population counters] :as options}]
   (validate-scan db nil attr)
   (let [rows?    (= quantity :scan-entries)
         domain?  (= quantity :distinct-values)
@@ -476,7 +494,10 @@
                    (= quantity :fanout-ratio) (assoc :budget :bounded-sample)
                    variable (assoc :var (pop/describe variable))
                    rows? (assoc :cap Long/MAX_VALUE :clause {:attr attr}))
-        aid      (when domain? (counter-id db attr))
+        retained (when counters (get @counters attr))
+        aid      (when (and domain?
+                            (nil? retained))
+                   (counter-id db attr))
         request  (cond-> (merge base (acq/conditioning ledger))
                    domain?
                    (assoc :native-quote
@@ -486,7 +507,7 @@
                    (acq/decide db request :count #{:count :probe :skip})
                    (acq/decide db request :native #{:native :skip}))
         base     (assoc base :policy (:id (acq/policy db)) :decision decision)
-        fact     (attribute-fact db request base decision ratios aid)
+        fact     (attribute-fact db request base decision options aid retained)
         sample   (when (and population
                             aid
                             (= :no-counter (:reason fact)))
@@ -504,12 +525,13 @@
         (domain-price model ledger request base [fact]))
       (when-not (= :probe decision) (:value (or sample fact))))))
 
-(defn- domain-counter [db attr population]
+(defn- domain-counter [db attr population counters]
   (validate-scan db nil attr)
-  (when (allowance/admit! :positions :distinct-values 1)
-    (when-let [aid (counter-id db attr)]
-      (or (counter db aid)
-          (when population (sampled-domain db attr population nil))))))
+  (or (when counters (get @counters attr))
+      (when (allowance/admit! :positions :distinct-values 1)
+        (when-let [aid (counter-id db attr)]
+          (or (read-counter db aid attr counters)
+              (when population (sampled-domain db attr population nil)))))))
 
 (defn value-scan-domain
   "Price predicate evaluations on distinct AVE keys. The fallback is
@@ -518,19 +540,25 @@
   (if (detailed? db)
     (attribute-stat db nil attr :distinct-values :value-scan
                     {:population population})
-    (domain-counter db attr population)))
+    (domain-counter db attr population nil)))
+
+(defn price-domain
+  "Offer the request for each purpose, sharing native counters only
+  within a single reader. A provider still needs its own position."
+  [db attr purpose counters]
+  (if (detailed? db)
+    (attribute-stat db nil attr :distinct-values purpose {:counters counters})
+    (domain-counter db attr nil counters)))
 
 (defn distinct-values
   "Price a value domain. A skipped observation leaves the caller's prior."
   ([db attr purpose]
-   (if (detailed? db)
-     (attribute-stat db nil attr :distinct-values purpose nil)
-     (domain-counter db attr nil)))
+   (price-domain db attr purpose nil))
   ([db ledger attr variable]
    (if (or ledger (detailed? db))
      (attribute-stat db ledger attr :distinct-values :additional-key
                      {:variable variable})
-     (domain-counter db attr nil))))
+     (domain-counter db attr nil nil))))
 
 (defn fanout-prior
   "Share the native attribute mean within one search. Providers and policies

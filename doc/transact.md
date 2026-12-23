@@ -95,8 +95,9 @@ positions on one snapshot, even outside an explicit read transaction.
 
 For a callback, use `(d/with-read-transaction-fn source f)`. Java offers
 `withReadTransaction` on both `Connection` and `KV`, with corresponding
-static methods on `Datalevin`. The callback receives a borrowed handle and
-returns its result to the caller.
+static methods on `Datalevin`. The Java callback receives a borrowed handle
+for the calling thread. It closes automatically when the callback exits.
+Use the original connection or KV handle for work on another thread.
 
 ```java
 Object balance = conn.withReadTransaction(view ->
@@ -111,8 +112,10 @@ in one Java callback, use `view.datalogKV()` on the connection view.
 Nested reads in the same environment reuse the snapshot. The body runs on
 the calling thread and releases its reader on return or exception. Create
 and access lazy entities inside the body, and finish consuming cursors there.
-Returning the DB or KV handle does not retain the snapshot. A future started
-from the body gets its own view.
+Use `with-open` to release a `d/range-seq` promptly. Each read scope closes
+any remaining ranges opened in its environment, including on exceptions.
+Returning a Clojure DB or KV handle does not retain the snapshot. A future
+started from the body gets its own view.
 
 Other threads can continue writing. Dropping a DBI in the same environment
 would invalidate an open reader's handle, so `d/drop-dbi` fails with

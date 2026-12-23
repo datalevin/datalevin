@@ -606,13 +606,14 @@
     (i/assoc-opts this {k v}))
 
   (assoc-opts [this kvs]
-    (let [new-opts (apply-option-mutations opts kvs)]
-      (vld/validate-ha-store-opts new-opts)
-      (if (= opts new-opts)
-        opts
-        (do
-          (set! opts new-opts)
+    (lmdb/assert-writable! lmdb)
+    (locking (lmdb/write-txn lmdb)
+      (let [new-opts (apply-option-mutations opts kvs)]
+        (vld/validate-ha-store-opts new-opts)
+        (if (= opts new-opts)
+          opts
           (let [res (transact-opts lmdb new-opts)]
+            (set! opts new-opts)
             (when (contains? kvs :columnar-memory-mib)
               (columns/configure! column-pool new-opts))
             (when (some async-secondary-index-option-keys

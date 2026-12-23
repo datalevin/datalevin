@@ -135,22 +135,28 @@
                 (properties-satisfy? (:properties left)
                                      (:properties right))))))
 
-(defn retain-property-alternative
-  "Retain a Pareto frontier for alternatives implementing one logical
-   subset. Cheaper alternatives with a property superset dominate."
-  [alternatives candidate]
+(defn retain
+  "Keep the nondominated alternatives for one consumer. Retain the
+  earlier choice when two candidates dominate each other."
+  [dominates? alternatives candidate]
   (case (count alternatives)
     0 [candidate]
     1 (let [best (first alternatives)]
         (cond
-          (alternative-dominates? best candidate) [best]
-          (alternative-dominates? candidate best) [candidate]
+          (dominates? best candidate) [best]
+          (dominates? candidate best) [candidate]
           :else [best candidate]))
-    (if (some #(alternative-dominates? % candidate) alternatives)
+    (if (some #(dominates? % candidate) alternatives)
       (vec alternatives)
       (conj
-        (into [] (remove #(alternative-dominates? candidate %)) alternatives)
+        (into [] (remove #(dominates? candidate %)) alternatives)
         candidate))))
+
+(defn retain-property-alternative
+  "Retain a Pareto frontier for alternatives implementing one logical
+  subset. Cheaper alternatives with a property superset dominate."
+  [alternatives candidate]
+  (retain alternative-dominates? alternatives candidate))
 
 (defn- delivery-satisfies?
   "An incomplete stream needs a proof for the requested finite window."
@@ -201,7 +207,10 @@
     plans
     (reduce retain-property-alternative [] plans)))
 
-(def cheaper cost/cheaper)
+(defn cheaper
+  "Prefer the first alternative on a cost tie."
+  [left right]
+  (cost/cheaper left right))
 
 (defn prefer-prefix
   "Compare equivalent prefixes on cost, then rows, then traversal order."
@@ -267,7 +276,8 @@
     (retain-rival prefer left right)
     (retain-rival prefer right left)))
 
-(def winner cost/winner)
+(defn winner [frontier]
+  (cost/winner frontier))
 
 (defn choose-realized
   "Compare already bound alternatives for the same consumer. Apply the

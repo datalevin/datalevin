@@ -170,19 +170,35 @@
       (assoc branch :access :dense :cost scan-cost)
       (assoc branch :access :indexed :cost indexed))))
 
+(defn- read-rows [{:keys [database rows]} attr]
+  (let [n (long (db/-count database [nil attr nil]))]
+    (when rows (vswap! rows assoc attr n))
+    n))
+
+(defn attr-rows
+  "Check each use separately. Only a new whole-attribute read spends
+  a position. Suffixes reserve their batch before any individual read."
+  [{:keys [database rows] :as component} quantity attr]
+  (when (evidence/admit-sample? database quantity attr)
+    (if-some [n (when rows (get @rows attr))]
+      (do (allowance/record! quantity :reused) n)
+      (when (allowance/admit! :positions quantity 1)
+        (read-rows component attr)))))
+
 (defn- populations
   "A shorter prefix changes the number of probes, but each target still
   has the same rows and distinct keys. Admit only the missing observations
   together, including branches skipped over an unpriced prefix."
-  [database known branches]
+  [{:keys [database counters] :as component} known branches]
   (let [attrs (into [] (comp (keep :attr) (remove known) (distinct)) branches)]
     (when (or (empty? attrs)
               (evidence/admit-positions?
                 database :count-targets attrs (count attrs)))
       (reduce
         (fn [facts attr]
-          (let [rows (long (db/-count database [nil attr nil]))
-                keys (evidence/distinct-values database attr :posting-count)
+          (let [rows (long (read-rows component attr))
+                keys (evidence/price-domain database attr :posting-count
+                                            counters)
                 n    (max 1 (long (or keys rows)))]
             (assoc facts attr [rows (/ (double rows) n)])))
         known attrs))))
@@ -258,7 +274,7 @@
 (defn bridge-direction
   "Both directions count the same pairs. Reserve both samples together
   or compare both using their original populations and live key counts."
-  [database [left right] [^List xs ^List ys]]
+  ^long [database [left right] [^List xs ^List ys]]
   (let [a       (:attr left)
         b       (:attr right)
         nx      (min (.size xs) posting-sample-size)
@@ -347,11 +363,11 @@
   (let [width (count (:cols (peek earlier)))]
     (every? #(< (long (:index %)) width) branches)))
 
-(defn alternatives
+(defn component-alternatives
   "Enumerate exact suffix counts from shortest to longest. Losing an
   estimate can skip a prefix. Losing a required population stops extension
   because every longer suffix would still need it."
-  [database steps estimates step-type]
+  [{:keys [database] :as component} steps estimates step-type]
   (when (and (seq estimates)
              (< 1 (count steps))
              (instance? DB database)
@@ -369,7 +385,7 @@
                branches [(dissoc terminal :prefix)]
                facts    {}
                offers   []]
-          (let [estimate (get estimates (:out (peek prefix)))
+          (let [estimate  (get estimates (:out (peek prefix)))
                 ;; Require enough avoided prefix rows to pay for building
                 ;; a hash target before counting a factored batch.
                 eligible? (and estimate
@@ -379,15 +395,14 @@
                                        (- (long (:size initial))
                                           (long (:size estimate))))))
                 facts     (if eligible?
-                            (populations database facts branches)
+                            (populations component facts branches)
                             facts)]
             (if facts
-              (let [offers (if eligible?
-                             (conj offers
-                                   (offer database steps step-type
-                                          (priced-plan facts estimate prefix
-                                                       branches)))
-                             offers)
+              (let [offers
+                    (if eligible?
+                      (let [plan (priced-plan facts estimate prefix branches)]
+                        (conj offers (offer database steps step-type plan)))
+                      offers)
                     {earlier :prefix :as branch}
                     (posting-branch database prefix step-type)]
                 (if (and branch
@@ -398,9 +413,15 @@
                   offers))
               offers)))))))
 
+(defn alternatives
+  "Enumerate suffixes without any other component consumers."
+  [database steps estimates step-type]
+  (component-alternatives {:database database} steps estimates step-type))
+
 (defn choose-plan
   "Step-only callers already implement the ordinary streaming sink."
   [database steps estimates step-type]
-  (let [best (cost/winner (alternatives database steps estimates step-type))]
+  (let [offers (alternatives database steps estimates step-type)
+        best   (cost/winner offers)]
     (when (= :suffix (:kind best))
       (:plan best))))

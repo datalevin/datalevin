@@ -160,16 +160,15 @@ public final class Connection extends HandleResource {
     /**
      * Reads one embedded snapshot on the calling thread. Queries, pulls
      * and {@link #datalogKV()} share it. A write transaction's connection
-     * includes staged writes. The snapshot ends when the callback exits.
+     * includes staged writes. The borrowed view closes on callback exit.
      * Remote connections are unsupported.
      */
     public <T> T withReadTransaction(Function<Connection, T> fn) {
-        Objects.requireNonNull(fn, "fn");
+        // Hold the DB selected on entry even if the caller resets conn.
         return ClojureFns.readTransaction(resource(), db -> {
-            // Hold the DB selected on entry even if the caller resets conn.
             clojure.lang.IDeref view = () -> db;
-            return fn.apply(new Connection(view, false));
-        });
+            return new Connection(view, false);
+        }, fn);
     }
 
     /**

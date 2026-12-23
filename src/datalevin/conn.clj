@@ -81,9 +81,10 @@
       (raise "A read transaction requires an embedded connection, DB or KV"
              {:error :transaction/unsupported-read-source}))
     (i/check-ready lmdb)
-    (if db?
-      (db/with-read-view view true #(f view))
-      (snapshot/with-reader lmdb nil nil true #(f view)))))
+    (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
+      (if db?
+        (db/with-read-view view true run)
+        (snapshot/with-reader lmdb nil nil true run)))))
 
 (defn ^:no-doc assert-writable! [conn]
   (let [store (:store @conn)]

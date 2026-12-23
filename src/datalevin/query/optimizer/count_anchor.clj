@@ -12,8 +12,9 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
+   [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.shape :as shape]
@@ -89,46 +90,48 @@
 
 (defn key-access
   "Compile the checks left after a scan or a probe supplies the join key."
-  [database schema nodes entity key]
-  (let [clauses                  (:free (nodes entity))
-        pos                      (u/index-of #(= key (:var %)) clauses)
-        {:keys [attr range val]} (when (some? pos) (nth clauses pos))]
-    (when (and attr
-               (nil? range)
-               (nil? val)
-               (not (:db/noindex (schema attr)))
-               (evidence/admit-positions? database :count-key attr 1))
-      (let [rows (long (db/-count database [nil attr nil]))]
-        (when (<= 1 rows scan-row-limit)
-          ;; Compile the same entity checks with the join attribute as the
-          ;; initial scan. Both key access paths already prove that clause.
-          (let [path           [:free pos]
-                node           (assoc-in (assoc (nodes entity)
-                                                :mpath path :mcount rows)
-                                         (conj path :count) rows)
-                [_ merge-step] (:steps (scan/base-plan
-                                         database {entity node}
-                                         entity true false #{key}))
-                checks         (mapv (fn [[a opts]]
-                                       [a (assoc opts :skip? true)])
-                                     (:attrs-v merge-step))
-                fields         (count checks)
-                predicates     (count (filter (comp :pred second) checks))
-                check-cost     (+ (* fields (double c/magic-cost-merge-scan-v))
-                                  predicates)
-                group-cost     (double c/magic-cost-link-probe)
-                domain         (evidence/distinct-values
-                                 database attr :count-anchor)]
-            {:attr          attr :attrs-v checks :rows rows
-             :domain        (max 1 (long (or domain rows)))
-             :key-scan-cost (* rows
-                               (+ (double c/magic-cost-init-scan-e)
-                                  check-cost group-cost))
-             :posting-cost  (+ (double c/magic-cost-link-retrieval)
-                               (double c/magic-cost-hash-join-output-tuple)
-                               check-cost group-cost)}))))))
+  ([database schema nodes entity key]
+   (key-access {:database database :schema schema :nodes nodes} entity key))
+  ([{:keys [database schema nodes counters] :as component} entity key]
+   (let [clauses                  (:free (nodes entity))
+         pos                      (u/index-of #(= key (:var %)) clauses)
+         {:keys [attr range val]} (when (some? pos) (nth clauses pos))]
+     (when (and attr
+                (nil? range)
+                (nil? val)
+                (not (:db/noindex (schema attr))))
+       (when-some [n (counts/attr-rows component :count-key attr)]
+         (when (<= 1 (long n) scan-row-limit)
+           ;; Compile the same entity checks with the join attribute as the
+           ;; initial scan. Both key access paths already prove that clause.
+           (let [rows           (long n)
+                 path           [:free pos]
+                 node           (assoc-in (assoc (nodes entity)
+                                                 :mpath path :mcount rows)
+                                          (conj path :count) rows)
+                 [_ merge-step] (:steps (scan/base-plan
+                                          database {entity node}
+                                          entity true false #{key}))
+                 checks         (mapv (fn [[a opts]]
+                                        [a (assoc opts :skip? true)])
+                                      (:attrs-v merge-step))
+                 fields         (count checks)
+                 predicates     (count (filter (comp :pred second) checks))
+                 check-cost     (+ (* fields (double c/magic-cost-merge-scan-v))
+                                   predicates)
+                 group-cost     (double c/magic-cost-link-probe)
+                 domain         (evidence/price-domain
+                                  database attr :count-anchor counters)]
+             {:attr          attr :attrs-v checks :rows rows
+              :domain        (max 1 (long (or domain rows)))
+              :key-scan-cost (* rows
+                                (+ (double c/magic-cost-init-scan-e)
+                                   check-cost group-cost))
+              :posting-cost  (+ (double c/magic-cost-link-retrieval)
+                                (double c/magic-cost-hash-join-output-tuple)
+                                check-cost group-cost)})))))))
 
-(defn- price-branch
+(defn- branch-methods
   [steps index anchor-index key-access anchor-size]
   (let [init          (first steps)
         rows          (long (:mcount init))
@@ -169,23 +172,22 @@
                         (+ (* (double distinct-keys)
                               (double c/magic-cost-link-probe))
                            (* (double probes) (double posting-cost))))
-        probe?        (and probe-cost
-                           (< (double distinct-keys) (* 0.8 (double domain)))
-                           (< (double probe-cost) scan-cost))]
-    (merge
-      (select-keys key-access [:attr :attrs-v])
-      {:steps          steps
-       :index          index
-       :anchor-index   anchor-index
-       :posting-cost   posting-cost
-       :access         (if probe? :probe scan-access)
-       :scan-access    scan-access
-       :scan-cost      scan-cost
-       :estimated-rows (cond
-                         probe?    (double probes)
-                         key-scan? (double key-rows)
-                         :else     (double rows))
-       :cost           (if probe? (double probe-cost) scan-cost)})))
+        branch
+        (merge (select-keys key-access [:attr :attrs-v])
+               {:steps steps :index index :anchor-index anchor-index
+                :posting-cost posting-cost
+                :scan-access scan-access :scan-cost scan-cost})]
+    ;; A probe can still fall back to the cheaper scan after the keys
+    ;; arrive. Both scans can start immediately and have different bounds.
+    (cond-> [(assoc branch :access :scan :cost filter-cost
+                    :estimated-rows (double rows))]
+      key-access
+      (conj (assoc branch :access :key-scan :cost key-scan-cost
+                   :estimated-rows (double key-rows)))
+      (and probe-cost
+           (< (double distinct-keys) (* 0.8 (double domain))))
+      (conj (assoc branch :access :probe :cost probe-cost
+                   :estimated-rows probes)))))
 
 (defn- make-anchor
   [database nodes required bases [entity parent]]
@@ -206,58 +208,95 @@
                          (merge-work merge-step (long size)))})))
         {:steps steps :size size :cost (base-work steps)}))))
 
+(defn- dominates?
+  "For a fixed anchor and leaf prefix, later work adds to total work
+  and takes the maximum of completion times. A cheaper prefix cannot
+  replace one that satisfies a stricter admission condition."
+  [left right]
+  (and (<= (double (:work left)) (double (:work right)))
+       (<= (double (:elapsed left)) (double (:elapsed right)))
+       (or (not (:needs-key? left)) (:needs-key? right))
+       (or (not (:sparse? left)) (:sparse? right))))
+
+(defn- extend-schedule
+  [anchor-cost row-limit state {:keys [access cost estimated-rows] :as branch}]
+  (let [finish (if (= access :probe)
+                 (+ (double anchor-cost) (double cost))
+                 (double cost))]
+    {:branches   (conj (:branches state) branch)
+     :work       (+ (double (:work state)) (double cost))
+     :elapsed    (max (double (:elapsed state)) finish)
+     :needs-key? (and (:needs-key? state)
+                      (= :scan access))
+     :sparse?    (or (:sparse? state)
+                     (> (double estimated-rows) (double row-limit)))}))
+
+(defn- schedules
+  "Keep overlapping scans and dependent probes until the work limit and
+  critical path are both known. A bridge applies its limits to the pair."
+  [anchor-cost size methods original]
+  (let [needs-key? (and original
+                        (> (* 2.0 (double size)) (double (:size original))))
+        row-limit  (if original (* 8.0 (double size)) Double/MAX_VALUE)
+        initial    {:work anchor-cost :elapsed anchor-cost :branches []
+                    :needs-key? needs-key?}]
+    (when (or (not needs-key?)
+              (and (< 1 (count (:branches original)))
+                   (<= (double size) (double (:size original)))))
+      (reduce
+        (fn [frontier choices]
+          (reduce (partial memo/retain dominates?) []
+                  (for [state  frontier
+                        branch choices]
+                    (extend-schedule anchor-cost row-limit state branch))))
+        [initial] methods))))
+
+(defn- eligible?
+  [{:keys [work cost needs-key? sparse?]} original]
+  (or (nil? original)
+      (and (not needs-key?)
+           (< (double work) (* 1.5 (double (:cost original))))
+           (or (not sparse?)
+               (< (* 3.0 (double cost)) (double (:cost original)))))))
+
 (defn price-shape
-  "Price an anchor and the independent leaves whose keys it supplies."
-  [database nodes required bases estimates key-accesses {:keys [anchor keys]}]
+  "Offer independent branch schedules for a fixed anchor. The anchor
+  scan and key observations are shared across all schedules."
+  [database nodes required bases estimates key-accesses
+   {:keys [anchor keys]} original]
   (when-let [{:keys [steps size cost]}
              (make-anchor database nodes required bases anchor)]
     (let [out         (:out (peek steps))
           size        (min (long size)
                            (long (or (:size (estimates out)) size)))
           anchor-vars (cols/cols->attrs (:cols (peek steps)))
-          branches
+          methods
           (mapv
             (fn [[e key]]
               (let [steps (:steps (bases e))
                     index (cols/find-index key (:cols (peek steps)))]
                 (when (and index
                            (contains? anchor-vars key))
-                  (price-branch
-                    steps index (anchor-vars key) (key-accesses [e key])
-                    size))))
-            keys)]
-      (when (every? some? branches)
-        (let [build-costs (cons cost (map :cost branches))
-              work        (double (reduce + build-costs))
-              longest     (double (reduce max build-costs))
-              probe-cost  (reduce
-                            max
-                            0.0 (map :cost
-                                     (filter #(= :probe (:access %)) branches)))
-              elapsed     (max longest (+ (double cost) (double probe-cost)))
-              lookups     (* (double size)
-                             (count branches)
-                             (double c/magic-cost-link-probe))]
-          ;; Discount overlapping builds, while charging part of the other
-          ;; workers' work for contention. Probes have to wait for the anchor.
-          {:anchor       anchor
-           :steps        steps
-           :branches     branches
-           :work         work
-           :size         size
-           :largest-scan (reduce max 0.0 (map :estimated-rows branches))
-           :cost         (+ elapsed (* 0.5 (- work elapsed)) lookups)})))))
+                  (branch-methods steps index (anchor-vars key)
+                                  (key-accesses [e key]) size))))
+            keys)
+          lookups     (* size (count keys) (double c/magic-cost-link-probe))]
+      (when (every? seq methods)
+        (keep
+          (fn [{:keys [work elapsed] :as state}]
+            (let [price (+ (double elapsed)
+                           (* 0.5 (- (double work) (double elapsed)))
+                           lookups)
+                  plan  (assoc state :anchor anchor :steps steps :size size
+                               :cost price)]
+              (when (eligible? plan original)
+                (dissoc plan :needs-key? :sparse?))))
+          (schedules cost size methods original))))))
 
-(defn- eligible?
-  [{:keys [work cost size largest-scan branches]} original]
-  (and (or (<= (* 2.0 (double size)) (double (:size original)))
-           (and (< 1 (count (:branches original)))
-                (<= (double size) (double (:size original)))
-                (some #(#{:probe :key-scan} (:access %)) branches)))
-       (< (double work) (* 1.5 (double (:cost original))))
-       ;; A sparse anchor must pay for building much larger summaries.
-       (or (<= (double largest-scan) (* 8.0 (double size)))
-           (< (* 3.0 (double cost)) (double (:cost original))))))
+(defn scan-pair
+  "A bitmap uses a root scan and one dimension scan, without probes."
+  [database nodes required bases estimates shape]
+  (first (price-shape database nodes required bases estimates {} shape nil)))
 
 (defn base-scans
   "Compile scalar scans retaining the required join keys."
@@ -273,7 +312,7 @@
 
 (defn plans
   "Share scan plans and key evidence across all legal anchors."
-  [database schema nodes estimates original shapes]
+  [{:keys [database nodes] :as component} estimates original shapes]
   (when (seq shapes)
     (let [required (into #{} (mapcat (fn [{:keys [anchor keys]}]
                                       (concat anchor (vals keys))))
@@ -281,15 +320,13 @@
           bases    (base-scans database nodes required)
           accesses (into {}
                          (keep (fn [[e key :as entry]]
-                                 (when-let [access (key-access
-                                                     database schema nodes
-                                                     e key)]
+                                 (when-let [access (key-access component e key)]
                                    [entry access])))
                          (into #{} (mapcat :keys) shapes))]
-      (keep
+      (mapcat
         (fn [{:keys [anchor keys] :as shape}]
-          (when-let [choice (price-shape database nodes required bases
-                                         estimates accesses shape)]
-            (when (eligible? choice original)
-              (assoc choice :entities (into anchor (clojure.core/keys keys))))))
+          (let [entities (into anchor (clojure.core/keys keys))]
+            (map #(assoc % :entities entities)
+                 (price-shape database nodes required bases estimates
+                              accesses shape original))))
         shapes))))

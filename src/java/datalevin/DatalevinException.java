@@ -25,6 +25,10 @@ public final class DatalevinException extends RuntimeException {
         return errorType;
     }
 
+    boolean isReadOnlyTransaction() {
+        return ":transaction/read-only".equals(errorType);
+    }
+
     /**
      * Returns structured error data reported by the server, when available.
      */

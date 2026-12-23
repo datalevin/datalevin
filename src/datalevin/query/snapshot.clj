@@ -136,7 +136,10 @@
             rtx  (i/get-rtx lmdb)]
         (try
           (if (== (snapshot-id rtx) (.-version view))
-            (borrow-matching (next remaining) active f mismatch)
+            (if (.-explicit? view)
+              (l/with-read-cursors lmdb
+                #(borrow-matching (next remaining) active f mismatch))
+              (borrow-matching (next remaining) active f mismatch))
             (mismatch))
           (finally (i/return-rtx lmdb rtx)))))
     (l/with-read-contexts active f)))

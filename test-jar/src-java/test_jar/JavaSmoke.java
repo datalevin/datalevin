@@ -462,6 +462,17 @@ public final class JavaSmoke {
         throw new AssertionError("Expected a read-only rejection");
     }
 
+    private static void expectWrongThread(Runnable operation) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                operation.run();
+            } catch (IllegalStateException expected) {
+                return;
+            }
+            throw new AssertionError("Read view escaped its thread");
+        }).orTimeout(10, TimeUnit.SECONDS).join();
+    }
+
     private static void readTransactions(Path dir) {
         String path = dir.resolve("read-transactions").toString();
         String query = "[:find ?v . :where [1 :balance ?v]]";
@@ -479,10 +490,12 @@ public final class JavaSmoke {
                             List.of(":put", "app", "balance", 60L)));
                 }).orTimeout(10, TimeUnit.SECONDS).join();
                 expectReadOnly(conn::close);
+                expectWrongThread(() -> view.query(query));
                 expectReadOnly(() -> view.transact(List.of(
                         List.of(":db/add", 1L, ":balance", 0L))));
                 preparedEquals(70L, view.query(query));
                 return kv.withReadTransaction(inner -> {
+                    expectWrongThread(() -> inner.getValue("app", "balance"));
                     preparedEquals(70L, inner.getValue("app", "balance"));
                     return token;
                 });
@@ -491,6 +504,32 @@ public final class JavaSmoke {
             preparedEquals(60L, conn.query(query));
             preparedEquals(60L, Datalevin.withReadTransaction(kv,
                     view -> view.getValue("app", "balance")));
+            try (var writer = kv.searchIndexWriter()) {
+                writer.write("kept", "blue");
+                kv.withReadTransaction(view -> {
+                    expectReadOnly(writer::commit);
+                    return null;
+                });
+                preparedEquals(false, writer.closed());
+                writer.commit();
+            }
+            try (var engine = kv.newSearchEngine()) {
+                preparedEquals(List.of("kept"), engine.search("blue"));
+            }
+            preparedEquals(true, conn.withReadTransaction(v -> v).closed());
+            preparedEquals(true, kv.withReadTransaction(v -> v).closed());
+            List<Connection> borrowed = new ArrayList<>();
+            var failure = new IllegalArgumentException("stop");
+            try {
+                conn.withReadTransaction(view -> {
+                    borrowed.add(view);
+                    throw failure;
+                });
+                throw new AssertionError("Missing callback failure");
+            } catch (IllegalArgumentException e) {
+                preparedEquals(failure, e);
+            }
+            preparedEquals(true, borrowed.get(0).closed());
             conn.withTransaction(tx -> {
                 tx.transact(List.of(List.of(":db/add", 1L, ":balance", 50L)));
                 preparedEquals(50L, tx.withReadTransaction(
