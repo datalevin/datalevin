@@ -12,6 +12,7 @@
   (:require
    [clojure.edn :as edn]
    [clojure.string :as str]
+   [datalevin.json-convert :as jc]
    [datalevin.util :refer [raise]])
   (:import
    [java.util UUID]))
@@ -20,13 +21,8 @@
 
 (defn require-map
   [x]
-  (cond
-    (nil? x) {}
-    (map? x) x
-    (instance? java.util.Map x) (into {} x)
-    :else
-    (raise "Request args must be a JSON object."
-                    {:code :invalid-request})))
+  (or (jc/argument-map x)
+      (raise "Request args must be a JSON object." {:code :invalid-request})))
 
 (defn require-string
   [x field]

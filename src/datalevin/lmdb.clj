@@ -22,6 +22,7 @@
    [datalevin.util :as u :refer [raise]]
    [datalevin.constants :as c]
    [datalevin.interface
+    :as i
     :refer [close-kv list-dbis entries get-range open-dbi transact-kv clear-dbi
             env-dir copy open-transact-kv close-transact-kv abort-transact-kv
             stat env-opts dbi-opts kv-info]])
@@ -228,6 +229,28 @@
   (mark-write [db] "return a new db what uses write-txn")
   (reset-write [db] "Reset buffers for writing"))
 
+(defmacro with-read-txn
+  "Bind txn to the current writer or borrow a thread-local reader for body.
+  :reader always borrows a reader, including on query workers.
+  :snapshot pins a reader on read views and binds nil on writing views,
+  where callbacks can replace the writer. Only borrowed readers are returned."
+  [[txn db mode] & body]
+  (let [env    (gensym "env")
+        writer (case mode
+                 :reader false
+                 (nil :snapshot) `(writing? ~env))]
+    `(let [~env      ~db
+           writing?# ~writer
+           ~txn      (if writing?#
+                       ~(when (nil? mode) `@(write-txn ~env))
+                       (i/get-rtx ~env))]
+       (try
+         ~@body
+         (finally
+           (when (and (not writing?#)
+                      ~txn)
+             (i/return-rtx ~env ~txn)))))))
+
 ;; A context can be shared by matching workers. Native readers stay on
 ;; their owning thread. Aliases share the same environment identity.
 (defrecord ReadContext
@@ -321,9 +344,8 @@
   [env f]
   (with-read-registry
     (fn [indexes]
-      (let [guard (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))]
-        (.lock guard)
-        (try (f indexes) (finally (.unlock guard)))))))
+      (u/with-lock (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
+        (f indexes)))))
 
 (defn assert-writable! [kv]
   (remote-read/assert-writable! kv)

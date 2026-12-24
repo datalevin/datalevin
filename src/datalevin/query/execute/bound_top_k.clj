@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.parser :as dp]
    [datalevin.query.execute.result :as result]
@@ -168,32 +169,30 @@
           (when-let [shape (shape parsed n)]
             (when-let [kv (when-not (db/pending-tx-cache? db)
                             (db/standalone-local-kv db))]
-              (let [rtx (i/get-rtx kv)]
-                (try
-                  (let [schema (:schema (i/schema-snapshot (:store db)))]
-                    (when (every? (fn [attr]
-                                    (let [props (schema attr)]
-                                      (and (some? (:db/aid props))
-                                           (not= :db.cardinality/many
-                                                 (:db/cardinality props)))))
-                                  (:attrs shape))
-                      (let [source (if (instance? List rows)
-                                     rows (FastList. ^Collection rows))
-                            relation (resolve/in->rel (:input shape) source)]
-                        (when (and (= (:bound shape)
-                                      (set (keys (:attrs relation))))
-                                   (= n (estimates/relation-size relation)))
-                          (let [choice (assoc shape :ordering (:qorder parsed)
-                                              :candidates n)]
-                            (when-let [memo (direct/choose
-                                              parsed :bound-top-k choice)]
-                              (when planned! (planned! memo))
-                              (let [plan (merge choice (direct/layout memo))]
-                                (if run?
-                                  (binding [storage/*parallel-list-scan?* false]
-                                    (execute-prefixes parsed db schema relation
-                                                      plan finish!))
-                                  (select-keys
-                                    plan [:leading :direction :required
-                                          :candidates :budget])))))))))
-                  (finally (i/return-rtx kv rtx)))))))))))
+              (lmdb/with-read-txn [_ kv :reader]
+                (let [schema (:schema (i/schema-snapshot (:store db)))]
+                  (when (every? (fn [attr]
+                                  (let [props (schema attr)]
+                                    (and (some? (:db/aid props))
+                                         (not= :db.cardinality/many
+                                               (:db/cardinality props)))))
+                                (:attrs shape))
+                    (let [source (if (instance? List rows)
+                                   rows (FastList. ^Collection rows))
+                          relation (resolve/in->rel (:input shape) source)]
+                      (when (and (= (:bound shape)
+                                    (set (keys (:attrs relation))))
+                                 (= n (estimates/relation-size relation)))
+                        (let [choice (assoc shape :ordering (:qorder parsed)
+                                            :candidates n)]
+                          (when-let [memo (direct/choose
+                                            parsed :bound-top-k choice)]
+                            (when planned! (planned! memo))
+                            (let [plan (merge choice (direct/layout memo))]
+                              (if run?
+                                (binding [storage/*parallel-list-scan?* false]
+                                  (execute-prefixes parsed db schema relation
+                                                    plan finish!))
+                                (select-keys
+                                  plan [:leading :direction :required
+                                        :candidates :budget])))))))))))))))))

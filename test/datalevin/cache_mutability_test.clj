@@ -5,6 +5,7 @@
    [datalevin.core :as d]
    [datalevin.datom :as datom]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as rc]
    [datalevin.interface :as i]
    [datalevin.test.core :refer [server-fixture]])
   (:import
@@ -30,8 +31,8 @@
           prepared-query (d/prepare-q view query)
           prepared-pull  (d/prepare-pull view [:bytes])]
       (d/datoms view :eav 1 :bytes)
-      (is (some? (db/cache-get store
-                              (db/index-cache-key
+      (is (some? (rc/cache-get store
+                              (rc/index-cache-key
                                 store [:datoms :eav 1 :bytes nil]))))
       (doseq [[operation read]
               [[:datoms #(:v (first (d/datoms view :eav 1 :bytes)))]
@@ -93,10 +94,10 @@
     (let [store  (:store @conn)
           result (object-array [(long-array [1 2])
                                 (datom/datom 1 :value (byte-array [1 2]))])]
-      (db/cache-put store ::arrays result)
+      (rc/cache-put store ::arrays result)
       (aset-long ^longs (aget result 0) 0 9)
       (dotimes [_ 3]
-        (let [^objects cached (db/cache-get store ::arrays)]
+        (let [^objects cached (rc/cache-get store ::arrays)]
           (is (= [1 2] (vec (aget cached 0))))
           (is (= [1 2] (vec (:v (aget cached 1)))))
           (aset-long ^longs (aget cached 0) 0 9)
@@ -106,22 +107,22 @@
       (let [store     (:store @conn)
             immutable {:nested [1 #{2 3}]}
             opaque    (atom :mutable)]
-        (db/cache-put store ::immutable immutable)
-        (is (identical? immutable (db/cache-get store ::immutable)))
-        (is (false? (db/cache-put-if-current store (db/cache-token store)
+        (rc/cache-put store ::immutable immutable)
+        (is (identical? immutable (rc/cache-get store ::immutable)))
+        (is (false? (rc/cache-put-if-current store (rc/cache-token store)
                                            ::opaque {:nested opaque})))
-        (is (nil? (db/cache-get store ::opaque)))))
+        (is (nil? (rc/cache-get store ::opaque)))))
     (testing "immutable metadata survives copies of mutable contents"
       (let [store  (:store @conn)
             result (with-meta [(byte-array [1 2])] {:label :retained})]
-        (db/cache-put store ::metadata result)
-        (let [cached (db/cache-get store ::metadata)]
+        (rc/cache-put store ::metadata result)
+        (let [cached (rc/cache-get store ::metadata)]
           (is (= {:label :retained} (meta cached)))
           (is (not (identical? (first result) (first cached)))))))
     (testing "cyclic mutable containers bypass retention"
       (let [store  (:store @conn)
             cyclic (object-array 1)]
         (aset cyclic 0 cyclic)
-        (is (false? (db/cache-put-if-current store (db/cache-token store)
+        (is (false? (rc/cache-put-if-current store (rc/cache-token store)
                                            ::cyclic cyclic)))
-        (is (nil? (db/cache-get store ::cyclic)))))))
+        (is (nil? (rc/cache-get store ::cyclic)))))))

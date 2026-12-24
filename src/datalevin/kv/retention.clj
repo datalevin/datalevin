@@ -21,6 +21,8 @@
             txlog-record-lsn txlog-watermarks
             txlog-write-path-enabled? with-runtime-txlog-state-guard]]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.meta :as tmeta]
+   [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.segment :as segment]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -62,7 +64,7 @@
             marker            (:current marker-state)
             {:keys [segments marker-record min-retained-lsn total-bytes
                     newest-segment-id]}
-            (txlog/segment-summaries
+            (trec/segment-summaries
               dir
               {:allow-preallocated-tail? true
                :record->lsn              txlog-record-lsn
@@ -82,7 +84,7 @@
             has-records?      (boolean (some (comp pos? :record-count)
                                              segments))
             {:keys [valid-marker applied-lsn]}
-            (txlog/resolve-applied-lsn
+            (trec/resolve-applied-lsn
               {:commit-marker?        (:commit-marker? watermarks)
                :marker                marker
                :marker-record         marker-record
@@ -93,7 +95,7 @@
             vector-state      (txlog-vector-floor-state db info)
             replica-state     (txlog-replica-floor-state db info)
             backup-state      (txlog-backup-pin-floor-state db info)
-            floors            (txlog/retention-floors
+            floors            (trec/retention-floors
                                 {:snapshot-state snapshot-state
                                  :vector-state   vector-state
                                  :replica-state  replica-state
@@ -101,7 +103,7 @@
                                  :operator-retain-floor-lsn
                                  operator-retain-floor-lsn})
             active-segment-id (long (or (:segment-id watermarks) 0))]
-        (txlog/retention-state-report
+        (trec/retention-state-report
           {:dir               dir
            :retention-bytes   retention-bytes
            :retention-ms      retention-ms
@@ -249,7 +251,7 @@
         (try
           (when (pos? deleted-bytes)
             (when-let [state (txlog/state db)]
-              (txlog/note-gc-deleted-bytes! state deleted-bytes)))
+              (tmeta/note-gc-deleted-bytes! state deleted-bytes)))
           errors
           (catch Exception e
             (conj errors (gc-error :gc/accounting-failed e {}))))
@@ -345,7 +347,7 @@
                        (kvtx/with-writer!
                          db
                          (fn []
-                           (txlog/try-with-maintenance-lock
+                           (tmeta/try-with-maintenance-lock
                              state
                              #(with-runtime-txlog-state-guard
                                 db

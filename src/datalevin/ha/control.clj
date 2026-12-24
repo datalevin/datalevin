@@ -266,12 +266,13 @@
 
 (declare authority-diagnostics submit-command!)
 
-(defn- await-linearizable-read!
+(defn ^:redef linearizable-read-snapshot!
+  "Return the FSM snapshot captured by a successful Raft read barrier."
   ([authority]
-   (await-linearizable-read! authority nil))
-  ([{:keys [operation-timeout-ms] :as authority} timeout-ms]
+   (linearizable-read-snapshot! authority nil))
+  ([authority timeout-ms]
    (let [timeout-ms (long (command-operation-timeout-ms
-                            operation-timeout-ms
+                            (:operation-timeout-ms authority)
                             timeout-ms))
          deadline   (long (unchecked-add (long (control-now-ms))
                                          timeout-ms))]
@@ -336,15 +337,9 @@
 
 (defn ^:redef await-read-state-barrier!
   ([authority]
-   (await-linearizable-read! authority))
+   (linearizable-read-snapshot! authority))
   ([authority timeout-ms]
-   (await-linearizable-read! authority timeout-ms)))
-
-(defn ^:redef linearizable-read-snapshot!
-  ([authority]
-   (await-linearizable-read! authority))
-  ([authority timeout-ms]
-   (await-linearizable-read! authority timeout-ms)))
+   (linearizable-read-snapshot! authority timeout-ms)))
 
 (defn- await-read-state-barrier-compat!
   [authority timeout-ms]

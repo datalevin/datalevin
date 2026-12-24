@@ -15,6 +15,7 @@
    [datalevin.db :as db]
    [datalevin.index :as idx]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
@@ -26,7 +27,7 @@
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata])
+   [datalevin.query.view :as view])
   (:import
    [datalevin.bits Retrieved]
    [datalevin.cpp ColumnCounts]
@@ -99,16 +100,15 @@
 
 (defn- scalar-plans [database schema parsed elements estimate]
   (when-let [p (shape parsed (vec elements) schema)]
-    (let [paths    (planner/count-accesses database schema p estimate)
-          snapshot (when (seq paths) (i/schema-snapshot (:store database)))]
-      (when (= schema (:schema snapshot))
+    (when-let [paths (seq (planner/count-accesses database schema p estimate))]
+      (when-let [stamp (view/bind-schema (:store database) schema)]
         (into []
               (keep
                 (fn [path]
                   (when-let [ir (count-program schema p path)]
                     (let [report {:physical-ir ir}]
                       {:database database :schema schema
-                       :revision (:revision snapshot) :attrs (:attrs p)
+                       :stamp stamp :attrs (:attrs p)
                        :entity (:entity p) :slot-vars (:slot-vars p)
                        :physical-ir ir
                        :summary (merge {:operator :counts :access path
@@ -155,11 +155,11 @@
                 [choice]))))))))
 
 (defn- projected
-  [^Store store lmdb {:keys [attrs revision summary physical-ir]}]
+  [^Store store lmdb {:keys [attrs stamp summary physical-ir]}]
   (columns/with-input
     (.-column-pool store) store lmdb attrs false
     (fn [parts slots n snapshot]
-      (when (and (= revision (metadata/schema-revision lmdb))
+      (when (and (view/current? stamp lmdb)
                  (cols/broad-scan? n (:estimated-input summary)))
         (when-let [{:keys [first-key second-key distinct filters report]}
                    (pipeline/prepare physical-ir slots parts)]
@@ -194,31 +194,29 @@
     (when @valid? keys)))
 
 (defn- indexed
-  [store lmdb {:keys [database physical-ir revision schema]}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (= revision (metadata/schema-revision lmdb))
-        (when-let [{:keys [attribute type kernel]}
-                   (pipeline/prepare-index physical-ir schema)]
-          (let [distinct (= :distinct-keys kernel)
-                fixed?   (and distinct
-                              (not= :string type))
-                keys     (when (and (not fixed?)
-                                    (planner/admit-count-keys?
-                                      database attribute))
-                           (small-keys lmdb schema attribute))]
-            (when (or fixed? keys)
-              (let [n    (long (i/a-size store attribute))
-                    rows (cond
-                           (zero? n) []
-                           fixed? [[(i/cardinality store attribute)]]
-                           distinct [[(long (count keys))]]
-                           :else (mapv (fn [k]
-                                         (parallel/check!)
-                                         [k (i/av-size store attribute k)])
-                                       keys))]
-                {:rows rows :group-count (count rows) :input-tuples n})))))
-      (finally (i/return-rtx lmdb rtx)))))
+  [store lmdb {:keys [database physical-ir stamp schema]}]
+  (lmdb/with-read-txn [_ lmdb :reader]
+    (when (view/current? stamp lmdb)
+      (when-let [{:keys [attribute type kernel]}
+                 (pipeline/prepare-index physical-ir schema)]
+        (let [distinct (= :distinct-keys kernel)
+              fixed?   (and distinct
+                            (not= :string type))
+              keys     (when (and (not fixed?)
+                                  (planner/admit-count-keys?
+                                    database attribute))
+                         (small-keys lmdb schema attribute))]
+          (when (or fixed? keys)
+            (let [n    (long (i/a-size store attribute))
+                  rows (cond
+                         (zero? n) []
+                         fixed? [[(i/cardinality store attribute)]]
+                         distinct [[(long (count keys))]]
+                         :else (mapv (fn [k]
+                                       (parallel/check!)
+                                       [k (i/av-size store attribute k)])
+                                     keys))]
+              {:rows rows :group-count (count rows) :input-tuples n})))))))
 
 (defn execute
   [context {:keys [database summary] :as plan}]

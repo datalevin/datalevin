@@ -5,7 +5,8 @@
    [clojure.set :as set]
    [datalevin.relation :as relation]
    [datalevin.rules.relation :as rule-relation]
-   [datalevin.query.source.access :as access]
+   [datalevin.query.source.common
+    :refer [canonical canonical-columns retain-all!]]
    [datalevin.query.source.contract :refer [by-variable columns!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
@@ -19,9 +20,6 @@
 
 (defn- clean [columns] (mapv #(select-keys % [:variable :type :nullable?])
                              columns))
-
-(defn- canonical [variables check!]
-  (vec (sort #(access/compare-keys %1 %2 check!) variables)))
 
 (defn- projected [columns variables empty? check!]
   (let [columns (by-variable columns)]
@@ -119,7 +117,7 @@
                                               (intersect-column
                                                 (get m actual) column))) m)))
                                {} head-columns))
-        variables    (canonical (:exports site) check!)]
+        variables    (canonical check! (:exports site))]
     {:region-id (:region-id region) :empty? empty?
      :inputs inputs :bindings constants
      ;; Projection is before call-argument unification, including `_` positions.
@@ -132,7 +130,7 @@
 (defn- ordinary-branch [site region body-columns constraints parent check!]
   (let [restore   (if (= :attribute (:kind site))
                     (get-in region [:patterns 0 :restore]) {})
-        variables (canonical (:exports site) check!)
+        variables (canonical check! (:exports site))
         inputs
         (->> (vals parent)
              (filter #(contains? (:input-vars region) (:variable %)))
@@ -142,8 +140,7 @@
                       ;; partition, so the routed keyword is known here.
                       (assoc column :type :keyword :nullable? false)
                       column)))
-             (sort #(access/compare-keys (:variable %1) (:variable %2)
-                                         check!)) vec)
+             (canonical-columns check!))
         restored  (mapv (fn [v] {:variable v :type :keyword :nullable? false})
                         (keys restore))
         body      (reduce (fn [m column]
@@ -271,7 +268,7 @@
                                                      (constraints id) parent
                                                      check!)))) branches)
                 variables
-                (canonical (:exports site) check!)
+                (canonical check! (:exports site))
                 columns (union-columns outputs variables check!)
                 call-args
                 (when (= :rule (:kind site))
@@ -614,10 +611,9 @@
                   (checked-op active! #(relation/project-distinct
                                         % (:public-projection boundary))
                               mapped)))
-              union)
-            held     @tokens]
+              union)]
         (active!)
-        (rt/own! runtime #(doseq [token held] (control/release! token)))
+        (retain-all! runtime @tokens)
         (vreset! success? true)
         output)
       (finally (when-not @success? (doseq [token @tokens]

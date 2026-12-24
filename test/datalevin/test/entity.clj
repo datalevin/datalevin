@@ -5,6 +5,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.db :as ddb]
+   [datalevin.db.read-cache :as rc]
    [datalevin.interface :as i]
    [datalevin.storage :as st]
    [datalevin.util :as u]
@@ -293,7 +294,7 @@
                         :company/url "https://8amgolf.com/"}])
 
     (is (< (long before-modified) (long (i/last-modified (:store db)))))
-    (ddb/refresh-cache (:store db))
+    (rc/refresh-cache (:store db))
     (is (contains? (i/schema (:store db)) :company/url))
 
     (is (= [[1 :company/name "8AM Golf"]

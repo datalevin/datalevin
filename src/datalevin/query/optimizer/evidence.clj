@@ -19,6 +19,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.population :as pop]
+   [datalevin.query.view :as view]
    [datalevin.storage :as storage]
    [datalevin.storage.scan :as scans]
    [datalevin.validate :as validate])
@@ -55,7 +56,7 @@
 
 (defn estimator [database] (db/runtime-opt database ::estimator))
 
-(def revision admission/revision)
+(def revision view/revision)
 
 (def ^:dynamic *trace* nil)
 
@@ -265,6 +266,22 @@
            :work (cond-> {}
                    counted? (assoc :counts 1)
                    (= source :existence-probe) (assoc :probes 1)))))
+
+(defn empty-span?
+  "Prove absence on the execution reader. Never use a price or a cached
+  count to authorize reordering a potentially throwing expression."
+  [database attr lo hi]
+  (when (and (instance? DB database)
+             (revision database)
+             (not (:db/noindex (get (db/-schema database) attr))))
+    (let [clause {:attr attr :range [[[:closed lo] [:closed hi]]]}
+          fact   (probe database clause)]
+      (when *trace*
+        (record! (describe-count
+                   (assoc (scan-request database nil clause 1)
+                          :purpose :predicate-safety)
+                   fact false)))
+      (zero? (.-value fact)))))
 
 (defn- range-quote [db request]
   (when-let [spans (get-in request [:scope :inclusive-spans])]

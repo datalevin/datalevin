@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build.filters
   "Place tuple predicates, semi joins, and existence checks in completed plans."
   (:require
+   [datalevin.query.view :as view]
    [clojure.set :as set]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
@@ -294,9 +295,9 @@
                            (fn [v]
                              (some #(and (set? %) (contains? % v)) payload))
                            [x y])))))
-          (let [{:keys [schema revision]} @snapshot
-                props                     (mapv #(schema (first %)) fields)
-                target                    (schema attr)]
+          (let [{:keys [schema stamp]} @snapshot
+                props                  (mapv #(schema (first %)) fields)
+                target                 (schema attr)]
             (when (and (= :db.type/string (:db/valueType target))
                        (not (:db/noindex target))
                        (= :db.type/ref (:db/valueType (peek props)))
@@ -321,7 +322,7 @@
                      :attr     attr
                      :index    (:index projection)
                      :aids     (int-array aids)
-                     :revision revision}
+                     :stamp    stamp}
                     (:in projection)
                     (:out test-step)
                     (:cols test-step)
@@ -342,7 +343,7 @@
                    (if (and (instance? Store store)
                             (not (lmdb/writing? (.-lmdb ^Store store)))
                             (not (db/pending-tx-cache? database)))
-                     (let [snapshot (delay (i/schema-snapshot store))]
+                     (let [snapshot (delay (view/schema-snapshot store))]
                        (mapv
                          (fn [trace]
                            (reduce

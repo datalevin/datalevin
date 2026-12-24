@@ -22,7 +22,7 @@
    [datalevin.scan :as scan]
    [datalevin.storage :as storage]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as index-scan])
   (:import
    [datalevin.db DB]
@@ -382,7 +382,7 @@
 (defn- build-input
   "Use the shared observation and admission policy. Only start a scan if
   the entire date population can fit, including explicit sparse IDs."
-  [pool store {:keys [lmdb schema-revision columns]} snapshot population]
+  [pool store {:keys [lmdb stamp columns]} snapshot population]
   (let [{:keys [workers aids scan-columns]} columns
         ranges (index-scan/entity-ranges lmdb workers)
         read!  (fn [projection bounds]
@@ -393,7 +393,7 @@
                      (fn [interval consume ids?]
                        (index-scan/fold-entity-rows
                          lmdb aids scan-columns row consume parallel/check!
-                         schema-revision ids? nil interval)))))
+                         (:schema-revision stamp) ids? nil interval)))))
         run    (fn [projection]
                  (when projection
                    (parallel/map-read lmdb snapshot (partial read! projection)
@@ -454,14 +454,12 @@
 (defn execute
   "Aggregate within the caller's read snapshot. A schema change invalidates
    the cardinality proof and requests the conventional replan."
-  [context {:keys [lmdb schema-revision] :as plan}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (= (long schema-revision) (metadata/schema-revision lmdb))
-        (when-let [{:keys [grouped summary]}
-                   (binding [storage/*parallel-list-scan?* false]
-                     (group-input plan (parallel/snapshot-id rtx)))]
-          (assoc context :rels [] :late-clauses []
-                 :fused-aggregation grouped
-                 :fused-aggregation-plan summary)))
-      (finally (i/return-rtx lmdb rtx)))))
+  [context {:keys [lmdb stamp] :as plan}]
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (when (view/current? stamp lmdb)
+      (when-let [{:keys [grouped summary]}
+                 (binding [storage/*parallel-list-scan?* false]
+                   (group-input plan (parallel/snapshot-id rtx)))]
+        (assoc context :rels [] :late-clauses []
+               :fused-aggregation grouped
+               :fused-aggregation-plan summary)))))

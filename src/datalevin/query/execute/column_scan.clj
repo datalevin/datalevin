@@ -11,7 +11,6 @@
   "Filter retained scalar columns and project only matching entities."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
    [datalevin.query.execute.pipeline :as pipeline]
@@ -19,7 +18,7 @@
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata])
+   [datalevin.query.view :as view])
   (:import
    [datalevin.db DB]
    [datalevin.parser BindScalar Constant FindColl FindRel
@@ -154,26 +153,26 @@
                                (cols/broad-scan? (:rows %) estimate))
                          (:entries @pool))
                    (not (lmdb/writing? lmdb)))
-          (let [{:keys [schema revision]} (i/schema-snapshot store)]
+          (let [{:keys [schema stamp]} (view/schema-snapshot store)]
             (when-let [{:keys [attrs physical-ir] :as choice}
                        (projection parsed-q schema)]
               (when (and (some #{(:attr anchor)} attrs)
                          (columns/available? pool lmdb attrs 1.0))
                 (assoc choice :database database :store store
-                       :revision revision
+                       :stamp stamp
                        :summary {:operator :column-scan :attributes attrs
                                  :physical-ir physical-ir
                                  :filters (count (:operators physical-ir))
                                  :estimated-input estimate})))))))))
 
 (defn execute
-  [{:keys [^Store store attrs revision physical-ir summary]}]
+  [{:keys [^Store store attrs stamp physical-ir summary]}]
   (let [lmdb (.-lmdb store)]
     (columns/with-input
       (.-column-pool store) store lmdb attrs true
       (fn [parts slots rows snapshot]
         (when (and (cols/broad-scan? rows (:estimated-input summary))
-                   (= revision (metadata/schema-revision lmdb)))
+                   (view/current? stamp lmdb))
           (when-let [{:keys [filters projection]}
                      (pipeline/prepare physical-ir slots parts)]
             (columns/project lmdb snapshot parts slots filters projection)))))))

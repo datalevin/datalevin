@@ -35,7 +35,7 @@
             (db/pending-tx-cache? database)
             (and (u/supports-virtual-threads?)
                  (.isVirtual (Thread/currentThread)))
-            (lmdb/writing? (.-lmdb ^Store (.-store ^DB database))))
+            (db/writing? database))
     (fail! :query-source/unsupported :native-view)))
 
 (defn with-views

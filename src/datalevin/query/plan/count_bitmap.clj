@@ -10,16 +10,13 @@
 (ns ^:no-doc datalevin.query.plan.count-bitmap
   "Count postings restricted by qualifying keys and a scalar presence bitmap."
   (:require
-   [datalevin.binding.cpp :as cpp]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.index :as idx]
-   [datalevin.interface :as i]
-   [datalevin.kv :as kv]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.count-bitmap :as optimizer]
    [datalevin.query.parallel :as parallel]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as scan])
   (:import
    [datalevin.db DB]
@@ -101,17 +98,14 @@
   "Return nil on partition refusal or concurrent publication."
   [^DB database
    {:keys [steps root-index dimension attr rows postings presence-attr
-           presence-rows presence workers schema-revision] :as plan}
+           presence-rows presence workers stamp] :as plan}
    step-execute]
   (let [store (.-store database)
-        lmdb  (.-lmdb ^Store store)
-        raw   (kv/raw-lmdb lmdb)
-        token (db/cache-token store)
-        rtx   (i/get-rtx lmdb)]
-    (try
-      (let [snapshot (parallel/snapshot-id rtx)]
-        (when (and (= (long schema-revision) (metadata/schema-revision lmdb))
-                   (= snapshot (cpp/committed-txn-id raw))
+        lmdb  (.-lmdb ^Store store)]
+    (lmdb/with-read-txn [rtx lmdb :reader]
+      (let [publication (view/publication store rtx)]
+        (when (and (view/current? stamp lmdb)
+                   (view/current? publication store)
                    (optimizer/admit-partitions? database plan))
           (let [scan      (fn [steps]
                             (reduce #(step-execute %2 database %1) nil steps))
@@ -131,12 +125,11 @@
                             #(db/-init-tuples-list database attr r nil true))
                           (ranges
                             lmdb postings (long rows) (* 2 (long workers))))))
-                results   (run-scans lmdb snapshot workers jobs)]
+                results   (run-scans lmdb (:revision publication) workers jobs)]
             ;; Cached tuple reads also have to belong to this publication.
             ;; A newer commit can replace them even while readers are pinned.
             (when (and results
-                       (= snapshot (cpp/committed-txn-id raw))
-                       (= token (db/cache-token store)))
+                       (view/current? publication store))
               (let [[roots dimensions & scans] results
                     keys
                     (qualifying-keys roots dimensions root-index dimension)]
@@ -150,6 +143,4 @@
                       (fn [^long total rows]
                         (Math/addExact total
                                        (count-matches keys presence rows)))
-                      0 (drop (count id-ranges) scans)))))))))
-      (finally
-        (i/return-rtx lmdb rtx)))))
+                      0 (drop (count id-ranges) scans))))))))))))

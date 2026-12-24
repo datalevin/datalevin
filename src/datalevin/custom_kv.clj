@@ -285,16 +285,14 @@
   [args defaults]
   (into (vec args) (drop (count args) defaults)))
 
-(defn- with-snapshot
-  [kv raw f]
-  (let [writing?    (l/writing? raw)
-        rtx         (when-not writing? (i/get-rtx raw))
-        ;; A custom order callback may replace the native writer before the
-        ;; index is read. Readers keep their leased snapshot; writers borrow
-        ;; the collector's current transaction after each callback boundary.
-        current-rtx (if writing? #(deref (l/write-txn raw)) (constantly rtx))]
-    (try (f current-rtx)
-         (finally (when-not writing? (i/return-rtx kv rtx))))))
+(defn- with-current-rtx
+  [raw f]
+  ;; A custom order callback may replace the writer before the index read.
+  ;; Keep the same reader, but resolve the writer after each callback.
+  (if (l/writing? raw)
+    (f #(deref (l/write-txn raw)))
+    (l/with-read-txn [rtx raw :reader]
+      (f (constantly rtx)))))
 
 (defn- decode-field
   [kv opts field supplied current-rtx]
@@ -412,7 +410,7 @@
            {:error :range/invalid-page-size}))
   (let [opts     (i/dbi-opts raw dbi)
         dupsort? (contains? (set (:flags opts)) :dupsort)]
-    (with-snapshot kv raw
+    (with-current-rtx raw
       (fn [current-rtx]
         (let [kr                 (physical-range kv opts :key-type kt kr)
               [kind start stop]  kr
@@ -685,7 +683,7 @@
   (let [opts (i/dbi-opts raw dbi)]
     (if (= op :range-seq)
       (read-range-seq kv raw dbi args opts)
-      (with-snapshot kv raw
+      (with-current-rtx raw
         (fn [current-rtx]
           (case op
             :get-value

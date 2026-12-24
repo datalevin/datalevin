@@ -19,6 +19,7 @@
    [datalevin.query.access.dependency :as dependency]
    [datalevin.query.plan :as plan]
    [datalevin.query.shape :as shape]
+   [datalevin.query.source.common :refer [canonical-columns compare-keys]]
    [datalevin.query.source.contract :as contract :refer [by-variable columns!]]
    [datalevin.query.source.envelope :as envelope]
    [datalevin.query.source.join-cost :as join-cost]
@@ -36,50 +37,6 @@
                                                  (seq x))))
 
 (def ^:private supplies? dependency/supplies?)
-
-(defn- text-compare
-  "Compare Unicode code points, including supplementary characters. Java's
-  UTF-16 string ordering is different for some valid identifiers."
-  [^String a ^String b check!]
-  (loop [i 0
-         j 0
-         n 0]
-    (when (zero? (bit-and n 255)) (check!))
-    (cond
-      (= i (.length a)) (if (= j (.length b)) 0 -1)
-      (= j (.length b)) 1
-      :else             (let [x (.codePointAt a i)
-                              y (.codePointAt b j)]
-                          (if (= x y)
-                            (recur (+ i (Character/charCount x))
-                                   (+ j (Character/charCount y)) (inc n))
-                            (compare x y))))))
-
-(defn- key-tag
-  ^long [x]
-  (cond (nil? x)    0 (integer? x) 1 (symbol? x) 2 (keyword? x) 3
-        (string? x) 4 (vector? x)  5
-        :else       (fail! :query-source/invalid :planning)))
-
-(defn compare-keys
-  "Compare admitted structural identifiers in canonical Unicode/numeric order."
-  ^long [a b check!]
-  (let [tag   (key-tag a)
-        other (key-tag b)]
-    (if (not= tag other) (compare tag other)
-        (case tag
-          0 0
-          1 (compare a b)
-          2 (text-compare (str a) (str b) check!)
-          3 (let [n (compare-keys (namespace a) (namespace b) check!)]
-              (if (zero? n) (text-compare (name a) (name b) check!) n))
-          4 (text-compare a b check!)
-          5 (loop [i 0]
-              (check!)
-              (cond (= i (count a)) (if (= i (count b)) 0 -1)
-                    (= i (count b)) 1
-                    :else (let [c (compare-keys (nth a i) (nth b i) check!)]
-                            (if (zero? c) (recur (inc i)) c))))))))
 
 (defn- canonical-key
   [options]
@@ -551,10 +508,7 @@
                       (unsupported!))
                   known))
               {} possible)
-            columns
-            (->> (vals known)
-                 (sort #(compare-keys (:variable %1) (:variable %2) check!))
-                 vec)
+            columns      (canonical-columns check! (vals known))
             output-token (rt/charge-copy! runtime columns)]
         (try
           (let [output (value/diagnostic-copy columns check!)]

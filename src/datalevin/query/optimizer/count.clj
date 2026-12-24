@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.count
   "Choose access paths for independent terminal joins of an exact count."
   (:require
+   [datalevin.query.view :as view]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -293,8 +294,8 @@
   "Bind raw posting lengths to one execution, including both bridge sides.
   Each consumer selects and prices its own live keys."
   [database {:keys [branches sides directions] :as plan}]
-  (if-let [revision (when (or sides (next branches))
-                      (evidence/revision database))]
+  (if-let [stamp (when (or sides (next branches))
+                   (view/capture database))]
     (let [leaves (if sides (mapcat :branches sides) branches)
           attrs  (keep #(when (#{:indexed :dense :probe} (:access %))
                           (:attr %))
@@ -302,9 +303,8 @@
           shared (into {}
                        (keep (fn [[attr n]]
                                (when (< 1 (long n))
-                                 [attr {:degrees  (LongLongHashMap.)
-                                        :revision revision
-                                        :store    (:store database)}])))
+                                 [attr {:degrees (LongLongHashMap.)
+                                        :stamp   stamp}])))
                        (frequencies (concat attrs (map :attr directions))))
           bind   (fn [{:keys [attr] :as branch}]
                    (if-let [sample (shared attr)]
@@ -320,9 +320,8 @@
 
 (defn- bound-degrees
   [database branch]
-  (when-let [{:keys [degrees revision store]} (::sample branch)]
-    (when (and (identical? store (:store database))
-               (= revision (evidence/revision database)))
+  (when-let [{:keys [degrees stamp]} (::sample branch)]
+    (when (view/current? stamp database)
       degrees)))
 
 (defn- missing-postings
@@ -536,16 +535,13 @@
        :plan (cond-> plan
                (= :hash-join (step-type last-step))
                (assoc :hash-steps steps
-                      :hash-revision (evidence/revision database)
-                      :hash-store (:store database)))}
+                      :hash-stamp (view/capture database)))}
       {:kind :steps :plan {:steps steps :size size} :cost cost})))
 
 (defn current-hash-target?
   "A target bound only covers the reader that supplied it."
-  [database {:keys [hash-store hash-revision]}]
-  (if (and (some? hash-revision)
-           (identical? hash-store (:store database))
-           (= hash-revision (evidence/revision database)))
+  [database {:keys [hash-stamp]}]
+  (if (view/current? hash-stamp database)
     true
     (do (allowance/record! :count-hash-target :stale) false)))
 

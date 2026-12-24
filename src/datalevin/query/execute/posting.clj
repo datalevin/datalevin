@@ -13,7 +13,7 @@
   (:require
    [datalevin.bits :as bits]
    [datalevin.db :as db]
-   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.view :as view]
    [datalevin.query.plan :as plan]
    [datalevin.timeout :as timeout])
   (:import
@@ -137,17 +137,16 @@
   ([database spec prefix budget]
    (trial database spec prefix budget nil))
   ([database spec prefix budget retain-limit]
-   (let [revision (evidence/revision database)
-         result   (scan-indexed database spec prefix budget retain-limit)
-         n        (count prefix)]
+   (let [stamp  (view/capture database)
+         result (scan-indexed database spec prefix budget retain-limit)
+         n      (count prefix)]
      (cond-> (dissoc result :rows)
-       (and revision
+       (and stamp
             (:rows result)
             (= n (:positions result)))
        (assoc :resume
               (fn [db layout input]
-                (when (and (identical? (:store database) (:store db))
-                           (= revision (evidence/revision db))
+                (when (and (view/current? stamp db)
                            (= spec layout)
                            (<= n (count input))
                            (= prefix (subvec input 0 n)))

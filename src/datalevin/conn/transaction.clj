@@ -48,24 +48,35 @@
   "Run a request against the locked connection and publish its report.
   A native commit returns a closed writer, or nil when the plan declines.
   Remote reports use new-db for registration. An owned writer stays private
-  until its enclosing transaction publishes the committed DB."
-  [conn mode execute!]
-  (locking conn
-    (let [before @conn]
-      ;; A structural check avoids a remote freshness probe on every write.
-      (assert (instance? DB before))
-      (when-let [report (execute! before)]
-        (let [result (:db-after report)
-              published
-              (case mode
-                :native
-                (let [kv    (.-lmdb ^Store (:store before))
-                      store (s/transfer (:store result) kv)]
-                  (readable-report report (adopt-reader! before result store)))
-                (:remote :owned)
-                (assoc report :db-after (db/carry-runtime-opts result before)))]
-          (reset! conn (:db-after published))
-          published)))))
+  until its enclosing transaction publishes the committed DB.
+
+  For an acknowledgement, check listeners under the same lock as listen!.
+  With no listeners the server can return just the updated DB."
+  ([conn mode execute!] (run-report! conn mode execute! nil))
+  ([conn mode execute! acknowledge!]
+   (locking conn
+     (let [before @conn]
+       ;; A structural check avoids a remote freshness probe on every write.
+       (assert (instance? DB before))
+       (if (and acknowledge!
+                (empty? (some-> (:listeners (meta conn)) deref)))
+         (do
+           (reset! conn (acknowledge! before))
+           nil)
+         (when-let [report (execute! before)]
+           (let [result (:db-after report)
+                 published
+                 (case mode
+                   :native
+                   (let [kv    (.-lmdb ^Store (:store before))
+                         store (s/transfer (:store result) kv)
+                         after (adopt-reader! before result store)]
+                     (readable-report report after))
+                   (:remote :owned)
+                   (assoc report :db-after
+                          (db/carry-runtime-opts result before)))]
+             (reset! conn (:db-after published))
+             published)))))))
 
 (defn- publish-local-db
   "Publish the final writer view when its counters describe the surviving

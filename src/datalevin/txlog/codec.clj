@@ -320,6 +320,52 @@
           :checksum    checksum
           :body        body})))))
 
+(defn- begin-slot!
+  ^ByteBuffer [^ByteBuffer slot ^bytes magic ^long major]
+  (big-endian-buffer! slot)
+  (.put slot magic)
+  (.put slot (byte major))
+  (.put slot (byte 0))        ; flags
+  (.putShort slot (short 0))) ; reserved
+
+(defn- slot-checksum
+  "CRC32C covers the whole slot except the trailing checksum itself."
+  ^long [^ByteBuffer slot]
+  (let [^CRC32C crc (.get tl-crc32c)]
+    (.reset crc)
+    (.update crc (.array slot) (.arrayOffset slot) (- (.limit slot) 4))
+    (.getValue crc)))
+
+(defn- frame-slot!
+  ^ByteBuffer [^ByteBuffer slot]
+  (put-u32 slot (slot-checksum slot))
+  (.flip slot))
+
+(defn- unframe-slot
+  "Validate the framing and return the buffer positioned at the first field,
+  the format major and the unsigned checksum."
+  [^bytes data ^long size ^bytes magic label]
+  (when-not (= (alength data) size)
+    (throw (ex-info (str "Invalid txn-log " label " slot size")
+                    {:size (alength data) :expected size})))
+  (let [slot        (big-endian-buffer! (ByteBuffer/wrap data))
+        payload-end (int (- size 4))
+        expected    (bit-and 0xffffffff (.getInt slot payload-end))
+        actual      (slot-checksum slot)
+        prefix      (byte-array 4)]
+    (when-not (= expected actual)
+      (throw (ex-info (str "Txn-log " label " slot checksum mismatch")
+                      {:expected expected :actual actual})))
+    (.limit slot payload-end)
+    (.get slot prefix)
+    (when-not (Arrays/equals prefix magic)
+      (throw (ex-info (str "Invalid txn-log " label " slot magic")
+                      {:magic (vec prefix)})))
+    (let [major (bit-and 0xff (int (.get slot)))]
+      (.get slot)      ; flags
+      (.getShort slot) ; reserved
+      [slot major expected])))
+
 (defn encode-meta-slot
   [{:keys [revision
            last-committed-lsn
@@ -335,65 +381,39 @@
          segment-id 0
          segment-offset 0
          updated-ms 0}}]
-  (let [payload (big-endian-buffer! (ByteBuffer/allocate
-                                      meta-slot-payload-size))]
-    (.put payload ^bytes meta-magic-bytes)
-    (.put payload (byte meta-format-major))
-    (.put payload (byte 0x00))
-    (.putShort payload (short 0))
-    (.putLong payload (long revision))
-    (.putLong payload (long last-committed-lsn))
-    (.putLong payload (long last-durable-lsn))
-    (.putLong payload (long last-applied-lsn))
-    (.putLong payload (long segment-id))
-    (.putLong payload (long segment-offset))
-    (.putLong payload (long updated-ms))
-    (let [^bytes payload-bytes
-          (.array payload)
-          slot (big-endian-buffer! (ByteBuffer/allocate meta-slot-size))]
-      (.put slot payload-bytes)
-      (put-u32 slot (crc32c payload-bytes))
-      (.array slot))))
+  (let [slot (begin-slot! (ByteBuffer/allocate meta-slot-size)
+                          meta-magic-bytes meta-format-major)]
+    (.putLong slot (long revision))
+    (.putLong slot (long last-committed-lsn))
+    (.putLong slot (long last-durable-lsn))
+    (.putLong slot (long last-applied-lsn))
+    (.putLong slot (long segment-id))
+    (.putLong slot (long segment-offset))
+    (.putLong slot (long updated-ms))
+    (.array (frame-slot! slot))))
 
 (defn decode-meta-slot-bytes
   [^bytes slot-bytes]
-  (when-not (= (alength slot-bytes) meta-slot-size)
-    (raise "Invalid txn-log meta slot size"
-           {:size (alength slot-bytes) :expected meta-slot-size}))
-  (let [payload        (Arrays/copyOfRange slot-bytes 0 meta-slot-payload-size)
-        checksum-buf   (big-endian-buffer!
-                        (ByteBuffer/wrap slot-bytes meta-slot-payload-size 4))
-        expected-check (long (read-int-unsigned checksum-buf))
-        actual-check   (long (bit-and 0xffffffff (long (crc32c payload))))]
-    (when-not (= expected-check actual-check)
-      (raise "Txn-log meta slot checksum mismatch"
-             {:expected expected-check :actual actual-check}))
-    (let [bf    (big-endian-buffer! (ByteBuffer/wrap payload))
-          magic (byte-array 4)]
-      (.get bf magic)
-      (when-not (Arrays/equals magic ^bytes meta-magic-bytes)
-        (raise "Invalid txn-log meta slot magic" {:magic (vec magic)}))
-      (let [major              (bit-and 0xff (int (.get bf)))
-            _flags             (bit-and 0xff (int (.get bf)))
-            _reserved          (.getShort bf)
-            revision           (.getLong bf)
-            last-committed-lsn (.getLong bf)
-            last-durable-lsn   (.getLong bf)
-            last-applied-lsn   (.getLong bf)
-            segment-id         (.getLong bf)
-            segment-offset     (.getLong bf)
-            updated-ms         (.getLong bf)]
-        (when-not (= major meta-format-major)
-          (raise "Unsupported txn-log meta slot format major"
-                 {:major major :expected meta-format-major}))
-        {:revision revision
-         :last-committed-lsn last-committed-lsn
-         :last-durable-lsn last-durable-lsn
-         :last-applied-lsn last-applied-lsn
-         :segment-id segment-id
-         :segment-offset segment-offset
-         :updated-ms updated-ms
-         :checksum expected-check}))))
+  (let [[^ByteBuffer slot major checksum]
+        (unframe-slot slot-bytes meta-slot-size meta-magic-bytes "meta")]
+    (when-not (= major meta-format-major)
+      (raise "Unsupported txn-log meta slot format major"
+             {:major major :expected meta-format-major}))
+    (let [revision           (.getLong slot)
+          last-committed-lsn (.getLong slot)
+          last-durable-lsn   (.getLong slot)
+          last-applied-lsn   (.getLong slot)
+          segment-id         (.getLong slot)
+          segment-offset     (.getLong slot)
+          updated-ms         (.getLong slot)]
+      {:revision           revision
+       :last-committed-lsn last-committed-lsn
+       :last-durable-lsn   last-durable-lsn
+       :last-applied-lsn   last-applied-lsn
+       :segment-id         segment-id
+       :segment-offset     segment-offset
+       :updated-ms         updated-ms
+       :checksum           checksum})))
 
 (defn write-commit-marker-slot!
   "Encode into a reusable big-endian heap buffer. Fields are revision, applied
@@ -402,10 +422,8 @@
   [^ByteBuffer slot ^longs fields]
   (.clear slot)
   (.limit slot commit-marker-slot-size)
-  (.put slot ^bytes commit-marker-magic-bytes)
-  (.put slot (byte (if (pos? (aget fields 7)) 2 1)))
-  (.put slot (byte 0))
-  (.putShort slot (short 0))
+  (begin-slot! slot commit-marker-magic-bytes
+               (if (pos? (aget fields 7)) commit-marker-format-major 1))
   (.putLong slot (aget fields 0))
   (.putLong slot (aget fields 1))
   (.putLong slot (aget fields 2))
@@ -413,12 +431,7 @@
   (put-u32 slot (aget fields 4))
   (.putLong slot (aget fields 5))
   (.putLong slot (aget fields 7))
-  (let [^CRC32C crc (.get tl-crc32c)]
-    (.reset crc)
-    (.update crc (.array slot) (.arrayOffset slot)
-             commit-marker-slot-payload-size)
-    (put-u32 slot (.getValue crc)))
-  (.flip slot))
+  (frame-slot! slot))
 
 (defn new-commit-metadata
   "Create the environment-owned scratch used by internal WAL metadata puts."
@@ -458,73 +471,45 @@
          txlog-record-offset 0
          txlog-record-crc 0
          updated-ms 0}}]
-  (let [payload (big-endian-buffer!
-                 (ByteBuffer/allocate commit-marker-slot-payload-size))]
-    (.put payload ^bytes commit-marker-magic-bytes)
-    (.put payload (byte (if txlog-record-end 2 1)))
-    (.put payload (byte 0x00))
-    (.putShort payload (short 0))
-    (.putLong payload (long revision))
-    (.putLong payload (long applied-lsn))
-    (.putLong payload (long txlog-segment-id))
-    (.putLong payload (long txlog-record-offset))
-    (put-u32 payload (long txlog-record-crc))
-    (.putLong payload (long updated-ms))
-    (.putLong payload (long (or txlog-record-end 0)))
-    (let [^bytes payload-bytes (.array payload)
-          slot
-          (big-endian-buffer! (ByteBuffer/allocate commit-marker-slot-size))]
-      (.put slot payload-bytes)
-      (put-u32 slot (crc32c payload-bytes))
-      (.array slot))))
+  (let [major (if txlog-record-end commit-marker-format-major 1)
+        slot  (begin-slot! (ByteBuffer/allocate commit-marker-slot-size)
+                           commit-marker-magic-bytes major)]
+    (.putLong slot (long revision))
+    (.putLong slot (long applied-lsn))
+    (.putLong slot (long txlog-segment-id))
+    (.putLong slot (long txlog-record-offset))
+    (put-u32 slot (long txlog-record-crc))
+    (.putLong slot (long updated-ms))
+    (.putLong slot (long (or txlog-record-end 0)))
+    (.array (frame-slot! slot))))
 
 (defn decode-commit-marker-slot-bytes
   [^bytes slot-bytes]
-  (when-not (= (alength slot-bytes) commit-marker-slot-size)
-    (raise "Invalid txn-log commit marker slot size"
-           {:size (alength slot-bytes)
-            :expected commit-marker-slot-size}))
-  (let [payload        (Arrays/copyOfRange slot-bytes 0
-                                           commit-marker-slot-payload-size)
-        checksum-buf   (big-endian-buffer!
-                        (ByteBuffer/wrap slot-bytes
-                                         commit-marker-slot-payload-size
-                                         4))
-        expected-check (long (read-int-unsigned checksum-buf))
-        actual-check   (long (bit-and 0xffffffff (long (crc32c payload))))]
-    (when-not (= expected-check actual-check)
-      (raise "Txn-log commit marker slot checksum mismatch"
-             {:expected expected-check :actual actual-check}))
-    (let [bf    (big-endian-buffer! (ByteBuffer/wrap payload))
-          magic (byte-array 4)]
-      (.get bf magic)
-      (when-not (Arrays/equals magic ^bytes commit-marker-magic-bytes)
-        (raise "Invalid txn-log commit marker slot magic" {:magic (vec magic)}))
-      (let [major               (bit-and 0xff (int (.get bf)))
-            _flags              (bit-and 0xff (int (.get bf)))
-            _reserved           (.getShort bf)
-            revision            (.getLong bf)
-            applied-lsn         (.getLong bf)
-            txlog-segment-id    (.getLong bf)
-            txlog-record-offset (.getLong bf)
-            txlog-record-crc    (long (read-int-unsigned bf))
-            updated-ms          (.getLong bf)]
-        (when-not (<= 1 major commit-marker-format-major)
-          (raise "Unsupported txn-log commit marker format major"
-                 {:major major :expected commit-marker-format-major}))
-        (let [end (when (= major 2) (.getLong bf))]
-          (when (and end
-                     (< (long end) txlog-record-offset))
-            (raise "Invalid WAL marker end offset" {:offset txlog-record-offset
-                                                    :end end}))
-          (cond-> {:revision revision
-                   :applied-lsn applied-lsn
-                   :txlog-segment-id txlog-segment-id
-                   :txlog-record-offset txlog-record-offset
-                   :txlog-record-crc txlog-record-crc
-                   :updated-ms updated-ms
-                   :checksum expected-check}
-            end (assoc :txlog-record-end end)))))))
+  (let [[^ByteBuffer slot major checksum]
+        (unframe-slot slot-bytes commit-marker-slot-size
+                      commit-marker-magic-bytes "commit marker")]
+    (when-not (<= 1 (long major) commit-marker-format-major)
+      (raise "Unsupported txn-log commit marker format major"
+             {:major major :expected commit-marker-format-major}))
+    (let [revision            (.getLong slot)
+          applied-lsn         (.getLong slot)
+          txlog-segment-id    (.getLong slot)
+          txlog-record-offset (.getLong slot)
+          txlog-record-crc    (long (read-int-unsigned slot))
+          updated-ms          (.getLong slot)
+          end                 (when (= major 2) (.getLong slot))]
+      (when (and end
+                 (< (long end) txlog-record-offset))
+        (raise "Invalid WAL marker end offset"
+               {:offset txlog-record-offset :end end}))
+      (cond-> {:revision            revision
+               :applied-lsn         applied-lsn
+               :txlog-segment-id    txlog-segment-id
+               :txlog-record-offset txlog-record-offset
+               :txlog-record-crc    txlog-record-crc
+               :updated-ms          updated-ms
+               :checksum            checksum}
+        end (assoc :txlog-record-end end)))))
 
 (defn ensure-fast-list
   ^FastList [x]

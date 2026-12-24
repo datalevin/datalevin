@@ -13,6 +13,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [clojure.edn :as edn]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.parser :as dp]
    [datalevin.prepared :as prepared]
    [datalevin.query.cache :as qcache]
@@ -168,19 +169,19 @@
   ([store query inputs execute]
    (remote-query-result store query inputs nil execute))
   ([store query inputs validate execute]
-   (db/check-remote-read! store)
+   (cache/check-remote-read! store)
    ;; Secondary indexes, server functions and UDF registries can change without
    ;; a source transaction. Their result tokens are only available on the
    ;; server.
    ;; Inputs can supply index calls through rules or nested queries.
    (if (and *cache?*
             qcache/*cache?*
-            (db/cache-active? store)
+            (cache/cache-active? store)
             (not-any? #(and (symbol? %)
                             (or (namespace %) (= 'udf %)
                                 (contains? qresolve/tuple-producing-fns %)))
                       (tree-seq coll? seq [query inputs])))
-     (db/cached-remote-read store [:q query inputs] validate execute)
+     (cache/cached-remote-read store [:q query inputs] validate execute)
      (execute))))
 
 (defn q

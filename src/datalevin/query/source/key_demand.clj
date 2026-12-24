@@ -15,6 +15,7 @@
    [clojure.set :as set]
    [datalevin.parser :as parser]
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.relational :as relational]
@@ -108,15 +109,6 @@
    :producers (mapv #(assoc %1 :initial %2) producers plans)
    :stats     (atom {:windows 0 :qualified-keys 0 :fallback? false})})
 
-(defn- optional-schedule
-  [f]
-  (try
-    (f)
-    (catch clojure.lang.ExceptionInfo e
-      (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                     (= :planning (:phase (ex-data e))))
-        (throw e)))))
-
 (defn- union-demand!
   [runtime by-id normal root changed planning groups limit]
   (when (and (<= (long limit) 256)
@@ -158,7 +150,7 @@
               (let [chosen  (into {} (map (juxt :id identity)) variants)
                     root-id (get-in root [:region :region-id])
                     bound-root
-                    (optional-schedule
+                    (optional-plan
                       #(access/schedule-work!
                          runtime root [column]
                          (mapv (fn [op] (get chosen (:id op) op))

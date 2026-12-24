@@ -156,7 +156,9 @@
 
 (defonce ^:private shared-local-stores (atom {}))
 
-(defn- shared-local-store-key
+(defn ^:no-doc shared-local-store-key
+  "Create the local directory if needed and return its canonical registry key.
+  Remote URIs and non-string inputs have no shared local key."
   [dir]
   (when (and (string? dir)
              (not (remote/dtlv-uri? dir)))
@@ -362,10 +364,17 @@
     (ensure-current! this)
     this))
 
+(def ^:private ^:const region-store-slot 0)
+(def ^:private ^:const region-datoms-slot 1)
+(def ^:private ^:const region-bounds-slot 2)
+(def ^:private ^:const region-kinds-slot 3)
+(def ^:private ^:const region-attrs-slot 4)
+(def ^:private ^:const region-schema-slot 5)
+(def ^:private ^:const frozen-attrs-slot 6)
+
 (deftype ^:no-doc WriteGroup
   [lmdb owner ^longs metadata ^FastList datom-batches ^objects attr-cache
-   ^FastList storage-datoms ^objects storage-context ^LongObjectHashMap
-   scalar-pending
+   ^objects storage-context ^LongObjectHashMap scalar-pending
    ^boolean retain-cache-datoms?])
 
 (def ^:dynamic *write-group* nil)
@@ -398,13 +407,11 @@
   ([lmdb] (write-group lmdb true))
   ([lmdb retain-cache-datoms?]
    {:pre [(lmdb/writing? lmdb)]}
-   (WriteGroup. lmdb (Thread/currentThread) (long-array [-1 0 0]) (FastList.)
-                ;; Storage context holds the store, region, independent EID
-                ;; bounds, operation kinds, active attributes, schema snapshot,
-                ;; and frozen attributes for seeding the next region.
-                (object-array 2) (FastList.) (object-array 7)
-                (LongObjectHashMap. 8)
-                (boolean retain-cache-datoms?))))
+   (let [context (object-array 7)]
+     (aset context region-datoms-slot (FastList.))
+     (WriteGroup. lmdb (Thread/currentThread) (long-array [-1 0 0]) (FastList.)
+                  (object-array 2) context (LongObjectHashMap. 8)
+                  (boolean retain-cache-datoms?)))))
 
 (defn ^:no-doc write-group-metadata
   "Return the final metadata pair for a native writing group."
@@ -463,6 +470,21 @@
                          [field `(if ~view (~accessor ~view) ~field)]))
                      fields)]
        ~@body)))
+
+(defn- filtered-datom-range
+  "Scan inclusive bounds in traversal order against one schema snapshot."
+  [lmdb schema attrs index pred direction start end scan-range]
+  (with-read-schema [schema attrs]
+    (let [back? (identical? direction :closed-back)]
+      (scan-range
+        lmdb (index->dbi index)
+        (datom-pred->kv-pred lmdb attrs index pred)
+        [direction (index->k index lmdb schema start back?)
+         (index->k index lmdb schema end (not back?))]
+        (index->ktype index)
+        [direction (index->v index lmdb schema start back?)
+         (index->v index lmdb schema end (not back?))]
+        (index->vtype index)))))
 
 (defn- read-ea-first-value
   [lmdb schema e a decode]
@@ -1198,44 +1220,20 @@
         true)))
 
   (head-filter [_ index pred low-datom high-datom]
-    (with-read-schema [schema attrs]
-      (list-range-some
-        lmdb (index->dbi index)
-        (datom-pred->kv-pred lmdb attrs index pred)
-        [:closed (index->k index lmdb schema low-datom false)
-         (index->k index lmdb schema high-datom true)] (index->ktype index)
-        [:closed (index->v index lmdb schema low-datom false)
-         (index->v index lmdb schema high-datom true)] (index->vtype index))))
+    (filtered-datom-range lmdb schema attrs index pred
+                          :closed low-datom high-datom list-range-some))
 
   (tail-filter [_ index pred high-datom low-datom]
-    (with-read-schema [schema attrs]
-      (list-range-some
-        lmdb (index->dbi index)
-        (datom-pred->kv-pred lmdb attrs index pred)
-        [:closed-back (index->k index lmdb schema high-datom true)
-         (index->k index lmdb schema low-datom false)] (index->ktype index)
-        [:closed-back (index->v index lmdb schema high-datom true)
-         (index->v index lmdb schema low-datom false)] (index->vtype index))))
+    (filtered-datom-range lmdb schema attrs index pred
+                          :closed-back high-datom low-datom list-range-some))
 
   (slice-filter [_ index pred low-datom high-datom]
-    (with-read-schema [schema attrs]
-      (list-range-keep
-        lmdb (index->dbi index)
-        (datom-pred->kv-pred lmdb attrs index pred)
-        [:closed (index->k index lmdb schema low-datom false)
-         (index->k index lmdb schema high-datom true)] (index->ktype index)
-        [:closed (index->v index lmdb schema low-datom false)
-         (index->v index lmdb schema high-datom true)] (index->vtype index))))
+    (filtered-datom-range lmdb schema attrs index pred
+                          :closed low-datom high-datom list-range-keep))
 
   (rslice-filter [_ index pred high-datom low-datom]
-    (with-read-schema [schema attrs]
-      (list-range-keep
-        lmdb (index->dbi index)
-        (datom-pred->kv-pred lmdb attrs index pred)
-        [:closed-back (index->k index lmdb schema high-datom true)
-         (index->k index lmdb schema low-datom false)] (index->ktype index)
-        [:closed-back (index->v index lmdb schema high-datom true)
-         (index->v index lmdb schema low-datom false)] (index->vtype index))))
+    (filtered-datom-range lmdb schema attrs index pred
+                          :closed-back high-datom low-datom list-range-keep))
 
   (ave-tuples [store out attr val-range]
     (.ave-tuples store out attr val-range nil false nil))
@@ -2881,21 +2879,22 @@
   "Give each region a mutable table. Reuse read-only entries until schema
   identity changes, then resolve the known attributes against the new schema."
   ^HashMap [^objects context store-schema]
-  (let [attrs        (aget context 4)
-        same-schema? (identical? store-schema (aget context 5))]
+  (let [attrs        (aget context region-attrs-slot)
+        previous     (aget context region-schema-slot)
+        same-schema? (identical? store-schema previous)]
     (if (and attrs
              same-schema?)
       attrs
-      (let [^HashMap previous (or attrs (aget context 6))
-            updated           (HashMap.)]
-        (when previous
+      (let [^HashMap seed (or attrs (aget context frozen-attrs-slot))
+            updated       (HashMap.)]
+        (when seed
           (if same-schema?
-            (.putAll updated previous)
-            (doseq [attr (.keySet previous)]
+            (.putAll updated seed)
+            (doseq [attr (.keySet seed)]
               (.put updated attr (group-storage-attr-info store-schema attr)))))
-        (aset context 4 updated)
-        (aset context 5 store-schema)
-        (aset context 6 nil)
+        (aset context region-attrs-slot updated)
+        (aset context region-schema-slot store-schema)
+        (aset context frozen-attrs-slot nil)
         updated))))
 
 (defn ^:no-doc seed-group-storage-attributes!
@@ -2907,9 +2906,10 @@
     (when (and (identical? store-schema captured-schema)
                (not (cd/custom-schema? store-schema)))
       (when-let [^WriteGroup group (current-write-group (.-lmdb store))]
-        (let [^objects context (.-storage-context group)]
-          (when (or (nil? (aget context 4))
-                    (not (identical? store-schema (aget context 5))))
+        (let [^objects context (.-storage-context group)
+              previous         (aget context region-schema-slot)]
+          (when (or (nil? (aget context region-attrs-slot))
+                    (not (identical? store-schema previous)))
             (seed-storage-attributes!
               (group-storage-attrs! context store-schema) store-schema
               captured-schema bindings)))))))
@@ -3072,24 +3072,26 @@
            ;; Demanding a one-shot source can invoke caller code under the
            ;; writer.
            (when (identical? store-schema (schema store))
-             (let [^FastList pending (or (aget context 1)
-                                         (.-storage-datoms group))
-                   first?            (.isEmpty pending)
-                   ^longs metadata   (.-metadata group)
+             (let [^longs metadata (.-metadata group)
                    modified-ms
                    (long (max (long (observed-state-sync-ms store))
                               (System/currentTimeMillis)))]
                (aset metadata 0 (long (.advance-max-tx store)))
                (aset metadata 1 modified-ms)
-               (aset context 0 store)
-               (aset context 3
-                     (Long/valueOf (bit-or (long (or (aget context 3) 0))
-                                           (long kinds))))
                (when-not (.isEmpty request)
-                 (.addAll pending request)
-                 (aset context 2 (if first? bounds
-                                     (merge-storage-bounds (aget context 2)
-                                                           bounds)))
+                 (let [^FastList pending (aget context region-datoms-slot)
+                       first?            (.isEmpty pending)
+                       prior             (aget context region-kinds-slot)
+                       prefix            (aget context region-bounds-slot)]
+                   (.addAll pending request)
+                   (aset context region-store-slot store)
+                   (aset context region-kinds-slot
+                         (Long/valueOf (bit-or (long (or prior 0))
+                                               (long kinds))))
+                   (aset context region-bounds-slot
+                         (if first?
+                           bounds
+                           (merge-storage-bounds prefix bounds))))
                  ((lmdb/storage-staged native)))
                modified-ms))))))))
 
@@ -3184,7 +3186,7 @@
 
 (defn- group-storage-store
   [^objects context lmdb]
-  (let [store (aget context 0)]
+  (let [store (aget context region-store-slot)]
     (if (seq (:db/noindex (rschema store)))
       ;; The staging request may already have expired. Schema refresh belongs
       ;; to the batch's writer, while encoding uses the resulting schema only.
@@ -3204,33 +3206,32 @@
   "Reset the pending region only after encoding or freezing succeeds."
   [^WriteGroup group lmdb mode compact-eav?]
   (let [^objects context (.-storage-context group)
-        ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
+        ^FastList datoms (aget context region-datoms-slot)]
     (when-not (.isEmpty datoms)
       (let [store-schema (schema (group-storage-store context lmdb))
             attrs        (group-storage-attrs! context store-schema)
-            compacted    (compact-group-storage-datoms
-                           datoms (long (aget context 3)) (aget context 2))
+            kinds        (long (aget context region-kinds-slot))
+            bounds       (aget context region-bounds-slot)
+            compacted    (compact-group-storage-datoms datoms kinds bounds)
             result
             (case mode
               :eager
               (let [rows (encode-group-storage-datoms
                            store-schema compacted attrs)]
-                ;; The writer can reuse both the list and the attribute table.
                 (.clear datoms)
                 rows)
 
               :freeze
               (let [plan (frozen-storage-plan
                            store-schema compacted attrs compact-eav?)]
-                ;; The encoder may still read both. Replace the list and keep
-                ;; the table as a read-only seed for the next region.
-                (aset context 1 (FastList. 0))
-                (aset context 4 nil)
-                (aset context 6 attrs)
+                ;; Only a frozen plan can still read the list and table.
+                (aset context region-datoms-slot (FastList. 0))
+                (aset context region-attrs-slot nil)
+                (aset context frozen-attrs-slot attrs)
                 plan))]
-        (aset context 0 nil)
-        (aset context 2 nil)
-        (aset context 3 nil)
+        (aset context region-store-slot nil)
+        (aset context region-bounds-slot nil)
+        (aset context region-kinds-slot nil)
         result))))
 
 (defn ^:no-doc take-group-storage-rows!
@@ -4356,9 +4357,8 @@
 
 (defn- close-store-resources!
   [^Store this]
-  (let [lock (.writeLock ^ReentrantReadWriteLock (.-lifecycle-lock this))]
-    (.lock lock)
-    (try
+  (try
+    (u/with-lock (.writeLock ^ReentrantReadWriteLock (.-lifecycle-lock this))
       (when-not (closed-kv? (.-lmdb this))
         (doseq [indices [(.-vector-indices this) (.-embedding-indices this)]
                 index   (vals indices)
@@ -4369,11 +4369,10 @@
           (doseq [provider (vals (.-embedding-providers this))
                   :when (nil? (.put closed-providers provider true))]
             (emb/close-provider provider)))
-        (close-kv (.-lmdb this)))
-      (finally
-        (.unlock lock)
-        (columns/close! (.-column-pool this))
-        (plan-cache/evict-store! this)))))
+        (close-kv (.-lmdb this))))
+    (finally
+      (columns/close! (.-column-pool this))
+      (plan-cache/evict-store! this))))
 
 (defn- release-shared-local-store!
   [^Store store]

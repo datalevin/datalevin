@@ -98,7 +98,7 @@
       1 (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples)
                            sink)
       (if (or (not storage/*parallel-list-scan?*)
-              (pipeline/writing? db))
+              (db/writing? db))
         (let [input (reduce
                       #(step-execute %2 db %1)
                       tuples (pop join-steps))]
@@ -147,7 +147,7 @@
               (instance? DB database)
               (instance? Store (:store database))
               (not (db/pending-tx-cache? database))
-              (not (pipeline/writing? database)))
+              (not (db/writing? database)))
      (let [^Store store (:store database)
            pool         (.-column-pool store)]
        (when (seq (:entries @pool))

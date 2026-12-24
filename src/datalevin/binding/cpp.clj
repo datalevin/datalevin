@@ -882,7 +882,7 @@
   (stat
     [this dbi-name]
     (.check-ready this)
-    (let [^Rtx rtx (if writing? @(l/write-txn this) (.get-rtx this))]
+    (l/with-read-txn [^Rtx rtx this]
       (try
         ;; Environment statistics use the latest commit. Open the unnamed
         ;; tree on this transaction to keep both arities on the same view.
@@ -897,30 +897,28 @@
             (finally (when-not dbi-name (.close db)))))
         (catch Exception e
           (scan/record-native-read-failure! this e)
-          (raise "Fail to get statistics: " e {:dbi dbi-name}))
-        (finally (when-not writing? (.return-rtx this rtx))))))
+          (raise "Fail to get statistics: " e {:dbi dbi-name})))))
 
   (entries
     [this dbi-name]
     (.check-ready this)
     (let [^DBI dbi (.get-dbi this dbi-name)
-          ^Rtx rtx (if writing? @(l/write-txn this) (.get-rtx this))
-          ^Dbi db  (.-db dbi)
-          ^Txn txn (.-txn rtx)]
-      (try
-        (if (.-counted? dbi)
-          (with-open [^LongPointer ptr (LongPointer. 1)]
-            (Util/checkRc
-              (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr))
-            (.get ptr))
-          (let [^Stat stat (Stat/create txn db)
-                entries    (.ms_entries ^DTLV$MDB_stat (.get stat))]
-            (.close stat)
-            entries))
-        (catch Exception e
-          (scan/record-native-read-failure! this e)
-          (raise "Fail to get entries: " (ex-message e) {:dbi dbi-name}))
-        (finally (when-not writing? (.return-rtx this rtx))))))
+          ^Dbi db  (.-db dbi)]
+      (l/with-read-txn [^Rtx rtx this]
+        (try
+          (let [^Txn txn (.-txn rtx)]
+            (if (.-counted? dbi)
+              (with-open [^LongPointer ptr (LongPointer. 1)]
+                (Util/checkRc
+                  (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr))
+                (.get ptr))
+              (let [^Stat stat (Stat/create txn db)
+                    entries    (.ms_entries ^DTLV$MDB_stat (.get stat))]
+                (.close stat)
+                entries)))
+          (catch Exception e
+            (scan/record-native-read-failure! this e)
+            (raise "Fail to get entries: " (ex-message e) {:dbi dbi-name}))))))
 
   (open-transact-kv
     [this]

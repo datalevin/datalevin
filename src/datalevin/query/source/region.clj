@@ -6,6 +6,7 @@
    [clojure.set :as set]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
+   [datalevin.query.source.common :refer [head-vars retain-all!]]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.expression :as expression]
@@ -80,10 +81,6 @@
                           inputs)
                 node)))
           clauses)))
-
-(defn- head-vars [branch]
-  (mapv :symbol (concat (get-in branch [:vars :required])
-                        (get-in branch [:vars :free]))))
 
 (defn- ordered-positions? [positions width ^long required]
   ;; Required rule arguments occupy positions 0 through required - 1.
@@ -901,9 +898,8 @@
                                                       (context-for %)
                                                       available-inputs maximum
                                                       index)
-                                    sources)
-                    held      @tokens]
-                (rt/own! runtime #(run! control/release! held))
+                                    sources)]
+                (retain-all! runtime @tokens)
                 requests)))
           (catch Throwable e (run! control/release! @tokens) (throw e))
           (finally (control/release! scratch)))))))

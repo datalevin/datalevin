@@ -191,35 +191,44 @@
                  (assoc! acc sym idx)))
         acc))))
 
+(defn- append-distinct!
+  [^FastList out ^QueryKey$KeySet seen ^List tuples]
+  (dotimes [i (.size tuples)]
+    (let [tuple (.get tuples i)]
+      (when (.add seen (wrap-array tuple))
+        (.add out tuple))))
+  out)
+
+(defn- append-reordered!
+  "Copy tuples into the destination layout, including gaps in sparse layouts.
+  When supplied, seen compares the complete destination tuples."
+  [^FastList out ^QueryKey$KeySet seen dest-attrs src-attrs ^List tuples]
+  (let [n          (count src-attrs)
+        ^ints from (int-array n)
+        ^ints to   (int-array n)
+        width      (attrs-tuple-length dest-attrs)]
+    (loop [i       0
+           entries (seq src-attrs)]
+      (when entries
+        (let [[sym idx] (first entries)]
+          (aset from i (int idx))
+          (aset to i (int (dest-attrs sym)))
+          (recur (unchecked-inc i) (next entries)))))
+    (dotimes [i (.size tuples)]
+      (let [^objects src (.get tuples i)
+            tuple        (object-array width)]
+        (dotimes [j n]
+          (aset tuple (aget to j) (aget src (aget from j))))
+        (when (or (nil? seen) (.add seen (wrap-array tuple)))
+          (.add out tuple))))
+    out))
+
 (defn- sum-rel*
   [attrs-a ^List tuples-a attrs-b ^List tuples-b deadline]
-  (let [n            (count attrs-b)
-        ^ints idxs-b (int-array n)
-        ^ints idxs-a (int-array n)
-        _            (loop [i       0,
-                            entries (seq attrs-b)]
-                       (when entries
-                         (let [[sym idx-b] (first entries)]
-                           (aset idxs-b i (int idx-b))
-                           (aset idxs-a i (int (attrs-a sym)))
-                           (recur (unchecked-inc i) (next entries)))))
-        tlen         (attrs-tuple-length attrs-a)
-        size-a       (.size tuples-a)
-        size-b       (.size tuples-b)]
-    (if (< 0 size-b)
-      (relation!
-        attrs-a
-        (let [res (FastList. (+ size-a size-b))]
-          (.addAll res tuples-a)
-          (dotimes [i size-b]
-            (let [^objects tuple-b (.get tuples-b i)
-                  ^objects tuple   (object-array tlen)]
-              (dotimes [j n]
-                (aset tuple (aget idxs-a j) (aget tuple-b (aget idxs-b j))))
-              (.add res tuple)))
-          res)
-        deadline)
-      (relation! attrs-a tuples-a deadline))))
+  (let [out (FastList. (+ (.size tuples-a) (.size tuples-b)))]
+    (.addAll out tuples-a)
+    (append-reordered! out nil attrs-a attrs-b tuples-b)
+    (relation! attrs-a out deadline)))
 
 (defn sum-rel
   ([] (relation! {} (FastList.)))
@@ -258,18 +267,12 @@
 
 (defn dedupe-rel
   [rel]
-  (let [tuples ^List (:tuples rel)]
+  (let [^List tuples (:tuples rel)]
     (if (or (nil? tuples) (zero? (.size tuples)))
       rel
       (assoc rel :tuples
-             (let [size (.size tuples)
-                   tset (QueryKey$KeySet. size)
-                   new  (FastList.)]
-               (dotimes [i size]
-                 (let [t (.get tuples i)]
-                   (when (.add tset (wrap-array t))
-                     (.add new t))))
-               new)))))
+             (append-distinct! (FastList.) (QueryKey$KeySet. (.size tuples))
+                               tuples)))))
 
 (defn project-distinct
   "Physically project `rel` to `vars` and retain one tuple per distinct key.
@@ -342,68 +345,30 @@
   ([] (relation! {} (FastList.)))
   ([a] a)
   ([a b]
-   (let [attrs-a  (:attrs a)
-         attrs-b  (:attrs b)
-         tuples-a (:tuples a)
-         tuples-b (:tuples b)]
+   (let [attrs-a        (:attrs a)
+         attrs-b        (:attrs b)
+         same-layout?   (= attrs-a attrs-b)
+         ^List tuples-a (:tuples a)
+         ^List tuples-b (:tuples b)]
      (cond
-       (or (nil? tuples-a) (zero? (.size ^List tuples-a))) b
-       (or (nil? tuples-b) (zero? (.size ^List tuples-b))) a
+       (or (nil? tuples-a) (zero? (.size tuples-a))) b
+       (or (nil? tuples-b) (zero? (.size tuples-b))) a
 
-       (= attrs-a attrs-b)
-       (relation!
-         attrs-a
-         (let [^List tuples-a tuples-a
-               ^List tuples-b tuples-b
-               la             (.size tuples-a)
-               lb             (.size tuples-b)
-               res            (FastList. (+ la lb))
-               seen           (QueryKey$KeySet. (int (+ la lb)))]
-           (dotimes [i la]
-             (let [t (.get tuples-a i)]
-               (when (.add seen (wrap-array t))
-                 (.add res t))))
-           (dotimes [i lb]
-             (let [t (.get tuples-b i)]
-               (when (.add seen (wrap-array t))
-                 (.add res t))))
-           res))
-
-       (not (same-keys? attrs-a attrs-b))
+       (and (not same-layout?)
+            (not (same-keys? attrs-a attrs-b)))
        (raise
          "Can’t sum relations with different attrs: " attrs-a " and " attrs-b
          {:error :query/where})
 
-       (attrs-numbered? attrs-a)
-       (let [n              (count attrs-b)
-             ^ints idxs-b   (int-array n)
-             ^ints idxs-a   (int-array n)
-             _              (loop [i       0,
-                                   entries (seq attrs-b)]
-                             (when entries
-                                (let [[sym idx-b] (first entries)]
-                                  (aset idxs-b i (int idx-b))
-                                  (aset idxs-a i (int (attrs-a sym)))
-                                  (recur (unchecked-inc i) (next entries)))))
-             tlen           (attrs-tuple-length attrs-a)
-             ^List tuples-a tuples-a
-             ^List tuples-b tuples-b
-             la             (.size tuples-a)
-             lb             (.size tuples-b)
-             res            (FastList. (+ la lb))
-             seen           (QueryKey$KeySet. (int (+ la lb)))]
-         (dotimes [i la]
-           (let [t (.get tuples-a i)]
-             (when (.add seen (wrap-array t))
-               (.add res t))))
-         (dotimes [i lb]
-           (let [^objects tuple-b (.get tuples-b i)
-                 ^objects tuple   (object-array tlen)]
-             (dotimes [j n]
-               (aset tuple (aget idxs-a j) (aget tuple-b (aget idxs-b j))))
-             (when (.add seen (wrap-array tuple))
-               (.add res tuple))))
-         (relation! attrs-a res))
+       (or same-layout? (attrs-numbered? attrs-a))
+       (let [size (+ (.size tuples-a) (.size tuples-b))
+             out  (FastList. size)
+             seen (QueryKey$KeySet. (int size))]
+         (append-distinct! out seen tuples-a)
+         (if same-layout?
+           (append-distinct! out seen tuples-b)
+           (append-reordered! out seen attrs-a attrs-b tuples-b))
+         (relation! attrs-a out))
 
        :else
        (dedupe-rel (sum-rel a b))))))

@@ -20,7 +20,6 @@
    [datalevin.query.optimizer.sampling :as sampling]
    [datalevin.query.plan :as p]
    [datalevin.query.plan.columns :as cols]
-   [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
@@ -86,7 +85,7 @@
        (instance? DB database)
        (instance? Store (:store database))
        (not (db/pending-tx-cache? database))
-       (not (pipeline/writing? database))))
+       (not (db/writing? database))))
 
 (defn- stable-layout?
   [before after]

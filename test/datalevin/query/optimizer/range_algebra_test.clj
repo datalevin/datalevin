@@ -10,6 +10,31 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest membership-after-checked-offset
+  (let [schema {:start {:db/valueType :db.type/long}
+                :end   {:db/valueType :db.type/long}
+                :state {:db/valueType :db.type/string}}
+        filter '[(in ?state ["AZ" "NY"])]]
+    (doseq [[offset limit] [['(+ ?start 3) Long/MAX_VALUE]
+                            ['(- ?start 3) Long/MIN_VALUE]]]
+      (with-open [^Closeable conn (d/create-conn nil schema)]
+        (let [query (conj '[:find ?e :where
+                            [?e :start ?start] [?e :end ?end]
+                            [?e :state ?state]]
+                          [(list '> '?end offset)] filter)
+              row   {:db/id 1 :start 10 :end 20 :state "CA"}]
+          (d/transact! conn [row])
+          (let [plan (d/explain {:run? true :evidence? true} query @conn)]
+            (is (empty? (:result plan)))
+            (is (some #{filter} (:opt-clauses plan)))
+            (is (some #(= :predicate-safety (:purpose %))
+                      (get-in plan [:evidence :observations]))))
+          ;; A plan from the preceding revision must not hide an overflow.
+          (is (empty? (d/q query @conn)))
+          (d/transact! conn [(assoc row :start limit)])
+          (is (some #{filter} (:late-clauses (d/explain {} query @conn))))
+          (is (thrown? ArithmeticException (d/q query @conn))))))))
+
 (defn- member? [spans x]
   (boolean
     (some (fn [[[left lo] [right hi]]]

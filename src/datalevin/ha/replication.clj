@@ -12,7 +12,7 @@
   (:require
    [clojure.string :as s]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.ha.lease :as lease]
    [datalevin.ha.replication.batch :as batch]
    [datalevin.ha.replication.bootstrap :as boot]
@@ -471,7 +471,7 @@
             ;; Follower replay writes raw KV rows and bypasses the normal
             ;; datalog transaction path, so clear any cached query misses
             ;; before publishing a refreshed dt-db view.
-            (db/refresh-cache (:store next-m)))
+            (cache/refresh-cache (:store next-m)))
 
           last-record-lsn
           (when-let [record (peek records)]

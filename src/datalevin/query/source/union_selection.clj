@@ -5,6 +5,7 @@
    [clojure.set :as set]
    [datalevin.query.access.dependency :as dependency]
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.key-demand :as key-demand]
    [datalevin.query.source.permissions :as permissions]
@@ -18,16 +19,6 @@
   (mapv (fn [mask] (into [] (keep-indexed #(when (bit-test mask %1) %2))
                          columns))
         (range 1 (bit-shift-left 1 (count columns)))))
-
-(defn- optional-schedule! [schedule]
-  (try (schedule)
-       (catch clojure.lang.ExceptionInfo e
-         ;; A bounded optional dependency search may decline. Invalid envelopes,
-         ;; limits and cancellation are never converted into an optimizer
-         ;; choice.
-         (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                        (= :planning (:phase (ex-data e))))
-           (throw e)))))
 
 (defn- variants! [runtime operator by-id base planning allowance]
   (let [group       (get-in operator [:step :conditional-group])
@@ -50,7 +41,7 @@
                     (vreset! allowance (- (long @allowance) (count branches)))
                     (let [interface (build keys)
                           schedules
-                          (optional-schedule!
+                          (optional-plan
                             (fn []
                             (mapv (fn [{:keys [region-id inputs]}]
                                     (let [work (by-id region-id)]
@@ -238,7 +229,7 @@
                            (seq changed)
                            (every? modeled-operator? decorated))
             candidate (when (or original-cost recover?)
-                        (optional-schedule!
+                        (optional-plan
                           #(access/schedule-work! runtime root (:inputs root)
                                                   comparison-operators
                              (cond-> planning recover?

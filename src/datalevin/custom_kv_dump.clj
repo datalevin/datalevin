@@ -90,52 +90,50 @@
     ;; Open native handles before acquiring the snapshot.
     (doseq [dbi (concat [c/kv-info c/custom-values] dbis)]
       (i/get-dbi raw dbi false))
-    (let [rtx (when-not (l/writing? raw) (i/get-rtx raw))]
-      (try
-        (let [data  (mapv #(section raw %) dbis)
-              ids   (set (keys (owners data)))
-              types (into #{}
-                          (mapcat #(keep (:opts (first %))
-                                         [:key-type :value-type]))
-                          data)
-              types
-              (if datalog?
-                (into types
-                      (comp (map #(-> % second b/deserialize :db/valueType))
-                         (filter cd/custom-type?))
-                      (second (section raw c/schema)))
-                types)
-              wanted
-              (into #{cv/id-key :custom-types-revision [:dbis c/custom-values]}
-                    (concat (map #(vector :types %) types)
-                            (map #(vector :dbis %) dbis)))
-              metadata
-              (cond-> (section raw c/kv-info)
-                root (update 1 #(filterv (fn [[k _]]
-                                           (contains? wanted (info-key k)))
-                                         %)))
-              payloads
-              (if root
-                [{:dbi c/custom-values :opts (i/dbi-opts raw c/custom-values)}
-                 (mapv
-                   (fn [id]
-                     (let [payload (i/get-value raw c/custom-values id :id
-                                                :raw)]
-                       (when-not payload
-                         (raise "Missing custom payload while dumping"
-                                {:error :custom-type/missing-payload :id id}))
-                       [(cv/encode-order :id id) payload]))
-                   (sort ids))]
-                (section raw c/custom-values))]
-          {:datalevin/custom-kv-dump 1
-           :root-dbi                 root
-           :sections
-           (mapv (fn [[header rows]]
-                   [(assoc header :entries (count rows))
-                    (mapv (fn [[k v]] [(b/encode-base64 k) (b/encode-base64 v)])
-                          rows)])
-                 (into [metadata payloads] data))})
-        (finally (when rtx (i/return-rtx raw rtx)))))))
+    (l/with-read-txn [_ raw :snapshot]
+      (let [data  (mapv #(section raw %) dbis)
+            ids   (set (keys (owners data)))
+            types (into #{}
+                        (mapcat #(keep (:opts (first %))
+                                       [:key-type :value-type]))
+                        data)
+            types
+            (if datalog?
+              (into types
+                    (comp (map #(-> % second b/deserialize :db/valueType))
+                       (filter cd/custom-type?))
+                    (second (section raw c/schema)))
+              types)
+            wanted
+            (into #{cv/id-key :custom-types-revision [:dbis c/custom-values]}
+                  (concat (map #(vector :types %) types)
+                          (map #(vector :dbis %) dbis)))
+            metadata
+            (cond-> (section raw c/kv-info)
+              root (update 1 #(filterv (fn [[k _]]
+                                         (contains? wanted (info-key k)))
+                                       %)))
+            payloads
+            (if root
+              [{:dbi c/custom-values :opts (i/dbi-opts raw c/custom-values)}
+               (mapv
+                 (fn [id]
+                   (let [payload (i/get-value raw c/custom-values id :id
+                                              :raw)]
+                     (when-not payload
+                       (raise "Missing custom payload while dumping"
+                              {:error :custom-type/missing-payload :id id}))
+                     [(cv/encode-order :id id) payload]))
+                 (sort ids))]
+              (section raw c/custom-values))]
+        {:datalevin/custom-kv-dump 1
+         :root-dbi                 root
+         :sections
+         (mapv (fn [[header rows]]
+                 [(assoc header :entries (count rows))
+                  (mapv (fn [[k v]] [(b/encode-base64 k) (b/encode-base64 v)])
+                        rows)])
+               (into [metadata payloads] data))}))))
 
 (defn dump!
   [db root output section?]

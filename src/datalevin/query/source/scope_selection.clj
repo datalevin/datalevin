@@ -3,6 +3,7 @@
   scheduler. Possible caller outputs never become unproved execution seeds."
   (:require
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :refer [fail! unsupported!]]))
@@ -12,13 +13,6 @@
 (defn needed? [work]
   (boolean (some (fn [w] (some #(get-in % [:step :scope-bindings :optional?])
                                (:operators w))) work)))
-
-(defn- feasible [f]
-  (try (f)
-       (catch clojure.lang.ExceptionInfo e
-         (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                        (= :planning (:phase (ex-data e))))
-           (throw e)))))
 
 (defn select!
   "Compile feasible scoped interfaces before choosing the enclosing schedule.
@@ -61,7 +55,7 @@
                                 choices
                                 (into []
                                   (keep (fn [keys]
-                                          (feasible
+                                          (optional-plan
                                             (fn []
                                               (admit! (count keys))
                                               (let [{:keys [boundary step]}

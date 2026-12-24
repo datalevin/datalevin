@@ -16,6 +16,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.interface :refer [db-name dir]]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
@@ -334,10 +335,10 @@
      (if (and analysis
               (not (.-nested? analysis)))
        (if-let [store (when-let [store (single-input-store inputs)]
-                        (when (db/cache-active? store) store))]
+                        (when (cache/cache-active? store) store))]
          (let [;; Capture the generation before resolving schema-dependent
                ;; inputs so a concurrent change prevents publication.
-               token     (db/cache-token store)
+               token     (cache/cache-token store)
                parsed-q' (if (.-qualified? analysis)
                            (update parsed-q :qwhere-qualified-fns
                                    qualified-fn-cache-token)
@@ -349,15 +350,15 @@
                udf-token (when (.-udf? analysis) (udf-cache-token inputs))
                ;; Custom decoders can change without a storage write or an
                ;; explicit UDF call in the query. Share index-cache identity.
-               k         (db/index-cache-key
+               k         (cache/index-cache-key
                            store
                            [:query-result deps :exact-window-v1
                             qresolve/*resolver-mode* parsed-q' udf-token
                             (mapv cache-input-token inputs)])]
-           (if-let [cached (db/cache-get store k)]
+           (if-let [cached (cache/cache-get store k)]
              cached
              (let [res (run parsed-q inputs execute)]
-               (db/cache-result store token k res))))
+               (cache/cache-result store token k res))))
          (run parsed-q inputs execute))
        (run parsed-q inputs execute)))))
 

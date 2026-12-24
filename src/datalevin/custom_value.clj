@@ -183,13 +183,11 @@
     (raise "Custom payload storage is not open; call open-store! first"
            {:error :custom-type/storage-not-open})))
 
-(defn- with-snapshot [kv f]
+(defn- with-payload-dbi [kv f]
   (require-store! kv)
-  (let [payload-dbi (i/get-dbi kv c/custom-values false)
-        writing?    (l/writing? kv)
-        rtx         (if writing? @(l/write-txn kv) (i/get-rtx kv))]
-    (try (f payload-dbi rtx)
-         (finally (when-not writing? (i/return-rtx kv rtx))))))
+  (let [payload-dbi (i/get-dbi kv c/custom-values false)]
+    (l/with-read-txn [rtx kv]
+      (f payload-dbi rtx))))
 
 (defn- read-payload [payload-dbi rtx id deserialize]
   (l/put-key rtx id :id)
@@ -201,7 +199,7 @@
 (defn read-value
   "Load a logical value from a reference using the owning type's deserializer."
   [kv type ref]
-  (with-snapshot kv
+  (with-payload-dbi kv
     (fn [payload-dbi rtx]
       (read-payload payload-dbi rtx (reference-id ref)
                     (:deserialize-bf type)))))
@@ -268,7 +266,7 @@
           (l/close-cursor index-dbi cur))))))
 
 (defn- reduce-index [kv index ref-range f init]
-  (with-snapshot kv
+  (with-payload-dbi kv
     (fn [payload-dbi rtx]
       (reduce-index-at kv index ref-range f init payload-dbi rtx))))
 
@@ -297,7 +295,7 @@
                    (i/get-dbi kv c/custom-values false) rtx)))
 
 (defn- find-prefix [kv index type value prefix]
-  (with-snapshot kv
+  (with-payload-dbi kv
     (fn [payload-dbi rtx]
       (find-prefix-at kv index type value prefix payload-dbi rtx))))
 

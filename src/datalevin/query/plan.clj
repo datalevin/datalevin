@@ -16,7 +16,6 @@
    [datalevin.db :as db]
    [datalevin.inline :as inl :refer [assoc]]
    [datalevin.join :as j]
-   [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.count :as count-optimizer]
@@ -436,7 +435,7 @@
                  (probe-init-key init)
                  (or (nil? step) (full-merge? init step))
                  (not (db/pending-tx-cache? database))
-                 (not (lmdb/writing? (.-lmdb store))))
+                 (not (db/writing? database)))
         (let [left   (cols->attrs in-cols)
               right  (cols->attrs (:cols (or step init)))
               attrs  (into [(:attr init)] (map first (:attrs-v step)))
@@ -1025,7 +1024,7 @@
     (let [n (count steps)]
       (if (and (< 1 n)
                (instance? HashJoinStep (peek steps))
-               (not (pipeline/writing? db)))
+               (not (db/writing? db)))
         (let [total (volatile! 0)]
           (pipeline/execute-into
             db steps n (hash-join/->HashJoinCountSink total) false
@@ -1051,7 +1050,7 @@
   ([db steps estimates]
    (let [steps (executable-steps steps)]
      (if (and estimates
-              (not (pipeline/writing? db)))
+              (not (db/writing? db)))
        (db/with-read-view
          db
          #(if-let [choice (count-optimizer/choose-plan

@@ -17,6 +17,7 @@
    [datalevin.query.source.access :as access]
    [datalevin.query.source.binding :as binding]
    [datalevin.query.source.collection :as collection]
+   [datalevin.query.source.common :refer [retain-all!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.cursor :as cursor]
    [datalevin.query.source.descriptor :as descriptor]
@@ -73,9 +74,8 @@
                   :else
                   (do (own! (rt/charge-copy! runtime x))
                       (value/owned-copy x check!))))]
-        (let [owned (copy syntax 0)
-              held  @tokens]
-          (rt/own! runtime #(doseq [token held] (control/release! token)))
+        (let [owned (copy syntax 0)]
+          (retain-all! runtime @tokens)
           (vreset! success? true)
           owned))
       (finally

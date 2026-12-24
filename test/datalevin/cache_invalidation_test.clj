@@ -2,7 +2,6 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.datom :as d]
-   [datalevin.db :as db]
    [datalevin.db.cache-commit :as commit]
    [datalevin.db.cache-dependencies :as deps]
    [datalevin.db.read-cache :as cache]
@@ -236,8 +235,8 @@
         store     (reify i/IStore
                     (dir [_] cache-dir)
                     (opts [_] {:cache-limit 64}))]
-    (db/refresh-cache store 1)
-    (try (f store) (finally (db/remove-cache store)))))
+    (cache/refresh-cache store 1)
+    (try (f store) (finally (cache/remove-cache store)))))
 
 (deftest broader-candidate-buckets-retain-precise-value-invalidation
   (doseq [[pattern value different]
@@ -248,12 +247,12 @@
             (byte-array [1 2]) (byte-array [3 4])]]]
     (with-shared-cache
       (fn [store]
-        (let [key (db/index-cache-key store pattern)]
-          (db/cache-put store key :retained)
+        (let [key (cache/index-cache-key store pattern)]
+          (cache/cache-put store key :retained)
           (cache/invalidate-cache store [(d/datom 1 :a different)] 2)
-          (is (= :retained (db/cache-get store key)))
+          (is (= :retained (cache/cache-get store key)))
           (cache/invalidate-cache store [(d/datom 1 :a value)] 3)
-          (is (nil? (db/cache-get store key))))))))
+          (is (nil? (cache/cache-get store key))))))))
 
 (deftest cache-put-rechecks-generation-after-copying
   (with-shared-cache
@@ -262,17 +261,17 @@
             ;; Advance the generation while the cache realizes the old result.
             old (lazy-seq
                   (cache/invalidate-cache store [(d/datom 1 :a "new")] 2)
-                  (db/cache-put store key :current)
+                  (cache/cache-put store key :current)
                   (list :stale))]
-        (db/cache-put store key old)
-        (is (= :current (db/cache-get store key)))))))
+        (cache/cache-put store key old)
+        (is (= :current (cache/cache-get store key)))))))
 
 (deftest dependency-inspection-and-removal-exclude-stale-publication
   (with-shared-cache
     (fn [store]
-      (db/cache-put store [:e-datoms 1] :retained)
+      (cache/cache-put store [:e-datoms 1] :retained)
       (let [[^LRUCache cache generation]
-            (db/cache-token store)
+            (cache/cache-token store)
             entered (promise)
             release (promise)
             calls   (atom 0)
@@ -295,10 +294,10 @@
             (deliver release true)
             (deref writer 10000 ::timeout)
             (is (false? (deref publisher 10000 ::timeout)))
-            (is (nil? (db/cache-get store [:av-datoms :a "needle"])))
-            (db/cache-put store [:av-datoms :a "needle"] :current)
+            (is (nil? (cache/cache-get store [:av-datoms :a "needle"])))
+            (cache/cache-put store [:av-datoms :a "needle"] :current)
             (cache/invalidate-cache store [(d/datom 1 :a "needle")] 3)
-            (is (nil? (db/cache-get store [:av-datoms :a "needle"]))))
+            (is (nil? (cache/cache-get store [:av-datoms :a "needle"]))))
           (finally
             (deliver release true)
             (future-cancel writer)))))))
@@ -313,13 +312,13 @@
       (fn [store]
         (let [affected [:e-datoms 1]
               retained [:e-datoms 2]
-              before   (db/cache-token store)
+              before   (cache/cache-token store)
               entered  (promise)
               release  (promise)
               boundary (commit-boundary store [[(d/datom 1 :a "new")] 2 1 nil])
               failure  (ex-info "commit failed" {})]
-          (db/cache-put store affected :old)
-          (db/cache-put store retained :unchanged)
+          (cache/cache-put store affected :old)
+          (cache/cache-put store retained :unchanged)
           (let [writer (future
                          (try
                            (l/commit-with-publication!
@@ -332,12 +331,12 @@
             (try
               (is (deref entered 5000 false))
               (let [reader (future
-                             (let [token (db/cache-token store)]
-                               (db/cache-put store affected :old)
+                             (let [token (cache/cache-token store)]
+                               (cache/cache-put store affected :old)
                                {:token token
-                                :affected (db/cache-get store affected)
-                                :retained (db/cache-get store retained)
-                                :published? (db/cache-put-if-current
+                                :affected (cache/cache-get store affected)
+                                :retained (cache/cache-get store retained)
+                                :published? (cache/cache-put-if-current
                                               store token affected :old)}))
                     during (deref reader 5000 nil)]
                 (is (= {:affected nil :retained :unchanged :published? false}
@@ -345,13 +344,13 @@
                 (deliver release true)
                 (is (identical? (if fail? failure :committed)
                                 (deref writer 5000 ::timeout)))
-                (is (false? (db/cache-put-if-current store before affected
+                (is (false? (cache/cache-put-if-current store before affected
                                                      :old)))
-                (is (false? (db/cache-put-if-current store (:token during)
+                (is (false? (cache/cache-put-if-current store (:token during)
                                                      affected :old)))
-                (is (db/cache-put-if-current store (db/cache-token store)
+                (is (cache/cache-put-if-current store (cache/cache-token store)
                                              affected :current))
-                (is (= :current (db/cache-get store affected))))
+                (is (= :current (cache/cache-get store affected))))
               (finally
                 (deliver release true)
                 (deref writer 5000 nil)))))))))
@@ -375,7 +374,7 @@
           (let [started     (promise)
                 replacement (future
                               (deliver started true)
-                              (db/refresh-cache store 3)
+                              (cache/refresh-cache store 3)
                               (cache/cache-for-store store))]
             (is (deref started 5000 false))
             (is (= ::waiting (deref replacement 100 ::waiting)))

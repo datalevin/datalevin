@@ -12,8 +12,8 @@
   (:refer-clojure :exclude [assoc])
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.inline :refer [assoc]]
-   [datalevin.lmdb :as l]
    [datalevin.pipe :as p]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout]
@@ -22,8 +22,6 @@
    [java.util ArrayList Collection List]
    [java.util.concurrent Callable ExecutionException ExecutorCompletionService
     ExecutorService Executors Future Phaser TimeUnit]
-   [datalevin.db DB]
-   [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defonce ^:private pipe-thread-pool-atom (atom nil))
@@ -61,10 +59,6 @@
                             (.size ^Collection (p/remove-end-scan sink))))}))
               {(:out (peek steps)) {:tuples-count (.size tuples)}}
               (butlast steps)))))
-
-(defn writing?
-  [db]
-  (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 
 (defn- run-stages! [tasks]
   ;; A failed consumer can strand a producer on a full pipe. Observe
@@ -141,7 +135,7 @@
   "Stream two or more steps between an optional input pipe and a sink."
   ^objects [db steps n input sink counting? step-execute-pipe]
   (let [pipes (object-array (dec (long n)))]
-    (when (or (writing? db)
+    (when (or (db/writing? db)
               (not (try-pipeline! db steps pipes input sink counting?
                                   step-execute-pipe)))
       (serial-pipeline! db steps pipes input sink step-execute-pipe))
@@ -218,7 +212,7 @@
   [db steps step-execute-pipe]
   (when (empty? steps)
     (raise "Cannot count an empty query plan" {}))
-  (when (writing? db)
+  (when (db/writing? db)
     (raise "Exact plan counting requires a read-only database" {}))
   (let [sink (CountSink. 0)]
     (if (= 1 (count steps))
@@ -235,7 +229,7 @@
   (when-not (pos? (long batch-size))
     (raise "Plan reduction batch size must be positive"
            {:batch-size batch-size}))
-  (when (writing? db)
+  (when (db/writing? db)
     (raise "Exact plan reduction requires a read-only database" {}))
   (let [steps (vec steps)
         pipes (object-array (count steps))

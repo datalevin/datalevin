@@ -14,7 +14,8 @@
    [datalevin.db :as db]
    [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.optimizer.allowance :as allowance]
-   [datalevin.timeout :as timeout]))
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -108,8 +109,7 @@
         :else
         (let [n (long (db/-count database (first remaining)))]
           (allowance/record! :bound-lookup :degree-read)
-          (recur (next remaining) (inc i)
-                 (+ total (min n (- Long/MAX_VALUE total)))))))))
+          (recur (next remaining) (inc i) (u/saturating-add total n)))))))
 
 (defn- entity-cost
   ^double [database attr entities ^double scan]

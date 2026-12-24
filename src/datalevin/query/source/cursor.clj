@@ -18,6 +18,7 @@
    [datalevin.query.source :as source]
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.binding :as binding]
+   [datalevin.query.source.common :refer [retain-all!]]
    [datalevin.query.source.contract :refer [context-keys]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.diagnostics :as diagnostics]
@@ -159,7 +160,8 @@
       (let [cursor (rt/invoke
                      runtime :open
                      #(source/-open-cursor (:session group) request))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor) :open)
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
+                 :open)
         ;; Own the returned resource before checking a cancellation that won
         ;; the handoff race. Keep concurrency reserved through provider close.
         (vreset! close
@@ -492,10 +494,9 @@
                       output))]
         (charge!)
         (check!)
-        (let [held @tokens]
-          ;; Shared operators may retain these tuples after cursor/session
-          ;; close. Their independent reservations last through invocation.
-          (rt/own! runtime #(doseq [token held] (control/release! token))))
+        ;; Shared operators may retain these tuples after cursor/session
+        ;; close. Their independent reservations last through invocation.
+        (retain-all! runtime @tokens)
         (vreset! success? true)
         result)
       (finally

@@ -79,6 +79,11 @@
 (defn snapshot-id ^long [rtx]
   (.id ^Txn (iter/rtx-txn rtx)))
 
+(defn matches?
+  "Compare a worker or column reader to its coordinator's transaction ID."
+  [rtx version]
+  (= version (snapshot-id rtx)))
+
 (defn- inherit-reader [^ReadContext ctx read-schema explicit? f]
   ;; Share immutable metadata, never the native reader used to load it.
   (let [schema (.-schema-view ctx)]
@@ -87,11 +92,8 @@
                (not (neg? (.-version ctx))))
       (locking schema
         (when-not @schema
-          (let [lmdb (.-lmdb ctx)
-                rtx  (i/get-rtx lmdb)]
-            (try
-              (vreset! schema (read-schema rtx))
-              (finally (i/return-rtx lmdb rtx))))))))
+          (l/with-read-txn [rtx (.-lmdb ctx) :reader]
+            (vreset! schema (read-schema rtx)))))))
   ;; A nested explicit body only restricts writes until it returns.
   (if (and explicit?
            (not (.-explicit? ctx)))
@@ -116,13 +118,11 @@
            ;; Check an inherited native cursor before borrowing. A fresh
            ;; reader starts current. Generation guards a racing commit.
            (let [generation (if cache (.generation cache) 0)
-                 writing?   (l/writing? lmdb)
                  eligible   (when (and cache
-                                       (not writing?)
+                                       (not (l/writing? lmdb))
                                        (reader-current? lmdb))
-                              cache)
-                 rtx        (when-not writing? (i/get-rtx lmdb))]
-             (try
+                              cache)]
+             (l/with-read-txn [rtx lmdb :snapshot]
                (let [version (if rtx (snapshot-id rtx) -1)
                      schema  (when (and rtx
                                         read-schema)
@@ -130,8 +130,7 @@
                      ctx     (l/->ReadContext env lmdb version eligible
                                               generation (volatile! schema)
                                               indexes explicit?)]
-                 (l/with-read-contexts (cons ctx (current)) f))
-               (finally (when rtx (i/return-rtx lmdb rtx)))))))))))
+                 (l/with-read-contexts (cons ctx (current)) f))))))))))
 
 (defn with-index-reader
   "Standalone synchronous searches can inherit an enclosing KV cursor."
@@ -144,16 +143,14 @@
   (if-let [^ReadContext view (first remaining)]
     (if (neg? (.-version view))
       (mismatch)
-      (let [lmdb (.-lmdb view)
-            rtx  (i/get-rtx lmdb)]
-        (try
-          (if (== (snapshot-id rtx) (.-version view))
+      (let [lmdb (.-lmdb view)]
+        (l/with-read-txn [rtx lmdb :reader]
+          (if (matches? rtx (.-version view))
             (if (.-explicit? view)
               (l/with-read-cursors lmdb
                 #(borrow-matching (next remaining) active f mismatch))
               (borrow-matching (next remaining) active f mismatch))
-            (mismatch))
-          (finally (i/return-rtx lmdb rtx)))))
+            (mismatch)))))
     (l/with-read-contexts active f)))
 
 (defn on-worker

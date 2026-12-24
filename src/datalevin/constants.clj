@@ -1007,6 +1007,10 @@ must be capable of saving before the planner expands their placement states."}
   hash-join-max-probe-keys 32768)
 
 (def ^{:dynamic true
+       :doc "Maximum entity IDs in a per-query posting membership set."}
+  posting-membership-limit 262144)
+
+(def ^{:dynamic true
        :doc     "Maximum size of a small runtime SIP domain. In a hash join,
                  domains at or below this threshold become single-value ranges
                  instead of a bitmap predicate."}

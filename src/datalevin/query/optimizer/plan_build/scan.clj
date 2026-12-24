@@ -14,7 +14,6 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.lmdb :as l]
    [datalevin.pipe :as pipe]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.acquisition :as acq]
@@ -588,6 +587,8 @@
        (nil? (:val clause))
        (literal-string-filter? clause)))
 
+(def ^:const min-reference-sample 16)
+
 (defn- value-scan-keys
   [db node {:keys [attr] :as clause} population]
   (when (and (instance? DB db)
@@ -600,15 +601,27 @@
                     (not (:db/noindex props))
                     (not= :db.cardinality/many (:db/cardinality props)))))
     ;; Only normalize whole-attribute fanout for an unrestricted star.
-    ;; Compound filters also stay counter-only until we price short-circuiting.
+    ;; For compound predicates require enough surviving rows to price
+    ;; the subsequent reference check before relying on sampled fanout.
     (let [forms (::qor/residuals (meta (:pred clause)))
+          hits  (long (or (:sample-hit-count clause) 0))
           rows  (when (and (empty? (:bound node))
-                           (not (next forms)))
+                           (or (not (next forms))
+                               (<= min-reference-sample hits)))
                   population)
           keys  (long (or (evidence/value-scan-domain db attr rows) 0))]
       (when (and (pos? keys)
-                 (<= (* 8.0 keys) (double population)))
+                 (<= (* 8.0 keys (max 1 (count forms))) (double population)))
         keys))))
+
+(defn- compound-value-scan [steps db node]
+  (let [init (first steps)]
+    (if-let [keys (value-scan-keys db node init (:mcount init))]
+      (assoc steps 0
+             (-> init
+                 (assoc :value-scan-keys keys)
+                 (update :pred vary-meta assoc ::qpred/value-scan true)))
+      steps)))
 
 (defn- init-steps
   [db e node single? sample? materialized-vars]
@@ -629,7 +642,14 @@
         population    (if (::count-kind clause)
                         (evidence/scan-size (live-population db e clause))
                         (:count clause))
-        value-keys    (when (whole-string-scan? e (first mpath) clause)
+        whole?        (whole-string-scan? e (first mpath) clause)
+        compound?     (and whole?
+                           (not single?)
+                           sample?
+                           (seq (:links node))
+                           (next (::qor/residuals (meta pred))))
+        value-keys    (when (and whole?
+                                 (not compound?))
                         (or (:value-scan-keys clause)
                             (value-scan-keys db node clause population)))
         pred          (if (and know-e?
@@ -706,7 +726,8 @@
                  (filtered-scalar-projection? db init all skips))
             (assoc :filtered-scalar-projection? true))))
       (and (not single?)
-           sample?) (sample-base-steps db node))))
+           sample?) (sample-base-steps db node)
+      compound? (compound-value-scan db node))))
 
 (defn- point-filter?
   "Moving a point lookup into EAV requires the same equality test."
@@ -818,6 +839,38 @@
     :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
     [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
+(defn- posting-filter
+  "A reverse lookup supplies the reference. The only remaining work must
+  be an exact point union on a scalar value that no consumer needs."
+  [db [init lookup]]
+  (let [{:keys [attr range mcount]} init]
+    (when (and (:predicate-only? init)
+               (not (:know-e? init))
+               (nil? (:pred init))
+               (nil? (:val init))
+               (vector? range)
+               (<= 2 (count range) (long c/hash-join-max-probe-keys))
+               (<= 1 (long mcount) (long c/posting-membership-limit))
+               (= 1 (count (:attrs-v lookup)))
+               (instance? Store (:store db))
+               (evidence/revision db))
+      (let [[ref opts] (first (:attrs-v lookup))
+            schema     (db/-schema db)
+            props      (schema attr)]
+        (when (and (= :db.type/ref (:db/valueType (schema ref)))
+                   (not (:pred opts))
+                   (not (:skip? opts))
+                   (= :db.type/string (:db/valueType props))
+                   (not (:db/noindex props))
+                   (not= :db.cardinality/many (:db/cardinality props))
+                   (every? (fn [[lo hi]]
+                             (and (= lo hi)
+                                  (= :closed (first lo))
+                                  (string? (second lo))))
+                           range))
+          {:attr attr :ref ref :entries mcount
+           :values (mapv (comp second first) range)})))))
+
 (defn- priced-base [db e node steps sample?]
   (let [rows       (:result (peek steps))
         prediction (when-not rows (evidence/star-size db e node steps))
@@ -846,8 +899,12 @@
     (when (and evidence/*trace*
                (nil? prediction))
       (evidence/trace-native-star! db e node steps size origin))
-    (evidence/with-price-origin
-      (qplan/->Plan steps (estimate-base-cost node steps) size 0) origin)))
+    (let [plan (qplan/->Plan steps (estimate-base-cost node steps) size 0)]
+      (evidence/with-price-origin
+        (if-let [access (posting-filter db steps)]
+          (assoc plan ::posting-filter access)
+          plan)
+        origin))))
 
 (defn- string-scan [db e node clauses i]
   (let [[k _ {:keys [attr] :as clause}] (nth clauses i)]
@@ -921,14 +978,12 @@
                (cheaper-string-scan db e node materialized-vars base)
                base))))))))
 
-(defn writing? [db] (l/writing? (.-lmdb ^Store (.-store ^DB db))))
-
 (defn update-nodes
   ([db nodes]
    (if (= (count nodes) 1)
      (let [[e node] (first nodes)] {e (count-node db e node)})
      (let [f (bound-fn [e] [e (count-node db e (get nodes e))])]
-       (into {} (if (writing? db)
+       (into {} (if (db/writing? db)
                   (map f (keys nodes))
                   (map+ f (keys nodes)))))))
   ([db nodes src consumer]
@@ -960,7 +1015,7 @@
                                       (not (contains? deferred e))
                                       materialized-vars)]
               [[e] plan]))]
-    (into {} (if (writing? db)
+    (into {} (if (db/writing? db)
                (keep f component)
                (keep identity (map+ f component))))))
 

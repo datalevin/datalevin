@@ -17,7 +17,8 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost group-completion]]
+    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+            estimate-round group-completion]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
@@ -183,8 +184,21 @@
         (if semi? all-leaf expansions)
         (if semi? index-leaf index-only)))))
 
+(defn- membership? [previous link base]
+  (when-let [access (::scan/posting-filter base)]
+    (and (= :_ref (:type link))
+         (= (:attr link) (:ref access))
+         (not (contains? (join/plan-bindings previous) (:tgt link)))
+         (not (contains? (join/plan-bindings previous)
+                         (second (:vars (first (:steps base)))))))))
+
 (defn- generate [demand ^Extension facts]
-  (let [choices (candidates demand facts)]
+  (let [choices (candidates demand facts)
+        choices (if (membership? (.-previous facts) (.-link facts)
+                                 (.-base facts))
+                  (conj choices (assoc (first choices)
+                                       :kind :posting-membership))
+                  choices)]
     (if-let [hint (memo/prefix-opportunity (.-previous facts))]
       (preserve-order facts hint choices)
       choices)))
@@ -208,6 +222,19 @@
                                (join/join-output-width input-cols
                                                        target-cols)))))
 
+(defn- membership-cost
+  "Pay once for the point seeks and the set build, then one membership
+  probe per expanded row. The reverse lookup is common to both plans."
+  [previous base ^long visits]
+  (let [{:keys [values entries]} (::scan/posting-filter base)
+        build (estimate-link-cost (count values) entries)
+        work  (estimate-round
+                (+ (* (long entries) (double c/magic-cost-init-scan-e))
+                   (* visits (double c/magic-cost-link-probe))))]
+    (add-plan-cost (:cost previous)
+                   (estimate-link-cost (:size previous) visits)
+                   (add-plan-cost build work))))
+
 (defn- price
   [candidate demand ^Extension facts]
   (let [kind      (:kind candidate)
@@ -217,7 +244,9 @@
         estimates (.-estimates facts)
         visits    (nth estimates 0)
         rows      (nth estimates 1)
-        cost      (if (= kind :hash)
+        cost      (case kind
+                    :posting-membership (membership-cost previous base visits)
+                    :hash
                     (add-plan-cost (:cost previous) (or (:cost base) 0)
                                    (hash-join-work previous base rows))
                     (join/indexed-join-cost previous link base visits))
@@ -274,9 +303,15 @@
                     :semi-join
                     (join/index-semi-join-plan
                       db previous source link output base visits rows)
-                    :index-join
-                    (join/e-plan
-                      db previous key source link output base visits rows))
+                    (:index-join :posting-membership)
+                    (let [p (join/e-plan db previous key source link output
+                                         base visits rows)]
+                      (if (= kernel :posting-membership)
+                        (-> p
+                            (assoc :cost (.-cost choice))
+                            (assoc-in [:steps 1 :posting-filter]
+                                      (::scan/posting-filter base)))
+                        p)))
             after (:cols (peek (:steps plan)))]
         (when (and plan
                    (preserves-prefix? before after)
@@ -499,6 +534,8 @@
                  nil)]
     (cond
       (not attr) (exclude-order! :link)
+      ;; Pair acquisition only models indexed expansion and hash build.
+      (membership? previous link base) (exclude-order! :posting-membership)
       (not (seq sample)) (exclude-order! :no-sample)
       (not (contains? live (:tgt link))) (exclude-order! :target-not-live)
       (memo/prefix-opportunity previous) (exclude-order! :prefix-opportunity)

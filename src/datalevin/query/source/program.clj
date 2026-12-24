@@ -26,6 +26,7 @@
    [datalevin.query.resolve :as resolve]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.arithmetic :as arithmetic]
+   [datalevin.query.source.common :refer [canonical canonical-columns]]
    [datalevin.query.source.collection :as collection]
    [datalevin.query.source.contract :refer [by-variable]]
    [datalevin.query.source.control :as control]
@@ -79,10 +80,6 @@
     (throw error)))
 
 (defn- child-id [branch] (if (map? branch) (:region-id branch) branch))
-
-(defn- canonical
-  [variables check!]
-  (vec (sort #(access/compare-keys %1 %2 check!) variables)))
 
 (defn- column [v t nullable?] {:variable v :type t :nullable? nullable?})
 
@@ -265,7 +262,7 @@
                         args)
         ;; A local predicate consumes bindings, including nulls, before a fact
         ;; can narrow their schema. Possible fact outputs are not its inputs.
-        inputs    (mapv #(column % :data true) (canonical variables check!))]
+        inputs    (mapv #(column % :data true) (canonical check! variables))]
     (when-not (expression/flat-scalar? node)
       (unsupported!))
     (cond
@@ -619,7 +616,7 @@
                                                  (apply = (map :type cs)))
                                             (:type (first cs)) :data)
                                           (boolean (some :nullable? cs)))))
-                              (canonical (:exports site) check!))]
+                              (canonical check! (:exports site)))]
                     (add-columns schema outputs)))) initial
               (filter #(and (= id (:parent-region %))
                             (not= :negation (:kind %))) (:sites compiled)))
@@ -674,7 +671,7 @@
                     [known [] false] pending)]
               (if (and progressed?
                        (seq pending)) (recur columns pending)
-                  (mapv columns (canonical (keys columns) check!))))))))))
+                  (mapv columns (canonical check! (keys columns)))))))))))
 
 (defn- scope-required-vars [site region-inputs]
   (if (= :rule (:kind site))
@@ -789,7 +786,7 @@
     ;; An optional caller seed cannot require its own future body output type.
     (mapv #(or (when (contains? required %) (schema %)) (actual %) (schema %)
                (column % :data true))
-      (canonical needed check!))))
+      (canonical check! needed))))
 
 (defn- conditional-union
   "Capture optional typed interfaces for a flat positive external union.
@@ -841,7 +838,7 @@
                                            (every? #(= (:type c) (:type %))
                                                    columns))
                                   (assoc c :nullable? false)))))
-                      (canonical (:exports site) check!))]
+                      (canonical check! (:exports site)))]
         (when (<= 1 (count keys) 3)
           {:columns keys :branches ids
            :build (fn [inputs]
@@ -910,9 +907,8 @@
                                         (by-variable parent)))
                     b
                     (scope/interfaces! runtime compiled index
-                      (vec (sort #(access/compare-keys (:variable %1)
-                                                       (:variable %2) check!)
-                                 parent)) branch-outputs)]
+                                       (canonical-columns check! parent)
+                                       branch-outputs)]
                 {:boundary b :step (boundary-factory runtime check! b
                                                      run-region)}))}))
 
@@ -1052,8 +1048,8 @@
         (into input-columns
           (map (fn [v] (column v (value/inferred-type (get constants v))
                                (nil? (get constants v)))))
-          (canonical (set/difference (set (keys constants))
-                                     (set (keys supplied))) check!))
+          (canonical check! (set/difference (set (keys constants))
+                                            (set (keys supplied)))))
         _
         (ensure! (set/subset? (set (map :variable columns))
                              (get-in compiled [:regions root :input-vars]))
@@ -1217,8 +1213,9 @@
                                   (instance? Not node)
                                   (let [variables
                                         (canonical
+                                          check!
                                           (::region/negation-inputs
-                                            (meta node)) check!)
+                                            (meta node)))
                                         columns (mapv #(column % :data true)
                                                       variables)
                                         parsed  (parser/map->Query
@@ -1955,12 +1952,10 @@
     (when (some? explain-options)
       (rt/retain!
         runtime (rt/charge-metadata! runtime explain-options :explain))
-      (when-not (value/plain-map? explain-options)
-        (fail! :query-source/invalid :explain))
+      (ensure! (value/plain-map? explain-options) :explain)
       (when-not (every? #{:run? :intermediate-counts?} (keys explain-options))
         (fail! :query-source/unsupported :explain))
-      (when-not (every? boolean? (vals explain-options))
-        (fail! :query-source/invalid :explain)))
+      (ensure! (every? boolean? (vals explain-options)) :explain))
     [parsed session-options query]))
 
 (defn- with-program-views

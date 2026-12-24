@@ -12,6 +12,7 @@
   (:require
    [clojure.set :as set]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
@@ -32,7 +33,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.relation :as relation]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
@@ -402,8 +403,8 @@
                               (ordered-plan/plan
                                 parsed-q fields database schema size))]
                 (when (or small? ordered)
-                  (let [snapshot (i/schema-snapshot store)]
-                    (when (= schema (:schema snapshot))
+                  (let [stamp (view/bind-schema store schema)]
+                    (when stamp
                       (let [types
                             (program-types fields schema input-vars values
                                            entity)
@@ -416,7 +417,7 @@
                               (scan/string-value-cache-plan
                                 schema (mapv :attr fields)
                                 (fn [attr]
-                                  (db/cached-string-capacity
+                                  (cache/cached-string-capacity
                                     store attr
                                     #(scan/string-value-cache-capacity
                                        (.-lmdb ^Store store) schema attr)))))]
@@ -439,7 +440,7 @@
                                  (:capacities string-cache)
                                  (:entity-value? aggregate)))
                              :min-coverage            min-coverage
-                             :schema-revision         (:revision snapshot)
+                             :stamp                   stamp
                              :scan-columns
                              (int-array (map columns (map :variable fields)))
                              :input-columns
@@ -536,7 +537,8 @@
           lmdb   (.-lmdb store)
           groups (mapv :symbol (filter #(instance? Variable %) elements))
           path   (join/input parsed-q schema)
-          inputs (if path [path] (join/expansions parsed-q schema))]
+          inputs (if path [path] (join/expansions parsed-q schema))
+          stamp  (delay (view/bind-schema store schema))]
       (into
         []
         (keep
@@ -548,7 +550,9 @@
                            (<= (long *compile-min-input*) rows)
                            (join/worthwhile? database join rows)
                            (join-groups? database schema groups input))
-                  (join-program context database schema input rows))))))
+                  (when-let [plan (join-program context database schema
+                                                input rows)]
+                    (when @stamp (assoc plan :stamp @stamp))))))))
         inputs))))
 
 (defn plans
@@ -595,7 +599,7 @@
                     (plan-joins context database store elements)))))))))))
 
 (defn- fold-range
-  [{:keys [database aids scan-columns schema-revision entity-value?
+  [{:keys [database aids scan-columns stamp entity-value?
            materialization string-cache-capacities projection]}
    entity-range row consume!]
   (binding [scan/*selective-materialization?*
@@ -604,7 +608,8 @@
           read! (fn [bounds consume ids?]
                   (scan/fold-entity-rows
                     lmdb aids scan-columns row consume parallel/check!
-                    schema-revision ids? string-cache-capacities bounds))
+                    (:schema-revision stamp) ids?
+                    string-cache-capacities bounds))
           ids?  (boolean entity-value?)]
       (if projection
         (columns/fold projection entity-range row consume!
@@ -681,7 +686,7 @@
          (not (db/pending-tx-cache? database)))))
 
 (defn- execute-ordered
-  [context {:keys [database summary ordered-aggregation schema-revision
+  [context {:keys [database summary ordered-aggregation stamp
                    program-clauses program-columns]
             :as   plan}]
   (let [lmdb         (.-lmdb ^Store (.-store ^DB database))
@@ -697,52 +702,52 @@
             (reduce-ordered-range
               (assoc plan :projection projection
                      :operations (:operations program))
-              bounds keep-group?)))
-        rtx          (i/get-rtx lmdb)]
-    (try
-      ;; Check before decoding partition keys, not only before projecting rows.
-      ;; Metadata reads share the coordinator's pinned thread-local snapshot.
-      (when (= schema-revision (metadata/schema-revision lmdb))
-        (if-let [ranges (ordered-plan/partitions
-                          database lmdb ordered-aggregation participants)]
-          (let [store    (.-store ^DB database)
-                snapshot (parallel/snapshot-id rtx)
-                run      (fn [projection]
-                           (parallel/map-read
-                             lmdb snapshot #(run-range projection %) ranges))
-                [partials report]
-                (if (columns-enabled? plan)
-                  (columns/run (.-column-pool ^Store store) store snapshot
-                               (mapv :entity-range ranges) plan run)
-                  [(run nil)])
-                ;; A worker may see a newer commit. Discard every partial and
-                ;; retry serially under the coordinator's still-pinned snapshot.
-                partials (if (and (seq partials)
-                                  (every? some? partials))
-                           partials
-                           [(reduce-ordered-range plan {} keep-group?)])]
-            (when (every? some? partials)
-              (let [result {:rows            (into [] (mapcat :rows) partials)
-                            :input-tuples    (reduce
-                                               + (map :input-tuples partials))
-                            :group-count     (reduce
-                                               + (map :group-count partials))
-                            :partitions      (count partials)
-                            :retained-groups (count partials)
-                            :having-applied? true}]
-                (assoc context :rels [] :late-clauses []
-                       :fused-aggregation result
-                       :fused-aggregation-plan
-                       (merge
-                         (cond-> summary report (assoc :columnar report))
-                         (dissoc result :rows)
-                         {:aggregation     :ordered :order-verified true
-                          :group-attribute (:attribute ordered-aggregation)
-                          :order-sampled-entities
-                          (:sampled-entities ordered-aggregation)})))))
-          {:fallback :unordered-boundaries}))
-      (catch OrderedAggregate$OrderViolation _ {:fallback :unordered-input})
-      (finally (i/return-rtx lmdb rtx)))))
+              bounds keep-group?)))]
+    (lmdb/with-read-txn [rtx lmdb :reader]
+      (try
+        ;; Check before decoding partition keys or projecting rows.
+        ;; Metadata reads share the coordinator's pinned thread-local snapshot.
+        (when (view/current? stamp lmdb)
+          (if-let [ranges (ordered-plan/partitions
+                            database lmdb ordered-aggregation participants)]
+            (let [store    (.-store ^DB database)
+                  snapshot (parallel/snapshot-id rtx)
+                  run      (fn [projection]
+                             (parallel/map-read
+                               lmdb snapshot #(run-range projection %) ranges))
+                  [partials report]
+                  (if (columns-enabled? plan)
+                    (columns/run (.-column-pool ^Store store) store snapshot
+                                 (mapv :entity-range ranges) plan run)
+                    [(run nil)])
+                  ;; A worker may see a newer commit. Discard every partial and
+                  ;; retry serially under the coordinator's pinned snapshot.
+                  partials (if (and (seq partials)
+                                    (every? some? partials))
+                             partials
+                             [(reduce-ordered-range plan {} keep-group?)])]
+              (when (every? some? partials)
+                (let [result {:rows            (into [] (mapcat :rows) partials)
+                              :input-tuples    (reduce
+                                                 + (map :input-tuples partials))
+                              :group-count     (reduce
+                                                 + (map :group-count partials))
+                              :partitions      (count partials)
+                              :retained-groups (count partials)
+                              :having-applied? true}]
+                  (assoc context :rels [] :late-clauses []
+                         :fused-aggregation result
+                         :fused-aggregation-plan
+                         (merge
+                           (cond-> summary report (assoc :columnar report))
+                           (dissoc result :rows)
+                           {:aggregation     :ordered :order-verified true
+                            :group-attribute (:attribute ordered-aggregation)
+                            :order-sampled-entities
+                            (:sampled-entities ordered-aggregation)})))))
+            {:fallback :unordered-boundaries}))
+        (catch OrderedAggregate$OrderViolation _
+          {:fallback :unordered-input})))))
 
 (defn- block-plan
   "Only a complete, leased projection can replace the row program."
@@ -781,7 +786,7 @@
       rows)))
 
 (defn- scan-ranges
-  [context {:keys [database min-coverage schema-revision] :as plan}
+  [context {:keys [database min-coverage stamp] :as plan}
    participants]
   (let [store    (.-store ^DB database)
         lmdb     (.-lmdb ^Store store)
@@ -792,27 +797,25 @@
       (and min-coverage
            (not enabled?)) nil
       (or parallel? enabled?)
-      (let [rtx (i/get-rtx lmdb)]
-        (try
-          (let [snapshot (parallel/snapshot-id rtx)
-                ranges   (if parallel?
-                           (scan/entity-ranges lmdb participants)
-                           [nil])
-                run      #(run-partitions context (assoc plan :projection %)
-                                          lmdb snapshot ranges parallel?)
-                [partials report]
-                (if (and enabled?
-                         (= schema-revision (metadata/schema-revision lmdb)))
-                  (columns/run pool store snapshot ranges plan run)
-                  (when-not min-coverage [(run nil)]))]
-            (cond
-              (and (seq partials)
-                   (every? some? partials))
-              [partials (merge report (meta partials))]
-              ;; A scalar miss must return to the indexed plan.
-              min-coverage nil
-              :else [[(reduce-range plan nil)]]))
-          (finally (i/return-rtx lmdb rtx))))
+      (lmdb/with-read-txn [rtx lmdb :reader]
+        (let [snapshot (parallel/snapshot-id rtx)
+              ranges   (if parallel?
+                         (scan/entity-ranges lmdb participants)
+                         [nil])
+              run      #(run-partitions context (assoc plan :projection %)
+                                        lmdb snapshot ranges parallel?)
+              [partials report]
+              (if (and enabled?
+                       (view/current? stamp lmdb))
+                (columns/run pool store snapshot ranges plan run)
+                (when-not min-coverage [(run nil)]))]
+          (cond
+            (and (seq partials)
+                 (every? some? partials))
+            [partials (merge report (meta partials))]
+            ;; A scalar miss must return to the indexed plan.
+            min-coverage nil
+            :else [[(reduce-range plan nil)]])))
       :else [[(reduce-range plan nil)]])))
 
 (defn- join-ranges [plan]

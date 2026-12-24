@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
@@ -23,6 +24,8 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
+   [datalevin.query.view :as view]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
@@ -181,10 +184,9 @@
         out   ^List (i/ave-tuples-list store (first path) full nil true)]
     (when (<= (.size out) (long limit))
       (let [many? (#{:multi-hash-build :frequency-hash-build} op)
-            rows  (build-rows database path out many?)
-            rtx   (i/get-rtx lmdb)]
-        (try
-          (when (= version (parallel/snapshot-id rtx))
+            rows  (build-rows database path out many?)]
+        (lmdb/with-read-txn [rtx lmdb :reader]
+          (when (snapshot/matches? rtx version)
             (case op
               :frequency-hash-build
               (ColumnLookupJoin/frequencies rows limit parallel/check!)
@@ -193,8 +195,7 @@
                     types (int-array (map (comp kinds :type) columns))]
                 (ColumnExpansion/build rows types limit parallel/check!))
               (ColumnLookupJoin/build rows 0 (count path) limit
-                                      parallel/check!)))
-          (finally (i/return-rtx lmdb rtx)))))))
+                                      parallel/check!))))))))
 
 (defn- with-numeric-input
   "Keep borrowed blocks leased through the last probe. Index builds use
@@ -225,11 +226,9 @@
               (when-let [input (storage/numeric-build
                                  lmdb version (mapv schema attrs)
                                  types sizes jobs)]
-                (let [rtx (i/get-rtx lmdb)]
-                  (try
-                    (when (= version (parallel/snapshot-id rtx))
-                      (consume input :ave))
-                    (finally (i/return-rtx lmdb rtx))))))))))))
+                (lmdb/with-read-txn [rtx lmdb :reader]
+                  (when (snapshot/matches? rtx version)
+                    (consume input :ave)))))))))))
 
 (defn- direct-build
   [database version schema {:keys [path limit op entity?] :as join} consume]
@@ -304,16 +303,18 @@
                                database (assoc plan :filters tests) rows))
                     (when-let [physical (ir/terminal-plan schema attrs false
                                                           tests build sink)]
-                      {:database database :schema schema :physical-ir physical
-                       :entity entity :slot-vars (vec (rest vars))
-                       :summary {:operator :counts :access :column-join
-                                 :attributes attrs :build-path (:path join)
-                                 :columnar {:physical-ir physical}
-                                 :estimated-input rows}})))))))))))
+                      (when-let [stamp (view/bind-schema store schema)]
+                        {:database database :schema schema :stamp stamp
+                         :physical-ir physical
+                         :entity entity :slot-vars (vec (rest vars))
+                         :summary {:operator :counts :access :column-join
+                                   :attributes attrs :build-path (:path join)
+                                   :columnar {:physical-ir physical}
+                                   :estimated-input rows}}))))))))))))
 
 (defn with-build
   "Bind the probe and the hash build on a single leased snapshot."
-  [{:keys [database schema physical-ir build-entity?]} consume]
+  [{:keys [database schema stamp physical-ir build-entity?]} consume]
   (let [store ^Store (:store database)
         attrs (mapv :attribute (get-in physical-ir [:input :columns]))
         probe (some :build (:operators physical-ir))
@@ -322,7 +323,7 @@
       (.-column-pool store) store (.-lmdb store) attrs false
       (fn [parts slots rows version]
         (when (and (worthwhile? database join rows)
-                   (= schema (:schema (i/schema-snapshot store))))
+                   (view/current? stamp (.-lmdb store)))
           (when-let [kernel (pipeline/prepare physical-ir slots parts)]
             (with-hash database version schema join
               (fn [lookup mode] (consume kernel lookup parts rows mode)))))))))

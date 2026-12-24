@@ -22,7 +22,6 @@
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :refer [column-var]]
-   [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.storage :as storage]
    [datalevin.query.optimizer.posting-sample :as sampling])
   (:import
@@ -245,7 +244,7 @@
         store    (:store database)]
     (if (and (instance? Store store)
              (not (db/pending-tx-cache? database))
-             (not (pipeline/writing? database))
+             (not (db/writing? database))
              (<= (count prefix) 12)
              (<= (long c/hash-join-min-input-size)
                  (long (:size (peek prefix))))

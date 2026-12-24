@@ -14,13 +14,12 @@
    [datalevin.constants :as c]
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
-   [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.lmdb :as l]
    [datalevin.query.optimizer.triangle :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as scan])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -50,8 +49,7 @@
           (assoc choice
                  :database database
                  :lmdb lmdb
-                 :snapshot (parallel/snapshot-id rtx)
-                 :revision (metadata/schema-revision lmdb)
+                 :stamp (view/capture lmdb rtx)
                  :aids (update-vals props :db/aid)))))))
 
 (defn reference-plan
@@ -63,21 +61,16 @@
              (not (db/pending-tx-cache? database)))
     (when-let [lmdb (db/standalone-local-kv database)]
       (when (instance? CppLMDB (kv/raw-lmdb lmdb))
-        (let [rtx (i/get-rtx lmdb)]
-          (try
-            (plan-at database lmdb rtx attrs choose)
-            (finally (i/return-rtx lmdb rtx))))))))
+        (l/with-read-txn [rtx lmdb :reader]
+          (plan-at database lmdb rtx attrs choose))))))
 
 (defn on-snapshot
   "The memory bounds on adjacency sets and selectors belong to the
   reader that supplied their counts. Retry on a different revision."
-  [{:keys [lmdb revision snapshot]} run]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (and (= (long snapshot) (parallel/snapshot-id rtx))
-                 (= (long revision) (metadata/schema-revision lmdb)))
-        (run))
-      (finally (i/return-rtx lmdb rtx)))))
+  [{:keys [lmdb stamp]} run]
+  (l/with-read-txn [rtx lmdb :reader]
+    (when (view/current? stamp lmdb rtx)
+      (run))))
 
 (defn visit-edges
   "Scan a reference in AVE order. Both endpoints are fixed-width IDs."

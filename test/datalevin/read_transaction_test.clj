@@ -31,6 +31,38 @@
   (try (f) nil
        (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
 
+(deftest scoped-reader-ownership
+  (let [events  (atom [])
+        writer? (atom false)
+        db      (reify
+                  l/IWriting
+                  (writing? [_] @writer?)
+                  (write-txn [_]
+                    (swap! events conj :writer)
+                    (delay :write))
+                  i/ILMDB
+                  (get-rtx [_]
+                    (swap! events conj :borrow)
+                    :read)
+                  (return-rtx [_ txn] (swap! events conj [:return txn])))]
+    (testing "nested borrows are balanced even when the body throws"
+      (is (thrown-with-msg? Exception #"read failed"
+            (l/with-read-txn [outer (do (swap! events conj :open) db)]
+              (l/with-read-txn [inner db :snapshot]
+                (is (= :read outer inner))
+                (throw (Exception. "read failed"))))))
+      (is (= [:open :borrow :borrow [:return :read] [:return :read]]
+             @events)))
+    (reset! events [])
+    (reset! writer? true)
+    (testing "a writer stays caller-owned and snapshots defer writer lookup"
+      (is (= :write (l/with-read-txn [txn db] txn)))
+      (is (nil? (l/with-read-txn [txn db :snapshot] txn)))
+      (is (= [:writer] @events)))
+    (testing "an explicit reader borrows independently of the writer"
+      (is (= :read (l/with-read-txn [txn db :reader] txn)))
+      (is (= [:writer :borrow [:return :read]] @events)))))
+
 (deftest read-callback-validates-the-source-before-entry
   (doseq [source [nil :invalid {} (atom nil)]]
     (is (= :transaction/unsupported-read-source

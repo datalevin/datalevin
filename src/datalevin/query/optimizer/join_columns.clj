@@ -15,6 +15,8 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
+   [datalevin.query.view :as view]
    [datalevin.storage.columns :as columns]
    [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
@@ -207,7 +209,7 @@
     true))
 
 (defn- attempt!
-  [pool ^Store store version {:keys [schema revision]}
+  [pool ^Store store version {:keys [schema stamp]}
    {:keys [attrs bounds gain]}]
   (let [{:keys [lo hi]} bounds
         attrs  (vec (sort-by #(:db/aid (schema %)) attrs))]
@@ -230,8 +232,9 @@
                     (scan/string-value-cache-plan
                       schema attrs (constantly limit)))]
         (when-let [layout (columns/layout schema attrs caps false)]
-          (project! pool store version schema revision attrs layout caps
-                    lo hi (+ (double gain) (cost attrs bounds))))))))
+          (project! pool store version schema (:schema-revision stamp)
+                    attrs layout caps lo hi
+                    (+ (double gain) (cost attrs bounds))))))))
 
 (defn- requests! [pool version stats]
   (locking pool
@@ -251,7 +254,7 @@
 (defn- promote!
   [pool store version demand]
   (let [plans (sort-by :gain > (keep candidate demand))
-        snap  (delay (i/schema-snapshot store))]
+        snap  (delay (view/schema-snapshot store))]
     (loop [[plan & more] plans
            pending demand]
       (when (and plan
@@ -272,21 +275,18 @@
             (recur more pending)))))))
 
 (defn- snapshot [lmdb]
-  (let [rtx (i/get-rtx lmdb)]
-    (try (parallel/snapshot-id rtx)
-         (finally (i/return-rtx lmdb rtx)))))
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (parallel/snapshot-id rtx)))
 
 (defn- finish!
   "All join workers have returned. Never wait for a worker under a lock."
   [^Store store version stats]
   (let [lmdb (.-lmdb store)
-        pool (.-column-pool store)
-        rtx  (i/get-rtx lmdb)]
-    (try
-      (when (= version (parallel/snapshot-id rtx))
+        pool (.-column-pool store)]
+    (lmdb/with-read-txn [rtx lmdb :reader]
+      (when (snapshot/matches? rtx version)
         (when-let [demand (requests! pool version stats)]
-          (promote! pool store version demand)))
-      (finally (i/return-rtx lmdb rtx)))))
+          (promote! pool store version demand))))))
 
 (defn- local-store [source]
   (when (and (instance? DB source)

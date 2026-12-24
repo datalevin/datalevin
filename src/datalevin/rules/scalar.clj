@@ -15,6 +15,7 @@
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
@@ -311,22 +312,20 @@
 (defn- run-batches
   "Pin one read snapshot for the schema and every batch of this loop."
   [run source lmdb attr emit]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (let [schema (db/-schema source)
-            spec   (custom/metadata-value-at lmdb rtx c/schema attr :attr)]
-        (when (and (:db/aid spec)
-                   (= spec (schema attr))
-                   (single-valued? schema attr))
-          (binding [storage/*parallel-list-scan?* false]
-            (let [batch (delay (batch-reader source attr schema))
-                  store (:store source)
-                  read  (fn [^long slot ^long id]
-                          (if (<= id point-prefix)
-                            (i/ea-first-v store id attr)
-                            (@batch slot id)))]
-              (completed? run read emit)))))
-      (finally (i/return-rtx lmdb rtx)))))
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (let [schema (db/-schema source)
+          spec   (custom/metadata-value-at lmdb rtx c/schema attr :attr)]
+      (when (and (:db/aid spec)
+                 (= spec (schema attr))
+                 (single-valued? schema attr))
+        (binding [storage/*parallel-list-scan?* false]
+          (let [batch (delay (batch-reader source attr schema))
+                store (:store source)
+                read  (fn [^long slot ^long id]
+                        (if (<= id point-prefix)
+                          (i/ea-first-v store id attr)
+                          (@batch slot id)))]
+            (completed? run read emit)))))))
 
 (defn execute
   "Run a compiled plan on this source. On a type miss or overflow, let the

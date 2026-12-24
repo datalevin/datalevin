@@ -192,22 +192,19 @@
         (let [attributes   (distinct (map :attr (:patterns shape)))
               schema-seeks (count attributes)]
           (when (<= schema-seeks (long *work-limit*))
-            (let [rtx (i/get-rtx kv)]
-              (try
-                (when-let [roots (plan-at kv rtx shape attributes)]
-                  (timeout/assert-time-left)
-                  (when-let [memo (direct/choose parsed :ordered-minimum
-                                                 {:roots roots})]
-                    (when planned! (planned! memo))
-                    (let [summary {:attributes    (mapv :attr roots)
-                                   :prefix-size   prefix-size
-                                   :posting-limit *work-limit*
-                                   :seek-limit    *work-limit*
-                                   :schema-seeks  schema-seeks}]
-                      (if run?
-                        (let [walks (:walks (direct/layout memo))
-                              paths (mapv bind-walk roots walks)]
-                          (merge summary (attempt kv paths schema-seeks)))
-                        summary))))
-                (finally
-                  (i/return-rtx kv rtx))))))))))
+            (l/with-read-txn [rtx kv :reader]
+              (when-let [roots (plan-at kv rtx shape attributes)]
+                (timeout/assert-time-left)
+                (when-let [memo (direct/choose parsed :ordered-minimum
+                                               {:roots roots})]
+                  (when planned! (planned! memo))
+                  (let [summary {:attributes    (mapv :attr roots)
+                                 :prefix-size   prefix-size
+                                 :posting-limit *work-limit*
+                                 :seek-limit    *work-limit*
+                                 :schema-seeks  schema-seeks}]
+                    (if run?
+                      (let [walks (:walks (direct/layout memo))
+                            paths (mapv bind-walk roots walks)]
+                        (merge summary (attempt kv paths schema-seeks)))
+                      summary)))))))))))

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.existence-placement
   "Bounded work samples for placing keyed existence filters."
   (:require
+   [datalevin.query.view :as view]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
@@ -995,9 +996,7 @@
   retains the full interval. Never read additional data for this screen."
   [database clause orders]
   (let [{:keys [store revision cuts]} (:prefix-counts pricing/*profile*)]
-    (if (and revision
-             (identical? store (:store database))
-             (= revision (evidence/revision database)))
+    (if (view/current? (view/pinned store revision) database)
       (mapv (fn [order]
               (if-let [cut (some->> (comparison-scope clause order)
                                     (get cuts))]

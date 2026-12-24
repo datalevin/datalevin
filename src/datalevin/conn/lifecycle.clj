@@ -11,10 +11,10 @@
   "Shared local stores and connection-owned cache references."
   (:require
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.storage :as s]
-   [datalevin.util :as u]
    [datalevin.validate :as vld])
   (:import
    [datalevin.db DB]
@@ -35,7 +35,7 @@
       (when (not= cache-dir (:dir previous))
         (let [next-owner (when store
                            {:dir      cache-dir
-                            :release! (db/retain-cache! store)})]
+                            :release! (cache/retain-cache! store)})]
           ;; Acquire the new reference before releasing the old one. Updates
           ;; within the same database keep their cache and ownership unchanged.
           (reset! owner next-owner)
@@ -49,44 +49,29 @@
     (add-watch state watch-key
                (fn [_ _ _ _] (update-cache-owner! state owner)))))
 
-(defn- split-runtime-opts
-  [opts]
-  (if (map? opts)
-    [(dissoc opts :runtime-opts) (:runtime-opts opts)]
-    [opts nil]))
-
-(defn- shared-local-store-key
-  [dir]
-  (when (and (string? dir)
-             (not (u/dtlv-uri? dir)))
-    (.getCanonicalPath ^java.io.File (u/file dir))))
-
 (defn- acquire-shared-local-store
-  [dir schema store-opts]
-  (if-let [dir-key (shared-local-store-key dir)]
-    (locking shared-local-stores
-      (loop []
-        (if-let [{:keys [store]} (get @shared-local-stores dir-key)]
-          (if (i/closed? store)
-            (do
-              (swap! shared-local-stores dissoc dir-key)
-              (recur))
-            (do
-              (when schema
-                (l/assert-writable! (.-lmdb ^Store store))
-                (i/set-schema store schema))
-              ;; A rejected schema update never acquires a reference.
-              (swap! shared-local-stores update-in [dir-key :refs] inc)
-              store))
-          (let [store (s/open dir schema store-opts)]
-            (swap! shared-local-stores
-                   assoc dir-key {:store store :refs 1})
-            store))))
-    (s/open dir schema store-opts)))
+  [dir-key dir schema store-opts]
+  (locking shared-local-stores
+    (loop []
+      (if-let [{:keys [store]} (get @shared-local-stores dir-key)]
+        (if (i/closed? store)
+          (do
+            (swap! shared-local-stores dissoc dir-key)
+            (recur))
+          (do
+            (when schema
+              (l/assert-writable! (.-lmdb ^Store store))
+              (i/set-schema store schema))
+            ;; A rejected schema update never acquires a reference.
+            (swap! shared-local-stores update-in [dir-key :refs] inc)
+            store))
+        (let [store (s/open dir schema store-opts)]
+          (swap! shared-local-stores assoc dir-key {:store store :refs 1})
+          store)))))
 
 (defn release-shared-local-store!
   [store]
-  (if-let [dir-key (some-> (i/dir store) shared-local-store-key)]
+  (if-let [dir-key (s/shared-local-store-key (i/dir store))]
     (locking shared-local-stores
       (if-let [{shared-store :store refs :refs}
                (get @shared-local-stores dir-key)]
@@ -114,9 +99,6 @@
   [dir schema opts]
   {:pre [(or (nil? schema) (map? schema))]}
   (vld/validate-schema-update schema)
-  (let [[_ runtime-opts] (split-runtime-opts opts)]
-    (if (shared-local-store-key dir)
-      (let [store (acquire-shared-local-store dir schema opts)]
-        (cond-> (db/new-db store)
-          (some? runtime-opts) (db/with-runtime-opts runtime-opts)))
-      (db/empty-db dir schema opts))))
+  (if-let [dir-key (s/shared-local-store-key dir)]
+    (db/initial-db (acquire-shared-local-store dir-key dir schema opts) opts)
+    (db/empty-db dir schema opts)))

@@ -15,10 +15,9 @@
    [datalevin.query.optimizer.acquisition :as-alias acq]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.population :as pop]
-   [datalevin.query.snapshot :as snapshot])
+   [datalevin.query.view :as view])
   (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]))
+   [datalevin.db DB]))
 
 (defn policy [database] (db/runtime-opt database ::acq/policy))
 
@@ -36,19 +35,13 @@
                                :decision answer :choices choices}))))
     default))
 
-(defn revision [^DB database]
-  (let [store (.-store database)]
-    (when (and (instance? Store store)
-               (not (db/pending-tx-cache? database)))
-      (snapshot/revision (.-lmdb ^Store store)))))
-
 (defn admit-sample?
   "Offer optional work on the current reader before spending its allowance."
   [database quantity scope on-skip]
   (or (not (instance? DB database))
       (nil? (policy database))
       (let [request {:quantity quantity :scope (pop/describe scope)
-                     :revision (revision database)}]
+                     :revision (view/revision database)}]
         (if (= :skip (decide database request :sample #{:sample :skip}))
           (do
             (when on-skip (on-skip request))

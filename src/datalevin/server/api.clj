@@ -20,6 +20,7 @@
    [datalevin.query :as q]
    [datalevin.query.resolve :as qresolve]
    [datalevin.search :as sc]
+   [datalevin.server.copy :as scopy]
    [datalevin.server.prepared :as prepared]
    [datalevin.util :refer [raise]]
    [datalevin.vector :as v])
@@ -36,7 +37,7 @@
   [deps skey data]
   (if (and (coll? data)
            (<= ^long c/+wire-datom-batch-size+ (count data)))
-    ((:copy-out deps) skey data c/+wire-datom-batch-size+)
+    ((:copy-out deps scopy/copy-out) skey data c/+wire-datom-batch-size+)
     (write-result! deps skey data)))
 
 (defn q

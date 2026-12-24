@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.txlog
-  "WAL record codec, segment management, sync state, and metadata helpers."
+  "WAL runtime state, append coordination, segment rotation, and sync."
   (:require
    [datalevin.binding.cpp]
    [clojure.java.io :as io]
@@ -20,7 +20,6 @@
    [datalevin.txlog.append :as append]
    [datalevin.txlog.codec :as tcodec]
    [datalevin.txlog.meta :as tmeta]
-   [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.segment :as tseg]
    [datalevin.txlog.spool :as spool]
    [datalevin.txlog.transfer :as transfer]
@@ -31,27 +30,9 @@
    [java.io File]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel FileLock OverlappingFileLockException]
-   [java.nio.file StandardOpenOption]
    [java.util.concurrent.locks LockSupport ReentrantLock]
-   [org.eclipse.collections.impl.list.mutable FastList]
-))
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:const record-header-size 14)
-(def ^:const format-major 2)
-(def ^:const compressed-flag 0x01)
-(def ^:private ^"[Ljava.nio.file.StandardOpenOption;"
-  open-lock-create-write-options
-  (into-array StandardOpenOption
-              [StandardOpenOption/CREATE
-               StandardOpenOption/WRITE]))
-
-(def ^:const meta-slot-payload-size 64)
-(def ^:const meta-slot-size (+ meta-slot-payload-size 4))
-(def ^:const meta-format-major 1)
-
-(def ^:const commit-marker-slot-payload-size 60)
-(def ^:const commit-marker-slot-size (+ commit-marker-slot-payload-size 4))
-(def ^:const commit-marker-format-major 2)
 (def ^:private segment-prealloc-mode-values #{:native :none})
 
 (defmacro ^:private with-wal-use [state & body]
@@ -59,25 +40,9 @@
      (lifetime/with-use guard# ~@body)
      (do ~@body)))
 
-(declare segment-files
-         ensure-sync-manager-healthy!
+(declare ensure-sync-manager-healthy!
          append-near-roll-sample-max
          append-near-roll-stats-array-size
-         scan-segment
-         segment-path
-         meta-lock-path
-         sync-lock-path
-         recovery-lock-path
-         maintenance-lock-path
-         open-segment-channel
-         segment-end-offset
-         truncate-partial-tail!
-         read-meta-file
-         meta-path
-         preallocation-enabled-state?
-         activate-next-segment!
-         force-channel!
-         ensure-next-segment-prepared!
          new-sync-manager
          sync-manager-pending?
          request-sync-on-append!
@@ -89,16 +54,11 @@
          await-durable-lsn!
          await-sync-collection!
          more-work-predicate
-         open-reusable-file-lock-channel!
          now-ms
          sync-manager-state
          record-fsync-ms!
          record-commit-wait-ms!
          request-sync-now!
-         ensure-sync-manager-healthy!
-         classify-record-kind
-         decode-commit-row-payload
-         decode-commit-row-payload-header
          durability-profile)
 
 (defn- control
@@ -211,10 +171,10 @@
              {:wal-durability-profile profile
               :allowed                allowed})))
   (let [version (long (commit-marker-version info))]
-    (when-not (<= 1 version commit-marker-format-major)
+    (when-not (<= 1 version tcodec/commit-marker-format-major)
       (raise "Unsupported WAL commit marker version"
              {:wal-commit-marker-version version
-              :supported                 commit-marker-format-major})))
+              :supported                 tcodec/commit-marker-format-major})))
   (let [mode (segment-prealloc-mode info)]
     (when-not (segment-prealloc-mode-values mode)
       (raise "Unsupported WAL segment preallocation mode"
@@ -247,7 +207,7 @@
   (let [path (.getPath file)
         last-record-summary-v
         (volatile! nil)
-        scan (scan-segment
+        scan (tseg/scan-segment
               path
               {:allow-preallocated-tail? allow-preallocated-tail?
                :collect-records? false
@@ -271,7 +231,7 @@
               (throw e))))]
     (if (:preallocated-tail? repaired)
       (do
-        (truncate-partial-tail!
+        (tseg/truncate-partial-tail!
          path
          {:allow-preallocated-tail? true
           :collect-records? false})
@@ -316,16 +276,16 @@
   (let [dir                 (or (:wal-dir info)
                                 (str (:dir info) u/+separator+ "txlog"))
         _                   (u/create-dirs dir)
-        segments            (segment-files dir)
+        segments            (tseg/segment-files dir)
         closed-segments     (vec (butlast segments))
         active-id           (if (seq segments) (:id (last segments)) 1)
-        active-path         (segment-path dir active-id)
+        active-path         (tseg/segment-path dir active-id)
         profile             (durability-profile info)
         sync-mode*          (sync-mode info)
         sync-on-write?      (sync-on-write? profile sync-mode*)
         _                   (when-not (.exists (io/file active-path))
                               (let [^FileChannel tmp-ch
-                                    (open-segment-channel
+                                    (tseg/open-segment-channel
                                      active-path
                                      sync-on-write?)]
                                 (try
@@ -336,7 +296,7 @@
         (volatile! nil)
         active-last-lsn-v   (volatile! 0)
         active-scan
-        (truncate-partial-tail!
+        (tseg/truncate-partial-tail!
          active-path
          {:allow-preallocated-tail? true
           :collect-records? false
@@ -361,7 +321,7 @@
                        :offset (long (:offset record))
                        :checksum (long
                                    (:checksum record))})))})
-        active-offset       (segment-end-offset active-scan)
+        active-offset       (tseg/segment-end-offset active-scan)
         txlog-records-cache {}
         closed-bytes        (reduce
                               (fn [acc {:keys [id file]}]
@@ -370,8 +330,8 @@
                                   (+ ^long acc ^long (.length ^File file))))
                               0 segments)
         total-bytes         (+ ^long closed-bytes ^long active-offset)
-        meta-path           (meta-path dir)
-        meta                (read-meta-file meta-path)
+        meta-path           (tmeta/meta-path dir)
+        meta                (tmeta/read-meta-file meta-path)
         meta-cur            (:current meta)
         marker-cur          (:current marker-state)
         last-from-active    (long @active-last-lsn-v)
@@ -421,7 +381,8 @@
         last-sync-ms        (long (or (:updated-ms meta-cur)
                                       (System/currentTimeMillis)))
         now                 (System/currentTimeMillis)
-        ch                  (open-segment-channel active-path sync-on-write?)
+        ch
+        (tseg/open-segment-channel active-path sync-on-write?)
         prealloc-mode       (segment-prealloc-mode info)
         prealloc?           (and (segment-prealloc? info)
                                  (not= prealloc-mode :none))
@@ -442,11 +403,11 @@
          :meta-path meta-path
          :meta-channel (volatile! nil)
          :meta-lock-channel (volatile! nil)
-         :meta-lock-path (meta-lock-path dir)
-         :sync-lock-path (sync-lock-path dir)
+         :meta-lock-path (tmeta/meta-lock-path dir)
+         :sync-lock-path (tmeta/sync-lock-path dir)
          :sync-lock-channel (volatile! nil)
-         :recovery-lock-path (recovery-lock-path dir)
-         :maintenance-lock-path (maintenance-lock-path dir)
+         :recovery-lock-path (tmeta/recovery-lock-path dir)
+         :maintenance-lock-path (tmeta/maintenance-lock-path dir)
          :segment-id (volatile! active-id)
          :segment-created-ms (volatile! now)
          :segment-channel (volatile! ch)
@@ -568,66 +529,6 @@
                     "Failed to repair txn-log meta watermarks after WAL scan"
                     startup-watermark-warning))))
     {:dir dir :state state}))
-
-(def segment-file-name tseg/segment-file-name)
-
-(def segment-path tseg/segment-path)
-
-(def prepared-segment-file-name tseg/prepared-segment-file-name)
-
-(def prepared-segment-path tseg/prepared-segment-path)
-
-(def meta-path tmeta/meta-path)
-
-(def meta-lock-path tmeta/meta-lock-path)
-
-(def sync-lock-path tmeta/sync-lock-path)
-
-(def recovery-lock-path tmeta/recovery-lock-path)
-
-(def maintenance-lock-path tmeta/maintenance-lock-path)
-
-(def parse-segment-id tseg/parse-segment-id)
-
-(def parse-prepared-segment-id tseg/parse-prepared-segment-id)
-
-(def segment-files tseg/segment-files)
-
-(def prepared-segment-files tseg/prepared-segment-files)
-
-(def encode-record tcodec/encode-record)
-
-(def decode-record-bytes tcodec/decode-record-bytes)
-
-(def scan-segment tseg/scan-segment)
-
-(def truncate-partial-tail! tseg/truncate-partial-tail!)
-
-(def segment-end-offset tseg/segment-end-offset)
-
-(def open-segment-channel tseg/open-segment-channel)
-
-(def append-record-at! tseg/append-record-at!)
-
-(def append-record! tseg/append-record!)
-
-(def force-segment! tseg/force-segment!)
-
-(def prepare-segment! tseg/prepare-segment!)
-
-(def activate-prepared-segment! tseg/activate-prepared-segment!)
-
-(def prepare-next-segment! tseg/prepare-next-segment!)
-
-(def activate-next-segment! tseg/activate-next-segment!)
-
-(def ensure-next-segment-prepared! tseg/ensure-next-segment-prepared!)
-
-(def ^:private inc-volatile-long! tseg/inc-volatile-long!)
-
-(def ^:private add-volatile-long! tseg/add-volatile-long!)
-
-(def ^:private activated-segment-offset tseg/activated-segment-offset)
 
 (def ^:private append-near-roll-sample-max 512)
 (def ^:private append-near-roll-linear-bucket-max-ms 255)
@@ -825,24 +726,26 @@
                 (let [roll-start-ms        (System/currentTimeMillis)
                       next-id              (inc ^long segment-id)
                       dir                  (:dir state)
-                      tmp-path             (prepared-segment-path dir next-id)
-                      next-path            (segment-path dir next-id)
+                      tmp-path
+                      (tseg/prepared-segment-path dir next-id)
+                      next-path            (tseg/segment-path dir next-id)
                       tmp-file             (io/file tmp-path)
                       next-file            (io/file next-path)
                       tmp-exists?          (.exists tmp-file)
                       next-exists?         (.exists next-file)
                       prepared
                       (tseg/take-prepared-segment-proof! state next-id)
-                      final-path           (activate-next-segment! dir next-id)
+                      final-path
+                      (tseg/activate-next-segment! dir next-id)
                       preserve-preallocated-tail?
-                      (and (preallocation-enabled-state? state)
+                      (and (tseg/preallocation-enabled-state? state)
                            tmp-exists?
                            (not next-exists?))
-                      next-offset          (activated-segment-offset
+                      next-offset          (tseg/activated-segment-offset
                                             final-path
                                             preserve-preallocated-tail?
                                             prepared)
-                      ^FileChannel next-ch (open-segment-channel
+                      ^FileChannel next-ch (tseg/open-segment-channel
                                             next-path
                                             (boolean (:sync-on-write? state)))
                       swapped?             (volatile! false)]
@@ -885,14 +788,14 @@
                         (do
                           (try
                             (.truncate ^FileChannel old-channel ^long old-bytes)
-                            (force-channel! old-channel (:sync-mode state))
+                            (tseg/force-channel! old-channel (:sync-mode state))
                             (finally
                               (.close ^FileChannel old-channel)))
-                          (inc-volatile-long! (:segment-roll-count state))
-                          (add-volatile-long!
+                          (tseg/inc-volatile-long! (:segment-roll-count state))
+                          (tseg/add-volatile-long!
                            (:segment-roll-duration-ms state)
                            (- (System/currentTimeMillis) roll-start-ms))
-                          (ensure-next-segment-prepared! state))
+                          (tseg/ensure-next-segment-prepared! state))
                         (.close next-ch)))
                     (catch Exception e
                       (when-not @swapped?
@@ -909,20 +812,6 @@
         (locking state
           (roll-once!))))))
 
-(def force-channel! tseg/force-channel!)
-
-(def ^:private with-file-lock tseg/with-file-lock)
-
-(def ^:private try-acquire-file-lock! tseg/try-acquire-file-lock!)
-
-(def ^:private release-file-lock! tseg/release-file-lock!)
-
-(defn- open-reusable-file-lock-channel!
-  [^String path]
-  (FileChannel/open
-   (.toPath (io/file path))
-   open-lock-create-write-options))
-
 (defn- try-acquire-reusable-file-lock!
   [^String path ^FileChannel ch]
   (when-let [lock (try
@@ -938,14 +827,12 @@
   [state]
   (let [path (:sync-lock-path state)]
     (if-let [channel-v (:sync-lock-channel state)]
-      (let [^FileChannel ch (locking channel-v
-                              (or @channel-v
-                                  (let [ch (open-reusable-file-lock-channel!
-                                            path)]
-                                    (vreset! channel-v ch)
-                                    ch)))]
+      (let [^FileChannel ch
+            (locking channel-v
+              (or @channel-v
+                  (vreset! channel-v (tseg/open-lock-channel path))))]
         (try-acquire-reusable-file-lock! path ch))
-      (try-acquire-file-lock! path))))
+      (tseg/try-acquire-file-lock! path))))
 
 (defn- release-sync-lock!
   [{:keys [lock close-channel?] :as lock-state}]
@@ -954,95 +841,7 @@
       (try
         (.release ^FileLock lock)
         (catch Exception _)))
-    (release-file-lock! lock-state)))
-
-(def preallocation-enabled-state? tseg/preallocation-enabled-state?)
-
-(def no-floor-lsn trec/no-floor-lsn)
-
-(def safe-inc-lsn trec/safe-inc-lsn)
-
-(def parse-floor-lsn trec/parse-floor-lsn)
-
-(def parse-optional-floor-lsn trec/parse-optional-floor-lsn)
-
-(def parse-non-negative-long trec/parse-non-negative-long)
-
-(def ensure-floor-provider-id trec/ensure-floor-provider-id)
-
-(def parse-floor-provider-map trec/parse-floor-provider-map)
-
-(def snapshot-floor-update-plan trec/snapshot-floor-update-plan)
-
-(def snapshot-floor-clear-plan trec/snapshot-floor-clear-plan)
-
-(def replica-floor-update-plan trec/replica-floor-update-plan)
-
-(def replica-floor-clear-plan trec/replica-floor-clear-plan)
-
-(def backup-pin-floor-update-plan trec/backup-pin-floor-update-plan)
-
-(def ^:redef backup-pin-floor-clear-plan trec/backup-pin-floor-clear-plan)
-
-(def min-floor-lsn trec/min-floor-lsn)
-
-(def snapshot-floor-state trec/snapshot-floor-state)
-
-(def vector-domain-floor-state trec/vector-domain-floor-state)
-
-(def vector-floor-state trec/vector-floor-state)
-
-(def replica-floor-state trec/replica-floor-state)
-
-(def backup-pin-floor-state trec/backup-pin-floor-state)
-
-(def annotate-gc-segments trec/annotate-gc-segments)
-
-(def select-gc-target-segments trec/select-gc-target-segments)
-
-(def segment-summaries trec/segment-summaries)
-
-(def retention-state trec/retention-state)
-
-(def valid-commit-marker trec/valid-commit-marker)
-
-(def newer-commit-marker tmeta/newer-slot)
-
-(def validate-commit-marker-reference trec/validate-commit-marker-reference)
-
-(def resolve-applied-lsn trec/resolve-applied-lsn)
-
-(def recovery-state trec/recovery-state)
-
-(def select-open-records trec/select-open-records)
-
-(def select-open-record-rows trec/select-open-record-rows)
-
-(def retention-floors trec/retention-floors)
-
-(def retention-state-report trec/retention-state-report)
-
-(def encode-meta-slot tcodec/encode-meta-slot)
-
-(def decode-meta-slot-bytes tcodec/decode-meta-slot-bytes)
-
-(def read-meta-file tmeta/read-meta-file)
-
-(def write-meta-file! tmeta/write-meta-file!)
-
-(def publish-meta-append! tmeta/publish-meta-append!)
-
-(def publish-meta-commit! tmeta/publish-meta-commit!)
-
-(def publish-meta-durable! tmeta/publish-meta-durable!)
-
-(def publish-meta-current! tmeta/publish-meta-current!)
-
-(def try-with-maintenance-lock tmeta/try-with-maintenance-lock)
-
-(def with-recovery-lock tmeta/with-recovery-lock)
-
-(def note-gc-deleted-bytes! tmeta/note-gc-deleted-bytes!)
+    (tseg/release-file-lock! lock-state)))
 
 (defn- mark-meta-dirty!
   [state]
@@ -1068,7 +867,7 @@
                            (>= ^long elapsed-ms ^long max-ms))]
      (when (and (some-> dirty-v deref)
                 (or force? txs-due? time-due?))
-       (let [written (publish-meta-current! state)]
+       (let [written (tmeta/publish-meta-current! state)]
          (when dirty-v
            (vreset! dirty-v false))
          (when commits-v
@@ -1088,26 +887,6 @@
         (vreset! commits-v (inc (long @commits-v))))))
   (mark-meta-dirty! state)
   (flush-meta! state false))
-
-(def encode-commit-marker-slot tcodec/encode-commit-marker-slot)
-
-(def decode-commit-marker-slot-bytes tcodec/decode-commit-marker-slot-bytes)
-
-(def vector-checkpoint-op? tcodec/vector-checkpoint-op?)
-
-(def classify-record-kind tcodec/classify-record-kind)
-
-(def use-parallel-row-encoding? tcodec/use-parallel-row-encoding?)
-
-(def tl-commit-body-buffer tcodec/tl-commit-body-buffer)
-
-(def tl-bits-buffer tcodec/tl-bits-buffer)
-
-(def tl-row-encode-buffer tcodec/tl-row-encode-buffer)
-
-(def decode-commit-row-payload tcodec/decode-commit-row-payload)
-
-(def decode-commit-row-payload-header tcodec/decode-commit-row-payload-header)
 
 (defn commit-marker-key-for-revision
   [revision]
@@ -1139,12 +918,6 @@
        {:revision revision
         :marker marker
         :row row}))))
-
-(defn encode-commit-row-payload
-  "Encode canonical txn-log payload as raw binary bytes."
-  ([lsn tx-time rows] (tcodec/encode-commit-row-payload lsn tx-time rows))
-  ([lsn tx-time rows opts] (tcodec/encode-commit-row-payload lsn tx-time rows
-                                                             opts)))
 
 (defn prepare-commit-rows
   [commit-state append-info rows]
@@ -1301,7 +1074,7 @@
 
 (defn- after-sync-round! [state round hook]
   (when (:writer-lock state)
-    (publish-meta-durable! state (:target-lsn round)))
+    (tmeta/publish-meta-durable! state (:target-lsn round)))
   (when-let [f (:after-sync! (control state))]
     (f state round))
   (when hook (hook state round)))
@@ -1349,7 +1122,7 @@
     (do
       (before-sync-round! state round before-sync!)
       (let [start-ms (System/currentTimeMillis)]
-        (force-segment! state ch (:sync-mode state))
+        (tseg/force-segment! state ch (:sync-mode state))
         (let [done-ms (System/currentTimeMillis)]
           (mark-meta-dirty! state)
           (record-fsync-ms! manager (- done-ms start-ms) false)
@@ -1774,7 +1547,7 @@
         (let [identity (append-identity batch lsn)
               offset   (long (:offset identity))
               size     (long (:size (append/record-info batch lsn)))
-              path     (segment-path (:dir state) (:segment-id identity))
+              path     (tseg/segment-path (:dir state) (:segment-id identity))
               record   (first (:records
                                (tseg/scan-segment path
                                                   {:start-offset offset

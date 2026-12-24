@@ -10,6 +10,7 @@
    [datalevin.tx-group.phase :as phase]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.txlog :as wal]
+   [datalevin.txlog.segment :as seg]
    [datalevin.util :as u])
   (:import
    [java.io File RandomAccessFile]
@@ -135,7 +136,7 @@
                     (is (= (inc (long a)) (:last-durable-lsn
                                      (d/txlog-watermarks db))))))
                 (let [dir  (:dir (wal/state db))
-                      file (:file (last (wal/segment-files dir)))]
+                      file (:file (last (seg/segment-files dir)))]
                   (with-open [tail (RandomAccessFile. ^File file "rw")]
                     (.seek tail (.length tail))
                     (.write tail (byte-array [1 2 3]))))

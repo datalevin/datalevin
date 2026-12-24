@@ -86,17 +86,15 @@
 
 (defmacro with-snapshot
   [kv & body]
-  `(let [kv#       ~kv
-         rtx#      (when-not (l/writing? kv#) (i/get-rtx kv#))
-         previous# (.get read-context)]
-     (try
-       (when rtx#
-         (.set read-context
-               (ReadContext. (i/kv-info kv#) rtx# (HashMap.) (HashMap.))))
-       ~@body
-       (finally
-         (.set read-context previous#)
-         (when rtx# (i/return-rtx kv# rtx#))))))
+  `(let [kv# ~kv]
+     (l/with-read-txn [rtx# kv# :snapshot]
+       (let [previous# (.get read-context)]
+         (try
+           (when rtx#
+             (.set read-context
+                   (ReadContext. (i/kv-info kv#) rtx# (HashMap.) (HashMap.))))
+           ~@body
+           (finally (.set read-context previous#)))))))
 
 (defn- context-for
   [kv]

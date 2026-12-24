@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build
   "Enumerate connected join plans and manage cached plans for query sources."
   (:require
+   [datalevin.query.view :as view]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -44,7 +45,6 @@
    [datalevin.query.snapshot :as snapshot :refer [map+]]
    [datalevin.udf :as udf])
   (:import
-   [java.lang.ref WeakReference]
    [java.util IdentityHashMap List]
    [java.util.concurrent ConcurrentHashMap]
    [datalevin.db DB]
@@ -868,10 +868,7 @@
   [^DB database]
   (let [store (.-store database)]
     (->PlanSource (pc/store-key store)
-                  ;; The shared info holder identifies this open environment,
-                  ;; and survives mark-write/transfer. Do not retain a writer
-                  ;; or a closed environment through a cached plan.
-                  (WeakReference. (i/kv-info (.-lmdb ^Store store)))
+                  (view/environment (.-lmdb ^Store store))
                   (i/schema store) (i/opts store) (db/runtime-opts database)
                   (udf/generation (db/udf-registry database)))))
 
@@ -879,8 +876,7 @@
   [^PlanSource saved ^DB database]
   (let [store (.-store database)]
     (and (not (i/closed? store))
-         (identical? (.get ^WeakReference (.-owner saved))
-                      (i/kv-info (.-lmdb ^Store store)))
+         (view/same-environment? (.-owner saved) (.-lmdb ^Store store))
          (identical? (.-schema saved) (i/schema store))
          (identical? (.-opts saved) (i/opts store))
          (identical? (.-runtime-opts saved) (db/runtime-opts database))
@@ -1012,7 +1008,7 @@
     (and (= '$ src)
          (empty? rels)
          (instance? DB database)
-         (not (scan/writing? database))
+         (not (db/writing? database))
          (not (db/pending-tx-cache? database))
          (every? #(or (instance? datalevin.parser.Pattern %)
                       (instance? datalevin.parser.Not %)
@@ -1160,12 +1156,12 @@
                       nodes        (scan/update-nodes db nodes src group)
                       ;; Pass fresh observations to the offline counter
                       ;; through this invocation, outside the plan cache.
-                      revision     (when (::scan/retain? parsed-q)
-                                     (evidence/revision db))
+                      stamp        (when (::scan/retain? parsed-q)
+                                     (view/capture db))
                       c            (cond-> c
-                                     revision
+                                     stamp
                                      (assoc-in [::base-scans src]
-                                               {:database db :revision revision
+                                               {:database db :stamp stamp
                                                 :graph (graph src)
                                                 :nodes nodes}))]
                   ;; A zero count has already been verified against the actual

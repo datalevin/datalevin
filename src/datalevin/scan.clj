@@ -33,33 +33,26 @@
 (defn get-value
   [lmdb dbi-name k k-type v-type ignore-key?]
   (i/check-ready lmdb)
-  (let [dbi (i/get-dbi lmdb dbi-name false)
-        rtx (if (l/writing? lmdb)
-              @(l/write-txn lmdb)
-              (i/get-rtx lmdb))]
-    (try
-      (l/put-read-key dbi rtx k k-type)
-      (when-let [^ByteBuffer bb (l/get-kv dbi rtx)]
-        (if ignore-key?
-          (b/read-buffer bb v-type)
-          [(b/expected-return k k-type) (b/read-buffer bb v-type)]))
-      (catch Throwable e
-        (record-native-read-failure! lmdb e)
-        (raise "Fail to get-value: " e
-               {:dbi dbi-name :k k :k-type k-type :v-type v-type}))
-      (finally
-        (when-not (l/writing? lmdb)
-          (i/return-rtx lmdb rtx))))))
+  (let [dbi (i/get-dbi lmdb dbi-name false)]
+    (l/with-read-txn [rtx lmdb]
+      (try
+        (l/put-read-key dbi rtx k k-type)
+        (when-let [^ByteBuffer bb (l/get-kv dbi rtx)]
+          (if ignore-key?
+            (b/read-buffer bb v-type)
+            [(b/expected-return k k-type) (b/read-buffer bb v-type)]))
+        (catch Throwable e
+          (record-native-read-failure! lmdb e)
+          (raise "Fail to get-value: " e
+                 {:dbi dbi-name :k k :k-type k-type :v-type v-type}))))))
 
 (defn write-value!
   "Encode a point read directly into a response, releasing its snapshot before
   the caller sends bytes. Buffer overflow propagates so the caller can retry."
   [lmdb dbi-name k k-type v-type ignore-key? out]
   (i/check-ready lmdb)
-  (let [dbi      (i/get-dbi lmdb dbi-name false)
-        writing? (l/writing? lmdb)
-        rtx      (if writing? @(l/write-txn lmdb) (i/get-rtx lmdb))]
-    (try
+  (let [dbi (i/get-dbi lmdb dbi-name false)]
+    (l/with-read-txn [rtx lmdb]
       (l/put-read-key dbi rtx k k-type)
       (if-let [buffer (l/get-kv dbi rtx)]
         (do
@@ -67,82 +60,92 @@
             (enc/start-pair! out)
             (enc/write-value! out (b/expected-return k k-type)))
           (enc/write-buffer! out buffer v-type))
-        (enc/write-value! out nil))
-      (finally (when-not writing? (i/return-rtx lmdb rtx))))))
+        (enc/write-value! out nil)))))
 
 (defn read-prepared-value
   "Read through an already resolved DBI. The caller checks the environment and
   DBI metadata generation. Every invocation owns its current transaction."
   [lmdb dbi k k-type decode-value encode-value ignore-key? out]
-  (let [writing? (l/writing? lmdb)
-        rtx      (if writing? @(l/write-txn lmdb) (i/get-rtx lmdb))]
-    (try
-      (l/put-read-key dbi rtx k k-type)
-      (if-let [buffer (l/get-kv dbi rtx)]
-        (if out
-          (do
-            (when-not ignore-key?
-              (enc/start-pair! out)
-              (enc/write-value! out (b/expected-return k k-type)))
-            (encode-value out buffer))
-          (if ignore-key?
-            (decode-value buffer)
-            [(b/expected-return k k-type) (decode-value buffer)]))
-        (when out (enc/write-value! out nil)))
-      (finally (when-not writing? (i/return-rtx lmdb rtx))))))
+  (l/with-read-txn [rtx lmdb]
+    (l/put-read-key dbi rtx k k-type)
+    (if-let [buffer (l/get-kv dbi rtx)]
+      (if out
+        (do
+          (when-not ignore-key?
+            (enc/start-pair! out)
+            (enc/write-value! out (b/expected-return k k-type)))
+          (encode-value out buffer))
+        (if ignore-key?
+          (decode-value buffer)
+          [(b/expected-return k k-type) (decode-value buffer)]))
+      (when out (enc/write-value! out nil)))))
 
 (defn get-rank
   [lmdb dbi-name k k-type]
   (i/check-ready lmdb)
-  (let [dbi (i/get-dbi lmdb dbi-name false)
-        rtx (if (l/writing? lmdb)
-              @(l/write-txn lmdb)
-              (i/get-rtx lmdb))]
-    (try
-      (l/put-read-key dbi rtx k k-type)
-      (l/get-key-rank dbi rtx)
-      (catch Throwable e
-        (record-native-read-failure! lmdb e)
-        (raise "Fail to get-rank: " e
-               {:dbi dbi-name :k k :k-type k-type}))
-      (finally
-        (when-not (l/writing? lmdb)
-          (i/return-rtx lmdb rtx))))))
+  (let [dbi (i/get-dbi lmdb dbi-name false)]
+    (l/with-read-txn [rtx lmdb]
+      (try
+        (l/put-read-key dbi rtx k k-type)
+        (l/get-key-rank dbi rtx)
+        (catch Throwable e
+          (record-native-read-failure! lmdb e)
+          (raise "Fail to get-rank: " e
+                 {:dbi dbi-name :k k :k-type k-type}))))))
+
+(defn acquire-cursor [lmdb dbi rtx]
+  (try
+    (l/get-cursor dbi rtx)
+    (catch Throwable e
+      (record-native-read-failure! lmdb e)
+      (throw e))))
+
+(defn release-cursor [dbi rtx cur]
+  (if (l/read-only? rtx)
+    (l/return-cursor dbi cur)
+    (l/close-cursor dbi cur)))
+
+(defn release-range [lmdb dbi rtx cur]
+  (try
+    (release-cursor dbi rtx cur)
+    (finally
+      (when-not (l/writing? lmdb)
+        (i/return-rtx lmdb rtx)))))
 
 (defmacro scan
   ([lmdb dbi-name call error]
-   `(scan ~lmdb ~dbi-name ~call ~error false))
+   `(let [db# ~lmdb]
+      (i/check-ready db#)
+      (let [~'dbi (i/get-dbi db# ~dbi-name false)]
+        (l/with-read-txn [~'rtx db#]
+          (let [~'cur (acquire-cursor db# ~'dbi ~'rtx)]
+            (try
+              ~call
+              (catch Throwable ~'e
+                (record-native-read-failure! db# ~'e)
+                ~error)
+              (finally (release-cursor ~'dbi ~'rtx ~'cur))))))))
   ([lmdb dbi-name call error keep-rtx?]
-   (let [release-cursor `(if (l/read-only? ~'rtx)
-                           (l/return-cursor ~'dbi ~'cur)
-                           (l/close-cursor ~'dbi ~'cur))
-         release-rtx    `(when-not (l/writing? ~lmdb)
-                           (i/return-rtx ~lmdb ~'rtx))]
-     `(do
-        (i/check-ready ~lmdb)
-        (let [~'dbi (i/get-dbi ~lmdb ~dbi-name false)
-              ~'rtx (if (l/writing? ~lmdb)
-                      @(l/write-txn ~lmdb)
-                      (i/get-rtx ~lmdb))
-              ~'cur (try
-                      (l/get-cursor ~'dbi ~'rtx)
-                      (catch Throwable ~'e
-                        (try
-                          (record-native-read-failure! ~lmdb ~'e)
-                          (throw ~'e)
-                          (finally ~release-rtx))))]
+   ;; A lazy range owns both resources after successful construction.
+   `(if ~keep-rtx?
+      (let [db# ~lmdb]
+        (i/check-ready db#)
+        (let [~'dbi     (i/get-dbi db# ~dbi-name false)
+              writing?# (l/writing? db#)
+              ~'rtx     (if writing?# @(l/write-txn db#) (i/get-rtx db#))
+              ~'cur     (try
+                          (acquire-cursor db# ~'dbi ~'rtx)
+                          (catch Throwable e#
+                            (when-not writing?# (i/return-rtx db# ~'rtx))
+                            (throw e#)))]
           (try
             ~call
             (catch Throwable ~'e
               (try
-                (record-native-read-failure! ~lmdb ~'e)
-                (finally
-                  (when ~keep-rtx?
-                    (try ~release-cursor (finally ~release-rtx)))))
-              ~error)
-            (finally
-              (when-not ~keep-rtx?
-                (try ~release-cursor (finally ~release-rtx))))))))))
+                (record-native-read-failure! db# ~'e)
+                (finally (release-range db# ~'dbi ~'rtx ~'cur)))
+              ~error))))
+      (scan ~lmdb ~dbi-name ~call ~error))))
 
 (defn- new-results [lmdb]
   (sp/new-spillable-vector nil (:spill-opts (l/read-env-opts lmdb))))
@@ -343,14 +346,7 @@
         (when cursors (.remove cursors rows))
         (try
           (.close ^AutoCloseable iter)
-          (finally
-            (try
-              (if (l/read-only? rtx)
-                (l/return-cursor dbi cur)
-                (l/close-cursor dbi cur))
-              (finally
-                (when-not (l/writing? lmdb)
-                  (i/return-rtx lmdb rtx))))))))))
+          (finally (release-range lmdb dbi rtx cur)))))))
 
 (defn range-seq
   ([lmdb dbi-name k-range k-type v-type ignore-key?]

@@ -26,6 +26,7 @@
     ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy ArrayBlockingQueue
     ThreadFactory]
    [java.util.concurrent.atomic AtomicLong]
+   [java.util.concurrent.locks Lock]
    [java.io File]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel]
@@ -155,6 +156,15 @@
                          (reduced true)
                          false))
                      false impls)))))
+
+(defmacro with-lock
+  "Evaluate lock once, acquire it, and release it when body returns or throws."
+  [lock & body]
+  `(let [^Lock lock# ~lock]
+     (.lock lock#)
+     (try
+       ~@body
+       (finally (.unlock lock#)))))
 
 (defmacro some-of
   ([] nil)
@@ -604,6 +614,13 @@
 
 (defn long-inc ^long [^long x] (unchecked-inc x))
 (defn long-dec ^long [^long x] (unchecked-dec x))
+
+(defn saturating-add
+  "Add two nonnegative longs, capping the sum at Long/MAX_VALUE."
+  ^long [^long x ^long y]
+  (if (> y (- Long/MAX_VALUE x))
+    Long/MAX_VALUE
+    (+ x y)))
 
 (def conjv (fnil conj []))
 (def conjs (fnil conj #{}))

@@ -5,6 +5,7 @@
   reads use LMDB; connection values and caches are published after commit."
   (:require
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.constants :as c]
    [datalevin.interface :as i]
    [datalevin.db.tx.common :as txcommon]
@@ -248,7 +249,7 @@
                                             store   (:store current)]
                                         (when (> (long (i/max-tx store))
                                                  (long (:max-tx current)))
-                                          (db/refresh-cache
+                                          (cache/refresh-cache
                                             store
                                             (s/observed-state-sync-ms store)))
                                         (db/invalidate-write-group! store group)

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.grouped-reference
   "Cost grouping a ranged reference before joining its owner."
   (:require
+   [datalevin.query.view :as view]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
@@ -355,7 +356,7 @@
         (when (and (instance? CppLMDB (kv/raw-lmdb lmdb))
                    (not (lmdb/writing? lmdb)))
           (let [store (.-store ^DB database)
-                {:keys [schema revision]} (i/schema-snapshot store)]
+                {:keys [schema stamp]} (view/schema-snapshot store)]
             (when-let [shape (query-shape parsed-q (get graph '$) schema)]
               (when (evidence/admit-positions?
                       database :grouped-population
@@ -363,4 +364,4 @@
                 (when-let [choice (price-plan database shape (peek plans)
                                               schema)]
                   (assoc choice :database database :lmdb lmdb
-                         :schema schema :schema-revision revision))))))))))
+                         :schema schema :stamp stamp))))))))))

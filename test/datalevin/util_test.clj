@@ -6,7 +6,29 @@
    [java.io File]
    [java.nio.charset StandardCharsets]
    [java.nio.file Path]
-   [java.util.concurrent.atomic AtomicLong]))
+   [java.util.concurrent.atomic AtomicLong]
+   [java.util.concurrent.locks ReentrantLock ReentrantReadWriteLock]))
+
+(deftest saturating-add-test
+  (doseq [x [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]
+          y [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]]
+    (is (= (min Long/MAX_VALUE (+' x y)) (u/saturating-add x y)))))
+
+(deftest with-lock-evaluates-once-and-releases-on-exit
+  (let [lock  (ReentrantLock.)
+        calls (atom 0)
+        rw    (ReentrantReadWriteLock.)]
+    (is (= :result
+           (u/with-lock (do (swap! calls inc) lock)
+             (is (.isHeldByCurrentThread lock))
+             :result)))
+    (is (= 1 @calls))
+    (is (not (.isLocked lock)))
+    (is (thrown-with-msg? IllegalStateException #"reader failed"
+          (u/with-lock (.readLock rw)
+            (is (= 1 (.getReadHoldCount rw)))
+            (throw (IllegalStateException. "reader failed")))))
+    (is (zero? (.getReadHoldCount rw)))))
 
 (deftest daemon-thread-factory-preserves-names-and-shared-numbering
   (let [counter (AtomicLong.)

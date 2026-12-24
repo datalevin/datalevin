@@ -4,6 +4,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as rc]
    [datalevin.interface :as i]
    [datalevin.test.core :refer [server-fixture]]
    [datalevin.util :as u]))
@@ -111,10 +112,10 @@
                    [:empty-fill #(d/fill-db view [])]
                    [:close #(d/close-db view)]]]
             (testing (str op)
-              (let [token      (db/cache-token store)
+              (let [token      (rc/cache-token store)
                     registered (get @db/dbs db-name)]
                 (is (= :transaction/read-only (error-code write)))
-                (is (= token (db/cache-token store)))
+                (is (= token (rc/cache-token store)))
                 (is (identical? registered (get @db/dbs db-name))))))
           (is (not (realized? datoms)))
           (is (= {:name "old"} (d/pull view [:name] 1))))
@@ -273,10 +274,10 @@
                 (is (= before (read))))
               ;; A reader that already captured the old generation must also
               ;; be prevented from publishing after a no-op write completes.
-              (let [token (db/cache-token (:store view))]
+              (let [token (rc/cache-token (:store view))]
                 (d/transact! writer [[:db/add 1 :name "new"]])
                 (d/transact! reader tx)
-                (is (false? (db/cache-put-if-current
+                (is (false? (rc/cache-put-if-current
                               (:store view) token ::old-read ["old"]))))
               (is (= {:name "new"} (i/pull (:store view) [:name] 1 {})))
               (dotimes [_ 2]

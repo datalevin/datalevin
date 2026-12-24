@@ -11,7 +11,9 @@
   "Store-local, snapshot-bound column groups for broad scalar scans."
   (:require
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.query.predicate :as pred])
   (:import
    [datalevin.cpp ColumnInput ColumnScan EavColumns EavProjection$EntityCell]
@@ -105,10 +107,8 @@
     (when (some #(and (not (:lookup? %))
                       (enough? % minimum)
                       (every? (:slots %) attrs)) entries)
-      (let [rtx (i/get-rtx lmdb)]
-        (try
-          (= version (parallel/snapshot-id rtx))
-          (finally (i/return-rtx lmdb rtx)))))))
+      (lmdb/with-read-txn [rtx lmdb :reader]
+        (snapshot/matches? rtx version)))))
 
 (defn- promote [entries entry]
   (if (identical? (first entries) entry)
@@ -214,10 +214,9 @@
    (with-input pool store lmdb attrs true
      (fn [parts slots rows _] (consume parts slots rows))))
   ([pool store lmdb attrs entity? consume]
-   (let [{:keys [version entries]} @pool
-         rtx (i/get-rtx lmdb)]
-     (try
-       (when (= version (parallel/snapshot-id rtx))
+   (let [{:keys [version entries]} @pool]
+     (lmdb/with-read-txn [rtx lmdb :reader]
+       (when (snapshot/matches? rtx version)
          (when-let [hit (covering (filter #(full-input? entity? %) entries)
                                   store attrs attrs)]
            (when (acquire! pool version nil hit nil)
@@ -229,8 +228,7 @@
                              cols)]
                  (consume (:ordered-parts hit) (int-array cols)
                           (:rows hit) version))
-               (finally (release! pool version nil))))))
-       (finally (i/return-rtx lmdb rtx))))))
+               (finally (release! pool version nil))))))))))
 
 (defn project
   "Assemble matching tuples or a flat entity vector in partition order.
@@ -262,18 +260,16 @@
                           %)
                        entries)]
         (when hit
-          (let [rtx (i/get-rtx lmdb)]
-            (try
-              (let [snapshot (parallel/snapshot-id rtx)]
-                (when (acquire! pool snapshot nil hit nil)
-                  (try
-                    (EavColumns/join
-                      (:ordered-parts hit) batch key
-                      (int-array (map (:slots hit) attrs))
-                      (pred/fork-predicates predicates) equal skips width
-                      parallel/check!)
-                    (finally (release! pool snapshot nil)))))
-              (finally (i/return-rtx lmdb rtx)))))))))
+          (lmdb/with-read-txn [rtx lmdb :reader]
+            (let [snapshot (parallel/snapshot-id rtx)]
+              (when (acquire! pool snapshot nil hit nil)
+                (try
+                  (EavColumns/join
+                    (:ordered-parts hit) batch key
+                    (int-array (map (:slots hit) attrs))
+                    (pred/fork-predicates predicates) equal skips width
+                    parallel/check!)
+                  (finally (release! pool snapshot nil)))))))))))
 
 (defn- build!
   [pool snapshot shape attrs fields ranges layout columns available

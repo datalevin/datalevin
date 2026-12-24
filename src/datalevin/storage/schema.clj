@@ -200,12 +200,9 @@
 (defn schema-snapshot
   "Detach schema and revision from a single native read or write transaction."
   [lmdb]
-  (let [writing? (lmdb/writing? lmdb)
-        rtx      (if writing? @(lmdb/write-txn lmdb) (i/get-rtx lmdb))]
-    (try
-      {:schema (load-schema-at lmdb rtx)
-       :revision (schema-revision-at lmdb rtx)}
-      (finally (when-not writing? (i/return-rtx lmdb rtx))))))
+  (lmdb/with-read-txn [rtx lmdb]
+    {:schema   (load-schema-at lmdb rtx)
+     :revision (schema-revision-at lmdb rtx)}))
 
 (defn load-schema
   [lmdb]

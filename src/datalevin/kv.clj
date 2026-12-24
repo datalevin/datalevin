@@ -44,6 +44,7 @@
             with-write-txn-lock-before-runtime-txlog-state]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.transfer :as transfer]
    [datalevin.tx-group.compat :as group]
    [datalevin.tx-group.failure :as failure]
@@ -169,13 +170,13 @@
    (open-tx-log-rows db from-lsn nil))
   ([db from-lsn upto-lsn]
    (if-let [state (kvtx/txlog-read-state db)]
-     (txlog/select-open-record-rows
+     (trec/select-open-record-rows
       (committed-txlog-records state from-lsn upto-lsn)
       from-lsn
       upto-lsn)
      (if (txlog-config-enabled? db)
        []
-       (txlog/select-open-record-rows
+       (trec/select-open-record-rows
         (committed-txlog-records (txlog/enabled-state db) from-lsn upto-lsn)
         from-lsn
         upto-lsn)))))
@@ -385,13 +386,13 @@
   (open-tx-log
     [_ from-lsn upto-lsn]
     (if-let [state (kvtx/txlog-read-state db)]
-      (txlog/select-open-records
+      (trec/select-open-records
         (committed-txlog-records state from-lsn upto-lsn)
         from-lsn
         upto-lsn)
       (if (txlog-config-enabled? db)
         []
-        (txlog/select-open-records
+        (trec/select-open-records
           (committed-txlog-records (txlog/enabled-state db) from-lsn upto-lsn)
           from-lsn
           upto-lsn))))
@@ -781,11 +782,8 @@
   borrow the same thread reader. Staged copies have no query resources."
   [store f]
   (let [raw (raw-lmdb store)]
-    (if (and (instance? datalevin.binding.cpp.CppLMDB raw)
-             (not (l/writing? raw)))
-      (let [reader (i/get-rtx raw)]
-        (try (f)
-             (finally (when reader (i/return-rtx raw reader)))))
+    (if (instance? datalevin.binding.cpp.CppLMDB raw)
+      (l/with-read-txn [_ raw :snapshot] (f))
       (f))))
 
 (defn ^:no-doc environment-view

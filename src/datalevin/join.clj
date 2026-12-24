@@ -155,74 +155,111 @@
           (conj! d e2)))
       (transient []) vec2)))
 
-(defn- hash-join-with-deadline
-  [rel1 rel2 deadline]
-  (let [tuples1      ^List (:tuples rel1)
-        tuples2      ^List (:tuples rel2)
-        attrs1       (:attrs rel1)
-        attrs2       (:attrs rel2)
-        common-attrs (qu/intersect-keys attrs1 attrs2)
-        keep-attrs1  (attr-keys attrs1)
-        keep-attrs2  (diff-keys keep-attrs1 (attr-keys attrs2))
-        keep-idxs1   (int-array (sort (vals attrs1)))
-        keep-idxs2   (int-array (->Eduction (map attrs2) keep-attrs2))
-        [key-fn1 lookup-key-fn1]
-        (tuple-key-fns attrs1 common-attrs)
-        [key-fn2 lookup-key-fn2]
-        (tuple-key-fns attrs2 common-attrs)
-        attrs        (zipmap (concatv keep-attrs1 keep-attrs2) (range))]
-    (if (or (nil? tuples1) (nil? tuples2))
-      (r/relation! attrs (FastList.) deadline)
-      (if (< (.size tuples1) (.size tuples2))
-        (r/relation!
-          attrs
-          (let [acc                      (FastList.)
-                ^LongObjectHashMap lhash (when (== 1 (count common-attrs))
-                                           (hash-long-tuples key-fn1 tuples1))
-                ^Map hash                (when-not lhash
-                                               (hash-tuples key-fn1 tuples1))]
-            (dotimes [i (.size tuples2)]
-              (let [^objects tuple2 (.get tuples2 i)
-                    k               (lookup-key-fn2 tuple2)]
-                (when-some [bucket (if lhash
-                                     (long-bucket lhash k)
-                                     (.get hash k))]
-                  (if (u/array? bucket)
-                    (.add acc (r/join-tuples bucket keep-idxs1
-                                             tuple2 keep-idxs2))
-                    (let [^List tuples1 bucket]
-                      (dotimes [j (.size tuples1)]
-                        (.add acc (r/join-tuples (.get tuples1 j) keep-idxs1
-                                                 tuple2 keep-idxs2))))))))
-            acc)
-          deadline)
-        (r/relation!
-          attrs
-          (let [acc                      (FastList.)
-                ^LongObjectHashMap lhash (when (== 1 (count common-attrs))
-                                           (hash-long-tuples key-fn2 tuples2))
-                ^Map hash                (when-not lhash
-                                               (hash-tuples key-fn2 tuples2))]
-            (dotimes [i (.size tuples1)]
-              (let [^objects tuple1 (.get tuples1 i)
-                    k               (lookup-key-fn1 tuple1)]
-                (when-some [bucket (if lhash
-                                     (long-bucket lhash k)
-                                     (.get hash k))]
-                  (if (u/array? bucket)
-                    (.add acc (r/join-tuples tuple1 keep-idxs1
-                                             bucket keep-idxs2))
-                    (let [^List tuples2 bucket]
-                      (dotimes [j (.size tuples2)]
-                        (.add acc (r/join-tuples tuple1 keep-idxs1
-                                                 (.get tuples2 j)
-                                                 keep-idxs2))))))))
-            acc)
-          deadline)))))
+(defn- bucket-size
+  ^long [bucket]
+  (cond
+    (nil? bucket) 0
+    (u/array? bucket) 1
+    :else (.size ^List bucket)))
+
+(defn- lookup-bucket
+  [^LongObjectHashMap longs ^Map index k]
+  (if longs (long-bucket longs k) (.get index k)))
+
+(defn- append-match!
+  [^Collection out left-small? left-idxs right-idxs small large]
+  (if left-small?
+    (.add out (r/join-tuples small left-idxs large right-idxs))
+    (.add out (r/join-tuples large left-idxs small right-idxs))))
+
+(defn- append-bucket!
+  [out left-small? left-idxs right-idxs bucket tuple]
+  (if (u/array? bucket)
+    (append-match! out left-small? left-idxs right-idxs bucket tuple)
+    (let [^List matches bucket]
+      (dotimes [j (.size matches)]
+        (append-match! out left-small? left-idxs right-idxs
+                       (.get matches j) tuple)))))
+
+(defn- probe-buckets!
+  "Count output rows and retain each probe's matches for a bounded join."
+  [^objects buckets ^List large lookup longs index check!]
+  (loop [i    0
+         rows 0]
+    (if (< i (alength buckets))
+      (do
+        (check!)
+        (let [bucket (lookup-bucket longs index (lookup (.get large i)))]
+          (aset buckets i bucket)
+          (recur (inc i) (+ rows (bucket-size bucket)))))
+      rows)))
+
+(defn- join-rows
+  [left right left-idxs right-idxs sink check! admit!]
+  (let [^List a (:tuples left)
+        ^List b (:tuples right)]
+    (if (or (nil? a) (nil? b))
+      (or sink (FastList.))
+      (let [common      (qu/intersect-keys (:attrs left) (:attrs right))
+            left-small? (< (.size a) (.size b))
+            ^List small (if left-small? a b)
+            ^List large (if left-small? b a)
+            build-attrs (:attrs (if left-small? left right))
+            probe-attrs (:attrs (if left-small? right left))
+            build       (tuple-key-fn build-attrs common)
+            lookup      (second (tuple-key-fns probe-attrs common))
+            input       (if check!
+                          (proxy [AbstractList] []
+                            (size [] (.size small))
+                            (get [i] (check!) (.get small i)))
+                          small)
+            longs       (when (== 1 (count common))
+                          (hash-long-tuples build input))
+            index       (when-not longs (hash-tuples build input))
+            size        (.size large)]
+        (if admit!
+          (let [buckets (object-array size)
+                rows    (long (probe-buckets! buckets large lookup longs index
+                                              check!))]
+            (admit! rows)
+            (let [out (FastList. (int (min rows Integer/MAX_VALUE)))]
+              (dotimes [i size]
+                (when-some [bucket (aget buckets i)]
+                  (append-bucket! out left-small? left-idxs right-idxs
+                                  bucket (.get large i))))
+              out))
+          (let [out (or sink (FastList.))]
+            (dotimes [i size]
+              (let [tuple (.get large i)]
+                (when-some [bucket (lookup-bucket longs index (lookup tuple))]
+                  (append-bucket! out left-small? left-idxs right-idxs
+                                  bucket tuple))))
+            out))))))
+
+(defn- hash-join*
+  "Keep left columns followed by right-only columns, regardless of which
+  relation supplies the hash table. A caller-owned sink needs no relation."
+  [left right sink deadline check! admit!]
+  (let [attrs-a    (:attrs left)
+        attrs-b    (:attrs right)
+        left-cols  (attr-keys attrs-a)
+        right-cols (diff-keys left-cols (attr-keys attrs-b))
+        left-idxs  (int-array (->Eduction (map attrs-a) left-cols))
+        right-idxs (int-array (->Eduction (map attrs-b) right-cols))
+        rows       (join-rows left right left-idxs right-idxs
+                              sink check! admit!)]
+    (if sink
+      rows
+      (r/relation! (zipmap (concatv left-cols right-cols) (range))
+                   rows deadline))))
 
 (defn hash-join
-  ([rel1 rel2] (hash-join-with-deadline rel1 rel2 timeout/*deadline*))
-  ([rel1 rel2 deadline] (hash-join-with-deadline rel1 rel2 deadline)))
+  ([left right] (hash-join left right timeout/*deadline*))
+  ([left right deadline] (hash-join* left right nil deadline nil nil)))
+
+(defn hash-join-into
+  [left right sink]
+  (hash-join* left right sink nil nil nil))
 
 (defn- checked-relation [rel check!]
   (let [^List tuples (:tuples rel)]
@@ -256,9 +293,7 @@
           (if (= i (.size ^List large))
             rows
             (let [bucket  (.get index (lookup (.get ^List large i)))
-                  matches (long (cond (nil? bucket)     0
-                                      (u/array? bucket) 1
-                                      :else             (.size ^List bucket)))]
+                  matches (bucket-size bucket)]
               (recur (inc i) (+ rows matches)))))))))
 
 (defn- allocation-bytes
@@ -270,73 +305,6 @@
       (bigint (.add (BigInteger/valueOf base)
                     (.multiply (BigInteger/valueOf rows)
                                (BigInteger/valueOf row-bytes)))))))
-
-(defn- probed-join
-  "The equijoin hash-join computes, in its order and with its key semantics,
-  probing each tuple of the larger side once. The probe records each
-  tuple's bucket, so the exact output count is known before any output
-  tuple exists; admit! receives it first. check! runs once per tuple read."
-  [rel1 rel2 check! admit!]
-  (let [^List tuples1 (:tuples rel1)
-        ^List tuples2 (:tuples rel2)
-        attrs1        (:attrs rel1)
-        attrs2        (:attrs rel2)
-        common-attrs  (qu/intersect-keys attrs1 attrs2)
-        keep-attrs1   (attr-keys attrs1)
-        keep-attrs2   (diff-keys keep-attrs1 (attr-keys attrs2))
-        keep-idxs1    (int-array (sort (vals attrs1)))
-        keep-idxs2    (int-array (->Eduction (map attrs2) keep-attrs2))
-        [key-fn1 lookup-key-fn1]
-        (tuple-key-fns attrs1 common-attrs)
-        [key-fn2 lookup-key-fn2]
-        (tuple-key-fns attrs2 common-attrs)
-        attrs         (zipmap (concatv keep-attrs1 keep-attrs2) (range))
-        first-small?  (< (.size tuples1) (.size tuples2))
-        ^List small   (if first-small? tuples1 tuples2)
-        ^List large   (if first-small? tuples2 tuples1)
-        build-key     (if first-small? key-fn1 key-fn2)
-        lookup-key    (if first-small? lookup-key-fn2 lookup-key-fn1)
-        checked       (proxy [AbstractList] []
-                        (size [] (.size small))
-                        (get [i] (check!) (.get small i)))
-        lhash         (when (== 1 (count common-attrs))
-                        (hash-long-tuples build-key checked))
-        ^Map hash     (when-not lhash (hash-tuples build-key checked))
-        size          (.size large)
-        buckets       (object-array size)
-        rows          (loop [i 0 rows 0]
-                        (if (< i size)
-                          (let [_      (check!)
-                                k      (lookup-key (.get large i))
-                                bucket (if lhash
-                                         (long-bucket lhash k)
-                                         (.get hash k))]
-                            (aset buckets i bucket)
-                            (recur (unchecked-inc i)
-                                   (+ rows
-                                      (long (cond (nil? bucket)     0
-                                                  (u/array? bucket) 1
-                                                  :else
-                                                  (.size ^List bucket))))))
-                          rows))
-        _             (admit! rows)
-        acc           (FastList. (int (min (long rows) Integer/MAX_VALUE)))
-        emit          (if first-small?
-                        (fn [small-tuple large-tuple]
-                          (.add acc (r/join-tuples small-tuple keep-idxs1
-                                                   large-tuple keep-idxs2)))
-                        (fn [small-tuple large-tuple]
-                          (.add acc (r/join-tuples large-tuple keep-idxs1
-                                                   small-tuple keep-idxs2))))]
-    (dotimes [i size]
-      (when-some [bucket (aget buckets i)]
-        (let [tuple (.get large i)]
-          (if (u/array? bucket)
-            (emit bucket tuple)
-            (let [^List bucket bucket]
-              (dotimes [j (.size bucket)]
-                (emit (.get bucket j) tuple)))))))
-    (r/relation! attrs acc timeout/*deadline*)))
 
 (defn hash-join-bounded
   "Run the shared hash join with explicit allocation and cancellation hooks.
@@ -370,7 +338,8 @@
                            (seq (qu/intersect-keys (:attrs left)
                                                    (:attrs right))))
             result    (if equijoin?
-                        (probed-join left right check! admit!)
+                        (hash-join* left right nil timeout/*deadline*
+                                    check! admit!)
                         (let [left  (checked-relation left check!)
                               right (checked-relation right check!)]
                           (admit! (hash-join-row-count left right check!))
@@ -383,62 +352,6 @@
         (release! workspace)
         (when (and @retained
                    (not @success?)) (release! @retained))))))
-
-(defn hash-join-into
-  [rel1 rel2 sink]
-  (let [tuples1                  ^List (:tuples rel1)
-        tuples2                  ^List (:tuples rel2)
-        attrs1                   (:attrs rel1)
-        attrs2                   (:attrs rel2)
-        common-attrs             (qu/intersect-keys attrs1 attrs2)
-        keep-attrs1              (attr-keys attrs1)
-        keep-attrs2              (diff-keys keep-attrs1 (attr-keys attrs2))
-        keep-idxs1               (int-array (sort (vals attrs1)))
-        keep-idxs2               (int-array
-                                   (->Eduction (map attrs2) keep-attrs2))
-        [key-fn1 lookup-key-fn1] (tuple-key-fns attrs1 common-attrs)
-        [key-fn2 lookup-key-fn2] (tuple-key-fns attrs2 common-attrs)]
-    (when (and tuples1
-               tuples2)
-      (if (< (.size tuples1) (.size tuples2))
-        (let [^LongObjectHashMap lhash (when (== 1 (count common-attrs))
-                                         (hash-long-tuples key-fn1 tuples1))
-              ^Map hash                (when-not lhash
-                                         (hash-tuples key-fn1 tuples1))]
-          (dotimes [i (.size tuples2)]
-            (let [^objects tuple2 (.get tuples2 i)
-                  k               (lookup-key-fn2 tuple2)]
-              (when-some [bucket (if lhash
-                                   (long-bucket lhash k)
-                                   (.get hash k))]
-                (if (u/array? bucket)
-                  (.add ^Collection sink
-                        (r/join-tuples bucket keep-idxs1 tuple2 keep-idxs2))
-                  (let [^List tuples1 bucket]
-                    (dotimes [j (.size tuples1)]
-                      (.add ^Collection sink
-                            (r/join-tuples (.get tuples1 j) keep-idxs1
-                                           tuple2 keep-idxs2)))))))))
-        (let [^LongObjectHashMap lhash (when (== 1 (count common-attrs))
-                                         (hash-long-tuples key-fn2 tuples2))
-              ^Map hash                (when-not lhash
-                                         (hash-tuples key-fn2 tuples2))]
-          (dotimes [i (.size tuples1)]
-            (let [^objects tuple1 (.get tuples1 i)
-                  k               (lookup-key-fn1 tuple1)]
-              (when-some [bucket (if lhash
-                                   (long-bucket lhash k)
-                                   (.get hash k))]
-                (if (u/array? bucket)
-                  (.add ^Collection sink
-                        (r/join-tuples tuple1 keep-idxs1 bucket keep-idxs2))
-                  (let [^List tuples2 bucket]
-                    (dotimes [j (.size tuples2)]
-                      (.add ^Collection sink
-                            (r/join-tuples tuple1 keep-idxs1
-                                           (.get tuples2 j)
-                                           keep-idxs2)))))))))))
-    sink))
 
 (defn- projection-key-fn
   [attrs vars]
@@ -570,11 +483,8 @@
                                      (aset unresolved-projection 0 true))
                     _              (.add anchors anchor)
                     n              (.get join-counts (scan-key-fn tuple))
-                    n              (long (or n 0))
-                    total          (if (> total (- Long/MAX_VALUE n))
-                                     Long/MAX_VALUE
-                                     (unchecked-add total n))]
-                (recur (unchecked-inc-int i) total))
+                    n              (long (or n 0))]
+                (recur (unchecked-inc-int i) (u/saturating-add total n)))
               total)))]
     [candidate-pairs anchors]))
 

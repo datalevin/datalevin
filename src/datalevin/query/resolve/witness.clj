@@ -41,7 +41,7 @@
   [context database]
   (and (db/db? database)
        (instance? Store (:store database))
-       (not (lmdb/writing? (.-lmdb ^Store (:store database))))
+       (not (db/writing? database))
        (not (db/pending-tx-cache? database))
        (nil? (:delta-bound-values context))))
 
@@ -370,11 +370,9 @@
         parts        (when (< 1 participants)
                        (partition-keys outer-keys anchor-var participants))
         results      (when (< 1 (count parts))
-                       (let [rtx (i/get-rtx lmdb)]
-                         (try
-                           (parallel/map-read
-                             lmdb (parallel/snapshot-id rtx) run parts)
-                           (finally (i/return-rtx lmdb rtx)))))
+                       (lmdb/with-read-txn [rtx lmdb :reader]
+                         (parallel/map-read
+                           lmdb (parallel/snapshot-id rtx) run parts)))
         results      (if (and (seq results)
                               (every? some? results))
                        results

@@ -237,8 +237,8 @@
 (defn- scan-predicate-count
   "A range can still require several checks on each scanned value. Price
   the residual tests before discounting the merge by the observed yield."
-  ^long [{:keys [pred range]}]
-  (let [forms (when range
+  ^long [{:keys [pred range value-scan-keys]}]
+  (let [forms (when (or range value-scan-keys)
                 (:datalevin.query.optimizer.range/residuals (meta pred)))]
     (if (seq forms)
       (reduce (fn [^long n form]
@@ -255,8 +255,10 @@
         (first steps)
         matches   (init-matches init (long mcount))
         work      (cond
-                    value-scan-keys (+ matches (* (long value-scan-keys) ^double
-                                                  c/magic-cost-pred))
+                    value-scan-keys
+                    (+ matches (* (double value-scan-keys)
+                                  ^double c/magic-cost-pred
+                                  (scan-predicate-count init)))
                     pred            (* (long mcount) ^double c/magic-cost-pred
                                        (scan-predicate-count init))
                     :else           (double mcount))

@@ -12,8 +12,8 @@
   (:refer-clojure :exclude [update])
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.inline :refer [update]]
-   [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as storage]
@@ -87,7 +87,7 @@
              (pos? (long c/query-partition-min-input-size))
              (pos? (long c/query-partition-min-step-count)))
     (when (and (identical? :init (step-type (first steps)))
-               (not (pipeline/writing? db)))
+               (not (db/writing? db)))
       (next-partition-segment steps 1 step-type))))
 
 (defn partition-participant-capacity

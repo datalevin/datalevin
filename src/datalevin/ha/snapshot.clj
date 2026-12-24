@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
+   [datalevin.kv.snapshot :as snapshot]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -68,12 +69,7 @@
 
 (defn copy-dir-contents!
   [src-dir dest-dir]
-  (u/create-dirs dest-dir)
-  (doseq [^File f (payload-files src-dir)]
-    (let [dst (str dest-dir u/+separator+ (.getName f))]
-      (if (.isDirectory f)
-        (copy-dir-contents! (.getPath f) dst)
-        (u/copy-file (.getPath f) dst)))))
+  (snapshot/copy-dir-contents! src-dir dest-dir payload-files))
 
 (defn ^:redef atomic-move-replace-existing-paths!
   [src-path dst-path]

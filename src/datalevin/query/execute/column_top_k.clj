@@ -11,7 +11,7 @@
   "Rank primitive keys in complete projections and decode the final page."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
+   [datalevin.query.view :as view]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.execute.column-join :as join]
@@ -165,7 +165,7 @@
             (when (and (< (long window) (long rows))
                        (or (nil? join) (join/worthwhile? database join rows))
                        (cost/broad-column-scan? database plan rows)
-                       (= schema (:schema (i/schema-snapshot store))))
+                       (view/bind-schema store schema))
               (when-let [physical (ir/terminal-plan schema attrs entity?
                                                     (:filters plan) join
                                                     (:sink plan))]

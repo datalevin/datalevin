@@ -1192,79 +1192,51 @@
                 :value embedding-providers})))
   opts)
 
-(defn- validate-search-domain-config*
-  [where domain config]
+;; Use symbols for labels because raise prints dynamic fragments with pr-str.
+(defn- validate-index-domain-config
+  [label where domain config]
   (when-not (map? config)
-    (raise "Search domain config must be a map"
-             {:error :store/validation
-              :where where
-              :domain domain
-              :config config}))
+    (raise label " domain config must be a map"
+           {:error  :store/validation
+            :where  where
+            :domain domain
+            :config config}))
   (when-let [indexing-mode (:indexing-mode config)]
     (when-not (si/supported-indexing-modes indexing-mode)
-      (raise "Search indexing mode is not supported"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :indexing-mode indexing-mode
-                :expected si/supported-indexing-modes}))))
+      (raise label " indexing mode is not supported"
+             {:error         :store/validation
+              :where         where
+              :domain        domain
+              :indexing-mode indexing-mode
+              :expected      si/supported-indexing-modes}))))
+
+(defn- validate-index-options
+  [opts label opts-key domains-key]
+  (when-let [config (get opts opts-key)]
+    (validate-index-domain-config label opts-key nil config))
+  (when-let [domains (get opts domains-key)]
+    (when-not (map? domains)
+      (raise "Option " domains-key " expects a map"
+             {:error  :store/validation
+              :option domains-key
+              :value  domains}))
+    (doseq [[domain config] domains]
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
+        (raise label " domain names must be non-blank strings"
+               {:error  :store/validation
+                :option domains-key
+                :domain domain}))
+      (validate-index-domain-config label domains-key domain config)))
+  opts)
 
 (defn validate-search-options
   [opts]
-  (when-let [search-opts (:search-opts opts)]
-    (validate-search-domain-config* :search-opts nil search-opts))
-  (when-let [search-domains (:search-domains opts)]
-    (when-not (map? search-domains)
-      (raise "Option :search-domains expects a map"
-               {:error :store/validation
-                :option :search-domains
-                :value search-domains}))
-    (doseq [[domain config] search-domains]
-      (when-not (and (string? domain)
-                     (not (s/blank? domain)))
-        (raise "Search domain names must be non-blank strings"
-                 {:error :store/validation
-                  :option :search-domains
-                  :domain domain}))
-      (validate-search-domain-config* :search-domains domain config)))
-  opts)
-
-(defn- validate-vector-domain-config*
-  [where domain config]
-  (when-not (map? config)
-    (raise "Vector domain config must be a map"
-             {:error :store/validation
-              :where where
-              :domain domain
-              :config config}))
-  (when-let [indexing-mode (:indexing-mode config)]
-    (when-not (si/supported-indexing-modes indexing-mode)
-      (raise "Vector indexing mode is not supported"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :indexing-mode indexing-mode
-                :expected si/supported-indexing-modes}))))
+  (validate-index-options opts 'Search :search-opts :search-domains))
 
 (defn validate-vector-options
   [opts]
-  (when-let [vector-opts (:vector-opts opts)]
-    (validate-vector-domain-config* :vector-opts nil vector-opts))
-  (when-let [vector-domains (:vector-domains opts)]
-    (when-not (map? vector-domains)
-      (raise "Option :vector-domains expects a map"
-               {:error :store/validation
-                :option :vector-domains
-                :value vector-domains}))
-    (doseq [[domain config] vector-domains]
-      (when-not (and (string? domain)
-                     (not (s/blank? domain)))
-        (raise "Vector domain names must be non-blank strings"
-                 {:error :store/validation
-                  :option :vector-domains
-                  :domain domain}))
-              (validate-vector-domain-config* :vector-domains domain config)))
-  opts)
+  (validate-index-options opts 'Vector :vector-opts :vector-domains))
 
 (defn- validate-idoc-path-selector
   [where k selector]

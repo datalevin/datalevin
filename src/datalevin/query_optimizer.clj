@@ -11,10 +11,10 @@
   "Compatibility facade over datalevin.query.optimizer.*"
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.query.optimizer.access-plan :as qaccess]
    [datalevin.query.optimizer.bound-patterns :as qbound]
    [datalevin.query.optimizer.plan-build :as qpb]
-   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-cost :as qcost]
    [datalevin.query.optimizer.properties :as qprops]
    [datalevin.query.optimizer.range :as ranges]
@@ -56,4 +56,4 @@
 (def intersect-ranges ranges/intersect-ranges)
 (def properties-satisfy? qprops/properties-satisfy?)
 (def unused-var-replacements qrewrite/unused-var-replacements)
-(def writing? scan/writing?)
+(def writing? db/writing?)

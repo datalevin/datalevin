@@ -12,6 +12,7 @@
   (:require
    [datalevin.inline :as inl]
    [datalevin.query.source :as source]
+   [datalevin.query.source.common :refer [retain-all!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.schema :as schema]
@@ -39,9 +40,8 @@
                 (rt/charge-metadata! runtime info :descriptor 1024))
         (schema/admitted-source-info! info check!)
         (vswap! tokens conj (rt/charge-copy! runtime info))
-        (let [captured (value/owned-copy info check!)
-              held     @tokens]
-          (rt/own! runtime #(doseq [token held] (control/release! token)))
+        (let [captured (value/owned-copy info check!)]
+          (retain-all! runtime @tokens)
           (vreset! success? true)
           captured))
       (finally

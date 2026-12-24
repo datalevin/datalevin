@@ -127,26 +127,24 @@
                  (not (db/pending-tx-cache? db)))
         (let [kv (.-lmdb ^Store (.-store ^DB db))]
           (when-not (l/writing? kv)
-            (let [rtx (i/get-rtx kv)]
-              (try
-                (let [schema (into {}
-                                   (map (fn [attr]
-                                          [attr (custom/metadata-value-at
-                                                  kv rtx c/schema attr :attr)]))
-                                   (distinct (map :attr steps)))]
-                  (when-let [choice (planner/plan shape schema)]
-                    (when-let [memo (direct/choose parsed :bound-limit choice)]
-                      (let [{:keys [find indexes]} (direct/layout memo)
-                            steps   (mapv #(assoc %1 :index %2)
-                                          (:steps choice) indexes)
-                            plan    (assoc choice :find find :steps steps)
-                            summary (assoc (select-keys plan
-                                                       [:target :max-rows])
-                                           :steps (mapv #(dissoc % :aid) steps)
-                                           :budget planner/max-work
-                                           :probe-work planner/probe-work)]
-                        (when planned! (planned! memo))
-                        (if run?
-                          (merge summary (run-plan kv rtx plan))
-                          summary)))))
-                (finally (i/return-rtx kv rtx))))))))))
+            (l/with-read-txn [rtx kv :reader]
+              (let [schema (into {}
+                                 (map (fn [attr]
+                                        [attr (custom/metadata-value-at
+                                                kv rtx c/schema attr :attr)]))
+                                 (distinct (map :attr steps)))]
+                (when-let [choice (planner/plan shape schema)]
+                  (when-let [memo (direct/choose parsed :bound-limit choice)]
+                    (let [{:keys [find indexes]} (direct/layout memo)
+                          steps   (mapv #(assoc %1 :index %2)
+                                        (:steps choice) indexes)
+                          plan    (assoc choice :find find :steps steps)
+                          summary (assoc (select-keys plan
+                                                     [:target :max-rows])
+                                         :steps (mapv #(dissoc % :aid) steps)
+                                         :budget planner/max-work
+                                         :probe-work planner/probe-work)]
+                      (when planned! (planned! memo))
+                      (if run?
+                        (merge summary (run-plan kv rtx plan))
+                        summary))))))))))))

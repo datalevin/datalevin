@@ -31,7 +31,7 @@
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
-   [datalevin.util :as u])
+   [datalevin.util :as u :refer [saturating-add]])
   (:import
    [datalevin.db DB]
    [java.util List]))
@@ -189,12 +189,6 @@
              :source    (:source (first producers))
              :attr      (:attr (first producers))
              :producers producers}))))))
-
-(defn- saturating-add
-  ^long [^long x ^long y]
-  (if (> y (- Long/MAX_VALUE x))
-    Long/MAX_VALUE
-    (+ x y)))
 
 (defn- count-pattern
   ^long [source [e attr value :as pattern]]

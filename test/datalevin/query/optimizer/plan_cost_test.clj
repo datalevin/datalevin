@@ -17,3 +17,16 @@
     (is (= unit (price nil)))
     (is (= (* 2 unit) (price [(list 'or a b)])))
     (is (= (* 3 unit) (price [(list 'or a b) c])))))
+
+(deftest distinct-value-scan-prices-each-test-per-key
+  (let [price (fn [forms]
+                (cost/estimate-base-cost
+                  {:mcount 10000}
+                  [{:value-scan-keys 100
+                    :pred (with-meta identity {::ranges/residuals forms})}]))
+        a     '(like ?v "%a%")
+        b     '(like ?v "%b%")
+        c     '(like ?v "%c%")
+        extra (- (long (price [a b])) (long (price [a])))]
+    (is (pos? extra))
+    (is (= extra (- (long (price [a b c])) (long (price [a b])))))))

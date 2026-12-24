@@ -20,7 +20,7 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.scan
     :refer [col-var col-attr merge-cost-layout string-range-init?
-            prepared-merge-scan-cost merge-scan-step]]
+            prepared-merge-scan-cost merge-scan-step min-reference-sample]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
    [datalevin.query.optimizer.population :as population]
@@ -552,7 +552,7 @@
     (let [^List rows   (:sample (peek (:steps prev-plan)))
           ^List domain (:result (first target))]
       (when (and rows
-                 (<= 16 (.size rows))
+                 (<= min-reference-sample (.size rows))
                  domain
                  (= 1 (.size domain)))
         (let [key  (aget ^objects (.get domain 0) 0)
@@ -661,7 +661,21 @@
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
     (cond
-      (or (not= :_ref (:type link)) (not (:range init))) size
+      (not= :_ref (:type link)) size
+
+      ;; An exact driver still pays for every reverse posting. Price
+      ;; subsequent joins using the sampled scalar filter on the target.
+      (and (:result root)
+           (= 0 index)
+           (= 1 (count (:steps prev-plan)))
+           (:value-scan-keys init)
+           (:sample-hit-count init)
+           (pos? (long (or (:sample-input-size init) 0))))
+      (let [rate (sampled-match-upper (:sample-input-size init)
+                                      (:sample-hit-count init))]
+        (estimate-round (* (double size) rate)))
+
+      (not (:range init)) size
 
       (and (::ranges fact)
            (source-posting-prefix? prev-plan dimension)

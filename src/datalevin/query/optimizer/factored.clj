@@ -15,6 +15,7 @@
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.kv :as kv]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.aggregate :as aggregate]
@@ -22,9 +23,9 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
-   [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.query.plan :as qplan]
-   [datalevin.storage.metadata :as metadata])
+   [datalevin.query.view :as view])
   (:import
    [datalevin.binding.cpp CppLMDB]
    [datalevin.db DB]
@@ -224,18 +225,15 @@
 (defn- plan-at
   "Read the relevant schema records and their revision together."
   [^DB database lmdb {:keys [attrs selector] :as spec}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (let [keys   (cond-> (set attrs) selector (conj (:attr selector)))
-            schema (into {} (for [k keys]
-                              [k (custom/metadata-value-at
-                                   lmdb rtx c/schema k :attr)]))]
-        (when (supported? schema spec)
-          (when-let [choice (branch-evidence database schema spec)]
-            (assoc choice :database database :lmdb lmdb
-                   :snapshot (parallel/snapshot-id rtx)
-                   :schema-revision (metadata/schema-revision lmdb)))))
-      (finally (i/return-rtx lmdb rtx)))))
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (let [keys   (cond-> (set attrs) selector (conj (:attr selector)))
+          schema (into {} (for [k keys]
+                            [k (custom/metadata-value-at
+                                 lmdb rtx c/schema k :attr)]))]
+      (when (supported? schema spec)
+        (when-let [choice (branch-evidence database schema spec)]
+          (assoc choice :database database :lmdb lmdb
+                 :stamp (view/capture lmdb rtx)))))))
 
 (defn- candidate [^DB database {:keys [factors] :as spec}]
   (let [weighted (filterv #(contains? (:needs %) :multiplicity) factors)]
@@ -288,9 +286,9 @@
   "A reused plan still allocates from the original first branch, even if
   a different one has become smaller. A selector instead bounds all IDs
   before deduplication. Check that exact input on a changed reader."
-  [{:keys [database snapshot state-limit physical-ir selector filter-props]}
+  [{:keys [database stamp state-limit physical-ir selector filter-props]}
    rtx]
-  (or (= (long snapshot) (parallel/snapshot-id rtx))
+  (or (snapshot/matches? rtx (:revision stamp))
       (let [n     (if selector
                     (evidence/branch-count
                       database {(:attr selector) filter-props} selector)
@@ -317,10 +315,10 @@
 
 (defn filtered-access
   "Compare scanning with probing after selecting and deduplicating IDs."
-  [{:keys [database lmdb scan-size selector sizes snapshot]}
+  [{:keys [database lmdb scan-size selector sizes stamp]}
    ^LongArrayList ids rtx forced]
   (let [n       (.size ids)
-        refresh (when (not= (long snapshot) (parallel/snapshot-id rtx))
+        refresh (when-not (snapshot/matches? rtx (:revision stamp))
                   (keys sizes))
         budget  (+ (min n 8) (count refresh))]
     (if (evidence/admit-positions?

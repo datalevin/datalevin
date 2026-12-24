@@ -1,10 +1,8 @@
 (ns datalevin.server.deps-test
-  "Guards the server dependency wiring: every entry is Var-backed so
-  redefinition is observed consistently, and every map is validated
-  against its consumer's contract at construction time."
   (:require
-   [clojure.test :refer [deftest is testing]]
+   [clojure.test :refer [deftest is]]
    [datalevin.server :as server]
+   [datalevin.server.connection :as connection]
    [datalevin.server.deps :as deps]))
 
 (def ^:private sample-value 42)
@@ -48,34 +46,25 @@
   (is (= 7 (deps/value {:k 7} :k)))
   (is (nil? (deps/value {} :k))))
 
-(deftest server-deps-are-var-backed-test
-  (testing "every dependency entry in every server map is a Var"
-    (doseq [deps-var [#'server/handler-deps
-                      #'server/session-deps
-                      #'server/copy-deps
-                      #'server/dispatch-deps
-                      #'server/ha-deps]
-            [k v]      @deps-var]
-      (is (var? v) (str (:name (meta deps-var)) " " k " is not Var-backed")))))
+(deftest connections-use-the-same-writer
+  (let [handlers @#'server/handler-deps
+        dispatch @#'server/dispatch-deps]
+    (is (identical? #'connection/write-message! (:write-message handlers)))
+    (is (identical? #'connection/write-message! (:write-message-fn dispatch)))))
 
-(deftest callback-redefinition-is-observed-through-deps-test
-  (let [handler-deps @#'server/handler-deps]
-    (is (identical? (:write-message handler-deps) #'server/write-message))
-    (with-redefs [server/write-message (fn [& _] :replaced)]
-      (is (= :replaced ((:write-message handler-deps) nil {:type :test}))))
-    (is (identical? (:write-message handler-deps) #'server/write-message))))
+(deftest callbacks-observe-bindings-after-server-setup
+  (let [ha      @#'server/ha-deps
+        session @#'server/session-deps]
+    (binding [server/*consensus-ha-opts-fn* (constantly ::opts)
+              server/*ha-renew-step-fn* vector
+              server/*ensure-udf-readiness-state-fn* #(assoc % :ready? true)]
+      (doseq [callbacks [ha session]]
+        (is (= ::opts ((:consensus-ha-opts-fn callbacks) nil))))
+      (is (= ["db" {}] ((:ha-renew-step-fn ha) "db" {})))
+      (is (= {:ready? true} ((:ensure-udf-readiness-state-fn ha) {}))))))
 
-(deftest data-dep-redefinition-is-observed-through-deps-test
-  (testing "dispatch reads the current handler table"
-    (let [dispatch-deps @#'server/dispatch-deps]
-      (is (map? (deps/value dispatch-deps :message-handler-map)))
-      (with-redefs [server/message-handler-map {:only :this}]
-        (is (= {:only :this}
-               (deps/value dispatch-deps :message-handler-map))))))
-  (testing "HA reads the current exempt-write-type set"
-    (let [ha-deps @#'server/ha-deps]
-      (is (set? (deps/value ha-deps :udf-admission-exempt-write-types)))
-      (with-redefs [server/udf-admission-exempt-write-types #{:only-this}]
-        (is (= #{:only-this}
-               (deps/value ha-deps
-                           :udf-admission-exempt-write-types)))))))
+(deftest data-dependencies-reference-current-vars
+  (is (identical? #'server/message-handler-map
+                  (:message-handler-map @#'server/dispatch-deps)))
+  (is (identical? #'server/udf-admission-exempt-write-types
+                  (:udf-admission-exempt-write-types @#'server/ha-deps))))

@@ -19,7 +19,7 @@
    [datalevin.rules.clause
     :refer [clause->pattern clause-free-vars
             clause-source context-bound-vars rule-call? values-for-var]]
-   [datalevin.util :refer [concatv]])
+   [datalevin.util :refer [concatv saturating-add]])
   (:import
    [datalevin.db DB]
    [java.util List]))
@@ -71,12 +71,6 @@
   "Maximum materialized values probed when costing a bound rule pattern."
   128)
 
-(defn- saturating-count-add
-  ^long [^long x ^long y]
-  (if (> y (- Long/MAX_VALUE x))
-    Long/MAX_VALUE
-    (+ x y)))
-
 (defn- pattern-count
   ^long [^DB source pattern]
   (long (or (db/-count source pattern) Long/MAX_VALUE)))
@@ -86,8 +80,7 @@
   (when (<= (long (count values)) (long rule-bound-count-limit))
     (reduce
       (fn [^long total value]
-        (saturating-count-add total
-                              (pattern-count source (pattern-fn value))))
+        (saturating-add total (pattern-count source (pattern-fn value))))
       0 values)))
 
 (defn- context-values-for-term

@@ -4,17 +4,64 @@
    [datalevin.conn.local :as local]
    [datalevin.core :as d]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as rc]
    [datalevin.db.tx.common :as common]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.tx-group.batch.embedded :as embedded]
    [datalevin.tx-group.compat :as group]
-   [datalevin.udf :as udf])
+   [datalevin.udf :as udf]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest directory-aliases-share-a-store-and-retain-their-own-options
+  (let [dir   (u/tmp-dir (str "shared-store-" (random-uuid)))
+        alias (str dir u/+separator+ ".")
+        left  (udf/create-registry)
+        right (udf/create-registry)
+        open  #(d/create-conn %1 nil {:runtime-opts {:udf-registry %2}})]
+    (try
+      (with-open [^Closeable a (open dir left)]
+        (with-open [^Closeable b (open alias right)]
+          (is (identical? (:store @a) (:store @b)))
+          (is (identical? left (db/udf-registry @a)))
+          (is (identical? right (db/udf-registry @b))))
+        (is (not (d/closed? a))))
+      (finally (u/delete-files dir)))))
+
+(deftest independently-opened-db-keeps-its-own-store-reference
+  (let [dir (u/tmp-dir (str "mixed-store-" (random-uuid)))]
+    (try
+      (with-open [^Closeable a (d/create-conn dir)]
+        (let [shared (:store @a)
+              db     (d/empty-db dir)
+              direct (:store db)]
+          (with-open [^Closeable b (d/create-conn dir)]
+            (is (identical? shared (:store @b)))
+            (is (not (identical? shared direct)))
+            (with-open [^Closeable c (d/conn-from-db db)]
+              (is (identical? direct (:store @c))))
+            (is (i/closed? direct))
+            (d/with-transaction [tx b]
+              (d/transact! tx [{:db/id 1 :v "written"}])))
+          (is (not (d/closed? a)))
+          (is (= "written" (:v (d/entity @a 1))))))
+      (finally (u/delete-files dir)))))
+
+(deftest close-does-not-recreate-a-missing-directory
+  (let [dir (u/tmp-dir (str "missing-store-" (random-uuid)))]
+    (try
+      (with-open [^Closeable conn (d/create-conn dir nil {:wal? false})]
+        (is (not (d/closed? conn)))
+        (u/delete-files dir))
+      (is (not (u/file-exists dir)))
+      (finally
+        (when (u/file-exists dir)
+          (u/delete-files dir))))))
 
 (deftest direct-reports-retain-readable-views-and-runtime-options
   (binding [embedded/*defer-attachment?* true
@@ -70,7 +117,7 @@
         (is (= report (local/commit-writing-report!
                         view report false :compiled-ordered false false nil)))
         (is (zero? @reads)))
-      (finally (db/remove-cache store)))))
+      (finally (rc/remove-cache store)))))
 
 (deftest blind-inserts-preserve-many-values-across-batch-requests
   (let [schema {:v    {:db/valueType :db.type/long}

@@ -78,13 +78,17 @@
                [java.nio.file.StandardCopyOption/REPLACE_EXISTING])))
 
 (defn copy-dir-contents!
-  [src-dir dest-dir]
-  (u/create-dirs dest-dir)
-  (doseq [^java.io.File f (or (u/list-files src-dir) [])]
-    (let [dst (str dest-dir u/+separator+ (.getName f))]
-      (if (.isDirectory f)
-        (copy-dir-contents! (.getPath f) dst)
-        (u/copy-file (.getPath f) dst)))))
+  "Copy a snapshot tree, selecting the entries to copy in each directory."
+  ([src-dir dest-dir]
+   (copy-dir-contents! src-dir dest-dir u/list-files))
+  ([src-dir dest-dir entries]
+   (u/create-dirs dest-dir)
+   (doseq [^java.io.File f (entries src-dir)]
+     (let [src (.getPath f)
+           dst (str dest-dir u/+separator+ (.getName f))]
+       (if (.isDirectory f)
+         (copy-dir-contents! src dst entries)
+         (u/copy-file src dst))))))
 
 (defn update-snapshot-slot-meta!
   [slot-path slot]

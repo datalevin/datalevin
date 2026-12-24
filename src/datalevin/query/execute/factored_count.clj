@@ -12,12 +12,11 @@
   (:require
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
-   [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.factored :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as scan])
   (:import
    [clojure.lang LazilyPersistentVector]
@@ -275,26 +274,24 @@
 
 (defn execute
   "Pin selection and counting to one reader. Replan on a schema change."
-  [context {:keys [lmdb schema-revision summary] :as choice}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (and (= (long schema-revision) (metadata/schema-revision lmdb))
-                 (planner/state-fits? choice rtx))
-        (let [ids    (when-let [selector (:selector choice)]
-                       (selected-ids lmdb (:filter-props choice) selector))
-              access (when ids
-                       (planner/filtered-access
-                         choice ids rtx *filter-access*))]
-          (try
-            (let [result (reduce-branches choice ids access)]
-              (assoc context :rels [] :late-clauses []
-                     :fused-aggregation result
-                     :fused-aggregation-plan
-                     (merge summary access (dissoc result :rows))))
-            (catch ArithmeticException err
-              ;; Replay before publishing any groups. Another order may
-              ;; still produce a representable sum.
-              (if (some #(#{'sum 'avg} (first %)) (:aggregates choice))
-                {:fallback :sum-overflow-risk}
-                (throw err))))))
-      (finally (i/return-rtx lmdb rtx)))))
+  [context {:keys [lmdb stamp summary] :as choice}]
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (when (and (view/schema-current? stamp lmdb)
+               (planner/state-fits? choice rtx))
+      (let [ids    (when-let [selector (:selector choice)]
+                     (selected-ids lmdb (:filter-props choice) selector))
+            access (when ids
+                     (planner/filtered-access
+                       choice ids rtx *filter-access*))]
+        (try
+          (let [result (reduce-branches choice ids access)]
+            (assoc context :rels [] :late-clauses []
+                   :fused-aggregation result
+                   :fused-aggregation-plan
+                   (merge summary access (dissoc result :rows))))
+          (catch ArithmeticException err
+            ;; Replay before publishing any groups. Another order may
+            ;; still produce a representable sum.
+            (if (some #(#{'sum 'avg} (first %)) (:aggregates choice))
+              {:fallback :sum-overflow-risk}
+              (throw err))))))))

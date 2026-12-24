@@ -12,7 +12,7 @@
   are already captured/validated; this compiler helper never calls a source."
   (:require
    [datalevin.query.shape :as shape]
-   [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [canonical retain-all!]]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
@@ -187,7 +187,7 @@
                 (if (contains? attributes attribute)
                   [attribute]
                   [])
-                (sort #(access/compare-keys %1 %2 check!) (keys attributes)))
+                (canonical check! (keys attributes)))
               branches
               (into []
                     (keep
@@ -212,10 +212,7 @@
                          [(first (:terms clause)) (nth (:terms clause) 2)])
                      :incompatible-constant
                      :incompatible-repeated-variable)))}
-              held      @tokens
-              close
-              (rt/own!
-                runtime #(doseq [token held] (control/release! token)))]
+              close     (retain-all! runtime @tokens)]
           (vreset! success? true)
           (assoc output :close close)))
       (finally

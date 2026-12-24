@@ -14,6 +14,7 @@
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.parser]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.shape :as shape]
@@ -1059,10 +1060,47 @@
                          (catch IllegalStateException _ false)))))
         false))))
 
+(defn- safe-offset-comparison?
+  "A checked long offset can precede an independent scan filter if no
+  indexed value can overflow. Leave the comparison itself in place."
+  [{:keys [graph sources]} sites type-of [op lhs rhs :as form]]
+  (when (and (#{'< '<= '> '>= '=} op)
+             (= 3 (count form))
+             (seq? rhs)
+             (= 3 (count rhs))
+             (#{'+ '-} (first rhs))
+             (int? (last rhs))
+             type-of)
+    (let [[f v n] rhs
+          path    (fn [x]
+                    (let [[p & more] (get @sites x)]
+                      (when (and p
+                                 (nil? more)
+                                 (= :free (nth p 2))
+                                 (= :db.type/long
+                                    (type-of (first p)
+                                             (:attr (get-in graph p)))))
+                        p)))
+          p       (path v)]
+      (when (and p
+                 (path lhs)
+                 (not= n Long/MIN_VALUE))
+        (let [delta (if (= f '+) (long n) (- (long n)))
+              attr  (:attr (get-in graph p))
+              db    (get sources (first p))]
+          (cond
+            (pos? delta)
+            (evidence/empty-span? db attr (inc (- Long/MAX_VALUE delta))
+                                  Long/MAX_VALUE)
+            (neg? delta)
+            (evidence/empty-span? db attr Long/MIN_VALUE
+                                  (dec (- Long/MIN_VALUE delta)))
+            :else true))))))
+
 (defn- independent-prefix
   "Prove the prefix once. A later filter must not suppress an error
   from an earlier call, even when the later filter is itself total."
-  [graph sites helpers forms]
+  [{:keys [graph] :as context} sites helpers forms]
   (let [type-of (:attr-value-type helpers)]
     (count
       (take-while
@@ -1072,7 +1110,9 @@
                     (keyword? (second p))))
              (shape/scalar-comparison-predicate? %)
              (and (shape/predicate-clause? %)
-                  (total-scan-test? graph sites type-of (first %))))
+                  (or (total-scan-test? graph sites type-of (first %))
+                      (safe-offset-comparison? context sites type-of
+                                               (first %)))))
         forms))))
 
 (defn pushdown-predicates
@@ -1081,7 +1121,7 @@
   [{:keys [parsed-q graph] :as context} helpers]
   (let [sites   (delay (predicate-sites graph))
         forms   (:qorig-where parsed-q)
-        prefix  (delay (independent-prefix graph sites helpers forms))
+        prefix  (delay (independent-prefix context sites helpers forms))
         context (pushdown-prefix-expressions context helpers sites)]
     (u/reduce-indexed
       (fn [c where i]

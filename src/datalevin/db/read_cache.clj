@@ -267,6 +267,14 @@
     (cache-entry-if-current store token k entry)
     false))
 
+(defn cache-put
+  "Seed a value for the current generation. For a computed result, capture
+  the token before reading and pass it to cache-put-if-current."
+  [store k v]
+  (when-let [token (cache-token store)]
+    (cache-put-if-current store token k v))
+  nil)
+
 (def ^:private owned-tuple-cache-ops
   ;; These native readers allocate their result lists and rows.
   #{:init-tuples :search-tuples})
@@ -310,9 +318,8 @@
   freshness before entering or supply a validator, run only for prospective
   hits. All writes invalidate these opaque results. Transaction reads,
   receiver bindings, and mutable inputs/results bypass retention. Local
-  lifecycle
-  and cancellation checks apply independently of the freshness interval. Request
-  identity uses serialized bytes."
+  lifecycle and cancellation checks apply independently of the freshness
+  interval. Request identity uses serialized bytes."
   ([store key read-result] (cached-remote-read store key nil read-result))
   ([store key validate read-result]
    (check-remote-read! store)

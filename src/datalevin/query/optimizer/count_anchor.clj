@@ -190,23 +190,44 @@
                    :estimated-rows probes)))))
 
 (defn- make-anchor
-  [database nodes required bases [entity parent]]
+  [database nodes required bases [entity & parents]]
   (let [{:keys [steps size]} (bases entity)]
     (when steps
-      (if parent
-        (let [last-step (peek steps)
-              target    (:steps (scan/base-plan
-                                  database nodes parent false false required))
-              index     (cols/find-index parent (:cols last-step))]
-          (when (and target
+      (reduce
+        (fn [{:keys [steps cost]} parent]
+          (let [last-step (peek steps)
+                target    (:steps (scan/base-plan
+                                    database nodes parent false false required))
+                index     (cols/find-index parent (:cols last-step))]
+            (if (and target
                      index)
-            (let [merge-step (scan/merge-scan-step
-                               database last-step index [entity parent] target)]
-              {:steps (conj steps merge-step)
-               :size  size
-               :cost  (+ (base-work steps)
-                         (merge-work merge-step (long size)))})))
-        {:steps steps :size size :cost (base-work steps)}))))
+              (let [out  (conj (:out last-step) parent)
+                    step (scan/merge-scan-step
+                           database last-step index out target)]
+                {:steps (conj steps step)
+                 :size  size
+                 :cost  (+ (double cost) (merge-work step (long size)))})
+              (reduced nil))))
+        {:steps steps :size size :cost (base-work steps)}
+        parents))))
+
+(defn- driven-anchors
+  "A selective leaf can supply the first entity of a reference chain.
+  Consume that leaf once, then count the remaining independent branches."
+  [schema nodes bases {:keys [anchor keys]}]
+  (when (and (= 2 (count anchor))
+             (< 2 (count keys)))
+    (let [root (first anchor)]
+      (for [[leaf key] keys
+            :when (and (= key root)
+                       (< (long (:size (bases leaf)))
+                          (long (:size (bases root))))
+                       (some #(and (= :ref (:type %))
+                                   (= root (:tgt %))
+                                   (= :db.type/ref
+                                      (:db/valueType (schema (:attr %)))))
+                             (:links (nodes leaf))))]
+        {:anchor (into [leaf] anchor) :keys (dissoc keys leaf)}))))
 
 (defn- dominates?
   "For a fixed anchor and leaf prefix, later work adds to total work
@@ -312,7 +333,7 @@
 
 (defn plans
   "Share scan plans and key evidence across all legal anchors."
-  [{:keys [database nodes] :as component} estimates original shapes]
+  [{:keys [database nodes schema] :as component} estimates original shapes]
   (when (seq shapes)
     (let [required (into #{} (mapcat (fn [{:keys [anchor keys]}]
                                       (concat anchor (vals keys))))
@@ -329,4 +350,5 @@
             (map #(assoc % :entities entities)
                  (price-shape database nodes required bases estimates
                               accesses shape original))))
-        shapes))))
+        (concat shapes
+                (mapcat #(driven-anchors schema nodes bases %) shapes))))))

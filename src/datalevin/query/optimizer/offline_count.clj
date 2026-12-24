@@ -16,7 +16,7 @@
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.count-bitmap :as bitmap]
    [datalevin.query.optimizer.count-bridge :as bridge]
-   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.view :as view]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as plan]
@@ -78,10 +78,9 @@
    :cost (/ (double cost) (if (= kind :bridge) 0.9 0.8))})
 
 (defn- fresh-nodes [database graph scans entities]
-  (when (and (:revision scans)
-             (identical? graph (:graph scans))
+  (when (and (identical? graph (:graph scans))
              (identical? database (:database scans))
-             (= (evidence/revision database) (:revision scans)))
+             (view/current? (:stamp scans) database))
     (select-keys (:nodes scans) entities)))
 
 (defn- component
@@ -145,7 +144,7 @@
   ([database graph steps estimates scans]
    (if (and (instance? DB database)
             (instance? Store (.-store ^DB database))
-            (not (scan/writing? database))
+            (not (db/writing? database))
             (not (db/pending-tx-cache? database)))
      (db/with-read-view
        database #(compare-plans database graph steps estimates scans true))

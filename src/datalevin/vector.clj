@@ -22,6 +22,8 @@
    [datalevin.bits :as b]
    [datalevin.interface :as i]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.codec :as tcodec]
+   [datalevin.txlog.recovery :as trec]
    [clojure.string :as s]
    [taoensso.nippy :as nippy])
   (:import
@@ -250,7 +252,7 @@
   [slot]
   (when (bytes? slot)
     (try
-      (txlog/decode-commit-marker-slot-bytes slot)
+      (tcodec/decode-commit-marker-slot-bytes slot)
       (catch Exception _
         nil))))
 
@@ -311,21 +313,21 @@
 
 (defn- current-snapshot-lsn
   [meta]
-  (txlog/parse-optional-floor-lsn
+  (trec/parse-optional-floor-lsn
    (or (:current-snapshot-lsn meta)
        (:vec-current-snapshot-lsn meta))
    [:vec-meta :current-snapshot-lsn]))
 
 (defn- previous-snapshot-lsn
   [meta]
-  (txlog/parse-optional-floor-lsn
+  (trec/parse-optional-floor-lsn
    (or (:previous-snapshot-lsn meta)
        (:vec-previous-snapshot-lsn meta))
    [:vec-meta :previous-snapshot-lsn]))
 
 (defn- replay-floor-lsn
   [meta]
-  (txlog/parse-optional-floor-lsn
+  (trec/parse-optional-floor-lsn
    (:vec-replay-floor-lsn meta)
    [:vec-meta :vec-replay-floor-lsn]))
 
@@ -710,10 +712,8 @@
    (check-readable! vi)
    (snapshot/with-index-reader lmdb sync?
      (fn []
-       (let [rlock (.readLock lock)]
-         (.lock rlock)
-         ;; User filters may wait for a writer or issue another search.
-         (finish (try (f) (finally (.unlock rlock)))))))))
+       ;; User filters may wait for a writer or issue another search.
+       (finish (u/with-lock (.readLock lock) (f)))))))
 
 (deftype VectorIndex [lmdb
                       closed?
@@ -748,8 +748,7 @@
           wlock   (.writeLock vec-lock)
           vec-id  (volatile! nil)]
       (observe-mutation! :before-vector-lock this)
-      (.lock wlock)
-      (try
+      (u/with-lock wlock
         (observe-mutation! :vector-locked this)
         (when (.vec-closed? this)
           (raise "Vector index is closed." {:domain domain}))
@@ -782,9 +781,7 @@
                                         rollback-e))))
                     (throw (ex-info "Fail to add vector after LMDB apply"
                                     {:vec-ref vec-ref :vec-id id}
-                                    e))))))))
-        (finally
-          (.unlock wlock)))
+                                    e)))))))))
       (schedule-checkpoint! this)
       @vec-id))
 
@@ -800,8 +797,7 @@
     (let [wlock    (.writeLock vec-lock)
           removed? (volatile! false)]
       (observe-mutation! :before-vector-lock this)
-      (.lock wlock)
-      (try
+      (u/with-lock wlock
         (observe-mutation! :vector-locked this)
         (when (.vec-closed? this)
           (raise "Vector index is closed." {:domain domain}))
@@ -838,17 +834,14 @@
                                           rollback-e)))))
                     (throw (ex-info "Fail to remove vector after LMDB apply"
                                     {:vec-ref stored-ref :ids ids}
-                                    e))))))))
-        (finally
-          (.unlock wlock)))
+                                    e)))))))))
       (when @removed?
         (schedule-checkpoint! this))
       nil))
 
   (persist-vecs [this]
     (l/assert-writable! lmdb)
-    (let [lock (.readLock vec-lock)]
-      (.lock lock)
+    (u/with-lock (.readLock vec-lock)
       (try
         (when-not (.vec-closed? this)
           (check-current-reader! lmdb domain)
@@ -870,8 +863,7 @@
               (nonneg-long (- completed started-ms)) completed)))
         (catch Throwable e
           (checkpoint-stats-failure! checkpoint-stats)
-          (throw e))
-        (finally (.unlock lock)))))
+          (throw e)))))
 
   (close-vecs [this] (close-index! this false))
 
@@ -972,8 +964,7 @@
         closed?             (.-closed? vi)
         fname               (.-fname vi)]
     (l/assert-writable! lmdb)
-    (.lock lock)
-    (try
+    (u/with-lock lock
       (locking (l/write-txn lmdb)
         (when-not (i/vec-closed? vi)
           ;; The registry owns one reference. Environment shutdown and
@@ -994,8 +985,7 @@
               (.empty ^SpillableMap (.-vecs vi))
               (when (and clear?
                          (u/file-exists fname))
-                (u/delete-files fname))))))
-      (finally (.unlock lock)))
+                (u/delete-files fname)))))))
     nil))
 
 (defn- schedule-checkpoint! [^VectorIndex vi]
@@ -1071,27 +1061,24 @@
 (defn- restore-graph!
   "Rebuild shared state after rollback or replay of a resized writer."
   [^VectorIndex vi db]
-  (let [lock (.writeLock ^ReentrantReadWriteLock (.-vec-lock vi))]
-    (.lock lock)
-    (try
-      (let [domain   (.-domain vi)
-            index    (.-index vi)
-            metadata (i/get-value db c/vec-meta-dbi domain :string :data)
-            vecs     (.-vecs vi)]
-        (when-not (load-checkpoint! db index domain metadata)
-          ;; Transfer views share this native handle. Reset it in place.
-          (let [empty (empty-graph vi)]
-            (try
-              (let [size (VecIdx/serializedLength empty)]
-                (with-open [buffer (BytePointer. size)]
-                  (VecIdx/saveBuffer empty buffer size)
-                  (VecIdx/loadBuffer index buffer size)))
-              (finally (VecIdx/free empty)))))
-        (replay-changes! db index domain (.-quantization vi) metadata)
-        (.empty ^SpillableMap vecs)
-        (init-vecs db (.-vecs-dbi vi) vecs)
-        (.set ^AtomicLong (.-revision vi) (graph-revision metadata)))
-      (finally (.unlock lock)))))
+  (u/with-lock (.writeLock ^ReentrantReadWriteLock (.-vec-lock vi))
+    (let [domain   (.-domain vi)
+          index    (.-index vi)
+          metadata (i/get-value db c/vec-meta-dbi domain :string :data)
+          vecs     (.-vecs vi)]
+      (when-not (load-checkpoint! db index domain metadata)
+        ;; Transfer views share this native handle. Reset it in place.
+        (let [empty (empty-graph vi)]
+          (try
+            (let [size (VecIdx/serializedLength empty)]
+              (with-open [buffer (BytePointer. size)]
+                (VecIdx/saveBuffer empty buffer size)
+                (VecIdx/loadBuffer index buffer size)))
+            (finally (VecIdx/free empty)))))
+      (replay-changes! db index domain (.-quantization vi) metadata)
+      (.empty ^SpillableMap vecs)
+      (init-vecs db (.-vecs-dbi vi) vecs)
+      (.set ^AtomicLong (.-revision vi) (graph-revision metadata)))))
 
 (defn- read-graph
   "Called under the graph read lock. An inherited reader may already
@@ -1206,8 +1193,7 @@
                 wlock     (.writeLock vec-lock)
                 ids       (long-array n)
                 txs       (ArrayList. (unchecked-inc-int n))]
-            (.lock wlock)
-            (try
+            (u/with-lock wlock
               (when (i/vec-closed? index)
                 (raise "Vector index is closed." {:domain domain}))
               (l/assert-writable! lmdb)
@@ -1246,9 +1232,7 @@
                            (ex-info "Fail to add vector batch after LMDB apply"
                                     {:domain domain :count n
                                      :applied (aget applied 0)}
-                                    e))))))))
-              (finally
-                (.unlock wlock)))
+                                    e)))))))))
             (schedule-checkpoint! index)
             nil))))))
 

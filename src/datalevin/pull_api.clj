@@ -14,6 +14,7 @@
    [datalevin.bits :as b]
    [datalevin.custom-datalog :as cd]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.constants :as c]
    [datalevin.datom :as dd]
    [datalevin.interface :as i]
@@ -85,28 +86,31 @@
 
 (defrecord ResultFrame [value datoms])
 
+(defn- finish-multival
+  "Return a result frame at the attribute boundary or limit. At the limit,
+  advance past the remaining datoms without following any more references."
+  [^PullAttr attr acc datoms ^Datom datom]
+  (cond
+    (or (nil? datom) (not= (.-a datom) (.-name attr)))
+    [(ResultFrame. (not-empty (persistent! acc)) (or datoms ()))]
+
+    (and (.-limit attr)
+         (>= (count acc) ^long (.-limit attr)))
+    (loop [remaining (next-seq datoms)]
+      (let [^Datom next-datom (first-seq remaining)]
+        (if (and next-datom
+                 (= (.-a next-datom) (.-name attr)))
+          (recur (next-seq remaining))
+          [(ResultFrame. (persistent! acc) (or remaining ()))])))))
+
 (defrecord MultivalAttrFrame [acc ^PullAttr attr datoms]
   IFrame
   (-run [_ _]
     (loop [acc    acc
            datoms datoms]
-      (cond+
-        :let [^Datom datom (first-seq datoms)]
-
-        (or (nil? datom) (not= (.-a datom) (.-name attr)))
-        [(ResultFrame. (not-empty (persistent! acc)) (or datoms ()))]
-
-        ;; got limit, skip rest of the datoms
-        (and (.-limit attr)
-             (>= (count acc) ^long (.-limit attr)))
-        (loop [datoms datoms]
-          (let [^Datom datom (first-seq datoms)]
-            (if (or (nil? datom) (not= (.-a datom) (.-name attr)))
-              [(ResultFrame. (persistent! acc) (or datoms ()))]
-              (recur (next-seq datoms)))))
-
-        :else
-        (recur (conj! acc (.-v datom)) (next-seq datoms))))))
+      (let [^Datom datom (first-seq datoms)]
+        (or (finish-multival attr acc datoms datom)
+            (recur (conj! acc (.-v datom)) (next-seq datoms)))))))
 
 (defrecord MultivalRefAttrFrame [seen recursion-limits acc pattern
                                  ^PullAttr attr datoms]
@@ -120,25 +124,11 @@
       attr
       (next-seq datoms)))
   (-run [this context]
-    (cond+
-      :let [^Datom datom (first-seq datoms)]
-
-      (or (nil? datom) (not= (.-a datom) (.-name attr)))
-      [(ResultFrame. (not-empty (persistent! acc)) (or datoms ()))]
-
-      ;; got limit, skip rest of the datoms
-      (and (.-limit attr)
-           (>= (count acc) ^long (.-limit attr)))
-      (loop [datoms datoms]
-        (let [^Datom datom (first-seq datoms)]
-          (if (or (nil? datom) (not= (.-a datom) (.-name attr)))
-            [(ResultFrame. (persistent! acc) (or datoms ()))]
-            (recur (next-seq datoms)))))
-
-      :let [id (if (.-reverse? attr) (.-e datom) (.-v datom))]
-
-      :else
-      [this (ref-frame context seen recursion-limits pattern attr id)])))
+    (let [^Datom datom (first-seq datoms)]
+      (or (finish-multival attr acc datoms datom)
+          (let [id (if (.-reverse? attr) (.-e datom) (.-v datom))]
+            [this
+             (ref-frame context seen recursion-limits pattern attr id)])))))
 
 (defrecord AttrsFrame [seen recursion-limits acc ^PullPattern pattern
                        ^PullAttr attr attrs datoms id]
@@ -471,8 +461,9 @@
                   (or (namespace %) (#{'rand 'rand-int} %)))
             (tree-seq coll? seq pattern))
     (execute)
-    (db/cached-remote-read (.-store ^DB db) [operation pattern ids (or opts {})]
-                           #(db/db? db) execute)))
+    (cache/cached-remote-read
+      (.-store ^DB db) [operation pattern ids (or opts {})]
+      #(db/db? db) execute)))
 
 (defn pull
   ([db pattern id opts]

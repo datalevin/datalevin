@@ -16,6 +16,7 @@
 (defn join-kernel [kind]
   (case kind
     :indexed :index-join
+    :posting-membership :posting-membership
     :hash :hash-join
     :or-join :or-join
     :attribute-group :attribute-group
@@ -46,6 +47,7 @@
                  (nat-int? key)
                  (< (long key) (long width))
                  (case op
+                   :posting-membership (= :_ref link)
                    :hash-join (#{:_ref :val-eq} link)
                    :or-join (= :or-join link)
                    :attribute-group (= :attribute-group link)

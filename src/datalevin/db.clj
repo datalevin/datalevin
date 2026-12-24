@@ -18,8 +18,7 @@
    [datalevin.constants :as c :refer [e0 emax v0 vmax]]
    [datalevin.datom :as d :refer [datom datom?]]
    [datalevin.custom-datalog :as cd]
-   [datalevin.db.cache-dependencies :as cache-deps]
-   [datalevin.db.read-cache :as cache]
+   [datalevin.db.read-cache :as cache :refer [wrap-cache]]
    [datalevin.db.store :as store]
    [datalevin.db.tx.add :as txadd]
    [datalevin.db.tx.common :as txcommon]
@@ -159,131 +158,6 @@
   [store]
   (store/remote-prepared-store? store))
 
-(defn refresh-cache
-  ([store]
-   (cache/refresh-cache store))
-  ([store target]
-   (cache/refresh-cache store target))
-  ([store target remote-max-tx]
-   (cache/refresh-cache store target remote-max-tx)))
-
-(defn refresh-cache-if-stale
-  "Refresh a local read cache only when the store has advanced past its target.
-  Writers already invalidate affected entries and advance that target. Empty
-  capacity and writer views need no read-side validation."
-  [store]
-  (cache/refresh-cache-if-stale store))
-
-(defn cache-disabled?
-  [store]
-  (cache/cache-disabled? store))
-
-(defn ^:no-doc cache-active?
-  "Whether results can be retained. Zero capacity avoids the LRU monitor."
-  [store]
-  (cache/cache-active? store))
-
-(defn disable-cache
-  [store]
-  (cache/disable-cache store))
-
-(defn enable-cache
-  [store]
-  (cache/enable-cache store))
-
-(defn cache-get
-  [store k]
-  (cache/cache-get store k))
-
-(defn ^:no-doc cache-token
-  [store]
-  (cache/cache-token store))
-
-(defn ^:no-doc cache-put-if-current
-  [store token k v]
-  (cache/cache-put-if-current store token k v))
-
-(defn cache-put
-  "Seed a value for the current generation. For a computed result, capture
-  the token before reading and pass it to cache-put-if-current."
-  [store k v]
-  (when-let [token (cache-token store)]
-    (cache-put-if-current store token k v))
-  nil)
-
-(defn ^:no-doc cache-result
-  "Publish an owned snapshot. Fresh native tuple lists already belong to the
-  caller; other results retain normalization through the cache entry."
-  [store token k result]
-  (cache/cache-result store token k result))
-
-(defn ^:no-doc check-remote-read!
-  "Validate local lifecycle and cancellation before a remote read, without an
-  RPC."
-  [store]
-  (cache/check-remote-read! store))
-
-(defn ^:no-doc cached-remote-read
-  "Retain an RPC result in the DB's bounded read cache. Callers either validate
-  freshness before entering or supply a validator, run only for prospective
-  hits. All writes invalidate these opaque results. Transaction reads,
-  receiver bindings, and mutable inputs/results bypass retention. Local
-  lifecycle
-  and cancellation checks apply independently of the freshness interval. Request
-  identity uses serialized bytes."
-  ([store key read-result]
-   (cache/cached-remote-read store key read-result))
-  ([store key validate read-result]
-   (cache/cached-remote-read store key validate read-result)))
-
-(defn remove-cache
-  [store]
-  (cache/remove-cache store))
-
-(defn ^:no-doc retain-cache!
-  "Retain a connection's shared result cache and return an idempotent release.
-  The last release retires results and freshness metadata. Capture only the
-  directory so closed connections do not retain their Store through this hook."
-  [store]
-  (cache/retain-cache! store))
-
-(defn ^:no-doc index-cache-key
-  "Distinguish storage representations and custom-codec generations. Keep an
-  owned snapshot of mutable lookup inputs for dependency and range checks.
-  Opaque representation-sensitive inputs bypass retention."
-  [store pattern]
-  (cache/index-cache-key store pattern))
-
-(defn cached-string-capacity
-  "Cache advisory string-dictionary eligibility until the attribute changes.
-  compute-capacity is called outside the cache monitor on a miss."
-  [store attr compute-capacity]
-  (cache/cached-string-capacity store attr compute-capacity))
-
-(defmacro wrap-cache
-  [store pattern body]
-  `(cache/wrap-cache ~store ~pattern ~body))
-
-;; The sibling integration suite inspects shared cache state and dependencies.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private caches cache/caches)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private cache-owners cache/cache-owners)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private remote-cache-check-ms cache/remote-cache-check-ms)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private remote-cache-max-tx cache/remote-cache-max-tx)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private remote-cache-schema-revision cache/remote-cache-schema-revision)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private invalidate-cache cache/invalidate-cache)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private cache-key-dependencies cache-deps/cache-key-dependencies)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private tx-touch-summary cache-deps/tx-touch-summary)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private tx-affects-cache-key? cache-deps/tx-affects-cache-key?)
-
 (defn- sample-init-cache-key
   [a mcount v-ranges pred get-v?]
   [:sample-init-tuples a mcount v-ranges pred get-v?
@@ -302,8 +176,8 @@
   [store attr]
   (when (and (instance? Store store)
              (cache/cache-active? store))
-    (when-let [key (index-cache-key store [:default-ratio attr])]
-      (cache-get store key))))
+    (when-let [key (cache/index-cache-key store [:default-ratio attr])]
+      (cache/cache-get store key))))
 
 (defn- full-index-value-match?
   [db ^Datom low]
@@ -802,6 +676,11 @@
                 (d/datom e a c/v0)
                 (d/datom e a c/vmax))))
 
+(defn ^:no-doc writing?
+  "True when this embedded DB uses a write transaction's thread-bound handle."
+  [^DB db]
+  (l/writing? (.-lmdb ^Store (.-store db))))
+
 (defn ^:no-doc native-tuples?
   "Native tuple scans need a local store with no simulated datoms to merge."
   [^DB db]
@@ -926,12 +805,6 @@
        (analyze-store store attr)))))
 
 ;; ----------------------------------------------------------------------------
-
-(defn- split-runtime-opts
-  [opts]
-  (if (map? opts)
-    [(dissoc opts :runtime-opts) (:runtime-opts opts)]
-    [opts nil]))
 
 (defn- custom-tx-datom-comparator
   [store index schema-fn resolver-kv]
@@ -1102,6 +975,14 @@
          (.-pull-readers old))
     old))
 
+(defn ^:no-doc initial-db
+  "Build the first DB view with the caller's runtime options, even when the
+  underlying store is shared with other connections."
+  [store opts]
+  (let [runtime-opts (when (map? opts) (:runtime-opts opts))]
+    (cond-> (new-db store)
+      (some? runtime-opts) (with-runtime-opts runtime-opts))))
+
 (defn empty-db
   ([] (empty-db nil nil))
   ([dir] (empty-db dir nil))
@@ -1109,9 +990,7 @@
   ([dir schema opts]
    {:pre [(or (nil? schema) (map? schema))]}
    (vld/validate-schema-update schema)
-   (let [[_ runtime-opts] (split-runtime-opts opts)]
-     (cond-> (new-db (store/open-store dir schema opts))
-       (some? runtime-opts) (with-runtime-opts runtime-opts)))))
+   (initial-db (store/open-store dir schema opts) opts)))
 
 (def coerce-inst prepare/coerce-inst)
 
@@ -1131,39 +1010,10 @@
 (defn close-db [^DB db]
   (let [store ^IStore (.-store db)]
     (assert-store-writable! store)
-    (remove-cache store)
+    (cache/remove-cache store)
     (swap! dbs dissoc (db-name store))
     (close store)
     nil))
-
-(defn- local-store
-  [^DB db op]
-  (let [store (.-store db)]
-    (if (instance? Store store)
-      store
-      (raise "Secondary index job APIs require a local Datalog store"
-               {:op op
-                :store (some-> store class str)}))))
-
-(defn secondary-index-status
-  [^DB db]
-  (s/secondary-index-status (local-store db :secondary-index-status)))
-
-(defn process-secondary-index-jobs!
-  ([^DB db]
-   (process-secondary-index-jobs! db nil))
-  ([^DB db opts]
-   (s/process-secondary-index-jobs!
-    (local-store db :process-secondary-index-jobs!)
-    opts)))
-
-(defn wait-for-secondary-index
-  ([^DB db]
-   (wait-for-secondary-index db nil))
-  ([^DB db opts]
-   (s/wait-for-secondary-index
-    (local-store db :wait-for-secondary-index)
-    opts)))
 
 (defn init-db
   ([datoms] (init-db datoms nil nil nil))
@@ -1172,12 +1022,9 @@
   ([datoms dir schema opts]
    {:pre [(or (nil? schema) (map? schema))]}
    (vld/validate-schema-update schema)
-   (let [[_ runtime-opts] (split-runtime-opts opts)
-         store            (store/open-store dir schema opts)]
+   (let [store (store/open-store dir schema opts)]
      (try
-       (let [loaded-store (store/load-initial-datoms! store datoms)]
-         (cond-> (new-db loaded-store)
-           (some? runtime-opts) (with-runtime-opts runtime-opts)))
+       (initial-db (store/load-initial-datoms! store datoms) opts)
        (catch Throwable failure
          ;; Only the returned DB can own this opened store. Release it after
          ;; transaction retries have ended, including lazy input failures.
@@ -1197,7 +1044,7 @@
             target       (last-modified loaded-store)]
         (when (instance? Store loaded-store)
           (s/mark-state-current! ^Store loaded-store target))
-        (refresh-cache loaded-store target)
+        (cache/refresh-cache loaded-store target)
         (carry-runtime-opts (new-db loaded-store nil db) db))
       (catch Throwable failure
         (when (remote-store? store)
@@ -2528,4 +2375,4 @@
   ([^DB db ^long n]
    (let [^Store store (.-store db)]
      (assoc-opt store :cache-limit n)
-     (refresh-cache store (System/currentTimeMillis)))))
+     (cache/refresh-cache store (System/currentTimeMillis)))))

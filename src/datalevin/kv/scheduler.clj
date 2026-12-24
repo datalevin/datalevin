@@ -28,6 +28,8 @@
             txlog-record-lsn txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.meta :as tmeta]
+   [datalevin.txlog.recovery :as trec]
    [datalevin.util :as u]))
 
 (declare snapshot-current-lsn)
@@ -125,7 +127,7 @@
                        (.isDirectory (io/file dir)))
               (try
                 (let [summary
-                      (txlog/segment-summaries
+                      (trec/segment-summaries
                         dir
                         {:record->lsn txlog-record-lsn
                          :cache-v     (:segment-summaries-cache state)
@@ -242,7 +244,7 @@
       (when (and (string? dir)
                  (.isDirectory (io/file dir)))
         (let [summary
-              (txlog/segment-summaries
+              (trec/segment-summaries
                 dir
                 {:record->lsn txlog-record-lsn
                  :cache-v     (:segment-summaries-cache state)
@@ -533,7 +535,7 @@
                      (or (Thread/holdsLock tx-v)
                          (snapshot-defer-on-contention? lmdb)))
         (when-let [state (txlog/state lmdb)]
-          (txlog/try-with-maintenance-lock
+          (tmeta/try-with-maintenance-lock
            state
            (fn []
              (let [info-v         (i/kv-info lmdb)

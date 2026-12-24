@@ -1082,16 +1082,18 @@
               (.release lock))))))))
 
 (defn ensure-ha-runtime
-  [deps root db-name m store explicit-ha-runtime-opts]
-  (if-let [ha-opts (resolved-ha-runtime-opts
-                    deps root db-name store m explicit-ha-runtime-opts)]
-    (let [runtime-local-opts (dha/select-ha-runtime-local-opts ha-opts)]
-      (if (and (= (:ha-runtime-opts m) ha-opts)
-               (ha-authority-running? (:ha-authority m)))
-        (assoc m :ha-runtime-local-opts runtime-local-opts)
-        (-> (stop-ha-runtime deps db-name m)
-            (merge ((:start-ha-authority-fn deps) db-name ha-opts))
-            (assoc :ha-runtime-opts ha-opts
-                   :ha-runtime-local-opts runtime-local-opts))))
-    (dissoc (stop-ha-runtime deps db-name m)
-            :ha-runtime-local-opts)))
+  ([deps root db-name m store]
+   (ensure-ha-runtime deps root db-name m store nil))
+  ([deps root db-name m store explicit-ha-runtime-opts]
+   (if-let [ha-opts (resolved-ha-runtime-opts
+                     deps root db-name store m explicit-ha-runtime-opts)]
+     (let [runtime-local-opts (dha/select-ha-runtime-local-opts ha-opts)]
+       (if (and (= (:ha-runtime-opts m) ha-opts)
+                (ha-authority-running? (:ha-authority m)))
+         (assoc m :ha-runtime-local-opts runtime-local-opts)
+         (-> (stop-ha-runtime deps db-name m)
+             (merge ((:start-ha-authority-fn deps) db-name ha-opts))
+             (assoc :ha-runtime-opts ha-opts
+                    :ha-runtime-local-opts runtime-local-opts))))
+     (dissoc (stop-ha-runtime deps db-name m)
+             :ha-runtime-local-opts))))

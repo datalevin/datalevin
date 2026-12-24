@@ -12,7 +12,7 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.interface :as i]
+   [datalevin.query.view :as view]
    [datalevin.kv :as kv]
    [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.count-anchor :as anchor]
@@ -160,6 +160,5 @@
                 (assoc choice :entities shape))))
           shapes)]
     (when (seq offers)
-      (let [snapshot (i/schema-snapshot (.-store ^DB database))]
-        (when (= schema (:schema snapshot))
-          (map #(assoc % :schema-revision (:revision snapshot)) offers))))))
+      (when-let [stamp (view/bind-schema (.-store ^DB database) schema)]
+        (map #(assoc % :stamp stamp) offers)))))

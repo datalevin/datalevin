@@ -13,6 +13,7 @@
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.query.source.value :refer [fail!]]
+   [datalevin.util :refer [saturating-add]]
    [taoensso.nippy :as nippy]
    [taoensso.nippy.impl :as impl]
    [taoensso.nippy.schema :as schema])
@@ -41,12 +42,6 @@
             (+ (* 256 (min (long max-data-cache) encoded-size))
                (* 512 (min (long max-data-depth) encoded-size))))
        tuple-scratch))))
-
-(defn- add-charge
-  ^long [^long a ^long b]
-  ;; Saturation still exceeds any available ledger space: the raw-buffer
-  ;; reservation is already live. Cached DAGs must never wrap a charge.
-  (if (> b (- Long/MAX_VALUE a)) Long/MAX_VALUE (+ a b)))
 
 (def ^:private datom-type-id (impl/coerce-custom-type-id :datalevin/datom))
 
@@ -235,8 +230,9 @@
                  :metadata? true
                  :height (inc (max (long (:height metadata))
                                    (long (:height value))))
-                 :charge (add-charge 512 (add-charge (long (:charge metadata))
-                                                     (long (:charge value)))))))
+                 :charge (saturating-add
+                           512 (saturating-add (long (:charge metadata))
+                                               (long (:charge value)))))))
 
       (or (= expected :data)
           (#{:tuple :native-homogeneous-tuple} (:kind expected)))
@@ -274,8 +270,10 @@
                                       :else        :data)
                                     context
                                     (inc (long depth)) (not homogeneous?))]
+                  ;; Cached DAGs must never wrap a charge. The live raw buffer
+                  ;; leaves less than Long/MAX_VALUE available in the ledger.
                   (recur (inc i)
-                         (add-charge charge (long (:charge child)))
+                         (saturating-add charge (long (:charge child)))
                          (max height (long (:height child)))
                          (or metadata? (:metadata? child)))))))
           (do (.position buffer start)

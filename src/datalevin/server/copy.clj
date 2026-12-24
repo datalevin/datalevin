@@ -28,10 +28,6 @@
    [datalevin.storage Store]
    [datalevin.interface ILMDB IStore]))
 
-(def copy-deps-contract
-  "Callbacks `datalevin.server` must inject for client/server copy."
-  {:callbacks #{:write-message-fn}})
-
 (defn cleanup-copy-tmp-dir*
   [tf]
   (u/delete-files tf))
@@ -45,7 +41,7 @@
 
 (defn copy-in
   "Continuously read batched data from the client"
-  [_deps _server ^SelectionKey skey]
+  [^SelectionKey skey]
   (let [state                                (.attachment skey)
         {:keys [read-bf write-bf wire-opts]} @state
         ^SocketChannel ch                    (.channel skey)
@@ -88,11 +84,11 @@
 
 (defn copy-out
   "Continuously write data out to client in batches"
-  ([deps ^SelectionKey skey data batch-size]
-   (copy-out deps skey data batch-size nil nil))
-  ([deps ^SelectionKey skey data batch-size copy-meta]
-   (copy-out deps skey data batch-size copy-meta nil))
-  ([deps ^SelectionKey skey data batch-size copy-meta response-meta]
+  ([^SelectionKey skey data batch-size]
+   (copy-out skey data batch-size nil nil))
+  ([^SelectionKey skey data batch-size copy-meta]
+   (copy-out skey data batch-size copy-meta nil))
+  ([^SelectionKey skey data batch-size copy-meta response-meta]
    (let [state    (.attachment skey)
          response (cond-> {:type :copy-out-response}
                     (map? data)
@@ -105,15 +101,15 @@
                     (merge response-meta))]
      (connection/with-write skey
        (locking state
-         ((:write-message-fn deps) skey response)
+         (connection/write-message! skey response)
          (doseq [batch (partition batch-size batch-size nil data)]
-           ((:write-message-fn deps) skey batch))
-         ((:write-message-fn deps) skey {:type :copy-done})))
+           (connection/write-message! skey batch))
+         (connection/write-message! skey {:type :copy-done})))
      (log/debug "Copied out" (count data) "data items"))))
 
 (defn copy-file-out
   "Stream a copied LMDB file to client as raw binary chunks with checksum."
-  [deps ^SelectionKey skey path copy-meta]
+  [^SelectionKey skey path copy-meta]
   (let [chunk-bytes       ^long c/+buffer-size+
         response          (cond-> {:type          :copy-out-response
                                    :copy-format   :binary-chunks
@@ -124,7 +120,7 @@
         ^MessageDigest md (MessageDigest/getInstance "SHA-256")
         chunk             (byte-array chunk-bytes)]
     (connection/with-write skey
-      ((:write-message-fn deps) skey response)
+      (connection/write-message! skey response)
       (with-open [in (Files/newInputStream path
                                            (into-array OpenOption []))]
         (loop [written-bytes 0
@@ -132,7 +128,7 @@
           (let [n (.read in chunk)]
             (if (neg? n)
               (let [checksum (u/hexify (.digest md))]
-                ((:write-message-fn deps)
+                (connection/write-message!
                  skey
                  {:type          :copy-done
                   :copy-format   :binary-chunks
@@ -148,7 +144,7 @@
                                          (System/arraycopy chunk 0 tail 0 n)
                                          tail))]
                 (.update md out-chunk 0 n)
-                ((:write-message-fn deps) skey [out-chunk])
+                (connection/write-message! skey [out-chunk])
                 (recur (+ written-bytes n) (inc chunk-count))))))))))
 
 (defn copy-source-kv-store

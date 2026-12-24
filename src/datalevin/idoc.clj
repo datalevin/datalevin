@@ -25,7 +25,7 @@
    [datalevin.query.snapshot :as snapshot :refer [map+]]
    [datalevin.secondary-index :as si]
    [datalevin.spill :as sp]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :refer [raise with-lock]])
   (:import
    [java.util IdentityHashMap HashMap Collections List Map$Entry Set]
    [java.util.concurrent ConcurrentHashMap]
@@ -228,8 +228,7 @@
           refs       (.-doc-refs index)
           ids        (.-all-doc-ids index)
           root       (.-path-trie index)]
-      (.lock lock)
-      (try
+      (with-lock lock
         (.empty ^SpillableMap refs)
         (.clear ^RoaringBitmap ids)
         (.set ^AtomicInteger (.-max-doc index)
@@ -242,8 +241,7 @@
         (.set ^AtomicInteger (.-pid ^PathTrieNode root) 0)
         (.set ^AtomicBoolean (.-paths-loaded index) false)
         (.clear ^LRUCache (.-pattern-cache index))
-        (invalidate-range-cache! index)
-        (finally (.unlock lock))))))
+        (invalidate-range-cache! index)))))
 
 (defn- with-index-read
   "Check each batch independently. A writer can commit between candidate
@@ -252,8 +250,7 @@
   (let [lmdb       (.-lmdb index)
         ctx        (l/read-context lmdb)
         ^Lock lock (state-read-lock index)]
-    (.lock lock)
-    (try
+    (with-lock lock
       (if (or (nil? ctx) (snapshot/live-index? lmdb))
         (f index)
         (f (l/read-index ctx (.-state-lock index)
@@ -261,8 +258,7 @@
                           (.-path-filter index) (.-doc-ref-dbi index)
                           (.-doc-index-dbi index) (.-path-dict-dbi index))
              (fn [^IdocIndex view]
-               (.empty ^SpillableMap (.-doc-refs view))))))
-      (finally (.unlock lock)))))
+               (.empty ^SpillableMap (.-doc-refs view)))))))))
 
 (defn doc-ref-by-id
   [index doc-id]
@@ -399,8 +395,7 @@
               ^Lock lock        (state-write-lock index)]
           (when-let [writer @(l/write-txn (.-lmdb index))]
             (l/enlist-transaction-state! writer (.-state-lock index) index))
-          (.lock lock)
-          (try
+          (with-lock lock
             (doseq [action actions]
               (case (nth action 1)
                 :add-doc
@@ -428,8 +423,7 @@
 
                 :invalidate
                 nil))
-            (invalidate-range-cache! index)
-            (finally (.unlock lock))))))))
+            (invalidate-range-cache! index)))))))
 
 (defn- ensure-path-id
   ([^IdocIndex index path ^FastList txs]
@@ -1008,12 +1002,8 @@
 
 (defn- all-doc-ids
   [^IdocIndex index]
-  (let [^Lock lock (state-read-lock index)]
-    (.lock lock)
-    (try
-      (.clone ^RoaringBitmap (.-all-doc-ids index))
-      (finally
-        (.unlock lock)))))
+  (with-lock (state-read-lock index)
+    (.clone ^RoaringBitmap (.-all-doc-ids index))))
 
 (defn- and-candidate-ids
   [candidates]

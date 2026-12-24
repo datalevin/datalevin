@@ -14,12 +14,12 @@
   (:require
    [clojure.set :as set]
    [datalevin.parser :as parser]
-   [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [canonical head-vars]]
    [datalevin.query.source.collection :as collection]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.recursion :as recursion]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail! unsupported!]]
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.rules.relation :as rule-relation])
   (:import
@@ -38,13 +38,6 @@
     (if (or (nil? source) (instance? DefaultSrc source))
       inherited
       (:symbol source))))
-
-(defn- head-vars
-  [branch]
-  (mapv :symbol
-        (concat
-          (get-in branch [:vars :required])
-          (get-in branch [:vars :free]))))
 
 (defn- variables
   [node]
@@ -87,8 +80,7 @@
   (let [key [source (get-in node [:name :symbol])]]
     (when-let [{:keys [head-vars input-positions observable-positions]}
                (get (:rule-relations compiled) key)]
-      (when-not (= (count head-vars) (count (:args node)))
-        (fail! :query-source/invalid :planning))
+      (ensure! (= (count head-vars) (count (:args node))) :planning)
       {:requires             (requirements node input-positions)
        :columns              (mapv
                                #(hash-map :variable %
@@ -122,10 +114,10 @@
   (control/check-active! (:control runtime))
   (let [iteration *iteration*
         tables    (:tables iteration)]
-    (when-not (and (identical? (:control runtime) (:control iteration))
-                   (= (:query-id runtime) (:query-id iteration))
-                   (or (contains? tables key) (:complete! iteration)))
-      (fail! :query-source/invalid :execution))
+    (ensure! (and (identical? (:control runtime) (:control iteration))
+                  (= (:query-id runtime) (:query-id iteration))
+                  (or (contains? tables key) (:complete! iteration)))
+             :execution)
     (if (contains? tables key)
       (do (when-let [request! (:request! iteration)]
             (request! key node input-cols tuples))
@@ -218,14 +210,14 @@
                     key  [source name]
                     rule (get rules name)
                     head (head-vars (first (:branches rule)))]
-                (when-not (and rule
-                               (= (count head) (count (:args node))))
-                  (fail! :query-source/invalid :planning))
+                (ensure! (and rule
+                              (= (count head) (count (:args node))))
+                         :planning)
                 (when-not (contains? @graph key)
                   (containers! runtime (count (:branches rule)) (count head))
-                  (doseq [branch (:branches rule)]
-                    (when (not= (count (head-vars branch))
-                                (count (set (head-vars branch))))
+                  (doseq [branch (:branches rule)
+                          :let [vars (head-vars branch)]]
+                    (when (not= (count vars) (count (set vars)))
                       (unsupported!)))
                   (swap! graph assoc key {:head-vars head})
                   (let [calls     (volatile! #{})
@@ -747,14 +739,13 @@
       {:close     close
        :relation! (fn [id]
                     (check!)
-                    (when @closed? (fail! :query-source/invalid :execution))
+                    (ensure! (not @closed?) :execution)
                     (let [{:keys [variables rows]} (get @tables id)]
                       (relation/relation! (zipmap variables (range)) rows)))
        :request!
        (fn [id node input-cols ^List tuples]
          (check!)
-         (when @closed?
-           (fail! :query-source/invalid :execution))
+         (ensure! (not @closed?) :execution)
          (let [{:keys [^List rows ^HashSet seen variables positions]}
                (get @tables id)
 
@@ -776,9 +767,9 @@
                            (if (instance? Constant arg)
                              (:value arg)
                              (let [index (get attrs (:symbol arg))]
-                               (when-not (and (integer? index)
-                                              (< -1 index (alength tuple)))
-                                 (fail! :query-source/invalid :execution))
+                               (ensure! (and (integer? index)
+                                             (< -1 index (alength tuple)))
+                                        :execution)
                                (aget tuple (int index))))))
                    (doseq [x scratch] (value/execution-value! x check!))
                    (when-not (.contains seen (relation/reset-array-lookup!
@@ -854,8 +845,7 @@
   [runtime entries rules node source pattern-inputs compile-body!]
   (let [check!         #(control/check-active! (:control runtime))
         logical-graph  (graph! runtime entries rules node source)
-        logical-ids    (vec (sort #(access/compare-keys %1 %2 check!)
-                                  (keys logical-graph)))
+        logical-ids    (canonical check! (keys logical-graph))
         logical-levels (strata! runtime logical-ids logical-graph)
         observed       (input-positions! runtime logical-ids logical-graph)
         minimum        (dependency-inputs!
@@ -918,9 +908,7 @@
               (map
                 (fn [id]
                   (let [rule         (get logical-graph (subvec id 0 2))
-                        body-ids     (vec
-                                       (sort #(access/compare-keys %1 %2 check!)
-                                             (:dependencies rule)))
+                        body-ids     (canonical check! (:dependencies rule))
                         body-headers (select-keys reference-headers body-ids)
                         body-rules   (mapv rules-by-name
                                            (distinct (map second body-ids)))]
@@ -1108,8 +1096,8 @@
                          (:empty stratum) (:dependencies stratum)
                          (:owners stratum) run-rule! root node input-cols tuples
                          (fn [key node input-cols tuples]
-                           (when-not (< (long (get levels key)) (long level))
-                             (fail! :query-source/invalid :execution))
+                           (ensure! (< (long (get levels key)) (long level))
+                                    :execution)
                            (solve! key node input-cols tuples)))))]
              (solve! root node input-cols tuples))
            (if seeded?

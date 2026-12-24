@@ -27,6 +27,7 @@
    [datalevin.query.snapshot :as snapshot]
    [datalevin.relation :as r]
    [datalevin.scan :as scan :refer [visit-list*]]
+   [datalevin.storage.schema :as schema]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util List Comparator Collection Map Arrays Iterator]
@@ -855,12 +856,6 @@
        (datom->indexable lmdb schema key true)] :avg true)
     (aget seen 0)))
 
-(defn- snapshot-schema-revision [lmdb rtx]
-  (let [dbi (i/get-dbi lmdb c/meta false)]
-    (lmdb/put-key rtx :schema-revision :attr)
-    (if-let [buffer (lmdb/get-kv dbi rtx)]
-      (b/read-buffer buffer :long) 0)))
-
 (def ^:dynamic *project-entity-rows?*
   "Use native EAV projection when the binding and uncompressed DBI support it."
   true)
@@ -1167,7 +1162,8 @@
     string-cache-capacities entity-range]
    (check!)
    (scan/scan lmdb c/eav
-     (when (or (nil? revision) (= revision (snapshot-schema-revision lmdb rtx)))
+     (when (or (nil? revision)
+               (= revision (schema/schema-revision-at lmdb rtx)))
        (if (and *project-entity-rows?*
                 (EavProjection/available (true? *selective-materialization?*))
                 (nil? (cpp-iter/dbi-key-codec dbi))

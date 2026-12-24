@@ -107,8 +107,9 @@
   [dir segment-id]
   (str dir u/+separator+ (prepared-segment-file-name segment-id)))
 
-(defn- open-lock-channel
-  [^String path]
+(defn open-lock-channel
+  "Open or create a lock file for writing. The caller closes the channel."
+  ^FileChannel [^String path]
   (FileChannel/open
    (.toPath (io/file path))
    open-lock-create-write-options))

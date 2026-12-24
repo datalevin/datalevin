@@ -1075,6 +1075,20 @@
           (is (nil? (:value-scan-keys (start :free free [flag]))))
           (is (nil? (rival free [flag])))
           (is (= [:counter-only :counter-only] (mapv :budget @calls))))
+        (testing "a compound scan needs enough matches to price the join"
+          (let [joined
+                (fn [suffix]
+                  (let [forms [(list 'like '?v "h%") (list 'like '?v suffix)]
+                        pred  (with-meta #(= suffix %)
+                                {::ranges/residuals forms})
+                        node  {:mpath [:free 0] :mcount 4608
+                               :links [{:type :val-eq :var '?flag}]
+                               :free  [(assoc free :pred pred)
+                                       {:attr :flag :var '?flag}]}]
+                    (-> (scan/base-plan db {'?e node} '?e)
+                        :steps first :value-scan-keys)))]
+            (is (some? (joined "hit")))
+            (is (nil? (joined "hidden")))))
         (testing "both unrestricted paths normalize by all rows"
           (reset! calls [])
           (is (= 2 (:value-scan-keys (start :free free []))))

@@ -36,7 +36,7 @@
    #{:cleanup-connection-transactions-fn :cleanup-rejected-close-transact!-fn
      :touch-client-fn :close-conn-fn :dbs-fn :get-kv-store-fn
      :ha-write-commit-check-fn-fn :ha-write-commit-publish-fn-fn
-     :new-message-fn :trace-remote-tx-fn :update-db-fn
+     :new-message-fn :trace-remote-tx-fn
      :with-db-runtime-read-access-fn :with-ha-write-admission-fn
      :write-message-fn}
    :values {:message-handler-map map?}})

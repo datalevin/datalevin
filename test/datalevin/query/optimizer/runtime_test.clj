@@ -12,9 +12,10 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
    [datalevin.db :as db]
-   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query :as query]
    [datalevin.query.aggregate :as aggregate]
+   [datalevin.query.cache :as cache]
    [datalevin.query.execute :as execute]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.fused-aggregate :as fused]
@@ -25,9 +26,11 @@
    [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.view :as view]
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.offline-count :as offline]
    [datalevin.query.optimizer.parallel :as workers]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.optimizer.terminal-probe :as terminal]
@@ -75,11 +78,8 @@
   (is (not (runtime/reduce-groups? 10 4.0 11 3))))
 
 (defn- version [database]
-  (let [lmdb (.-lmdb ^Store (:store database))
-        rtx  (i/get-rtx lmdb)]
-    (try
-      (parallel/snapshot-id rtx)
-      (finally (i/return-rtx lmdb rtx)))))
+  (lmdb/with-read-txn [rtx (.-lmdb ^Store (:store database)) :reader]
+    (parallel/snapshot-id rtx)))
 
 (deftest probing-cannot-restart-on-a-second-build
   (let [schema {:code {:db/valueType :db.type/long}}]
@@ -604,6 +604,40 @@
                                    (price after b [2 3])))
                                10000 ::timeout))))))))
 
+(deftest selective-leaf-drives-count-through-two-references
+  (let [ref    {:db/valueType :db.type/ref}
+        schema {:link/post  ref
+                :post/owner ref
+                :vote/post  ref
+                :badge/user ref
+                :user/age   {:db/valueType :db.type/long}}
+        form   '[:find ?l ?p ?u ?v ?b
+                 :where [?l :link/post ?p] [?p :post/owner ?u]
+                 [?u :user/age ?age] [(> ?age 18)]
+                 [?v :vote/post ?p] [?b :badge/user ?u]]]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn
+                   [{:db/id 1 :user/age 30} {:db/id 2 :user/age 15}
+                    {:db/id 3 :post/owner 1} {:db/id 4 :post/owner 2}
+                    {:post/owner 1} {:post/owner 2}
+                    {:link/post 3} {:link/post 3} {:link/post 4}
+                    {:vote/post 3} {:vote/post 3} {:vote/post 4}
+                    {:badge/user 1} {:badge/user 1} {:badge/user 2}])
+      (d/with-read-transaction [db conn]
+        (let [parsed (offline/assignment-query (cache/parsed-q form))
+              graph  (:graph (execute/plan-context* parsed [db]))
+              nodes  (scan/update-nodes db (get graph '$))
+              plans  (anchor/plans
+                       {:database db :nodes nodes :schema (db/-schema db)}
+                       {} nil [{:anchor '[?p ?u]
+                                :keys   '{?l ?p ?v ?p ?b ?u}}])
+              driven (filter #(= '[?l ?p ?u] (:anchor %)) plans)]
+          (is (seq driven))
+          (is (= 8 (query/count-plan form db) (count (d/q form db))))
+          (doseq [plan driven]
+            (is (= 8 (execute/count-component
+                       db {:selected {:kind :anchor :plan plan}})))))))))
+
 (deftest anchor-schedules-preserve-admission-conditions
   (let [base   (fn [n] {:size n :steps [{:mcount n :cols '[?k]}]})
         shape  {:anchor '[?k] :keys '{?a ?k ?b ?k}}
@@ -685,7 +719,7 @@
       (d/with-read-transaction [db conn]
         (doseq [[attrs cost] [[[:a :a] 3] [[:a :b] 4]]]
           (let [maps  {:a (checked-degrees) :b (checked-degrees)}
-                bound {:store (:store db) :revision (evidence/revision db)}
+                bound {:stamp (view/capture db)}
                 paths (mapv #(assoc path :attr %
                                     ::counts/sample
                                     (assoc bound :degrees (maps %)))

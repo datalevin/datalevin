@@ -11,7 +11,7 @@
   "Execute independent read partitions and drain them before releasing a query."
   (:require
    [datalevin.client.request :as request]
-   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout])
   (:import
@@ -48,12 +48,9 @@
           (with-bindings bindings
             (try
               (check!)
-              (let [rtx (i/get-rtx lmdb)]
-                (try
-                  (when (= (long snapshot-id)
-                           (datalevin.query.parallel/snapshot-id rtx))
-                    (snapshot/on-worker active #(f input) (constantly nil)))
-                  (finally (i/return-rtx lmdb rtx))))
+              (lmdb/with-read-txn [rtx lmdb :reader]
+                (when (snapshot/matches? rtx snapshot-id)
+                  (snapshot/on-worker active #(f input) (constantly nil))))
               (catch Throwable error
                 (compare-and-set! failure nil error)
                 nil))))
