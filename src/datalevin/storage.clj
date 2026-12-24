@@ -601,7 +601,19 @@
 
   IStore
 
-  (opts [_] (or writer-opts (.get read-opts)))
+  (opts [_]
+    (or writer-opts
+        (if-let [ctx (snapshot/scoped-reader lmdb)]
+          ;; Read the options DBI once, even if the first lookup comes
+          ;; after a commit or through another handle on this environment.
+          (lmdb/read-index ctx c/opts
+            (fn []
+              (let [pinned (store-visible-opts (load-opts lmdb))
+                    live   (.get read-opts)]
+                ;; Preserve plan identity when the options are unchanged.
+                (if (= pinned live) live pinned)))
+            identity)
+          (.get read-opts))))
 
   (assoc-opt [this k v]
     (i/assoc-opts this {k v}))
@@ -655,7 +667,9 @@
         (cpp/advance-giant-id-floor! giant-id-writer next-id))
       next-id))
 
-  (max-tx [_] max-tx)
+  (max-tx [_]
+    ;; A concurrent commit can advance the allocator past a pending overlay.
+    (if (snapshot/revision lmdb) (transaction-max-tx lmdb) max-tx))
 
   (advance-max-tx [_] (set! max-tx (inc ^long max-tx)))
 

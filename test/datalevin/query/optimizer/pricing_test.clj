@@ -140,6 +140,19 @@
       (is (= [10 0 1 1] @calls))
       (is (< 4.59 (double (:expected-saving offer)) 4.60)))))
 
+(deftest shared-prefix-subtracts-counters-missing-from-both-branches
+  (pricing/call-with-prices
+    rates :shared
+    (fn []
+      (let [plan   [{:size 2 :steps [{:sample [1 2]}]}]
+            quote  (#'placement/prefix-quote plan 0 nil)
+            branch {:site 0 :plan plan
+                    :quote (update quote :work dissoc :predicate-tests)}
+            shared (#'placement/share-prefix [branch branch])
+            work   (get-in shared [0 :quote :work])]
+        (is (= -2 (:predicate-tests work)))
+        (is (= 2 (:consumed-rows work)))))))
+
 (deftest asymmetric-shared-check
   (pricing/call-with-prices
     (assoc rates :plan 0.01) :shared

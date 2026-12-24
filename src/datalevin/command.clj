@@ -22,6 +22,10 @@
 (def ^:private unguarded
   {:ha-write? false :replica-write? false :read-only? true})
 
+(def ^:private live-read
+  ;; Replayable, but the pinned reader cannot freeze files or server state.
+  (assoc unguarded :live-state? true))
+
 (def ^:private unguarded-write
   (assoc unguarded :read-only? false))
 
@@ -82,25 +86,25 @@
    :create-user unguarded-write
    :reset-password unguarded-write
    :drop-user unguarded-write
-   :list-users unguarded
+   :list-users live-read
    :create-role unguarded-write
    :drop-role unguarded-write
-   :list-roles unguarded
+   :list-roles live-read
    :create-database unguarded-write
    :close-database runtime-write
    :drop-database (assoc local-write :runtime-read-access-exempt? true)
    :list-databases runtime-managed
-   :list-databases-in-use unguarded
+   :list-databases-in-use live-read
    :admin-status runtime-managed
    :assign-role unguarded-write
    :withdraw-role unguarded-write
-   :list-user-roles unguarded
+   :list-user-roles live-read
    :grant-permission unguarded-write
    :revoke-permission unguarded-write
-   :list-role-permissions unguarded
-   :list-user-permissions unguarded
-   :query-system unguarded
-   :show-clients unguarded
+   :list-role-permissions live-read
+   :list-user-permissions live-read
+   :query-system live-read
+   :show-clients live-read
    :disconnect-client unguarded-write
    :open runtime-write
    :close unguarded-write
@@ -135,20 +139,20 @@
    :set-env-flags db-write
    :get-env-flags unguarded
    :sync local-write
-   :ha-watermark unguarded
+   :ha-watermark live-read
    :ha-update-membership! local-write
-   :txlog-watermarks unguarded
-   :open-tx-log unguarded
-   :open-tx-log-rows unguarded
-   :open-tx-log-batch (assoc unguarded :db-type "kv")
-   :read-commit-marker unguarded
-   :verify-commit-marker! unguarded
+   :txlog-watermarks live-read
+   :open-tx-log live-read
+   :open-tx-log-rows live-read
+   :open-tx-log-batch (assoc live-read :db-type "kv")
+   :read-commit-marker live-read
+   :verify-commit-marker! live-read
    :force-txlog-sync! local-write
    :force-lmdb-sync! local-write
    :create-snapshot! local-write
-   :list-snapshots unguarded
-   :snapshot-scheduler-state unguarded
-   :txlog-retention-state unguarded
+   :list-snapshots live-read
+   :snapshot-scheduler-state live-read
+   :txlog-retention-state live-read
    :gc-txlog-segments! (assoc local-write :runtime-read-access-exempt? true)
    :txlog-update-snapshot-floor! local-write
    :txlog-clear-snapshot-floor! local-write
@@ -156,7 +160,7 @@
    :txlog-clear-replica-floor! local-write
    :txlog-pin-backup-floor! local-write
    :txlog-unpin-backup-floor! local-write
-   :replica-status unguarded
+   :replica-status live-read
    :fetch unguarded
    :populated? unguarded
    :size unguarded
@@ -284,13 +288,12 @@
   (:transaction (properties type)))
 
 (defn snapshot-read?
-  "Only database reads may run on a leased reader connection."
+  "Exclude live operational state from reads on a leased connection."
   [type]
-  (and (read-only? type)
-       (not (:runtime-read-access-exempt? (properties type)))
-       (not (#{:list-users :list-roles :list-databases-in-use
-               :list-user-roles :list-role-permissions :list-user-permissions
-               :query-system :show-clients} type))))
+  (let [props (properties type)]
+    (and (true? (:read-only? props))
+         (not (:runtime-read-access-exempt? props))
+         (not (:live-state? props)))))
 
 (defn supports-client-op?
   "Whether the handler deduplicates writes carrying client operation metadata."

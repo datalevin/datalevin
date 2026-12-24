@@ -197,8 +197,10 @@ Close lazy ranges with `with-open`, even if you only consume their first item:
     (finally (d/close-kv kv))))
 ```
 
-The range holds its read snapshot until closed. Counts and scans that return
-only an ordinary associated value can avoid deserializing custom keys.
+The embedded range above holds its snapshot until closed. For a remote
+range, use [`d/with-read-transaction`](transact.md#lazy-kv-ranges) to keep
+all pages on one snapshot. Counts and scans that return only an ordinary
+associated value can avoid deserializing custom keys.
 
 ## Using custom types with Datalog
 
@@ -504,7 +506,7 @@ are not supported.
 Reading a custom value requires loading and decoding its payload. Exact
 operations also compare candidates with the same order key; large collision
 groups increase that cost. Counts and scans that omit custom values can avoid
-payload decoding. Closing lazy ranges promptly releases their snapshots.
+payload decoding. Close embedded lazy ranges promptly to release their readers.
 
 Python and JavaScript native values currently share a constant JVM hash so
 arbitrary host equality remains correct. Large hash joins, maps, sets, and

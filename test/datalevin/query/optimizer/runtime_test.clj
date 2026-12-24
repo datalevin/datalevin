@@ -41,7 +41,8 @@
    [datalevin.cpp ColumnLookupJoin]
    [datalevin.storage Store]
    [java.io Closeable]
-   [java.util.concurrent.atomic AtomicBoolean]))
+   [java.util.concurrent.atomic AtomicBoolean]
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
 
 (use-fixtures :each db-fixture)
 
@@ -174,6 +175,22 @@
   (doseq [limits [{:positions -1} {:trials 0.1} {:trial 0}]]
     (binding [allowance/*limits* limits]
       (is (thrown? clojure.lang.ExceptionInfo (allowance/account))))))
+
+(deftest effective-search-limits
+  (doseq [limits [{}
+                  (select-keys allowance/defaults [:positions])
+                  (into {} allowance/defaults)]]
+    (binding [allowance/*limits* limits]
+      (is (not (allowance/constrained?)))
+      (binding [allowance/*account* (allowance/account)]
+        (is (not (allowance/constrained?)))
+        (is (not (allowance/admit! :trials :probe Long/MAX_VALUE)))
+        (is (allowance/constrained?)))))
+  (let [limited (binding [allowance/*limits* {:trials 0}]
+                  (is (allowance/constrained?))
+                  (allowance/account))]
+    (binding [allowance/*account* limited]
+      (is (allowance/constrained?)))))
 
 (deftest concurrent-reservations-and-nested-plans
   (binding [allowance/*limits* {:positions 32 :trials 1}]
@@ -645,6 +662,44 @@
         (is (zero? (counts/bridge-direction
                      (control @conn :count-postings) paths keys)))
         (is (empty? (:charges (allowance/report))))))))
+
+(defn- checked-degrees []
+  (proxy [LongLongHashMap] []
+    (containsKey [k]
+      (is (Thread/holdsLock this))
+      (let [^LongLongHashMap this this] (proxy-super containsKey (long k))))
+    (put [k v]
+      (is (Thread/holdsLock this))
+      (let [^LongLongHashMap this this] (proxy-super put (long k) (long v))))
+    (get [k]
+      (is (Thread/holdsLock this))
+      (let [^LongLongHashMap this this] (proxy-super get (long k))))))
+
+(deftest bridge-samples-lock-and-charge-each-missing-posting-once
+  (let [ref    {:db/valueType :db.type/ref}
+        path   {:rows 4 :domain 3 :posting-cost 1.0}
+        rows   (fn [& ks] (mapv #(object-array [%]) ks))
+        keys   [(rows 1 2) (rows 2 3)]]
+    (with-open [^Closeable conn (d/create-conn nil {:a ref :b ref})]
+      (d/transact! conn [{:a 1 :b 2} {:a 1} {:a 1} {:a 2}])
+      (d/with-read-transaction [db conn]
+        (doseq [[attrs cost] [[[:a :a] 3] [[:a :b] 4]]]
+          (let [maps  {:a (checked-degrees) :b (checked-degrees)}
+                bound {:store (:store db) :revision (evidence/revision db)}
+                paths (mapv #(assoc path :attr %
+                                    ::counts/sample
+                                    (assoc bound :degrees (maps %)))
+                            attrs)
+                price #(counts/bridge-direction db paths keys)]
+            (binding [allowance/*account* (positions (dec (long cost)))]
+              (is (zero? (price)))
+              (is (every? #(.isEmpty ^LongLongHashMap %) (vals maps))))
+            (binding [allowance/*account* (positions cost)]
+              (is (zero? (counts/bridge-direction db (rseq paths) (rseq keys))))
+              (is (= 1 (price)))
+              (is (= {:positions cost}
+                     (get-in (allowance/report)
+                             [:charges :count-postings]))))))))))
 
 (deftest grouped-reference-partitions-reserve-all-interior-ranks
   (let [choice {:scan-workers 2 :scan-range {:reference-rows 100}}

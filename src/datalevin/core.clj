@@ -536,6 +536,10 @@ Only usable for debug output.
   staged changes. Writes to this environment are disallowed in the body.
   Other threads may write but cannot drop DBIs while the scope is open.
 
+  Reads you dispatch to another thread with `future`, `pmap` or `core.async`
+  do not inherit the snapshot and can see newer commits without warning.
+  Remote requests on those threads use a separate pooled connection.
+
   Realize lazy results and access entity attributes inside the body. The
   scope closes its range cursors on return or exception. Handles do not
   retain the snapshot. Keep scopes short so old pages can be reclaimed.
@@ -544,7 +548,9 @@ Only usable for debug output.
   Remote reads reserve one pooled connection for the callback. Use the same
   client and database for all reads. Loss of the connection or expiration
   of the server's reader ends the snapshot with :transaction/snapshot-lost.
-  The body is never replayed.
+  The body is never replayed. Read WAL files, snapshot listings and HA
+  status outside the scope. These report live state in embedded mode and
+  are rejected inside a remote read transaction.
 
   On a consensus HA connection, [db conn {:ha-min-lsn n}] requests a
   confirmed snapshot at or beyond positive payload LSN n on this endpoint.
@@ -1876,8 +1882,9 @@ Only usable for debug output.
   clear conn/clear)
 
 (def ^{:arglists '([db dbi-name])
-       :doc      "Clear data in the DBI (i.e. sub-database) of the key-value
-  store, then delete it"}
+       :doc      "Delete the DBI and its data. If a reader in the same
+  environment holds the catalog lock, this fails with
+  `:transaction/active-readers`. Retry after the readers finish."}
   drop-dbi i/drop-dbi)
 
 (def ^{:arglists '([db])
@@ -2431,14 +2438,17 @@ suffix to each of the above, e.g. `:all-back`.
   lazy, as it loads the data items in batches into memory. `:batch-size` in
   `opts` controls the batch size (default 100).
 
-The returned data structure implements `Seqable` and `IReduceInit`. It
-represents only one pass over the data range, and `seq` function needs to be
-called to obtain a persistent collection.
+The range implements `Seqable` and `IReduceInit` and supports one pass.
+`(seq rows)` returns a lazy sequence of individual rows. Use
+`(vec (seq rows))` before closing the range to keep all rows in memory.
 
-Use `with-open` to close the range promptly. An embedded range holds a reader
-that can prevent page reuse and cause stale reads. Consume and close it on
-the opening thread. [[with-read-transaction]] closes any remaining ranges
-opened in its environment when the body exits.
+An embedded range holds one snapshot until closed, which can delay page
+reuse. A remote range fetches pages in separate requests. Outside a
+transaction, later pages can reflect newer commits. To read one snapshot
+remotely, open and consume the range inside [[with-read-transaction]].
+
+Use `with-open` to close the range promptly on the thread that opened it.
+You cannot fetch more pages after the read transaction ends.
 
 `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
 `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,

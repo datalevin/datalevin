@@ -25,7 +25,8 @@
    [datalevin.storage Store]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]
-   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:private ^:const max-scan-rows 1000000)
 (def ^:private ^:const posting-sample-size 64)
@@ -325,7 +326,7 @@
       degrees)))
 
 (defn- missing-postings
-  ^List [^LongLongHashMap degrees ^List sample]
+  ^List [^LongLongHashMap degrees ^List sample ^LongHashSet pending]
   (if-not degrees
     sample
     (let [missing (FastList.)]
@@ -335,7 +336,9 @@
                 k   (aget ^objects row 0)]
             ;; Match the native cursor's key contract without coercion.
             (when (instance? Long k)
-              (when-not (.containsKey degrees (long k)) (.add missing row))
+              (when (and (not (.containsKey degrees (long k)))
+                         (or (nil? pending) (.add pending (long k))))
+                (.add missing row))
               (recur (inc i))))
           missing)))))
 
@@ -378,7 +381,7 @@
       ;; Parallel anchor jobs reserve and publish missing positions together.
       (let [sample (posting-sample keys)]
         (locking degrees
-          (when-let [missing (missing-postings degrees sample)]
+          (when-let [missing (missing-postings degrees sample nil)]
             (when (reserve-postings? (.size missing))
               (read-degree database attr degrees sample missing)))))
       (when (reserve-postings? (min (.size keys) posting-sample-size))
@@ -412,28 +415,48 @@
   (indexed-cost access (.size keys)
                 (if degree (double degree) (/ (double rows) (long domain)))))
 
+(defn- with-bridge-locks [a dx b dy f]
+  ;; Acquire shared maps in attribute order even for reversed directions.
+  (cond
+    (and dx
+         dy
+         (not (identical? dx dy)))
+    (let [[outer inner] (if (neg? (compare a b)) [dx dy] [dy dx])]
+      (locking outer (locking inner (f))))
+
+    (or dx dy) (locking (or dx dy) (f))
+    :else      (f)))
+
+(defn- read-bridge-degrees [database a dx x b dy y]
+  ;; The first read fills overlapping keys for the second sample.
+  (let [pending (when (= a b) (LongHashSet.))
+        mx      (missing-postings dx x pending)
+        my      (missing-postings dy y pending)]
+    (when (and mx
+               my
+               (reserve-postings? (+ (.size mx) (.size my))))
+      (when-let [px (read-degree database a dx x mx)]
+        (when-let [py (read-degree database b dy y my)]
+          [px py])))))
+
 (defn- bridge-degrees
   [database [left right] [^List xs ^List ys]]
-  (let [a (:attr left)
-        b (:attr right)]
+  (let [a     (:attr left)
+        b     (:attr right)
+        same? (= a b)]
     (when (and (pos? (.size xs))
                (pos? (.size ys))
                (evidence/admit-sample? database :count-postings a)
-               (evidence/admit-sample? database :count-postings b))
-      ;; Both side builds have finished. The connector uses distinct
-      ;; attributes, so the two missing sets cannot overlap.
-      (let [dx (bound-degrees database left)
-            dy (bound-degrees database right)
-            x  (posting-sample xs)
-            y  (posting-sample ys)
-            mx (missing-postings dx x)
-            my (missing-postings dy y)]
-        (when (and mx
-                   my
-                   (reserve-postings? (+ (.size mx) (.size my))))
-          (when-let [px (read-degree database a dx x mx)]
-            (when-let [py (read-degree database b dy y my)]
-              [px py])))))))
+               (or same? (evidence/admit-sample? database :count-postings b)))
+      (let [x      (posting-sample xs)
+            y      (posting-sample ys)
+            left   (bound-degrees database left)
+            right  (bound-degrees database right)
+            shared (when same? (or left right (LongLongHashMap.)))
+            dx     (or shared left)
+            dy     (or shared right)]
+        (with-bridge-locks a dx b dy
+          #(read-bridge-degrees database a dx x b dy y))))))
 
 (defn bridge-direction
   "Reserve both remaining samples together or use both original populations."

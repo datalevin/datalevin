@@ -27,6 +27,7 @@
    [datalevin.txlog.transfer :as transfer]
    [datalevin.bits :as b]
    [datalevin.lmdb :as l :refer [IWriting]]
+   [datalevin.scan :as scan]
    [taoensso.timbre :as log]
    [clojure.string :as str])
   (:import
@@ -36,8 +37,6 @@
     ISearchEngine IVectorIndex IRemoteDB IRemoteKV IRemoteReadLifecycle
     IRemoteReadCache
     IRemotePrepared IRemotePreparedUpdate IRemotePreparedWrite]
-   [clojure.lang Seqable IReduceInit]
-   [java.lang AutoCloseable]
    [java.nio ByteBuffer]
    [java.util Arrays Collections WeakHashMap Map]
    [java.util.concurrent ConcurrentHashMap]
@@ -1020,116 +1019,18 @@
 
 ;; remote kv store
 
-(declare ->KVStore get-values new-search-engine new-vector-index)
+(declare ->KVStore batch-kv get-values new-search-engine new-vector-index)
 
-(defn- backward-range-type?
-  [range-type]
-  (str/ends-with? (name range-type) "-back"))
-
-(defn- base-range-type
-  [range-type]
-  (if (backward-range-type? range-type)
-    (keyword (subs (name range-type) 0 (- (count (name range-type)) 5)))
-    range-type))
-
-(defn- k-range->interval
-  "A two-sided range type names the bound the scan starts from first, which
-  is the upper one when backward. See `datalevin.lmdb/range-table`."
-  [[range-type k1 k2 :as k-range]]
-  (let [back? (backward-range-type? range-type)
-        base  (base-range-type range-type)]
-    (case base
-      :all         {:back? back? :lower nil :upper nil}
-      :at-least    {:back? back? :lower {:v k1 :incl? true}  :upper nil}
-      :greater-than {:back? back? :lower {:v k1 :incl? false} :upper nil}
-      :at-most     {:back? back? :lower nil :upper {:v k1 :incl? true}}
-      :less-than   {:back? back? :lower nil :upper {:v k1 :incl? false}}
-      :closed      {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? true}
-                    :upper {:v (if back? k1 k2) :incl? true}}
-      :closed-open {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? (not back?)}
-                    :upper {:v (if back? k1 k2) :incl? back?}}
-      :open        {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? false}
-                    :upper {:v (if back? k1 k2) :incl? false}}
-      :open-closed {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? back?}
-                    :upper {:v (if back? k1 k2) :incl? (not back?)}}
-      (raise "Unsupported key range type for remote range-seq"
-               {:k-range k-range}))))
-
-(defn- interval->k-range
-  [{:keys [back? lower upper]}]
-  (let [base       (cond
-                     (and (nil? lower)
-                          (nil? upper))
-                     :all
-
-                     (and lower
-                          (nil? upper))
-                     (if (:incl? lower) :at-least :greater-than)
-
-                     (and (nil? lower)
-                          upper)
-                     (if (:incl? upper) :at-most :less-than)
-
-                     (and lower
-                          upper)
-                     (let [[start stop] (if back?
-                                          [upper lower]
-                                          [lower upper])]
-                       (if (:incl? start)
-                         (if (:incl? stop) :closed :closed-open)
-                         (if (:incl? stop) :open-closed :open))))
-        range-type (if back?
-                     (keyword (str (name base) "-back"))
-                     base)]
-    (cond
-      (and (nil? lower)
-           (nil? upper))
-      [range-type]
-
-      (and lower
-           (nil? upper))
-      [range-type (:v lower)]
-
-      (and (nil? lower)
-           upper)
-      [range-type (:v upper)]
-
-      back?
-      [range-type (:v upper) (:v lower)]
-
-      :else
-      [range-type (:v lower) (:v upper)])))
-
-(defn- advance-k-range
-  "The part of `k-range` after `last-key`, in scan order."
-  [k-range last-key incl?]
-  (let [{:keys [back?] :as interval} (k-range->interval k-range)]
-    (interval->k-range (assoc interval
-                              (if back? :upper :lower)
-                              {:v last-key :incl? incl?}))))
-
-(defn- project-range-item
-  [item ignore-key? v-type]
-  (if ignore-key?
-    (if (= v-type :ignore) true (second item))
-    item))
+(defn- advance-k-range [[kind start stop] key include-key?]
+  (l/resume-range (l/range-table kind start stop) key include-key?))
 
 (defn- range-page
   [page]
   (if (vector? page) page (vec page)))
 
-(defn- project-range-batch
-  [chunk ignore-key? v-type]
+(defn- project-range-batch [chunk ignore-key? v-type]
   (if ignore-key?
-    (persistent!
-      (reduce (fn [acc item]
-                (conj! acc (project-range-item item true v-type)))
-              (transient [])
-              chunk))
+    (mapv (if (= v-type :ignore) (constantly true) second) chunk)
     chunk))
 
 (defn- same-item?
@@ -1269,70 +1170,30 @@
   `:last-key` and `:last-value` of a page's state are in vectors, so that nil
   and false items are not taken for missing ones."
   [read-kv dbi-name k-range k-type v-type ignore-key? opts & [check-scope!]]
-  (let [batch-size (max 1 (long (or (:batch-size opts) 100)))
-        closed?    (volatile! false)
-        ;; Asked only when there is a second page.
-        tie?       (delay (positions-tie? read-kv dbi-name))
-        read-page  (fn [state]
-                     (cond
-                       (:returned state)
-                       (read-tied-page read-kv dbi-name batch-size k-range
-                                       k-type v-type state)
+  (let [size (scan/range-batch-size opts)
+        ;; Only consult DBI options when a second page is needed.
+        tie? (delay (positions-tie? read-kv dbi-name))
+        read-page
+        (fn [state]
+          (cond
+            (:returned state)
+            (read-tied-page read-kv dbi-name size k-range k-type v-type state)
 
-                       (:repeats state)
-                       (repeat-page batch-size state)
+            (:repeats state)
+            (repeat-page size state)
 
-                       (:last-value state)
-                       (read-value-page read-kv dbi-name batch-size k-type
-                                        v-type state)
+            (:last-value state)
+            (read-value-page read-kv dbi-name size k-type v-type state)
 
-                       :else
-                       (read-key-page read-kv dbi-name batch-size k-range
-                                      k-type v-type tie? state)))
-        fetch      (fn [state]
-                     (when @closed?
-                       (throw (IllegalStateException.
-                                "Range cursor is closed")))
-                     (when check-scope! (check-scope!))
-                     (let [{:keys [chunk next]} (read-page state)]
-                       ;; The rest of a list can be gone by now. The keys
-                       ;; after it are still to be read.
-                       (if (and (empty? chunk)
-                                next)
-                         (recur next)
-                         {:batch      (project-range-batch chunk ignore-key?
-                                                           v-type)
-                          :next-state next})))
-        init-state {}]
-    (reify
-      Seqable
-      (seq [_]
-        (u/lazy-concat
-          ((fn next-page [ret]
-             (when (seq (:batch ret))
-               (cons (:batch ret)
-                     (when-some [state (:next-state ret)]
-                       (lazy-seq (next-page (fetch state)))))))
-           (fetch init-state))))
-
-      IReduceInit
-      (reduce [_ rf init]
-        (loop [acc init
-               ret (fetch init-state)]
-          (if (seq (:batch ret))
-            (let [acc (rf acc (:batch ret))]
-              (if (reduced? acc)
-                @acc
-                (if-some [state (:next-state ret)]
-                  (recur acc (fetch state))
-                  acc)))
-            acc)))
-
-      AutoCloseable
-      (close [_] (vreset! closed? true))
-
-      Object
-      (toString [this] (str (apply list this))))))
+            :else
+            (read-key-page read-kv dbi-name size k-range k-type v-type
+                           tie? state)))]
+    (scan/paged-range
+      {}
+      (fn [state]
+        (when check-scope! (check-scope!))
+        (update (read-page state) :chunk project-range-batch
+                ignore-key? v-type)))))
 
 (defn- update-kv-request
   [client open-db-opts writing? args metadata]
@@ -1551,11 +1412,9 @@
     (visit-key-range [_ dbi-name visitor k-range k-type raw-pred?]
       :serialize visitor))
 
-  (range-seq [_ dbi-name k-range k-type v-type ignore-key? opts]
+  (range-seq [this dbi-name k-range k-type v-type ignore-key? opts]
     (remote-range-seq*
-      (fn [& call]
-        (first (cl/normal-request client :batch-kv [db-name [(vec call)]]
-                                  writing?)))
+      (fn [& call] (first (batch-kv this [(vec call)])))
       dbi-name k-range k-type v-type ignore-key? opts
       (snapshot/range-guard client db-name)))
 
@@ -1786,7 +1645,7 @@
                      (.-writing? store)))
 
 (defn get-values
-  "Batch key lookups for remote KV store in one RPC.
+  "Look up keys in a remote KV store in batches of up to the wire limit.
 
   Returns a vector of results in the same order as `ks`."
   ([^KVStore store dbi-name ks]

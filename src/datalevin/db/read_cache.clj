@@ -246,13 +246,6 @@
     (when-some [entry (get-current store cache k)]
       (result-cache/restore entry))))
 
-(defn cache-put
-  [store k v]
-  (when-let [^LRUCache cache (when-not (writing-view? store)
-                               (cache-for-store store))]
-    (when-some [entry (result-cache/snapshot v)]
-      (.put cache k entry))))
-
 (defn ^:no-doc cache-token
   [store]
   (when-let [^LRUCache cache (when-not (writing-view? store)

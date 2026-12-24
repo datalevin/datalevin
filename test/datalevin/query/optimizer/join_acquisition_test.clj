@@ -43,6 +43,24 @@
         (is (= :settled (stop 500 [500 1000])))
         (is (= :too-expensive (stop 200 [190 210])))))))
 
+(deftest missing-rival-at-lower-bound
+  (let [price (fn [v]
+                (cond-> {:indexed (* 10 (long v))}
+                  (pos? (long v)) (assoc :hash 12)))
+        offer {:method :degrees :cost 1 :outcomes (fn [] [[0.5 0] [0.5 2]])}
+        pick  (acquisition/decision price 1 [0 2] [offer])]
+    (is (= :indexed (:incumbent pick)))
+    (is (= :degrees (:action pick)))
+    (is (= 4.0 (get-in pick [:offers 0 :expected-saving])))))
+
+(deftest shared-prefix-quote-belongs-to-the-first-of-two-orders
+  (let [base   {:fixed 100.0 :remaining 0.0}
+        quoted (assoc base :quote {:positions 32 :cost 1.0})
+        shared (assoc-in quoted [:quote :shared?] true)]
+    (doseq [orders [[base shared] [shared] [shared quoted]]]
+      (is (thrown? AssertionError
+                   (acquisition/search-prefixes orders (constantly nil)))))))
+
 (deftest sample-only-a-prefix-that-can-repay-its-cost
   (let [base  {:fixed 100.0 :remaining 0.0}
         rival {:fixed 50.0 :remaining 100.0}
@@ -181,6 +199,22 @@
         (is (= 66 (:evaluations quote)))
         (is (< (Math/abs (- (double oracle) (double (:expected-saving quote))))
                1e-9))))))
+
+(deftest large-cohort-preserves-the-uniform-hit-count
+  ;; For each total hit count, sum over all ways to split the hits
+  ;; between scalar survivors and rejects.
+  (let [n      1100
+        k      400
+        width  (inc (- n k))
+        ^doubles mass (#'acquisition/cohort-mass n k)
+        totals (double-array (inc n))]
+    (dotimes [j (inc k)]
+      (dotimes [r width]
+        (let [hits (+ j r)]
+          (aset totals hits (+ (aget totals hits)
+                               (aget mass (+ (* j width) r)))))))
+    (is (every? (fn [^double p] (< (Math/abs (- (* (inc n) p) 1.0)) 1e-12))
+                totals))))
 
 (deftest whole-cohort-prices-overlap-among-survivors
   (let [order {:fixed 30.0 :remaining 110.0 :late 3

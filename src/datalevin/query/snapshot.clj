@@ -26,6 +26,14 @@
   []
   (boolean (some #(.-explicit? ^ReadContext %) (current))))
 
+(defn scoped-reader
+  "Return this environment's explicit read context, excluding writers."
+  ^ReadContext [lmdb]
+  (when-let [^ReadContext ctx (l/read-context lmdb)]
+    (when (and (.-explicit? ctx)
+               (not (neg? (.-version ctx))))
+      ctx)))
+
 (defn schema-view ^SchemaView [lmdb]
   (when-let [^ReadContext view (l/read-context lmdb)]
     @(.-schema-view view)))

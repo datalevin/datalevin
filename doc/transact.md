@@ -116,12 +116,20 @@ the calling thread and releases its reader on return or exception. Create
 and access lazy entities inside the body, and finish consuming cursors there.
 Use `with-open` to release a `d/range-seq` promptly. Each read scope closes
 any remaining ranges opened in its environment, including on exceptions.
-Returning a Clojure DB or KV handle does not retain the snapshot. A future
-started from the body gets its own view.
+Returning a Clojure DB or KV handle does not retain the snapshot.
 
-Other threads can continue writing. Dropping a DBI in the same environment
-would invalidate an open reader's handle, so `d/drop-dbi` fails with
-`:transaction/active-readers`. Retry after the readers have finished.
+In Clojure, reads you dispatch to another thread with `future`, `pmap` or
+`core.async` do not inherit the snapshot. They can see newer commits without
+warning, even if you wait for them inside the body. Remote requests on those
+threads borrow a separate pooled connection. To process data in parallel
+from one revision, realize the results on the calling thread first, then
+pass the values to workers.
+
+Other threads can continue writing. Dropping a DBI requires exclusive access
+to the database catalog. Ordinary queries and explicit read transactions in
+the same environment can both hold the catalog lock, even when they read a
+different DBI. If `d/drop-dbi` fails with `:transaction/active-readers`,
+retry after the readers finish.
 
 Run `d/copy` outside the read transaction. A backup opens its own snapshot.
 Both regular and compact copies fail with `:transaction/unsupported-copy`
@@ -131,8 +139,27 @@ To read staged writes, pass the view from `d/with-transaction` or
 `d/with-transaction-kv`. Writes to the same environment fail with
 `:transaction/read-only`. This includes buffering documents for a later
 commit, submitting asynchronous writes, re-indexing, processing index jobs,
-rotating WAL snapshots and deleting WAL segments. A WAL GC dry run is allowed.
-WAL diagnostics and file listings report live operational state.
+rotating WAL snapshots and deleting WAL segments. In embedded mode a WAL GC
+dry run is allowed. Embedded WAL reads, diagnostics and file listings can
+reflect changes made after the reader opened.
+
+### Lazy KV ranges
+
+An embedded `d/range-seq` holds one reader until you close the range, so
+every page sees the same snapshot. A remote `d/range-seq` fetches pages in
+separate requests. Outside a transaction, a commit between requests can
+make later pages reflect a newer revision.
+
+For a consistent remote scan, open and consume the range inside the same
+`d/with-read-transaction` body. This example returns the realized rows so
+you can use them after the transaction ends.
+
+```clojure
+(d/with-read-transaction [view kv]
+  (with-open [^java.lang.AutoCloseable rows
+              (d/range-seq view "accounts" [:all])]
+    (vec (seq rows))))
+```
 
 ### Remote read transactions
 
@@ -144,6 +171,12 @@ An independently opened client has its own view, even for the same URI.
 If a query joins multiple databases, open a read transaction for each one
 whose revision must remain stable. Each snapshot starts separately.
 The client bypasses its ordinary read caches for the duration of the scope.
+
+Read transaction logs, commit markers, watermarks, replica status and
+snapshot or retention metadata outside the remote read transaction. These
+commands consult live files or server state. The client and server reject
+them inside the scope with `:transaction/read-only`. For an HA read with
+a minimum LSN, obtain that position before opening the reader.
 
 Each outer read reserves one pooled connection and one server transaction
 slot. Nested reads on the same client and database reuse both. Size the pool

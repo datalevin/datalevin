@@ -28,16 +28,19 @@
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
    [java.util List HashMap HashSet ArrayDeque BitSet]))
 
-(defn- transitive-eav-base-plan
+(defn- binary-vars? [args]
+  (and (= 2 (count args))
+       (every? shape/binding-var? args)
+       (distinct-vars? args)))
+
+(defn- binary-eav-base-plan
   "Recognize a binary rule base branch backed by one EAV relation. The
    returned entity position describes which logical rule argument occupies
    the physical E position."
   [branch]
   (let [[head & clauses] branch
         head-vars        (vec (rest head))]
-    (when (and (= 2 (count head-vars))
-               (every? shape/binding-var? head-vars)
-               (distinct-vars? head-vars)
+    (when (and (binary-vars? head-vars)
                (= 1 (count clauses))
                (shape/variable-eav-pattern? (first clauses)))
       (let [[e attr v] (first clauses)]
@@ -50,69 +53,56 @@
   (let [[e _ v] clause]
     (if (zero? ^long entity-pos) [e v] [v e])))
 
-(defn- transitive-eav-recursive-branch?
-  [context rule-name branch attr entity-pos]
-  (let [[head & clauses] branch
-        head-vars        (vec (rest head))
-        eavs             (filterv shape/variable-eav-pattern? clauses)
-        calls            (filterv
-                           #(and (sequential? %)
-                                 (rule-call? context %)
-                                 (= rule-name (shape/clause-head %)))
-                           clauses)]
-    (when (and (= 2 (count head-vars))
-               (every? shape/binding-var? head-vars)
-               (distinct-vars? head-vars)
-               (= 2 (count clauses))
-               (= 1 (count eavs))
-               (= 1 (count calls))
-               (nil? (shape/clause-source (first calls))))
-      (let [eav                    (first eavs)
-            call-args              (vec (shape/clause-args (first calls)))
-            [left right]           head-vars
-            [edge-left edge-right] (logical-eav-ends eav entity-pos)]
-        (and (= attr (second eav))
-             (= 2 (count call-args))
-             (let [[call-left call-right] call-args]
-               (or
-                 ;; edge(left, mid), tc(mid, right)
-                 (and (= edge-left left)
-                      (= edge-right call-left)
-                      (= call-right right)
-                      (shape/binding-var? edge-right)
-                      (not= edge-right left)
-                      (not= edge-right right))
-                 ;; tc(left, mid), edge(mid, right)
-                 (and (= call-left left)
-                      (= call-right edge-left)
-                      (= edge-right right)
-                      (shape/binding-var? edge-left)
-                      (not= edge-left left)
-                      (not= edge-left right)))))))))
+(defn- recursive-eav-parts
+  "Match one base pattern and a recursive branch with one unsourced self
+  call and the requested number of edges. Keep the first branch's output
+  names even when the recursive branch comes first."
+  [context rule-name ^long edge-count]
+  (let [branches (get-in context [:rules rule-name])]
+    (when (= 2 (count branches))
+      (let [[a b]            branches
+            [base recursive] (if (= 2 (count a)) [a b] [b a])
+            [head & body]    recursive
+            head-vars        (vec (rest head))]
+        (when (and (= (inc edge-count) (count body))
+                   (binary-vars? head-vars))
+          (when-let [base-plan (binary-eav-base-plan base)]
+            (let [edges (filterv shape/variable-eav-pattern? body)
+                  call  (some #(when (rule-call? context %) %) body)]
+              (when (and (= edge-count (count edges))
+                         call
+                         (= rule-name (shape/clause-head call))
+                         (nil? (shape/clause-source call))
+                         (= 2 (count (shape/clause-args call))))
+                {:base      base-plan
+                 :head-vars (vec (rest (ffirst branches)))
+                 :head      head-vars
+                 :call      (vec (shape/clause-args call))
+                 :edges     edges}))))))))
 
 (defn transitive-eav-rule-plan
   [context rule-name]
-  (let [branches (get-in context [:rules rule-name])]
-    (when (= 2 (count branches))
-      (let [base-plans (keep (fn [branch]
-                               (when-not (some #(and (sequential? %)
-                                                     (rule-call? context %))
-                                               (rest branch))
-                                 (when-let [plan
-                                            (transitive-eav-base-plan branch)]
-                                   [branch plan])))
-                             branches)]
-        (when (= 1 (count base-plans))
-          (let [[base-branch {:keys [attr entity-pos]}]
-                (first base-plans)
-                rec-branches (remove #(identical? % base-branch) branches)]
-            (when (and (= 1 (count rec-branches))
-                       (transitive-eav-recursive-branch?
-                         context rule-name (first rec-branches)
-                         attr entity-pos))
-              {:attr       attr
-               :entity-pos entity-pos
-               :head-vars  (vec (rest (ffirst branches)))})))))))
+  (when-let [{:keys [base head-vars head call edges]}
+             (recursive-eav-parts context rule-name 1)]
+    (let [[left right]           head
+          [call-left call-right] call
+          edge                   (first edges)
+          [edge-left edge-right] (logical-eav-ends edge (:entity-pos base))]
+      (when (and (= (:attr base) (second edge))
+                 (or
+                   ;; edge(left, mid), tc(mid, right)
+                   (and (= edge-left left)
+                        (= edge-right call-left)
+                        (= call-right right)
+                        (not= edge-right left)
+                        (not= edge-right right))
+                   ;; tc(left, mid), edge(mid, right)
+                   (and (= call-left left)
+                        (= call-right edge-left)
+                        (= edge-right right)
+                        (not= edge-left left)
+                        (not= edge-left right))))
+        (assoc base :head-vars head-vars)))))
 
 (defn singleton-bound-argument
   [context arg]
@@ -144,9 +134,7 @@
                seen      (conj seen rule-name)]
            (when (and (= rule-name (shape/clause-head head))
                       (nil? (shape/clause-source head))
-                      (= 2 (count head-vars))
-                      (every? shape/binding-var? head-vars)
-                      (distinct-vars? head-vars))
+                      (binary-vars? head-vars))
              (letfn [(clause-segment [clause]
                        (cond
                          (shape/variable-eav-pattern? clause)
@@ -161,9 +149,7 @@
                               (nil? (shape/clause-source clause)))
                          (let [nested-name (shape/clause-head clause)
                                nested-args (vec (shape/clause-args clause))]
-                           (when (and (= 2 (count nested-args))
-                                      (every? shape/binding-var? nested-args)
-                                      (distinct-vars? nested-args))
+                           (when (binary-vars? nested-args)
                              (when-let [links
                                         (linear-eav-rule-path
                                           context nested-name seen)]
@@ -298,62 +284,23 @@
       (r/relation! (zipmap head-vars (range)) tuples)
       head-vars args)))
 
-(defn- synchronized-eav-recursive-plan
+(defn synchronized-eav-rule-plan
   "Recognize p(X,Y) :- left(X,Z), p(Z,Z1), right(Y,Z1), including
-   physically reversed EAV links. Each head position must connect to the same
-   recursive-call position so a singleton-bound side remains bound throughout
-   demand evaluation."
-  [context rule-name branch]
-  (let [[head & clauses] branch
-        head-vars        (vec (rest head))
-        eavs             (filterv shape/variable-eav-pattern? clauses)
-        calls            (filterv
-                           #(and (sequential? %)
-                                 (rule-call? context %)
-                                 (= rule-name (shape/clause-head %)))
-                           clauses)]
-    (when (and (= 2 (count head-vars))
-               (every? shape/binding-var? head-vars)
-               (distinct-vars? head-vars)
-               (= 3 (count clauses))
-               (= 2 (count eavs))
-               (= 1 (count calls))
-               (nil? (shape/clause-source (first calls))))
-      (let [call-args (vec (shape/clause-args (first calls)))
-            head-pos  (zipmap head-vars (range))
-            call-pos  (zipmap call-args (range))
-            links     (mapv #(eav-link-plan head-pos call-pos %) eavs)]
-        (when (and (= 2 (count call-args))
-                   (every? shape/binding-var? call-args)
-                   (distinct-vars? call-args)
-                   (every? some? links)
+  physically reversed links. Each head position must connect to the same
+  call position so a bound side stays bound during demand evaluation."
+  [context rule-name]
+  (when-let [{:keys [base head-vars head call edges]}
+             (recursive-eav-parts context rule-name 2)]
+    (when (binary-vars? call)
+      (let [head-pos (zipmap head (range))
+            call-pos (zipmap call (range))
+            links    (mapv #(eav-link-plan head-pos call-pos %) edges)]
+        (when (and (every? some? links)
                    (= #{0 1} (set (map :head-pos links)))
                    (every? #(= (:head-pos %) (:call-pos %)) links))
-          {:links (vec (sort-by :head-pos links))})))))
-
-(defn synchronized-eav-rule-plan
-  [context rule-name]
-  (let [branches (get-in context [:rules rule-name])]
-    (when (= 2 (count branches))
-      (let [base-plans
-            (keep (fn [branch]
-                    (when-not (some #(and (sequential? %)
-                                          (rule-call? context %))
-                                    (rest branch))
-                      (when-let [plan (transitive-eav-base-plan branch)]
-                        [branch plan])))
-                  branches)]
-        (when (= 1 (count base-plans))
-          (let [[base-branch base] (first base-plans)
-                recursive-branches
-                (remove #(identical? % base-branch) branches)]
-            (when (= 1 (count recursive-branches))
-              (when-let [recursive
-                         (synchronized-eav-recursive-plan
-                           context rule-name (first recursive-branches))]
-                {:base      base
-                 :head-vars (vec (rest (ffirst branches)))
-                 :links     (:links recursive)}))))))))
+          {:base      base
+           :head-vars head-vars
+           :links     (vec (sort-by :head-pos links))})))))
 
 (def ^:private ^:const full-synchronized-max-bitmap-bytes
   (* 64 1024 1024))

@@ -1023,31 +1023,40 @@
           context producers))
       context)))
 
-(defn- total-string-test?
-  "A literal pattern or membership test cannot throw on a string scan.
-  An invalid escape must still wait for its guard before reporting an error."
+(defn- total-scan-test?
+  "Prove each arm safe on its own scan. A nested expression or invalid
+  escape must still wait for its guard before reporting an error."
   [graph sites type-of form]
   (when (seq? form)
-    (let [[op v arg] form]
+    (let [[op v arg] form
+          typed? (fn [accept?]
+                   (and (= 3 (count form))
+                        (shape/binding-var? v)
+                        type-of
+                        (seq (get @sites v))
+                        (every? #(accept? (type-of (first %)
+                                                  (:attr (get-in graph %))))
+                                (get @sites v))))]
       (case op
         (and or) (and (next form)
-                      (every? #(total-string-test? graph sites type-of %)
+                      (every? #(total-scan-test? graph sites type-of %)
                               (rest form)))
+        (= < <= > >=)
+        (typed? #(case %
+                   :db.type/string (string? arg)
+                   :db.type/long   (int? arg)
+                   :db.type/double (and (double? arg)
+                                        (Double/isFinite (double arg)))
+                   false))
         (in not-in like not-like)
-        (and (= 3 (count form))
-             (shape/binding-var? v)
+        (and (typed? #{:string :db.type/string})
              (if (#{'in 'not-in} op)
                (and (or (vector? arg) (set? arg))
                     (not (sorted? arg))
                     (every? string? arg))
                (and (string? arg)
                     (try (LikeFSM/isValid ^String arg \!)
-                         (catch IllegalStateException _ false))))
-             type-of
-             (seq (get @sites v))
-             (every? #(#{:string :db.type/string}
-                        (type-of (first %) (:attr (get-in graph %))))
-                     (get @sites v)))
+                         (catch IllegalStateException _ false)))))
         false))))
 
 (defn- independent-prefix
@@ -1057,10 +1066,13 @@
   (let [type-of (:attr-value-type helpers)]
     (count
       (take-while
-        #(or (shape/eav-pattern? (shape/pattern-form %))
+        #(or (let [p (shape/pattern-form %)]
+               (and (vector? p)
+                    (<= 2 (count p) 3)
+                    (keyword? (second p))))
              (shape/scalar-comparison-predicate? %)
              (and (shape/predicate-clause? %)
-                  (total-string-test? graph sites type-of (first %))))
+                  (total-scan-test? graph sites type-of (first %))))
         forms))))
 
 (defn pushdown-predicates

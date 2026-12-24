@@ -700,7 +700,7 @@
                 (shape/binding-var? (second form))))
        (list? (first form))
        (seq (shape/collect-vars (first form)))
-       (#{'+ '- '* 'inc 'dec '< '<= '> '>=} (ffirst form))))
+       (#{'+ '- '* 'inc 'dec '< '<= '> '>= 'subs} (ffirst form))))
 
 (defn- scalar-rows
   "Run only pure expressions. A type miss discards this private result
@@ -750,7 +750,13 @@
                   ops
                   (mapv (fn [[call out]] [out (cols out) call]) forms)]
               (when-let [program (@scalar-compiler attrs types ops)]
-                (when-let [rows (scalar-rows tuples width (count cols) program)]
+                ;; Replay partial operations in clause order on error. A
+                ;; later row may fail an earlier clause first.
+                (when-let [rows
+                           (try
+                             (scalar-rows tuples width (count cols) program)
+                             (catch StringIndexOutOfBoundsException _ nil)
+                             (catch ArithmeticException _ nil))]
                   (when qplan/*explain*
                     (vswap! qplan/*explain* update :late-clause-decisions
                             (fnil conj []) {:strategy :compiled-scalar

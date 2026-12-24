@@ -255,6 +255,18 @@
           (cache/invalidate-cache store [(d/datom 1 :a value)] 3)
           (is (nil? (db/cache-get store key))))))))
 
+(deftest cache-put-rechecks-generation-after-copying
+  (with-shared-cache
+    (fn [store]
+      (let [key [:e-datoms 1]
+            ;; Advance the generation while the cache realizes the old result.
+            old (lazy-seq
+                  (cache/invalidate-cache store [(d/datom 1 :a "new")] 2)
+                  (db/cache-put store key :current)
+                  (list :stale))]
+        (db/cache-put store key old)
+        (is (= :current (db/cache-get store key)))))))
+
 (deftest dependency-inspection-and-removal-exclude-stale-publication
   (with-shared-cache
     (fn [store]

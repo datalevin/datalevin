@@ -19,7 +19,7 @@
             estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.scan
-    :refer [col-var col-attr merge-cost-layout
+    :refer [col-var col-attr merge-cost-layout string-range-init?
             prepared-merge-scan-cost merge-scan-step]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
@@ -29,7 +29,7 @@
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.util :as u])
   (:import
-   [java.util HashMap HashSet IdentityHashMap List]
+   [java.util ArrayList HashMap HashSet IdentityHashMap List]
    [java.util.concurrent ConcurrentHashMap]))
 
 (defn key-variable
@@ -72,13 +72,16 @@
         (:cols (peek (:steps base)))))
 
 (defn- dimension-range-keys
-  "A ranged dimension can filter several referencing facts. Its own scan
-  must supply no join keys other than the dimension entity itself."
+  "Estimate coverage of an entity range. A complete set can also price
+  a dimension with additional value joins before those keys are bound."
   [base nodes]
   (let [[init merge] (:steps base)
         links        (:links (get nodes (first (:vars init))))]
     (when (and (seq links)
-               (every? #(= :_ref (:type %)) links)
+               (or (every? #(= :_ref (:type %)) links)
+                   (and (:result init)
+                        (some #(= :_ref (:type %)) links)
+                        (every? #(#{:_ref :val-eq} (:type %)) links)))
                (:mcount init)
                (seq (:range init))
                (nil? (:pred init))
@@ -98,15 +101,22 @@
   "Describe each base scan once for repeated use during join enumeration."
   ([bases] (prepare-join-targets bases nil))
   ([bases nodes]
-   (update-vals
-     bases
-     (fn [base]
-       (let [rows (dimension-range-keys base nodes)]
-         (cond-> (assoc base
-                        ::bindings (plan-bindings base)
-                        ::merge-layout (merge-cost-layout (:steps base))
-                        ::value-columns (value-columns base))
-           rows (assoc ::filtered-keys rows)))))))
+   (let [ranges (into {} (for [base (vals bases)
+                               :let [init (first (:steps base))]
+                               :when (string-range-init? init)]
+                           [(first (:vars init))
+                            (select-keys init [:attr :range :pred :mcount])]))]
+     (update-vals
+       bases
+       (fn [base]
+         (let [rows (dimension-range-keys base nodes)
+               e    (first (:vars (first (:steps base))))]
+           (cond-> (assoc base
+                          ::bindings (plan-bindings base)
+                          ::merge-layout (merge-cost-layout (:steps base))
+                          ::value-columns (value-columns base))
+             (contains? ranges e) (assoc ::ranges ranges)
+             rows (assoc ::filtered-keys rows))))))))
 
 (defn- multi-key-divisor
   "Estimate selectivity contributed by additional equality keys.
@@ -519,6 +529,19 @@
                  (= 1 (count (:in step))))
       false)))
 
+(defn- scalar-prefix?
+  "An intervening scalar lookup keeps the same source keys. Allow one
+  expansion supplying the source itself, but none multiplying it."
+  [prev-plan source]
+  (let [[root & more] (::key-sources prev-plan)]
+    (when (= :entity (first root))
+      (let [links (remove #(= :value (first %)) more)]
+        (if (seq links)
+          (and (nil? (next links))
+               (= :reverse (ffirst links))
+               (= source (second (first links))))
+          (= source (second root)))))))
+
 (defn- sampled-singleton-reference
   "Price a forward check from the filtered root's own sampled foreign keys.
   The target scan must have produced its complete, single-entity domain."
@@ -548,7 +571,11 @@
         size  (estimate-scan-v-size (:size prev-plan) steps)
         rows  (::filtered-keys base)]
     (if (and rows
-             (source-posting-prefix? prev-plan source))
+             (or (source-posting-prefix? prev-plan source)
+                 (and (:result (first steps))
+                      (scalar-prefix? prev-plan source)))
+             (not-any? (plan-bindings prev-plan)
+                       (map first (::value-columns base))))
       (let [attr     (:attr link)
             k        [::reference-filter attr (:tgt link)]
             fraction
@@ -566,43 +593,101 @@
           size))
       size)))
 
+(defn- range-fraction
+  [db ^ConcurrentHashMap ratios ledger init]
+  (let [attr (:attr init)
+        k    [::range-fraction attr (:range init)]]
+    (if-some [cached (.get ratios k)]
+      (acq/reused-fraction ledger attr :range-fraction cached)
+      (let [total (evidence/normalization-rows db ledger attr :range-fraction)
+            f     (if (pos? total)
+                    (min 1.0 (/ (double (:mcount init)) total))
+                    1.0)]
+        (.put ratios k f)
+        f))))
+
+(defn- scalar-string? [schema attr]
+  (let [props (get schema attr)]
+    (and (= :db.type/string (:db/valueType props))
+         (not= :db.cardinality/many (:db/cardinality props)))))
+
+(defn- conditional-fraction
+  "Price a child range given a parent range. Check the parent on the
+  retained child sample, then divide out the parent's prior selectivity.
+  The sample cannot prove an empty join."
+  [db ^ConcurrentHashMap ratios ledger fact dimension link fraction]
+  (let [parent (get (::ranges fact) dimension)
+        step   (peek (:steps fact))
+        rows   (:sample step)
+        n      (count rows)]
+    (when (and parent
+               (<= 32 n 256)
+               (< 0.0 (double fraction) 1.0)
+               (scalar-string? (db/-schema db) (:attr parent)))
+      (let [attr (:attr parent)
+            k    [::conditional dimension (:attr link) (:tgt link)]
+            col  (find-index dimension (:cols step))]
+        (if-some [cached (.get ratios k)]
+          (acq/reused-fraction ledger attr :conditional cached)
+          (when (and col
+                     (= :db.type/ref
+                        (:db/valueType (get (db/-schema db) (:attr link))))
+                     (= (:attr link) (col-attr (nth (:cols step) col)))
+                     (evidence/admit-positions?
+                       db :range-overlap [(:attr link) attr] n))
+            ;; The storage scan can sort its input. Keep the base sample
+            ;; in its original order for the next candidate.
+            (let [opts  {:pred (:pred parent) :skip? true}
+                  input (ArrayList. ^List rows)
+                  hits  (count (db/-eav-scan-v-list db input col [[attr opts]]))
+                  prior (double (range-fraction db ratios ledger parent))
+                  rate  (/ (inc hits) (+ n 2.0))
+                  f     (if (< prior 1.0)
+                          (min 1.0 (* (double fraction) (/ rate prior)))
+                          (double fraction))]
+              (when ledger
+                (acq/observe!
+                  ledger {:quantity :selectivity :kind :estimate :attr attr
+                          :purpose :conditional :source :sample :value f
+                          :scope (:scope @ledger) :revision (:revision @ledger)
+                          :n n :hits hits}
+                  {:acquired-rows n}))
+              (.put ratios k f)
+              f)))))))
+
 (defn- reverse-range-size
   [db dimension link ^ConcurrentHashMap ratios build-cache prev-plan index fact
    size ledger]
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
-    (if (and (:range root)
-             (:range init)
-             (= :_ref (:type link))
-             (= 0 index)
-             (= :init (qplan/step-type root))
-             (qplan/projected-init-key init)
-             (let [props (get (db/-schema db) (:attr init))]
-               (and (not= :db.cardinality/many (:db/cardinality props))
-                    (qr/numeric-interval? (:db/valueType props)
-                                          (:range init)))))
-      ;; The postings cost their full fanout to read. Price the surviving
-      ;; rows from the opposite orientation when we have key-coverage data.
+    (cond
+      (or (not= :_ref (:type link)) (not (:range init))) size
+
+      (and (::ranges fact)
+           (source-posting-prefix? prev-plan dimension)
+           (scalar-string? (db/-schema db) (:attr init)))
+      (let [frac (range-fraction db ratios ledger init)
+            rate (or (conditional-fraction db ratios ledger fact dimension
+                                           link frac)
+                     frac)]
+        (estimate-round (* (double size) (double rate))))
+
+      (and (:range root)
+           (= 0 index)
+           (= :init (qplan/step-type root))
+           (qplan/projected-init-key init)
+           (let [props (get (db/-schema db) (:attr init))]
+             (and (not= :db.cardinality/many (:db/cardinality props))
+                  (qr/numeric-interval? (:db/valueType props) (:range init)))))
       (if (::filtered-keys prev-plan)
         (min (long size)
              (long (reference-filter-size
                      db (:tgt link) (assoc link :tgt dimension)
                      ratios build-cache prev-plan fact ledger :producer)))
-        ;; Without coverage evidence, use the range's share of the fact
-        ;; column. This assumes the range is independent of the reference.
-        (let [attr (:attr init)
-              k    [::range-fraction attr (:range init)]
-              frac (if-some [cached (.get ratios k)]
-                     (acq/reused-fraction ledger attr :range-fraction cached)
-                     (let [total (evidence/normalization-rows
-                                   db ledger attr :range-fraction)
-                           f     (if (pos? total)
-                                   (min 1.0 (/ (double (:mcount init)) total))
-                                   1.0)]
-                       (.put ratios k f)
-                       f))]
-          (estimate-round (* (double size) (double frac)))))
-      size)))
+        (estimate-round
+          (* (double size) (double (range-fraction db ratios ledger init)))))
+
+      :else size)))
 
 (defn- guarded-visits [prev-plan link visits]
   (if-let [floors (when (= :_ref (:type link))
@@ -615,19 +700,32 @@
    new-base-plan ledger]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
-    (case (:type link)
-      :ref
+    (cond
+      (= :ref (:type link))
       [nil (if-let [fraction (sampled-singleton-reference
                                prev-plan steps index)]
              (max 1 (estimate-round (* (double prev-size) (double fraction))))
              (reference-filter-size db link-e link ratios build-cache
                                     new-base-plan prev-plan ledger :target))]
 
-      :or-join
+      (= :or-join (:type link))
       (let [n (estimate-or-join-size db sources rules ratios build-cache
                                      prev-plan link ledger)]
         [n n])
 
+      ;; With both endpoints bound, LinkStep tests one entity per row.
+      ;; Use the same damped domain estimate as an extra equality key.
+      (and (= :val-eq (:type link))
+           (contains? (plan-bindings prev-plan) (:tgt link)))
+      (let [attr   (get (:attrs link) (:tgt link))
+            domain (when-not (= :db.cardinality/many
+                                (:db/cardinality (get (db/-schema db) attr)))
+                     (evidence/distinct-values db ledger attr (:var link)))
+            rows   (corrected-size (long prev-size)
+                                   (Math/sqrt (double (or domain 1))))]
+        [prev-size (estimate-scan-v-size rows steps)])
+
+      :else
       (let [raw    (if ledger
                      (estimate-link-size* db link-e link ratios build-cache
                                           prev-size prev-plan index ledger)

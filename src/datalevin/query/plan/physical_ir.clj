@@ -59,13 +59,25 @@
         [(if (= :long (first left) (first right)) :long :double)
          op left right]))))
 
-(defn- lower [env forms]
+(defn- substring [env [op v start end :as form]]
+  (when (and (= 'subs op)
+             (<= 3 (count form) 4)
+             (= :string (first (get env v)))
+             (int? start)
+             (<= 0 (long start) Integer/MAX_VALUE)
+             (or (= 3 (count form))
+                 (and (int? end)
+                      (<= (long start) (long end) Integer/MAX_VALUE))))
+    [:string :subs (nth (get env v) 2) [start end]]))
+
+(defn- lower [env forms scalar?]
   (loop [env   env
          forms (seq forms)
          ops   []]
     (if-let [[out index [op & args :as call]] (first forms)]
       (if out
-        (when-let [expr (expression env call)]
+        (when-let [expr (or (expression env call)
+                            (when scalar? (substring env call)))]
           (recur (assoc env out [(first expr) :slot index])
                  (next forms) (conj ops [:store index expr])))
         (when (and (comparisons op)
@@ -114,7 +126,7 @@
                                (when-let [kind (get types sym)]
                                  [sym [kind :slot index]])))
                     columns)]
-      (when-let [ops (lower env forms)]
+      (when-let [ops (lower env forms (nil? plan))]
         (let [used   (into #{} (filter symbol?)
                            (tree-seq sequential? seq forms))
               adds   (updates env ops plan)

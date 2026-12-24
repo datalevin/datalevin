@@ -28,11 +28,16 @@
 (def ^:dynamic *limits* defaults)
 (def ^:dynamic *account* nil)
 
+(defn- effective-limits []
+  (if (identical? *limits* defaults)
+    defaults
+    (merge defaults *limits*)))
+
 (defn account
   ([] (account false))
   ([explain?]
    (or *account*
-       (let [limits (merge defaults *limits*)]
+       (let [limits (effective-limits)]
          (when-not (every? defaults (keys limits))
            (throw (ex-info "Invalid acquisition limits" {:limits limits})))
          (doseq [k (keys defaults)]
@@ -48,10 +53,13 @@
           :decisions (when explain? (atom {}))
           :charges (when explain? (atom {}))}))))
 
-(defn constrained? []
-  (or (not= *limits* defaults)
-      (and *account*
-           (pos? (.get ^AtomicLong (:declines *account*))))))
+(defn constrained?
+  "Cache reuse requires default limits and no refused work."
+  []
+  (if-let [a *account*]
+    (or (not= (:limits a) defaults)
+        (pos? (.get ^AtomicLong (:declines a))))
+    (not= (effective-limits) defaults)))
 
 (defn- reserve! [^AtomicLong counter ^long n]
   (loop []

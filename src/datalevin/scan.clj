@@ -109,41 +109,6 @@
         (when-not (l/writing? lmdb)
           (i/return-rtx lmdb rtx))))))
 
-(defn get-by-rank
-  [lmdb dbi-name rank k-type v-type ignore-key?]
-  (i/check-ready lmdb)
-  (let [dbi (i/get-dbi lmdb dbi-name false)
-        rtx (if (l/writing? lmdb)
-              @(l/write-txn lmdb)
-              (i/get-rtx lmdb))]
-    (try
-      (let [cur (l/get-cursor dbi rtx)]
-        (try
-          (let [indices  (long-array [rank])
-                iterable (if (i/list-dbi? lmdb dbi-name)
-                           (l/iterate-list-sample dbi rtx cur indices [:all]
-                                                  k-type)
-                           (l/iterate-key-sample dbi rtx cur indices [:all]
-                                                 k-type))]
-            (with-open [^AutoCloseable iter (.iterator ^Iterable iterable)]
-              (when (.hasNext ^Iterator iter)
-                (let [kv (.next ^Iterator iter)
-                      v  (b/read-buffer (l/v kv) v-type)]
-                  (if ignore-key?
-                    v
-                    [(b/read-buffer (l/k kv) k-type) v])))))
-          (finally
-            (if (l/read-only? rtx)
-              (l/return-cursor dbi cur)
-              (l/close-cursor dbi cur)))))
-      (catch Throwable e
-        (record-native-read-failure! lmdb e)
-        (raise "Fail to get-by-rank: " e
-               {:dbi dbi-name :rank rank :k-type k-type :v-type v-type}))
-      (finally
-        (when-not (l/writing? lmdb)
-          (i/return-rtx lmdb rtx))))))
-
 (defmacro scan
   ([lmdb dbi-name call error]
    `(scan ~lmdb ~dbi-name ~call ~error false))
@@ -179,41 +144,65 @@
               (when-not ~keep-rtx?
                 (try ~release-cursor (finally ~release-rtx))))))))))
 
+(defn- new-results [lmdb]
+  (sp/new-spillable-vector nil (:spill-opts (l/read-env-opts lmdb))))
+
+(defn- range-item [kv k-type v-type ignore-key?]
+  (let [v (when-not (= v-type :ignore)
+            (b/read-buffer (l/v kv) v-type))]
+    (if ignore-key? v [(b/read-buffer (l/k kv) k-type) v])))
+
+(defn- collect-range [lmdb ^Iterable items limit k-type v-type ignore-key?]
+  (with-open [^AutoCloseable iter (.iterator items)]
+    (let [holder  (new-results lmdb)
+          append! (sp/spill-vector-appender holder)]
+      (loop [left (long limit)]
+        (if (and (pos? left)
+                 (.hasNext ^Iterator iter))
+          (do
+            (append! (range-item (.next ^Iterator iter) k-type v-type
+                                 ignore-key?))
+            (recur (dec left)))
+          holder)))))
+
+(defn- first-item [^Iterable items k-type v-type ignore-key?]
+  (with-open [^AutoCloseable iter (.iterator items)]
+    (when (.hasNext ^Iterator iter)
+      (range-item (.next ^Iterator iter) k-type v-type ignore-key?))))
+
+(defn- sample-items [lmdb dbi-name dbi rtx cur indices k-type]
+  (if (i/list-dbi? lmdb dbi-name)
+    (l/iterate-list-sample dbi rtx cur indices [:all] k-type)
+    (l/iterate-key-sample dbi rtx cur indices [:all] k-type)))
+
+(defn get-by-rank
+  [lmdb dbi-name rank k-type v-type ignore-key?]
+  (scan lmdb dbi-name
+    (let [indices (long-array [rank])
+          items   (sample-items lmdb dbi-name dbi rtx cur indices k-type)]
+      (first-item items k-type v-type ignore-key?))
+    (raise "Fail to get-by-rank: " e
+           {:dbi dbi-name :rank rank :k-type k-type :v-type v-type})))
+
 (defn sample-kv
   [lmdb dbi-name n k-type v-type ignore-key?]
   ;; Count and fetch ranks on the same reader, even for standalone calls.
   (scan lmdb dbi-name
     (when-let [indices (u/reservoir-sampling (i/entries lmdb dbi-name) n)]
-      (let [items   (if (i/list-dbi? lmdb dbi-name)
-                      (l/iterate-list-sample dbi rtx cur indices [:all] k-type)
-                      (l/iterate-key-sample dbi rtx cur indices [:all] k-type))
-            holder  (sp/new-spillable-vector
-                      nil (:spill-opts (l/read-env-opts lmdb)))
-            append! (sp/spill-vector-appender holder)]
-        (with-open [^AutoCloseable iter (.iterator ^Iterable items)]
-          (while (.hasNext ^Iterator iter)
-            (let [kv (.next ^Iterator iter)
-                  v  (b/read-buffer (l/v kv) v-type)]
-              (append! (if ignore-key?
-                         v
-                         [(b/read-buffer (l/k kv) k-type) v])))))
-        holder))
+      (let [items (sample-items lmdb dbi-name dbi rtx cur indices k-type)]
+        (collect-range lmdb items Long/MAX_VALUE k-type v-type ignore-key?)))
     (raise "Fail to sample-kv: " e
            {:dbi dbi-name :n n :k-type k-type :v-type v-type})))
 
 (defn get-first
   [lmdb dbi-name k-range k-type v-type ignore-key?]
   (scan lmdb dbi-name
-    (with-open [^AutoCloseable iter
-                (.iterator
-                  ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
-      (when (.hasNext ^Iterator iter)
-        (let [kv (.next ^Iterator iter)
-              v  (when (not= v-type :ignore)
-                   (b/read-buffer (l/v kv) v-type))]
-          (if ignore-key?
-            (if v v true)
-            [(b/read-buffer (l/k kv) k-type) v]))))
+    (let [items (l/iterate-kv dbi rtx cur k-range k-type v-type)]
+      (if (and ignore-key?
+               (= v-type :ignore))
+        (with-open [^AutoCloseable iter (.iterator ^Iterable items)]
+          (when (.hasNext ^Iterator iter) true))
+        (first-item items k-type v-type ignore-key?)))
     (raise "Fail to get-first: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
@@ -221,23 +210,8 @@
 (defn get-first-n
   [lmdb dbi-name n k-range k-type v-type ignore-key?]
   (scan lmdb dbi-name
-    (with-open [^AutoCloseable iter
-                (.iterator
-                  ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
-      (let [holder  (sp/new-spillable-vector
-                      nil (:spill-opts (l/read-env-opts lmdb)))
-            append! (sp/spill-vector-appender holder)]
-        (loop [i 0]
-          (if (and (< i ^long n)
-                   (.hasNext ^Iterator iter))
-            (let [kv (.next ^Iterator iter)
-                  v  (when (not= v-type :ignore)
-                       (b/read-buffer (l/v kv) v-type))]
-              (append! (if ignore-key?
-                         v
-                         [(b/read-buffer (l/k kv) k-type) v]))
-              (recur (inc i)))
-            holder))))
+    (collect-range lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
+                   n k-type v-type ignore-key?)
     (raise "Fail to get-first-n: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
@@ -248,22 +222,8 @@
                     ignore-key?))
           "Cannot ignore both key and value")
   (scan lmdb dbi-name
-    (with-open [^AutoCloseable iter
-                (.iterator
-                  ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
-      (let [holder  (sp/new-spillable-vector
-                      nil (:spill-opts (l/read-env-opts lmdb)))
-            append! (sp/spill-vector-appender holder)]
-        (loop []
-          (if (.hasNext ^Iterator iter)
-            (let [kv (.next ^Iterator iter)
-                  v  (when (not= v-type :ignore)
-                       (b/read-buffer (l/v kv) v-type))]
-              (append! (if ignore-key?
-                         v
-                         [(b/read-buffer (l/k kv) k-type) v]))
-              (recur))
-            holder))))
+    (collect-range lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
+                   Long/MAX_VALUE k-type v-type ignore-key?)
     (raise "Fail to get-range: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
@@ -299,84 +259,98 @@
               (enc/finish-range! out start n)))))
       (throw e))))
 
-(defn- range-seq*
-  [lmdb dbi rtx cur ^IdentityHashMap cursors k-range k-type v-type ignore-key?
-   {:keys [batch-size] :or {batch-size 100} :as opts}]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
-  (let [owner (Thread/currentThread)
-        check-owner!
-        (fn []
-          (when-not (identical? owner (Thread/currentThread))
-            (throw (IllegalStateException.
-                     "Range cursor belongs to another thread"))))
-        done? (volatile! false)
-        iter  (.iterator
-                ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))
-        item  (if-let [mapper (:datalevin.scan/map-kv opts)]
-                #(mapper % rtx)
-                (fn [kv]
-                  (let [v (when (not= v-type :ignore)
-                            (b/read-buffer (l/v kv) v-type))]
-                    (if ignore-key?
-                      (if v v true)
-                      [(b/read-buffer (l/k kv) k-type) v]))))
-        fetch (fn [^long k]
-                (check-owner!)
-                (when @done?
-                  (throw (IllegalStateException. "Range cursor is closed")))
-                (loop [i      0
-                       holder (transient [])]
-                  (if (.hasNext ^Iterator iter)
-                    (let [holder (conj! holder (item (.next ^Iterator iter)))]
-                      (if (< i k)
-                        (recur (inc i) holder)
-                        {:batch (persistent! holder) :next-k k}))
-                    {:batch (persistent! holder) :next-k nil})))]
+(defn range-batch-size ^long [opts]
+  (max 1 (long (or (:batch-size opts) 100))))
+
+(defn paged-range
+  "Expose individual rows to seq and whole pages to reduce. Each fetch
+  returns a :chunk and an optional :next state. A page can become empty
+  between reads without exhausting the rest of the range."
+  [initial fetch-page & [check-owner! release!]]
+  (let [closed? (volatile! false)
+        fetch
+        (fn [state]
+          (when check-owner! (check-owner!))
+          (when @closed?
+            (throw (IllegalStateException. "Range cursor is closed")))
+          (let [{:keys [chunk next] :as page} (fetch-page state)]
+            (if (and (empty? chunk)
+                     (some? next))
+              (recur next)
+              page)))]
     (reify
       Seqable
       (seq [_]
         (u/lazy-concat
-          ((fn next [ret]
-             (when (clojure.core/seq (:batch ret))
-               (cons (:batch ret)
-                     (when-some [k (:next-k ret)]
-                       (lazy-seq (next (fetch k)))))))
-           (fetch batch-size))))
+          ((fn pages [state]
+             (let [{:keys [chunk next]} (fetch state)]
+               (when (seq chunk)
+                 (cons chunk (when (some? next)
+                               (lazy-seq (pages next)))))))
+           initial)))
 
       IReduceInit
       (reduce [_ rf init]
-        (loop [acc init
-               ret (fetch batch-size)]
-          (if (clojure.core/seq (:batch ret))
-            (let [acc (rf acc (:batch ret))]
-              (if (reduced? acc)
-                @acc
-                (if-some [k (:next-k ret)]
-                  (recur acc (fetch k))
-                  acc)))
-            acc)))
+        (loop [acc   init
+               state initial]
+          (let [{:keys [chunk next]} (fetch state)]
+            (if (seq chunk)
+              (let [result (rf acc chunk)]
+                (cond
+                  (reduced? result) @result
+                  (some? next)      (recur result next)
+                  :else             result))
+              acc))))
 
       AutoCloseable
       (close [this]
-        (check-owner!)
-        (when-not @done?
-          (vreset! done? true)
-          (when cursors (.remove cursors this))
-          (try
-            (.close ^AutoCloseable iter)
-            (finally
-              (try
-                (if (l/read-only? rtx)
-                  (l/return-cursor dbi cur)
-                  (l/close-cursor dbi cur))
-                (finally
-                  (when-not (l/writing? lmdb)
-                    (i/return-rtx lmdb rtx))))))))
+        (when check-owner! (check-owner!))
+        (when-not @closed?
+          (vreset! closed? true)
+          (when release! (release! this))))
 
       Object
       (toString [this] (str (apply list this))))))
+
+(defn- range-seq*
+  [lmdb dbi rtx cur ^IdentityHashMap cursors k-range k-type v-type ignore-key?
+   opts]
+  (assert (not (and (= v-type :ignore)
+                    ignore-key?))
+          "Cannot ignore both key and value")
+  (let [owner (Thread/currentThread)
+        size  (range-batch-size opts)
+        item  (if-let [decoder (::decoder opts)]
+                (decoder rtx)
+                #(range-item % k-type v-type ignore-key?))
+        iter  (.iterator
+                ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
+    (paged-range
+      size
+      (fn [remaining]
+        (loop [left (long remaining)
+               rows (transient [])]
+          (cond
+            (zero? left) {:chunk (persistent! rows) :next size}
+            (.hasNext ^Iterator iter)
+            (recur (dec left) (conj! rows (item (.next ^Iterator iter))))
+            :else {:chunk (persistent! rows)})))
+      (fn []
+        (when-not (identical? owner (Thread/currentThread))
+          (throw (IllegalStateException.
+                   "Range cursor belongs to another thread"))))
+      (fn [rows]
+        (when cursors (.remove cursors rows))
+        (try
+          (.close ^AutoCloseable iter)
+          (finally
+            (try
+              (if (l/read-only? rtx)
+                (l/return-cursor dbi cur)
+                (l/close-cursor dbi cur))
+              (finally
+                (when-not (l/writing? lmdb)
+                  (i/return-rtx lmdb rtx))))))))))
 
 (defn range-seq
   ([lmdb dbi-name k-range k-type v-type ignore-key?]
@@ -400,8 +374,7 @@
     (with-open [^AutoCloseable iter
                 (.iterator
                   ^Iterable (l/iterate-key dbi rtx cur k-range k-type))]
-      (let [holder  (sp/new-spillable-vector
-                      nil (:spill-opts (l/read-env-opts lmdb)))
+      (let [holder  (new-results lmdb)
             append! (sp/spill-vector-appender holder)]
         (loop []
           (if (.hasNext ^Iterator iter)
@@ -429,33 +402,45 @@
     (raise "Fail to visit key range: " e
            {:dbi dbi-name :k-range k-range :k-type k-type })))
 
+(defn- filter-range*
+  "Append matches to holder, or return the first match when holder is nil."
+  [^Iterable items pred k-type v-type ignore-key? raw-pred? holder]
+  (with-open [^AutoCloseable iter (.iterator items)]
+    (let [append! (when holder (sp/spill-vector-appender holder))]
+      (loop []
+        (if (.hasNext ^Iterator iter)
+          (let [kv             (.next ^Iterator iter)
+                ^ByteBuffer kb (l/k kv)
+                ^ByteBuffer vb (when-not (= v-type :ignore) (l/v kv))
+                k              (when-not raw-pred? (b/read-buffer kb k-type))
+                v              (when (and vb
+                                          (not raw-pred?))
+                                 (b/read-buffer vb v-type))
+                match?         (if raw-pred? (pred kv) (pred k v))]
+            (if match?
+              ;; Raw callbacks may consume either buffer.
+              (let [v    (if (and vb
+                                  raw-pred?)
+                           (b/read-buffer (.rewind vb) v-type)
+                           v)
+                    item (if ignore-key?
+                           v
+                           [(if raw-pred? (b/read-buffer (.rewind kb) k-type) k)
+                            v])]
+                (if append!
+                  (do (append! item) (recur))
+                  item))
+              (recur)))
+          holder)))))
+
 (defn get-some
   [lmdb dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
   (assert (not (and (= v-type :ignore)
                     ignore-key?))
           "Cannot ignore both key and value")
   (scan lmdb dbi-name
-    (with-open [^AutoCloseable iter
-                (.iterator
-                  ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
-      (loop []
-        (when (.hasNext ^Iterator iter)
-          (let [kv             (.next ^Iterator iter)
-                ^ByteBuffer kb (l/k kv)
-                ^ByteBuffer vb (l/v kv)]
-            (if raw-pred?
-              (if (pred kv)
-                (let [v (when (not= v-type :ignore)
-                          (b/read-buffer (.rewind vb) v-type))]
-                  (if ignore-key?
-                    v [(b/read-buffer (.rewind kb) k-type) v]))
-                (recur))
-              (let [rk (b/read-buffer kb k-type)
-                    rv (b/read-buffer vb v-type)]
-                (if (pred rk rv)
-                  (let [v (when (not= v-type :ignore) rv)]
-                    (if ignore-key? v [rk v]))
-                  (recur))))))))
+    (filter-range* (l/iterate-kv dbi rtx cur k-range k-type v-type)
+                   pred k-type v-type ignore-key? raw-pred? nil)
     (raise "Fail to get-some: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
@@ -466,81 +451,46 @@
                     ignore-key?))
           "Cannot ignore both key and value")
   (scan lmdb dbi-name
-    (let [holder  (sp/new-spillable-vector nil
-                                           (:spill-opts (l/read-env-opts lmdb)))
-          append! (sp/spill-vector-appender holder)]
-      (with-open [^AutoCloseable iter
-                  (.iterator
-                    ^Iterable (l/iterate-kv dbi rtx cur k-range k-type v-type))]
-        (loop []
-          (if (.hasNext ^Iterator iter)
-            (let [kv             (.next ^Iterator iter)
-                  ^ByteBuffer kb (l/k kv)
-                  ^ByteBuffer vb (l/v kv)]
-              (if raw-pred?
-                (if (pred kv)
-                  (let [v (when (not= v-type :ignore)
-                            (b/read-buffer (.rewind vb) v-type))]
-                    (append! (if ignore-key?
-                               v
-                               [(b/read-buffer (.rewind kb) k-type) v]))
-                    (recur))
-                  (recur))
-                (let [rk (b/read-buffer kb k-type)
-                      rv (b/read-buffer vb v-type)]
-                  (if (pred rk rv)
-                    (let [v (when (not= v-type :ignore) rv)]
-                      (append! (if ignore-key? v [rk v]))
-                      (recur))
-                    (recur)))))
-            holder))))
+    (filter-range* (l/iterate-kv dbi rtx cur k-range k-type v-type)
+                   pred k-type v-type ignore-key? raw-pred? (new-results lmdb))
     (raise "Fail to range-filter: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
 
+(defn- invoke-callback [f kv raw? k-type v-type]
+  (if raw?
+    (f kv)
+    (f (b/read-buffer (l/k kv) k-type)
+       (b/read-buffer (l/v kv) v-type))))
+
 (defn- range-keep*
-  [^Iterable iterable holder pred k-type v-type raw-pred?]
-  (let [append! (sp/spill-vector-appender holder)]
-    (with-open [^AutoCloseable iter (.iterator iterable)]
-      (loop []
-        (if (.hasNext ^Iterator iter)
-          (let [kv (.next ^Iterator iter)]
-            (if raw-pred?
-              (do (when-let [res (pred kv)] (append! res))
-                  (recur))
-              (let [^ByteBuffer kb (l/k kv)
-                    ^ByteBuffer vb (l/v kv)
-                    rk             (b/read-buffer kb k-type)
-                    rv             (b/read-buffer vb v-type)]
-                (when-let [res (pred rk rv)] (append! res))
-                (recur))))
-          holder)))))
+  [lmdb ^Iterable items pred k-type v-type raw-pred? keep?]
+  (with-open [^AutoCloseable iter (.iterator items)]
+    (let [holder  (new-results lmdb)
+          append! (sp/spill-vector-appender holder)]
+      (while (.hasNext ^Iterator iter)
+        (let [kv     (.next ^Iterator iter)
+              result (invoke-callback pred kv raw-pred? k-type v-type)]
+          (when (keep? result) (append! result))))
+      holder)))
 
 (defn range-keep
   [lmdb dbi-name pred k-range k-type v-type raw-pred?]
   (scan lmdb dbi-name
-    (let [holder (sp/new-spillable-vector nil
-                                          (:spill-opts (l/read-env-opts lmdb)))
-
-          iterable
-          (l/iterate-kv dbi rtx cur k-range k-type v-type)]
-      (range-keep* iterable holder pred k-type v-type raw-pred?))
+    (range-keep* lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
+                 pred k-type v-type raw-pred? some?)
     (raise "Fail to range-keep: " e
            {:dbi    dbi-name :k-range k-range
             :k-type k-type   :v-type  v-type})))
 
 (defn- range-some*
-  [iterable pred k-type v-type raw-pred?]
-  (with-open [^AutoCloseable iter (.iterator ^Iterable iterable)]
+  [^Iterable items pred k-type v-type raw-pred?]
+  (with-open [^AutoCloseable iter (.iterator items)]
     (loop []
       (when (.hasNext ^Iterator iter)
         (let [kv (.next ^Iterator iter)]
-          (if raw-pred?
-            (or (pred kv)
-                (recur))
-            (or (pred (b/read-buffer (l/k kv) k-type)
-                      (b/read-buffer (l/v kv) v-type))
-                (recur))))))))
+          (or (invoke-callback pred kv raw-pred? k-type v-type)
+              (recur)))))))
 
 (defn range-some
   [lmdb dbi-name pred k-range k-type v-type raw-pred?]
@@ -580,10 +530,7 @@
     (loop []
       (when (.hasNext ^Iterator iter)
         (let [kv  (.next ^Iterator iter)
-              res (if raw-pred?
-                    (visitor kv)
-                    (visitor (b/read-buffer (l/k kv) k-type)
-                             (b/read-buffer (l/v kv) v-type)))]
+              res (invoke-callback visitor kv raw-pred? k-type v-type)]
           (when-not (identical? res :datalevin/terminate-visit)
             (recur)))))))
 
@@ -598,96 +545,42 @@
 (defn list-range
   [lmdb dbi-name k-range k-type v-range v-type]
   (scan lmdb dbi-name
-    (let [holder  (sp/new-spillable-vector nil
-                                           (:spill-opts (l/read-env-opts lmdb)))
-          append! (sp/spill-vector-appender holder)]
-      (with-open [^AutoCloseable iter
-                  (.iterator
-                    ^Iterable (l/iterate-list dbi rtx cur k-range k-type
-                                              v-range v-type))]
-        (loop []
-          (if (.hasNext ^Iterator iter)
-            (let [kv (.next ^Iterator iter)]
-              (append! [(b/read-buffer (l/k kv) k-type)
-                        (b/read-buffer (l/v kv) v-type)])
-              (recur))
-            holder))))
+    (collect-range lmdb (l/iterate-list dbi rtx cur k-range k-type v-range
+                                       v-type)
+                   Long/MAX_VALUE k-type v-type false)
     (raise "Fail to get list range: " e
-           {:dbi dbi-name :key-range k-range :val-range v-range})) )
+           {:dbi dbi-name :key-range k-range :val-range v-range})))
 
 (defn list-range-first
   [lmdb dbi-name k-range k-type v-range v-type]
   (scan lmdb dbi-name
-    (with-open [^AutoCloseable iter
-                (.iterator ^Iterable (l/iterate-list dbi rtx cur k-range k-type
-                                                     v-range v-type))]
-      (when (.hasNext ^Iterator iter)
-        (let [kv (.next ^Iterator iter)]
-          [(b/read-buffer (l/k kv) k-type)
-           (b/read-buffer (l/v kv) v-type)])))
+    (first-item (l/iterate-list dbi rtx cur k-range k-type v-range v-type)
+                k-type v-type false)
     (raise "Fail to get first of list range: " e
-           {:dbi dbi-name :key-range k-range :val-range v-range})) )
+           {:dbi dbi-name :key-range k-range :val-range v-range})))
 
 (defn list-range-first-n
   [lmdb dbi-name n k-range k-type v-range v-type]
   (scan lmdb dbi-name
-    (let [holder  (sp/new-spillable-vector nil
-                                           (:spill-opts (l/read-env-opts lmdb)))
-          append! (sp/spill-vector-appender holder)]
-      (with-open [^AutoCloseable iter
-                  (.iterator
-                    ^Iterable (l/iterate-list dbi rtx cur k-range k-type
-                                              v-range v-type))]
-        (loop [i 0]
-          (if (and (< i ^long n)
-                   (.hasNext ^Iterator iter))
-            (let [kv (.next ^Iterator iter)]
-              (append! [(b/read-buffer (l/k kv) k-type)
-                        (b/read-buffer (l/v kv) v-type)])
-              (recur (inc i)))
-            holder))))
+    (collect-range lmdb (l/iterate-list dbi rtx cur k-range k-type v-range
+                                       v-type)
+                   n k-type v-type false)
     (raise "Fail to get first n of list range: " e
-           {:dbi dbi-name :key-range k-range :val-range v-range})) )
+           {:dbi dbi-name :key-range k-range :val-range v-range})))
 
 (defn list-range-filter
   [lmdb dbi-name pred k-range k-type v-range v-type raw-pred?]
   (scan lmdb dbi-name
-    (let [holder  (sp/new-spillable-vector nil
-                                           (:spill-opts (l/read-env-opts lmdb)))
-          append! (sp/spill-vector-appender holder)]
-      (with-open [^AutoCloseable iter
-                  (.iterator
-                    ^Iterable (l/iterate-list dbi rtx cur k-range k-type
-                                              v-range v-type))]
-        (loop []
-          (if (.hasNext ^Iterator iter)
-            (let [kv             (.next ^Iterator iter)
-                  ^ByteBuffer kb (l/k kv)
-                  ^ByteBuffer vb (l/v kv)]
-              (if raw-pred?
-                (if (pred kv)
-                  (do (append! [(b/read-buffer (.rewind kb) k-type)
-                                (b/read-buffer (.rewind vb) v-type)])
-                      (recur))
-                  (recur))
-                (let [rk (b/read-buffer kb k-type)
-                      rv (b/read-buffer vb v-type)]
-                  (if (pred rk rv)
-                    (do (append! [rk rv])
-                        (recur))
-                    (recur)))))
-            holder))))
+    (filter-range* (l/iterate-list dbi rtx cur k-range k-type v-range v-type)
+                   pred k-type v-type false raw-pred? (new-results lmdb))
     (raise "Fail to filter list range: " e
-           {:dbi dbi-name :key-range k-range :val-range v-range})) )
+           {:dbi dbi-name :key-range k-range :val-range v-range})))
 
 (defn list-range-keep
   [lmdb dbi-name pred k-range k-type v-range v-type raw-pred?]
   (scan lmdb dbi-name
-    (let [holder
-          (sp/new-spillable-vector nil (:spill-opts (l/read-env-opts lmdb)))
-          iterable (l/iterate-list dbi rtx cur k-range k-type
-                                   v-range v-type)]
-      (range-keep* iterable holder pred k-type v-type raw-pred?))
+    (range-keep* lmdb (l/iterate-list dbi rtx cur k-range k-type v-range v-type)
+                 pred k-type v-type raw-pred? identity)
     (raise "Fail to keep list range: " e
            {:dbi dbi-name :key-range k-range :val-range v-range})))
 
@@ -767,7 +660,7 @@
 
 (defn visit-list
   [lmdb dbi-name visitor k kt vt raw-pred?]
-  (when k
+  (when (some? k)
     (scan lmdb dbi-name
       (with-open [^AutoCloseable iter
                   (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]
@@ -776,18 +669,13 @@
 
 (defn get-list*
   [lmdb iter k kt vt]
-  (let [holder  (sp/new-spillable-vector nil
-                                         (:spill-opts (l/read-env-opts lmdb)))
-        append! (sp/spill-vector-appender holder)]
-    (loop [next? (l/seek-key iter k kt)]
-      (when next?
-        (append! (b/read-buffer (l/next-val iter) vt))
-        (recur (l/has-next-val iter))))
+  (let [holder (new-results lmdb)]
+    (visit-list* iter (sp/spill-vector-appender holder) k kt vt false)
     holder))
 
 (defn get-list
   [lmdb dbi-name k kt vt]
-  (when k
+  (when (some? k)
     (scan lmdb dbi-name
       (with-open [^AutoCloseable iter
                   (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]

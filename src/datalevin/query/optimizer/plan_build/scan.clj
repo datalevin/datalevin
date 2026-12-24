@@ -248,18 +248,42 @@
       (add-pred pred range-pred))))
 
 (defn- simple-range-pred?
-  "Whether add-back-range produces only one index-derived range predicate.
-  Keep residual predicates and disjoint ranges on the ordinary predicate cost
-  path: both can do materially more work per scanned entity."
+  "Price one string comparison with a widened index bound as a range
+  check. The decoded comparison remains mandatory for correctness."
   [{:keys [pred range]}]
-  (and (nil? pred)
-       (vector? range)
-       (= 1 (count range))))
+  (and (vector? range)
+       (= 1 (count range))
+       (or (nil? pred)
+           (let [forms (::qor/residuals (meta pred))
+                 form  (first forms)]
+             (and (= 1 (count forms))
+                  (#{'< '<= '> '>=} (first form))
+                  (= 3 (count form))
+                  (some string? form))))))
+
+(defn string-range-init?
+  "A single literal inequality on the projected scan value. The range
+  estimates visits, but the decoded predicate determines overlap."
+  [{:keys [pred vars mcount] :as init}]
+  (when (and pred
+             (pos? (long (or mcount 0)))
+             (simple-range-pred? init))
+    (let [v       (second vars)
+          [_ x y] (first (::qor/residuals (meta pred)))]
+      (and (symbol? v)
+           (or (and (= v x)
+                    (string? y))
+               (and (= v y)
+                    (string? x)))))))
 
 (defn merge-pred-options
   [v {:keys [range] :as clause}]
   (let [pred (add-back-range v clause)]
     (cond-> {:pred pred}
+      (and (:pred clause)
+           (simple-range-pred? clause))
+      (assoc :comparison-range? true)
+
       (and pred
            (nil? (:pred clause))
            (vector? range)
@@ -971,7 +995,8 @@
                              (qpred/shareable-predicate #(= % val1))))
         ip-options       (cond-> (assoc ip-options :pred ip)
                            (some? val1)
-                           (dissoc :range-pred? :disjoint-range-pred?)
+                           (dissoc :range-pred? :disjoint-range-pred?
+                                   :comparison-range?)
                            (and (some? val1)
                                 (nil? (:pred s1))
                                 (nil? (:range s1)))
@@ -1001,7 +1026,7 @@
                                    (select-keys
                                      attr-options
                                      [:pred :range-pred? :disjoint-range-pred?
-                                      :predicate-only?])
+                                      :comparison-range? :predicate-only?])
                                    {:pred nil})
                       predicate? (boolean (:predicate-only? options))]
                   (if-let [f (find-index v lcols)]
@@ -1092,7 +1117,8 @@
         initial-pred? (or (:pred init) (:range init)
                           (some? (:val init)))
         costly?       (fn [opts] (and (:pred opts)
-                                      (not (:range-pred? opts))))
+                                      (not (:range-pred? opts))
+                                      (not (:comparison-range? opts))))
         checks        (filter (comp :skip? second) (:attrs-v merge))
         attrs-v       (remove (comp :skip? second) (:attrs-v merge))
         initial-preds (+ (count (filter (comp costly? second) checks))

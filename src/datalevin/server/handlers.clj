@@ -177,18 +177,12 @@
     (when (integer? tx)
       (long tx))))
 
-(defn- read-max-tx [^Store store]
-  ;; The live allocator can advance after this connection pins its reader.
-  (if connection/*read-db*
-    (st/transaction-max-tx (.-lmdb store))
-    (i/max-tx store)))
-
 (defn- durable-dt-store-max-tx ^long
   [dt-store]
   (long
    (or (when (and connection/*read-db*
                   (instance? Store dt-store))
-         (read-max-tx dt-store))
+         (i/max-tx dt-store))
        (when (instance? Store dt-store)
          (try
            (when-let [durable-max-tx
@@ -436,8 +430,8 @@
                           (:get-db deps))
                  ((:get-db deps) server db-name false))
         source (or db (if (instance? Store store) (.-lmdb ^Store store) store))]
-    (d/with-read-transaction [_ source]
-      (binding [connection/*read-view* db
+    (d/with-read-transaction [view source]
+      (binding [connection/*read-view* (when db view)
                 connection/*read-db*   db-name]
         (admitted-read deps server db-name message store f)))))
 
@@ -2429,9 +2423,15 @@
         (fn []
           (with-pinned-read deps server db-name message store
             (fn [lsn]
-              (if (requested-read-lsn message)
-                (write-result! deps skey {:ha-snapshot-lsn lsn})
-                (write-complete! deps skey))
+              (let [view connection/*read-view*
+                    info (cond-> {}
+                           view (assoc :db-counters
+                                       (select-keys view [:max-tx :max-eid]))
+                           (requested-read-lsn message)
+                           (assoc :ha-snapshot-lsn lsn))]
+                (if (seq info)
+                  (write-result! deps skey info)
+                  (write-complete! deps skey)))
               ;; Never resume ordinary dispatch after a failed read loop.
               (try
                 (if (connection/*serve-read* db-name)
@@ -3085,7 +3085,7 @@
    :index-attr index-attr
    :datalog-register-type register-type
    :init-max-eid (dt-handler i/init-max-eid)
-   :max-tx (dt-handler read-max-tx)
+   :max-tx (dt-handler i/max-tx)
    :swap-attr
    (require-db-alter (with-function-arg
                        (dt-handler i/swap-attr :direct-write? true)))

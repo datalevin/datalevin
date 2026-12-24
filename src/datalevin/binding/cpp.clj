@@ -1172,7 +1172,7 @@
   (list-count
     [lmdb dbi-name k kt]
     (.check-ready lmdb)
-    (if k
+    (if (some? k)
       (scan/scan lmdb dbi-name
                  (list-count-at rtx cur k kt)
                  (raise "Fail to count list: " e {:dbi dbi-name :k k}))
@@ -1189,8 +1189,8 @@
   (in-list?
     [lmdb dbi-name k v kt vt]
     (.check-ready lmdb)
-    (if (and k
-             v)
+    (if (and (some? k)
+             (some? v))
       (scan/scan lmdb dbi-name
                  (in-list?* dbi rtx cur k kt v vt)
                  (raise "Fail to test if an item is in list: "

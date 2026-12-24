@@ -502,7 +502,7 @@
                         ::memo/rival ::secondary? ::parent)]
       (if (zero? i)
         (cons (dissoc stage ::join/merge-layout ::join/value-columns
-                      ::join/filtered-keys)
+                      ::join/filtered-keys ::join/ranges)
               plans)
         (let [table (.get tables (dec i))
               in    (:in (first (:steps plan)))

@@ -55,4 +55,8 @@
   (when (and scope
              (or (not (cmd/snapshot-read? type))
                  (and writing? (:connection scope))))
-    (read-only!)))
+    (if (and (not writing?)
+             (cmd/read-only? type))
+      (throw (ex-info "Run this command outside the read transaction"
+                      {:error :transaction/read-only :command type}))
+      (read-only!))))

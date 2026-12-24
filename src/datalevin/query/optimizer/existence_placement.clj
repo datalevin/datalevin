@@ -908,9 +908,8 @@
                 (cond-> (assoc qa :shared? true :cost cost
                                :check? (or (:check? qa) (:check? qb)))
                   (:work qa)
-                  (assoc :work (merge-with - (merge-with + (:work qa)
-                                                         (:work qb))
-                                           (:work common)))))
+                  (assoc :work (merge-with + (:work qa) (:work qb)
+                                           (update-vals (:work common) -)))))
          (dissoc b :quote)])
       orders)))
 

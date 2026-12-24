@@ -27,8 +27,10 @@
     (is (= [:copy batch limit] (api/write-or-copy-result! deps nil batch)))))
 
 (deftest follower-rejects-application-reads-before-dispatch
-  (let [deps {:db-state (constantly {:ha-authority :active :ha-role :follower})
-              :store    (constantly nil)}]
+  (let [deps {:db-state  (constantly {:ha-authority :active
+                                      :ha-role      :follower})
+              :get-store (constantly nil)
+              :store     (constantly nil)}]
     (doseq [op [:get-range :batch-kv :entries :range-filter :list-range-keep
                 :doc-count :search-vec :pull :q :fulltext-datoms]]
       (testing (name op)

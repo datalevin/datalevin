@@ -2,7 +2,9 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
+   [datalevin.db :as db]
    [datalevin.db.read-cache :as cache]
+   [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.protocol :as protocol]
    [datalevin.pull-api :as pull]
@@ -102,6 +104,82 @@
       (is (= 64 (:cache-limit (d/opts conn))))
       (d/datalog-index-cache-limit @conn 5)
       (is (= 5 (d/datalog-index-cache-limit @conn))))))
+
+(deftest bound-db-counters-follow-the-reader
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? wal?})]
+      ;; Commit after capturing the connection value but before the pin.
+      (let [source (delay
+                     (let [old @conn]
+                       (d/transact! conn [{:db/id 1 :balance 10}])
+                       old))]
+        (d/with-read-transaction [view source]
+          (let [tx (i/max-tx (:store view))]
+            (is (= tx (:max-tx view)))
+            (is (= 1 (d/max-eid view) (:max-eid view)))
+            (is (= 10 (d/q balance view)))
+            (let [writer (future
+                           (d/transact! conn [{:db/id 2 :balance 20}])
+                           :done)]
+              (is (= :done (deref writer 10000 ::timeout))))
+            ;; A fresh deref can also be ahead of the inherited reader.
+            (d/with-read-transaction [nested conn]
+              (is (= tx (:max-tx nested)))
+              (is (= 1 (d/max-eid nested) (:max-eid nested)))
+              (is (nil? (d/pull nested [:balance] 2))))))
+        (is (= 2 (:max-eid @conn)))))))
+
+(deftest metadata-and-pending-datoms-follow-the-pinned-reader
+  (doseq [wal? [false true]]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? wal? :cache-limit 64})]
+      (d/transact! conn [{:db/id 1 :balance 10}])
+      (let [store   (:store @conn)
+            before  (i/max-tx store)
+            opts    (i/opts store)
+            pending (:db-after (d/tx-data->simulated-report
+                                 @conn [[:db/add 1 :balance 20]]))]
+        (d/with-read-transaction [view pending]
+          (is (db/pending-tx-cache? view))
+          (is (= {:balance 20} (d/pull view [:balance] 1)))
+          ;; Load through the same Store so its live allocator advances.
+          (let [writer (future
+                         (i/assoc-opt store :cache-limit 5)
+                         (i/load-datoms store [(d/datom 2 :balance 30)])
+                         (i/max-tx store))]
+            (is (= (inc (long before)) (deref writer 10000 ::timeout))))
+          (is (= before (i/max-tx store)))
+          (is (= opts (d/opts conn)))
+          (is (db/pending-tx-cache? view))
+          (is (= {:balance 20} (d/pull view [:balance] 1)))
+          (is (nil? (d/pull view [:balance] 2))))
+        (is (= 5 (:cache-limit (d/opts conn))))
+        (is (= (inc (long before)) (i/max-tx store)))
+        (is (not (db/pending-tx-cache? pending)))))))
+
+(deftest kv-first-metadata-and-writer-local-metadata
+  (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 64})]
+    (let [store (:store @conn)
+          tx    (i/max-tx store)]
+      (d/with-read-transaction [_ (d/datalog-kv conn)]
+        (let [writer (future
+                       (i/assoc-opt store :cache-limit 5)
+                       (d/transact! conn [{:db/id 1 :balance 10}])
+                       :done)]
+          (is (= :done (deref writer 10000 ::timeout))))
+        (is (= 64 (:cache-limit (d/opts conn))))
+        (is (= tx (i/max-tx (:store @conn))))
+        (d/with-read-transaction [view conn]
+          (is (= 64 (d/datalog-index-cache-limit view)))
+          (is (= tx (i/max-tx (:store view)))))))
+    (d/with-transaction [writer conn]
+      (i/assoc-opt (:store @writer) :cache-limit 7)
+      (d/transact! writer [{:db/id 1 :balance 20}])
+      (d/with-read-transaction [view writer]
+        (is (= 7 (d/datalog-index-cache-limit view)))
+        (is (= (:max-tx view) (i/max-tx (:store view)))))
+      (d/abort-transact writer))
+    (is (= 5 (:cache-limit (d/opts conn))))))
 
 (deftest direct-index-reads-follow-the-pinned-revision
   (doseq [wal? [false true]]

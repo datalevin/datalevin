@@ -5,7 +5,9 @@
    [datalevin.client.request :as cr]
    [datalevin.client.session :as session]
    [datalevin.client.snapshot :as snapshot]
+   [datalevin.command :as cmd]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.interpret :refer [inter-fn]]
    [datalevin.server :as server]
    [datalevin.test.core :refer [server-fixture server-port]]
@@ -72,6 +74,126 @@
       (with-open [^java.io.Closeable conn (d/create-conn address)]
         (is (= {:balance 10} (d/pull @conn [:balance] 1))))
       (finally (cl/disconnect admin)))))
+
+(deftest remote-metadata-follows-the-pinned-reader
+  (with-open [^java.io.Closeable conn (d/create-conn (uri))]
+    (let [old   @conn
+          _     (d/transact! conn [{:db/id 1 :balance 10}])
+          store (:store @conn)
+          tx    (i/max-tx store)
+          check (fn [limit expected-tx]
+                  (let [info (i/db-info store)]
+                    (is (= limit (:cache-limit (d/opts conn))
+                           (get-in info [:opts :cache-limit])))
+                    (is (= expected-tx (i/max-tx store) (:max-tx info)))))]
+      (i/assoc-opt store :cache-limit 64)
+      (d/with-read-transaction [view old]
+        (is (= tx (:max-tx view)))
+        (is (= 1 (:max-eid view)))
+        (is (= {:max-tx tx :max-eid 1}
+               (:db-counters (snapshot/read-scope store))))
+        (let [writer (future
+                       (i/assoc-opt store :cache-limit 5)
+                       (d/transact! conn [{:db/id 2 :balance 20}])
+                       :done)]
+          (is (= :done (deref writer 10000 ::timeout))))
+        (d/with-read-transaction [nested conn]
+          (is (= tx (:max-tx nested)))
+          (is (= 1 (:max-eid nested))))
+        ;; Older servers leave counters out of the open response.
+        (snapshot/with-scope (dissoc (snapshot/read-scope store) :db-counters)
+          #(d/with-read-transaction [nested conn]
+             (is (= tx (:max-tx nested)))
+             (is (= 1 (:max-eid nested)))))
+        (check 64 tx))
+      (d/with-read-transaction [view old]
+        (is (= 2 (:max-eid view)))
+        (check 5 (inc (long tx)))))))
+
+(deftest range-batches-match-embedded-and-remote
+  (doseq [address [nil (uri)]]
+    (d/with-kv [kv address]
+      (d/open-dbi kv "flags")
+      (d/transact-kv kv "flags" [[:put 1 false] [:put 2 true] [:put 3 false]])
+      (d/with-read-transaction [view kv]
+        (let [open #(d/range-seq view "flags" [:all] :data :data true
+                                 {:batch-size 2})]
+          (is (false? (d/get-first view "flags" [:all] :data :data true)))
+          (is (true? (d/get-first view "flags" [:all] :data :ignore true)))
+          (with-open [^AutoCloseable rows (open)]
+            (is (= [false true false] (vec (seq rows)))))
+          (with-open [^AutoCloseable rows (open)]
+            (is (= [[false true] [false]] (reduce conj [] rows))))
+          (with-open [^AutoCloseable rows (open)]
+            (is (= [false true] (reduce (fn [_ page] (reduced page))
+                                        nil rows)))))))))
+
+(deftest range-callbacks-preserve-false-values
+  (doseq [address [nil (uri)]]
+    (d/with-kv [kv address]
+      (d/open-dbi kv "flags")
+      (d/transact-kv kv "flags" [[:put 1 false] [:put 2 true]])
+      (d/with-read-transaction [view kv]
+        (let [keep-false (inter-fn [_ v] (when-not v false))
+              match-all  (inter-fn [_k _v] true)]
+          (is (= [false] (vec (d/range-keep view "flags" keep-false
+                                            [:all] :data :data false))))
+          (is (= [false false]
+                 (vec (d/range-keep view "flags" (inter-fn [_] false)
+                                    [:all]))))
+          (is (false? (d/get-some view "flags" match-all [:all]
+                                  :data :data true false)))
+          (is (= [[1 nil] [2 nil]]
+                 (vec (d/range-filter view "flags" (inter-fn [_ v] (nil? v))
+                                      [:all] :data :ignore false false))))
+          (is (= [false true]
+                 (vec (d/range-filter view "flags" match-all [:all]
+                                      :data :data true false)))))))))
+
+(defn- check-list-keep [view dbi kt]
+  (is (= [true]
+         (vec (d/list-range-keep view dbi (inter-fn [_ v] v)
+                                 [:all] kt [:all] :boolean false)))))
+
+(deftest false-list-keys-and-values
+  (doseq [address [nil (uri)]]
+    (d/with-kv [kv address]
+      (d/open-list-dbi kv "flags")
+      (d/put-list-items kv "flags" false [false true] :boolean :boolean)
+      (d/with-read-transaction [view kv]
+        (check-list-keep view "flags" :boolean)
+        (is (= 2 (d/list-count view "flags" false :boolean)))
+        (is (d/in-list? view "flags" false false :boolean :boolean))
+        (is (= [false true]
+               (vec (d/get-list view "flags" false :boolean :boolean))))
+        (with-open [^AutoCloseable rows
+                    (d/range-seq view "flags" [:at-most false]
+                                 :boolean :boolean true {:batch-size 1})]
+          (is (= [false true] (vec (seq rows)))))))))
+
+(deftest custom-range-reads-match-embedded-and-remote
+  (doseq [address [nil (uri)]]
+    (d/with-kv [kv address]
+      (d/register-type kv :app/task
+                       {:index {:type :long
+                                :order-fn (inter-fn [v] (:rank v))}})
+      (d/open-dbi kv "tasks" {:key-type :app/task})
+      (d/open-list-dbi kv "states" {:key-type :app/task})
+      (d/put-list-items kv "states" {:rank 1} [false true] :app/task :boolean)
+      (d/transact-kv kv "tasks" [[:put {:rank 1 :id 1} false]
+                                 [:put {:rank 1 :id 2} false]
+                                 [:put {:rank 2 :id 3} true]])
+      (d/with-read-transaction [view kv]
+        (check-list-keep view "states" :app/task)
+        (is (true? (d/get-first view "tasks" [:all] :data :ignore true)))
+        (is (nil? (d/get-first view "tasks" [:greater-than {:rank 2}]
+                               :data :ignore true)))
+        (is (false? (d/get-first view "tasks" [:all] :data :data true)))
+        (let [bounds [:closed-back {:rank 2} {:rank 1}]]
+          (with-open [^AutoCloseable rows
+                      (d/range-seq view "tasks" bounds :data :data false
+                                   {:batch-size 1})]
+            (is (= (d/get-range view "tasks" bounds) (vec (seq rows))))))))))
 
 (deftest concurrent-readers-and-lazy-pages
   (d/with-kv [kv (uri) {:client-opts {:pool-size 3 :time-out 5000}}]
@@ -194,6 +316,30 @@
            (error-code #(d/with-read-transaction [_ kv {:ha-min-lsn 1}]
                           (is false)))))
     (is (= :ok (d/with-read-transaction [_ kv] :ok)))))
+
+(deftest live-operational-reads-stay-outside-remote-snapshots
+  (d/with-kv [kv (uri) {:wal? true :client-opts {:pool-size 1}}]
+    (d/open-dbi kv "items")
+    (d/transact-kv kv "items" [[:put 1 10]])
+    (is (:wal? (d/txlog-watermarks kv)))
+    (d/with-read-transaction [view kv]
+      (is (= :transaction/read-only (error-code #(d/txlog-watermarks view))))
+      (is (= :transaction/read-only (error-code #(d/open-tx-log kv 1))))
+      (let [{:keys [connection db-name]} (snapshot/read-scope view)]
+        ;; Send directly on the reserved socket to exercise server admission.
+        (doseq [[op & params] [[:open-tx-log 1 nil] [:open-tx-log-rows 1 nil]
+                              [:open-tx-log-batch 1 nil] [:txlog-watermarks]
+                              [:ha-watermark] [:read-commit-marker]
+                              [:verify-commit-marker!] [:replica-status]
+                              [:list-snapshots] [:txlog-retention-state]
+                              [:snapshot-scheduler-state]]]
+          (is (cmd/read-only? op) op)
+          (let [args  (into [db-name] params)
+                reply (cl/send-n-receive connection {:type op :args args})]
+            (is (= :transaction/read-only (get-in reply [:err-data :error]))
+                op))))
+      (is (= 10 (d/get-value view "items" 1))))
+    (is (seq (d/open-tx-log kv 1)))))
 
 (deftest reader-cleanup-and-transport-loss
   (d/with-kv [kv (uri) {:client-opts {:pool-size 1 :time-out 5000}}]

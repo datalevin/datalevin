@@ -42,12 +42,15 @@
   (cond
     (= 1 (count now)) 0.0
     (or bounds (= incumbent :rival))
-    (let [low   (price (or (first bounds) 0))
-          high  (if (= incumbent :rival)
-                  (:rival now)
-                  (get (price (second bounds)) incumbent))
-          other (reduce min (vals (dissoc low incumbent)))]
-      (- (double high) (double other)))
+    (let [low    (price (or (first bounds) 0))
+          rivals (vals (dissoc low incumbent))]
+      ;; A rival missing at the lower endpoint may still win elsewhere.
+      (if (seq rivals)
+        (let [high (if (= incumbent :rival)
+                     (:rival now)
+                     (get (price (second bounds)) incumbent))]
+          (- (double high) (double (reduce min rivals))))
+        Double/POSITIVE_INFINITY))
     :else Double/POSITIVE_INFINITY))
 
 (defn- saving
@@ -532,12 +535,27 @@
       nil low)
     costs))
 
-(defn- binomials ^doubles [^long n]
-  (let [row (double-array (inc n))]
-    (aset row 0 1.0)
-    (dotimes [i n]
-      (aset row (inc i) (/ (* (aget row i) (- n i)) (inc i))))
-    row))
+(defn- cohort-mass
+  "Each total hit count has probability 1/(n+1). Split that mass by
+  drawing without replacement from k survivors and n-k rejects. Cell
+  [j,r] receives mass from the cell above for a survivor and from the
+  left for a reject, avoiding large binomial coefficients."
+  ^doubles [^long n ^long k]
+  (let [width (inc (- n k))
+        mass  (double-array (* (inc k) width))]
+    (aset mass 0 (/ 1.0 (inc n)))
+    (dotimes [j (inc k)]
+      (dotimes [r width]
+        (let [i (+ (* j width) r)]
+          (when (pos? i)
+            (let [survivor (if (pos? j)
+                             (* (aget mass (- i width)) (- (inc k) j))
+                             0.0)
+                  reject   (if (pos? r)
+                             (* (aget mass (dec i)) (- width r))
+                             0.0)]
+              (aset mass i (/ (+ survivor reject) (- (inc n) (+ j r)))))))))
+    mass))
 
 (defn- marginal-slopes [order i]
   (when-not (:check-expansions order)
@@ -555,17 +573,8 @@
   (let [n       (long n)
         k       (long k)
         width   (inc (- n k))
-        ^doubles inside  (binomials k)
-        ^doubles outside (binomials (- n k))
-        ^doubles all     (binomials n)
-        size    (* (inc k) width)
-        mass    (double-array size)
-        costs   (double-array size Double/POSITIVE_INFINITY)]
-    (dotimes [j (inc k)]
-      (dotimes [r width]
-        (aset mass (+ (* j width) r)
-              (/ (* (aget inside j) (aget outside r))
-                 (* (inc n) (aget all (+ j r)))))))
+        mass    (cohort-mass n k)
+        costs   (double-array (alength mass) Double/POSITIVE_INFINITY)]
     (reduce-kv
       (fn [_ key base]
         (when (or (nil? branch) (= branch (first key)))
@@ -775,9 +784,15 @@
 (defn search-prefixes
   "Compare complete continuations. Each prefix has its own population.
   Sample at most once per side and reconsider the other offer after each
-  observation. A failed trial leaves the original plan in place."
+  observation. A failed trial leaves the original plan in place.
+  For a shared prefix, only order 0 carries the quote. Its sample supplies
+  order 1's rates in :other."
   [orders read!]
-  {:pre [(<= 1 (count orders) 2)]}
+  {:pre [(<= 1 (count orders) 2)
+         (not (:shared? (:quote (second orders))))
+         (or (not (:shared? (:quote (first orders))))
+             (and (= 2 (count orders))
+                  (nil? (:quote (second orders)))))]}
   (loop [states
          (mapv (fn [{:keys [early counted-cut] :as order}]
                  ;; A scalar bound alone cannot settle a keyed test.

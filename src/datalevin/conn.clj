@@ -70,6 +70,24 @@
       (raise "Datalog DB does not expose a KV handle"
                {:store store}))))
 
+(defn- pinned-db
+  "Use the reader's counters even when a nested scope inherits an older
+  revision. Writers and simulated transactions own their allocation bounds."
+  [^DB view lmdb]
+  (if (or (l/writing? lmdb) (db/pending-tx-cache? view))
+    view
+    (let [store (.-store view)
+          info  (when (instance? DatalogStore store)
+                  ;; Older servers omit counters from the open reply.
+                  (or (:db-counters (remote-read/read-scope store))
+                      (i/db-info store)))
+          tx    (long (if info (:max-tx info) (i/max-tx store)))
+          eid   (long (if info (:max-eid info) (i/init-max-eid store)))]
+      (if (and (== tx (.-max-tx view))
+               (== eid (.-max-eid view)))
+        view
+        (assoc view :max-tx tx :max-eid eid)))))
+
 (defn read-transaction
   "Call f with a DB or KV handle under one read transaction."
   ([source f] (read-transaction source nil f))
@@ -86,21 +104,22 @@
          store (when db? (.-store ^DB view))
          lmdb  (if (instance? Store store) (.-lmdb ^Store store)
                    (or store view))
-         raw   (kv/raw-lmdb lmdb)]
+         raw   (kv/raw-lmdb lmdb)
+         run   #(f (if db? (pinned-db view lmdb) view))]
      (cond
        (instance? datalevin.client.snapshot.RemoteView raw)
-       (r/read-transaction raw (:ha-min-lsn opts) #(f view))
+       (r/read-transaction raw (:ha-min-lsn opts) run)
 
        (:ha-min-lsn opts)
        (raise "An LSN floor requires a remote HA connection"
               {:error :ha/read-unsupported})
 
        (instance? CppLMDB raw)
-       (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
+       (let [read #(l/with-read-cursors lmdb run)]
          (i/check-ready lmdb)
          (if db?
-           (db/with-read-view view true run)
-           (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))
+           (db/with-read-view view true read)
+           (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true read)))
 
        :else
        (raise "A read transaction requires a connection, DB or KV"

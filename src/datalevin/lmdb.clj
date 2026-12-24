@@ -45,7 +45,7 @@
                           (:catalog-lock @(kv-info kv)))]
     ;; A reader can be waiting for this writer. Never wait for it here.
     (when-not (.tryLock guard)
-      (raise "Cannot drop a DBI during a read transaction"
+      (raise "Cannot drop a DBI while the database catalog is in use"
              {:error :transaction/active-readers :dbi dbi-name}))
     (try (f)
          (finally (.unlock guard)))))
@@ -255,7 +255,7 @@
            (if previous (.set contexts previous) (.remove contexts))))))
 
 (defn read-index
-  "Share a private secondary index across nested reads and query workers."
+  "Share a snapshot of an index across nested reads and query workers."
   [^ReadContext ctx key open release]
   (let [^IdentityHashMap indexes @(.-indexes ctx)]
     (locking indexes
@@ -362,6 +362,25 @@
     :open-closed       (RangeContext. true false true b1 b2)
     :open-closed-back  (RangeContext. false false true b1 b2)
     (raise "Unknown range type" range-type {})))
+
+(defn ^:no-doc resume-range
+  "Move the start of a scan to key, retaining its direction and stop bound."
+  [^RangeContext context key include-key?]
+  (let [forward? (.-forward? context)
+        stop     (.-stop-bf context)]
+    (if (some? stop)
+      [(if (.-include-stop? context)
+         (if include-key?
+           (if forward? :closed :closed-back)
+           (if forward? :open-closed :open-closed-back))
+         (if include-key?
+           (if forward? :closed-open :closed-open-back)
+           (if forward? :open :open-back)))
+       key stop]
+      [(if include-key?
+         (if forward? :at-least :at-most-back)
+         (if forward? :greater-than :less-than-back))
+       key])))
 
 (defprotocol IKVTxable (kv-txable? [_]))
 

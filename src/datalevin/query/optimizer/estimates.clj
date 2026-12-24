@@ -212,8 +212,9 @@
 (defn n-costly-preds
   [attrs-v]
   (reduce
-    (fn [^long c [_ {:keys [pred range-pred?]}]]
+    (fn [^long c [_ {:keys [pred range-pred? comparison-range?]}]]
       (if (and pred
+               (not comparison-range?)
                (not range-pred?)) (inc c) c))
     0 attrs-v))
 

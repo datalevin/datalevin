@@ -195,10 +195,6 @@
   [store k]
   (cache/cache-get store k))
 
-(defn cache-put
-  [store k v]
-  (cache/cache-put store k v))
-
 (defn ^:no-doc cache-token
   [store]
   (cache/cache-token store))
@@ -206,6 +202,14 @@
 (defn ^:no-doc cache-put-if-current
   [store token k v]
   (cache/cache-put-if-current store token k v))
+
+(defn cache-put
+  "Seed a value for the current generation. For a computed result, capture
+  the token before reading and pass it to cache-put-if-current."
+  [store k v]
+  (when-let [token (cache-token store)]
+    (cache-put-if-current store token k v))
+  nil)
 
 (defn ^:no-doc cache-result
   "Publish an owned snapshot. Fresh native tuple lists already belong to the

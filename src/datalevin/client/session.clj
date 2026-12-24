@@ -133,9 +133,9 @@
                 (let [reply (request-on-connection! conn req host port ops)]
                   (if (and reserve-reader?
                            (= :command-complete (:type reply)))
-                    (let [reader (assoc (select-keys (:result reply)
-                                                     [:ha-snapshot-lsn])
-                                        :pool pool' :connection conn)
+                    (let [info   (select-keys (:result reply)
+                                              [:ha-snapshot-lsn :db-counters])
+                          reader (assoc info :pool pool' :connection conn)
                           result (assoc reply :result reader)]
                       (vreset! reserved? true)
                       result)

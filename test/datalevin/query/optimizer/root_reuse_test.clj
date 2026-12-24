@@ -119,6 +119,10 @@
         (is (= 4097 (get-in first [:charges :count-keys :positions])))
         (is (empty? (:work cached)))
         (is (empty? (:charges cached)))
+        (binding [allowance/*limits* (select-keys allowance/defaults [:trials])]
+          (is (= cached (observed reader)))
+          (binding [query/*cache?* false]
+            (is (= 1 (get-in (observed reader) [:work :plan-cache :hit])))))
         (binding [allowance/*limits* {:positions 0 :trials 0}]
           (let [limited (observed reader)]
             (is (= before (:rows limited)))

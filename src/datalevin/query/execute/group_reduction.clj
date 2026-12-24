@@ -52,6 +52,18 @@
            :with-vars  with-vars
            :value-var  (:symbol value)})))))
 
+(defn- constant-ground-binding
+  [clause]
+  (when (and (vector? clause)
+             (= 2 (count clause)))
+    (let [[call binding] clause]
+      (when (and (shape/binding-var? binding)
+                 (sequential? call)
+                 (= 2 (count call))
+                 (= 'ground (first call))
+                 (empty? (shape/collect-vars (second call))))
+        [binding (second call)]))))
+
 (defn- constant-output-domain
   "Return a finite, proven constant domain for `var` in `form`, or nil when
   the form may produce another value. Conjunction intersects known constraints;
@@ -60,43 +72,32 @@
   (cond
     (and (vector? form)
          (= 2 (count form)))
-    (let [[call binding] form]
-      (when (and (= var binding)
-                 (sequential? call)
-                 (= 2 (count call))
-                 (= 'ground (first call))
-                 (empty? (shape/collect-vars (second call))))
-        #{(second call)}))
+    (when-let [[binding value] (constant-ground-binding form)]
+      (when (= var binding) #{value}))
+
+    (shape/and-branch? form)
+    (when-let [domains (seq (keep #(constant-output-domain % var)
+                                  (next form)))]
+      (reduce u/intersection domains))
 
     (sequential? form)
-    (let [op       (first form)
-          branches (cond
-                     (u/sym-name-eqs op "and")     (next form)
-                     (u/sym-name-eqs op "or")      (next form)
-                     (u/sym-name-eqs op "or-join") (nnext form))]
-      (cond
-        (u/sym-name-eqs op "and")
-        (when-let [domains (not-empty
-                             (into []
-                                   (keep #(constant-output-domain % var))
-                                   branches))]
-          (reduce u/intersection domains))
-
-        (or (u/sym-name-eqs op "or")
-            (u/sym-name-eqs op "or-join"))
-        (let [domains (mapv #(constant-output-domain % var) branches)]
+    (let [op (first form)]
+      (when (or (u/sym-name-eqs op "or")
+                (u/sym-name-eqs op "or-join"))
+        (let [branches (if (u/sym-name-eqs op "or") (next form) (nnext form))
+              domains  (mapv #(constant-output-domain % var) branches)]
           (when (every? some? domains)
-            (reduce into #{} domains)))))
-
-    :else nil))
+            (reduce into #{} domains)))))))
 
 (defn- pairwise-disjoint-domains?
   [domains]
   (loop [seen    #{}
          domains domains]
-    (if-let [domain (first domains)]
-      (when (empty? (u/intersection seen domain))
-        (recur (into seen domain) (next domains)))
+    (if (seq domains)
+      (let [domain (first domains)]
+        (and (some? domain)
+             (empty? (u/intersection seen domain))
+             (recur (into seen domain) (next domains))))
       true)))
 
 (defn- disjoint-producer-proof
@@ -104,10 +105,17 @@
   (some
     (fn [var]
       (let [domains (mapv #(constant-output-domain % var) branches)]
-        (when (and (every? some? domains)
-                   (pairwise-disjoint-domains? domains))
+        (when (pairwise-disjoint-domains? domains)
           {:var var :domains domains})))
     identity-vars))
+
+(defn- simple-or-join-vars [clause]
+  (when (and (shape/or-join-form? clause)
+             (nil? (shape/clause-source clause)))
+    (let [vars (second clause)]
+      (when (and (vector? vars)
+                 (not (sequential? (first vars))))
+        vars))))
 
 (defn plan-keyed-group-reduction
   "Recognize an exact terminal reduction frontier. The first physical
@@ -117,12 +125,9 @@
   (let [candidate (last late-clauses)
         sum-spec  (when qagg/*keyed-group-reduction?*
                     (direct-sum-spec parsed-q))
-        vars-form (when (shape/or-join-form? candidate)
-                    (shape/or-join-vars candidate))]
+        vars-form (simple-or-join-vars candidate)]
     (if (and sum-spec
-             (vector? vars-form)
-             (u/sym-name-eqs (first candidate) "or-join")
-             (not (sequential? (first vars-form)))
+             vars-form
              (every? shape/binding-var? vars-form))
       (let [bound-before
             (reduce
@@ -130,9 +135,8 @@
                 (into bound (:provides (req/clause-deps context clause))))
               (planned-bound-vars context)
               (butlast late-clauses))
-            declared       (vec vars-form)
-            declared-set   (set declared)
-            outer-key-vars (filterv bound-before declared)
+            declared-set   (set vars-form)
+            outer-key-vars (filterv bound-before vars-form)
 
             {:keys [group-vars with-vars value-var]}
             sum-spec
@@ -168,27 +172,6 @@
                           (double qagg/*keyed-group-reduction-min-ratio*)
                           input-count outer-count))
 
-(defn- branch-producer-row-count
-  ^long [branch-rels]
-  (reduce
-    (fn [^long n rel]
-      (if-some [tuples (:tuples rel)]
-        (unchecked-add n (long (.size ^List tuples)))
-        n))
-    0 branch-rels))
-
-(defn- constant-ground-binding
-  [clause]
-  (when (and (vector? clause)
-             (= 2 (count clause)))
-    (let [[call binding] clause]
-      (when (and (shape/binding-var? binding)
-                 (sequential? call)
-                 (= 2 (count call))
-                 (= 'ground (first call))
-                 (empty? (shape/collect-vars (second call))))
-        [binding (second call)]))))
-
 (defn- constant-branch-bindings
   [branch]
   (let [clauses  (shape/branch-clauses branch)
@@ -204,28 +187,18 @@
         {}
         bindings))))
 
-(defn- simple-or-join-form
-  [clause]
-  (when (and (shape/or-join-form? clause)
-             (nil? (shape/clause-source clause))
-             (vector? (second clause))
-             (not (sequential? (first (second clause)))))
-    {:vars     (second clause)
-     :branches (vec (nnext clause))}))
-
 (defn- nested-constant-stream-spec
   [branch value-var]
   (when (shape/and-branch? branch)
     (let [clauses (vec (next branch))
           prefix  (pop clauses)
           nested  (peek clauses)]
-      (when-let [{:keys [vars branches]} (and (seq prefix)
-                                              (simple-or-join-form nested))]
+      (when-let [vars (when (seq prefix) (simple-or-join-vars nested))]
         (let [classified
               (mapv (fn [inner]
                       {:branch    inner
                        :constants (constant-branch-bindings inner)})
-                    branches)
+                    (nnext nested))
               constants (filterv #(contains? (:constants %) value-var)
                                  classified)
               residual  (filterv #(not (contains? (:constants %) value-var))
@@ -261,21 +234,14 @@
       (every? #(or (contains? attrs %) (contains? constants %))
               required-vars))))
 
-(defn- relation-producer
-  [rel domain source]
+(defn- branch-producer
+  "A resolved relation is already distinct. Constant columns instead
+  project a shared relation whose rows may still need deduplication."
+  [rel branch value-var constants]
   {:rel       rel
-   :constants {}
-   :distinct? true
-   :domain    domain
-   :source    source})
-
-(defn- virtual-producer
-  [rel constants domain source]
-  {:rel       rel
-   :constants constants
-   :distinct? false
-   :domain    domain
-   :source    source})
+   :constants (or constants {})
+   :distinct? (nil? constants)
+   :domain    (constant-output-domain branch value-var)})
 
 (defn- joined-projected-relation
   [context rel vars]
@@ -284,11 +250,11 @@
       (r/project-distinct vars)))
 
 (defn- terminal-virtual-producers
-  [context vars branches plan]
+  [context vars branches {:keys [value-var] :as plan}]
   (when-let [{:keys [idx prefix inner-vars constant-branches
                      residual-branches]}
              (and qagg/*keyed-group-virtual-producers?*
-                  (terminal-virtual-stream-spec branches (:value-var plan)))]
+                  (terminal-virtual-stream-spec branches value-var))]
     (let [vars           (vec vars)
           var-set        (set vars)
 
@@ -298,16 +264,10 @@
           join-context   (qresolve/limit-context context var-set)
           prefix-context (qresolve/resolve-branch-clauses join-context prefix)
           prefix-rel     (reduce j/hash-join (:rels prefix-context))
-          required-vars  (into (vec (:outer-key-vars plan))
-                               (conj (vec (:with-vars plan))
-                                     (:value-var plan)))
           prefix-producers
           (mapv
             (fn [{:keys [branch constants]}]
-              (virtual-producer
-                prefix-rel constants
-                (constant-output-domain branch (:value-var plan))
-                :nested-constant))
+              (branch-producer prefix-rel branch value-var constants))
             constant-branches)
           residual-forms (mapv :branch residual-branches)
           residual-rels
@@ -316,10 +276,9 @@
               prefix-context inner-vars residual-forms))
           residual-producers
           (mapv (fn [rel {:keys [branch]}]
-                  (relation-producer
+                  (branch-producer
                     (joined-projected-relation prefix-context rel vars)
-                    (constant-output-domain branch (:value-var plan))
-                    :nested-residual))
+                    branch value-var nil))
                 residual-rels residual-branches)
           outer-rel      (reduce j/hash-join (:rels context))
           other-producers
@@ -328,30 +287,26 @@
                   (fn [[branch-idx branch]]
                     (when (not= branch-idx idx)
                       (if-let [constants (constant-branch-bindings branch)]
-                        [(virtual-producer
-                           outer-rel constants
-                           (constant-output-domain branch (:value-var plan))
-                           :outer-constant)]
-                        (mapv #(relation-producer
-                                 %
-                                 (constant-output-domain
-                                   branch (:value-var plan))
-                                 :outer-branch)
+                        [(branch-producer outer-rel branch value-var constants)]
+                        (mapv #(branch-producer % branch value-var nil)
                               (qresolve/resolve-or-join-branch-relations
                                 context vars [branch]))))))
                 (map-indexed vector branches))
           producers      (into [] cat [other-producers prefix-producers
                                        residual-producers])]
       (when (and (seq producers)
-                 (every? #(producer-compatible? % required-vars) producers))
-        (let [domains (mapv :domain producers)]
+                 (every? #(producer-compatible? % var-set) producers))
+        (let [domains   (mapv :domain producers)
+              disjoint? (pairwise-disjoint-domains? domains)
+              proof     (cond-> (-> (:proof plan)
+                                    (dissoc :producer-disjoint)
+                                    (assoc :stream-producer-domains domains))
+                          disjoint?
+                          (assoc :producer-disjoint
+                                 {:var value-var :domains domains}))]
           {:outer-rel outer-rel
            :producers producers
-           :producer-disjoint?
-           (boolean
-             (and (every? some? domains)
-                  (pairwise-disjoint-domains? domains)))
-           :domains   domains
+           :plan      (assoc plan :producer-disjoint? disjoint? :proof proof)
            :virtual-producer-count
            (count (filter #(seq (:constants %)) producers))})))))
 
@@ -366,144 +321,68 @@
             n            (.size tuples)
             output       (FastList. n)
             seen         (HashSet. n)
-            plan         (mapv (fn [var]
-                                 (if (contains? constants var)
-                                   [-1 true (get constants var)]
-                                   [(long (attrs var)) false nil]))
-                               vars)]
+            plan         (qagg/producer-projection attrs constants vars)]
         (dotimes [i n]
           (when (zero? (bit-and i 1023)) (parallel/check!))
-          (let [^objects tuple (.get tuples i)
-                projected      (object-array (count vars))]
-            (dotimes [j (count plan)]
-              (let [[idx constant? constant] (nth plan j)]
-                (aset projected j
-                      (if constant? constant (aget tuple (int idx))))))
+          (let [projected (qagg/project-producer!
+                            (.get tuples i) plan (object-array (count plan)))]
             (when (.add seen (r/wrap-array projected))
               (.add output projected))))
         (parallel/check!)
         (r/relation! (zipmap vars (range)) output)))))
 
-(defn- virtual-producer-fallback
-  [context clause plan producers producer-row-count outer-count reason]
-  (let [vars        (vec (second clause))
-        branch-rels (mapv #(materialize-virtual-producer % vars) producers)
-        union-rel   (qresolve/union-or-join-branch-relations branch-rels)]
+(defn- reduction-inputs
+  [context [_ vars & branches]]
+  (let [plan (:keyed-group-reduction context)]
+    (or (terminal-virtual-producers context vars branches plan)
+        {:producers (qresolve/resolve-or-join-branch-relations
+                      context vars branches)
+         :outer-rel (reduce j/hash-join (:rels context))
+         :plan      plan})))
+
+(defn- replay-union
+  "Reuse resolved branches on either rejection, materializing virtual
+  columns only if the reduction did not supply the result."
+  [context vars producers virtual? plan]
+  (let [rels  (if virtual?
+                (mapv #(materialize-virtual-producer % vars) producers)
+                producers)
+        union (qresolve/union-or-join-branch-relations rels)]
     (-> context
-        (update :rels qresolve/collapse-rels union-rel)
+        (update :rels qresolve/collapse-rels union)
         (assoc :keyed-group-reduction
-               (merge plan
-                      {:executed?              false
-                       :direct-feed?           false
-                       :virtual-producer-feed? false
-                       :union-materialized?    true
-                       :producer-row-count     producer-row-count
-                       :input-count            (.size ^List (:tuples union-rel))
-                       :outer-count            outer-count
-                       :reason                 reason})))))
-
-(defn- resolve-terminal-virtual-group-reduction
-  [context clause]
-  (let [[_ vars & branches] clause
-        plan                (:keyed-group-reduction context)]
-    (when-let [{:keys [outer-rel producers producer-disjoint? domains
-                       virtual-producer-count]}
-               (terminal-virtual-producers context vars branches plan)]
-      (let [outer-count        (.size ^List (:tuples outer-rel))
-            producer-row-count (branch-producer-row-count
-                                 (mapv :rel producers))
-            stream-proof       (cond->
-                                 (-> (:proof plan)
-                                     (dissoc :producer-disjoint)
-                                     (assoc :stream-producer-domains domains))
-                                 producer-disjoint?
-                                 (assoc :producer-disjoint
-                                        {:var     (:value-var plan)
-                                         :domains domains}))
-            stream-plan        (assoc plan
-                                      :producer-disjoint?
-                                      producer-disjoint?
-                                      :proof stream-proof)]
-        (if (keyed-group-reduction-profitable? producer-row-count outer-count)
-          (let [{:keys [relation] :as reduction}
-                (qagg/keyed-sum-producers outer-rel producers stream-plan)
-                distinct-count (:identity-count reduction)]
-            (if (keyed-group-reduction-profitable? distinct-count outer-count)
-              (assoc context
-                     :rels [relation]
-                     :keyed-group-reduction
-                     (merge stream-plan
-                            (dissoc reduction :relation)
-                            {:executed?              true
-                             :direct-feed?           true
-                             :virtual-producer-feed? true
-                             :union-materialized?    false
-                             :producer-row-count     producer-row-count
-                             :virtual-producer-count virtual-producer-count}))
-              (virtual-producer-fallback
-                context clause stream-plan producers producer-row-count
-                outer-count :below-distinct-runtime-cost-threshold)))
-          (virtual-producer-fallback
-            context clause stream-plan producers producer-row-count outer-count
-            :below-runtime-cost-threshold))))))
-
-(defn- resolve-terminal-materialized-group-reduction
-  [context clause]
-  (let [[_ vars & branches] clause
-        branch-rels         (qresolve/resolve-or-join-branch-relations
-                              context vars branches)
-        outer-rel           (reduce j/hash-join (:rels context))
-        outer-count         (.size ^List (:tuples outer-rel))
-        producer-row-count  (branch-producer-row-count branch-rels)
-        plan                (:keyed-group-reduction context)
-        pre-profitable?
-        (keyed-group-reduction-profitable? producer-row-count outer-count)]
-    (if pre-profitable?
-      (let [{:keys [relation] :as reduction}
-            (qagg/keyed-sum-relations outer-rel branch-rels plan)
-            distinct-count (:identity-count reduction)]
-        (if (keyed-group-reduction-profitable? distinct-count outer-count)
-          (assoc context
-                 :rels [relation]
-                 :keyed-group-reduction
-                 (merge plan
-                        (dissoc reduction :relation)
-                        {:executed?           true
-                         :direct-feed?        true
-                         :union-materialized? false
-                         :producer-row-count  producer-row-count}))
-          (let [union-rel (qresolve/union-or-join-branch-relations branch-rels)]
-            (-> context
-                (update :rels qresolve/collapse-rels union-rel)
-                (assoc :keyed-group-reduction
-                       (merge plan
-                              {:executed?           false
-                               :direct-feed?        false
-                               :union-materialized? true
-                               :producer-row-count  producer-row-count
-                               :input-count
-                               (.size ^List (:tuples union-rel))
-                               :outer-count         outer-count
-                               :reason
-                               :below-distinct-runtime-cost-threshold}))))))
-      (let [union-rel (qresolve/union-or-join-branch-relations branch-rels)]
-        (-> context
-            (update :rels qresolve/collapse-rels union-rel)
-            (assoc :keyed-group-reduction
-                   (merge plan
-                          {:executed?           false
-                           :direct-feed?        false
-                           :union-materialized? true
-                           :producer-row-count  producer-row-count
-                           :input-count         (.size ^List
-                                                       (:tuples union-rel))
-                           :outer-count         outer-count
-                           :reason
-                           :below-runtime-cost-threshold})))))))
+               (assoc plan :input-count (.size ^List (:tuples union)))))))
 
 (defn resolve-terminal-keyed-group-reduction
   [context clause]
   (binding [qresolve/*or-join-branch-selector*
             (late-or-join-branch-selector clause)]
-    (or (resolve-terminal-virtual-group-reduction context clause)
-        (resolve-terminal-materialized-group-reduction context clause))))
+    (let [{:keys [plan outer-rel producers virtual-producer-count]}
+          (reduction-inputs context clause)
+          virtual?    (some? virtual-producer-count)
+          outer-count (.size ^List (:tuples outer-rel))
+          rows        (qagg/producer-row-count producers)
+          reduction
+          (when (keyed-group-reduction-profitable? rows outer-count)
+            (qagg/keyed-sum-producers outer-rel producers plan rows))
+          reason      (cond
+                        (nil? reduction) :below-runtime-cost-threshold
+                        (not (keyed-group-reduction-profitable?
+                               (:identity-count reduction) outer-count))
+                        :below-distinct-runtime-cost-threshold)
+          executed?   (nil? reason)
+          report      (cond-> (assoc plan
+                                     :producer-row-count rows
+                                     :executed? executed?
+                                     :direct-feed? executed?
+                                     :union-materialized? (not executed?))
+                        virtual? (assoc :virtual-producer-feed? executed?))]
+      (if reason
+        (replay-union context (second clause) producers virtual?
+                      (assoc report :outer-count outer-count :reason reason))
+        (assoc context
+               :rels [(:relation reduction)]
+               :keyed-group-reduction
+               (cond-> (merge report (dissoc reduction :relation))
+                 virtual? (assoc :virtual-producer-count
+                                 virtual-producer-count)))))))

@@ -178,6 +178,16 @@
   [magic ^long n]
   (if (zero? n) 1 ^long (estimate-round (* ^double magic n))))
 
+(defn- equality-factor
+  "Bound columns share a single entity lookup. Charge the lookup once
+  and the marginal cost of comparing each additional key."
+  ^long [^long n]
+  (let [unit (double c/magic-cost-fidx)]
+    (if (and (> n 1)
+             (> unit 1.0))
+      (estimate-round (+ 1.0 (* (- unit 1.0) n)))
+      (factor unit n))))
+
 (defn- fused-var-factor
   [^long n]
   (if (zero? n)
@@ -199,7 +209,7 @@
        ^double c/magic-cost-merge-scan-v
        ^long (fused-var-factor var-count)
        ^long (factor c/magic-cost-pred pred-count)
-       ^long (factor c/magic-cost-fidx fidx-count))))
+       (equality-factor fidx-count))))
 
 (defn- base-merge-cost
   ^long [init step ^long inputs]
