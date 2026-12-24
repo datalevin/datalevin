@@ -22,6 +22,42 @@
 
 (def ^:dynamic *enabled?* true)
 
+(defn- branch-label
+  [branch pattern outputs]
+  (let [[scan & labels] (shape/branch-clauses branch)]
+    (when (and (= scan pattern)
+               (= outputs (mapv second labels))
+               (every? (fn [[call]]
+                         (and (= 'ground (first call))
+                              (= 2 (count call))
+                              (int? (second call))))
+                       labels))
+      (mapv (comp second first) labels))))
+
+(defn labeled-postings
+  "An isolated union already has singleton input keys. Distinct constant
+  labels separate its branches even when two keys reach the same entity.
+  Each exact AV lookup supplies a distinct set of entities within a branch."
+  [database {:keys [clause entity attr producers]} bound keys]
+  (let [[op vars & branches] clause
+        outputs (when (vector? vars)
+                  (filterv #(and (not= entity %)
+                                 (not (bound %))) vars))]
+    (when (and (= 'or-join op)
+               (instance? DB database)
+               (db/native-tuples? database)
+               (= :db.type/ref (get-in (db/-schema database)
+                                       [attr :db/valueType]))
+               (every? pos-int? keys)
+               (seq outputs)
+               (apply distinct? vars)
+               (not (bound entity)))
+      (let [labels (mapv #(branch-label %1 [entity attr (:value %2)] outputs)
+                         branches producers)]
+        (when (and (every? some? labels)
+                   (apply distinct? labels))
+          {:outputs outputs :branches (mapv vector keys labels)})))))
+
 (def ^:private native-types
   {:db.type/ref :number :db.type/long :number :db.type/float :number
    :db.type/double :number :db.type/bigint :number :db.type/bigdec :number

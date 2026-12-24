@@ -22,6 +22,7 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.or-branches :as branches]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.shape :as shape]
@@ -657,6 +658,20 @@
              :range-switch-cost (:cost rival))
       common)))
 
+(defn- bind-producer [context bound memo plan]
+  (let [{:keys [source producers] :as producer} (:producer plan)
+        labels (when (= :indexed-union (:kernel plan))
+                 (branches/labeled-postings
+                   (get (:sources context) source) producer bound
+                   (mapv #(first (context-bound-values context (:value %)))
+                         producers)))
+        choice (assoc plan :decision (late-producer-decision memo))]
+    (if labels
+      (-> choice
+          (assoc-in [:producer :labels] labels)
+          (assoc-in [:decision :disjoint-labels?] true))
+      choice)))
+
 (defn cheaper-late-producer
   ([context pending]
    (cheaper-late-producer context pending #{:indexed-union :indexed-range}))
@@ -685,10 +700,9 @@
                      memo    (schedule/choose entity pending choices
                                               #(producer-price context %))]
                  (when-let [plan (get-in memo [:selected :plan])]
-                   (assoc plan :decision
-                          (late-producer-decision memo))))))))))))
+                   (bind-producer context bound memo plan)))))))))))
 
-(defn isolated-union-context
+(defn- resolve-isolated-union
   [context clause]
   (let [vars       (shape/or-join-vars clause)
         bound      (qresolve/bound-vars context)
@@ -714,6 +728,19 @@
     ;; them on the new relation would eagerly cross-product the union with an
     ;; unrelated outer relation that happens to carry the same singleton.
     (update context :rels conj projected)))
+
+(defn isolated-union-context
+  [context {:keys [labels clause source entity attr]}]
+  (if-let [{:keys [outputs branches]} labels]
+    (let [database (get (:sources context) source)
+          attrs    (zipmap outputs (range))
+          branch   (fn [[key values]]
+                     (let [rows (db/-search-tuples database [nil attr key])
+                           tags (r/single-tuples (object-array values))]
+                       (r/prod-rel (r/relation! {entity 0} rows)
+                                   (r/relation! attrs tags))))]
+      (update context :rels conj (transduce (map branch) r/sum-rel branches)))
+    (resolve-isolated-union context clause)))
 
 (defn isolated-range-context
   [context {:keys [entity attr range source-db]}]

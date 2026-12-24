@@ -804,8 +804,7 @@
                  (:context specialization)
                  (case kernel
                    :indexed-union
-                   (isolated-union-context
-                     context (get-in choice [:producer :clause]))
+                   (isolated-union-context context (:producer choice))
 
                    :indexed-range
                    (isolated-range-context context (:producer choice))

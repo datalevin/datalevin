@@ -148,34 +148,66 @@
        (not= :db.cardinality/many
              (get-in (db/-schema db) [attr :db/cardinality]))))
 
+(defn- small-anchored-path?
+  "A known entity supplies its complete first hop. On a short forward path
+  with one indexed clause per node, global samples describe competing
+  starts but tell us little about the keys reached from this entity."
+  [nodes component]
+  (when (<= 2 (count component) 3)
+    (when-let [start (some #(when (int? %) %) component)]
+      (let [limit (long c/init-exec-size-threshold)]
+        (loop [e         start
+               remaining (disj (set component) start)]
+          (let [{:keys [bound free links] :as node} (get nodes e)
+                {:keys [var pred]} (first free)
+                n (exact-root-count node)]
+            (and (empty? bound)
+                 (= 1 (count free))
+                 (nil? pred)
+                 n
+                 (if (= e start)
+                   (<= 1 (long n) limit)
+                   (and (not (int? e))
+                        (> (long n) limit)))
+                 (if (empty? remaining)
+                   (and (= 1 (count links))
+                        (= :_ref (:type (first links))))
+                   (and (contains? remaining var)
+                        (some #(and (= :ref (:type %))
+                                    (= var (:tgt %))) links)
+                        (recur var (disj remaining var)))))))))))
+
 (defn deferred-base-sample-entities
-  "Return unbound, cardinality-one projection nodes whose global root sample
-   cannot compete with an exact one-row anchor in the same connected
-   component. Use live counts for both thresholds. Join enumeration keeps
-   the scan prices even when the speculative sample is deferred."
+  "Defer global samples for broad projections behind an exact singleton
+  or broad scans on a short anchored path. Join enumeration still compares
+  the scan prices. The acquisition policy can request the samples."
   [db nodes component projected-vars]
-  (if (some #(selective-anchor-node? (get nodes %)) component)
-    (let [connection-vars (component-connection-vars nodes component)]
-      (into #{}
-            (filter
-              (fn [e]
-                (let [{:keys [bound free] :as node} (get nodes e)]
-                  (and (empty? bound)
-                       (< (long c/init-exec-size-threshold)
-                          (long (or (exact-root-count node) 0)))
-                       (seq free)
-                       (every? #(projection-only-clause?
-                                  db projected-vars connection-vars %)
-                               free)
-                       (or (nil? (acq/policy db))
-                           (= :defer
-                              (acq/decide
-                                db (acq/star-request
-                                     db e node (evidence/revision db)
-                                     (exact-root-count node))
-                                :defer #{:defer :sample})))))))
-            component))
-    #{}))
+  (let [path? (small-anchored-path? nodes component)]
+    (if (or path?
+            (some #(selective-anchor-node? (get nodes %)) component))
+      (let [connection-vars (when-not path?
+                              (component-connection-vars nodes component))]
+        (into #{}
+              (filter
+                (fn [e]
+                  (let [{:keys [bound free] :as node} (get nodes e)]
+                    (and (empty? bound)
+                         (< (long c/init-exec-size-threshold)
+                            (long (or (exact-root-count node) 0)))
+                         (seq free)
+                         (or path?
+                             (every? #(projection-only-clause?
+                                        db projected-vars connection-vars %)
+                                     free))
+                         (or (nil? (acq/policy db))
+                             (= :defer
+                                (acq/decide
+                                  db (acq/star-request
+                                       db e node (evidence/revision db)
+                                       (exact-root-count node))
+                                  :defer #{:defer :sample})))))))
+              component))
+      #{})))
 
 (defn- attribute-group-placements
   [plan-trace]

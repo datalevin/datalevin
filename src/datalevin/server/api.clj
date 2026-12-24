@@ -28,16 +28,19 @@
    [java.util.regex Pattern]
    [datalevin.db DB]))
 
-(defn- write-or-copy-result!
-  [write-message-fn copy-out-fn skey data]
-  (if (coll? data)
-    (if (< (count data) ^long c/+wire-datom-batch-size+)
-      (write-message-fn skey {:type :command-complete :result data})
-      (copy-out-fn skey data c/+wire-datom-batch-size+))
-    (write-message-fn skey {:type :command-complete :result data})))
+(defn write-result! [deps skey data]
+  ((:write-message deps) skey {:type :command-complete :result data}))
+
+(defn write-or-copy-result!
+  "Stream collections at the wire batch threshold. Scalars stay inline."
+  [deps skey data]
+  (if (and (coll? data)
+           (<= ^long c/+wire-datom-batch-size+ (count data)))
+    ((:copy-out deps) skey data c/+wire-datom-batch-size+)
+    (write-result! deps skey data)))
 
 (defn q
-  [{:keys [get-db write-message copy-out]} server ^SelectionKey skey
+  [{:keys [get-db] :as deps} server ^SelectionKey skey
    {:keys [args writing?] :as message}]
   (let [[db-name query inputs] args
         db                     (get-db server db-name writing?)
@@ -49,10 +52,10 @@
                                            (get-in @(.attachment skey)
                                                    [:wire-opts :storage-read?]))
                                    (apply q/q query inputs)))]
-    (write-or-copy-result! write-message copy-out skey data)))
+    (write-or-copy-result! deps skey data)))
 
 (defn pull
-  [{:keys [get-db write-message copy-out]} server ^SelectionKey skey
+  [{:keys [get-db] :as deps} server ^SelectionKey skey
    {:keys [args writing?] :as message}]
   (let [[db-name pattern id opts] args
         db                        (get-db server db-name writing?)
@@ -64,34 +67,34 @@
                                     encoded? (pull/read-result
                                                db pattern id opts)
                                     :else (d/pull db pattern id opts))]
-    (write-or-copy-result! write-message copy-out skey data)
+    (write-or-copy-result! deps skey data)
     (prepared/response-written! skey message)))
 
 (defn pull-many
-  [{:keys [get-db write-message copy-out]} server skey
+  [{:keys [get-db] :as deps} server skey
    {:keys [args writing?]}]
   (let [[db-name pattern id opts] args
         db                        (get-db server db-name writing?)
         data                      (d/pull-many db pattern id opts)]
-    (write-or-copy-result! write-message copy-out skey data)))
+    (write-or-copy-result! deps skey data)))
 
 (defn explain
-  [{:keys [get-db write-message]} server skey {:keys [args writing?]}]
+  [{:keys [get-db] :as deps} server skey {:keys [args writing?]}]
   (let [[db-name opts query inputs] args
         db                          (get-db server db-name writing?)
         inputs                      (replace {:remote-db-placeholder db} inputs)
         data                        (binding [qresolve/*resolver-mode*
                                               :server-safe]
                                       (apply q/explain opts query inputs))]
-    (write-message skey {:type :command-complete :result data})))
+    (write-result! deps skey data)))
 
 (defn fulltext-datoms
-  [{:keys [get-db write-message copy-out]} server skey
+  [{:keys [get-db] :as deps} server skey
    {:keys [args writing?]}]
   (let [[db-name query opts] args
         db                   (get-db server db-name writing?)
         data                 (dbq/fulltext-datoms db query opts)]
-    (write-or-copy-result! write-message copy-out skey data)))
+    (write-or-copy-result! deps skey data)))
 
 (defn- search-engine-options
   "Normalize defaults and serialized function sources for shared-engine reuse."
@@ -149,13 +152,12 @@
     (update-client server client-id #(update % :engines conj db-name))
     (write-message skey {:type :command-complete})))
 
-(defn search-call
-  [{:keys [search-engine write-message]} server skey {:keys [args]} op-fn]
-  (write-message skey
-                 {:type   :command-complete
-                  :result (apply op-fn
-                                 (search-engine server skey (nth args 0))
-                                 (rest args))}))
+(defn index-handler
+  "Resolve the session's search engine or vector index for each call."
+  [index-key op]
+  (fn [deps server skey {:keys [args]}]
+    (let [index ((index-key deps) server skey (first args))]
+      (write-result! deps skey (apply op index (rest args))))))
 
 (defn search-re-index
   [{:keys [search-engine update-db write-message]}
@@ -191,14 +193,6 @@
                 :db-type "kv"}))
     (update-client server client-id #(update % :indices conj db-name))
     (write-message skey {:type :command-complete})))
-
-(defn vector-call
-  [{:keys [vector-index write-message]} server skey {:keys [args]} op-fn]
-  (write-message skey
-                 {:type   :command-complete
-                  :result (apply op-fn
-                                 (vector-index server skey (nth args 0))
-                                 (rest args))}))
 
 (defn vec-re-index
   [{:keys [vector-index update-db write-message]}

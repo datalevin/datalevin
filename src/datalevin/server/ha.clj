@@ -80,49 +80,16 @@
     (not (identical? expected-v next-v))
     (not (= expected-v next-v))))
 
+(def ^:private follower-store-keys
+  [:store :dt-db :engine :index])
+
 (def ha-follower-local-side-effect-keys
-  [:store
-   :dt-db
-   :engine
-   :index
-   :ha-local-last-applied-lsn])
+  (conj follower-store-keys :ha-local-last-applied-lsn))
 
 (def ha-follower-side-effect-keys
-  [:store
-   :dt-db
-   :engine
-   :index
-   :ha-local-last-applied-lsn
-   :ha-local-persisted-lsn
-   :ha-local-last-persisted-applied-ms
-   :ha-follower-last-apply-readback
-   :ha-follower-last-applied-term
-   :ha-follower-batches-since-persist
-   :ha-follower-requested-batch-records
-   :ha-follower-next-lsn
-   :ha-follower-last-batch-size
-   :ha-follower-last-batch-estimated-bytes
-   :ha-follower-last-sync-ms
-   :ha-follower-replica-floor-report
-   :ha-follower-leader-endpoint
-   :ha-follower-source-endpoint
-   :ha-follower-source-order
-   :ha-follower-source-last-applied-lsn-known?
-   :ha-follower-source-last-applied-lsn
-   :ha-follower-source-order-dynamic?
-   :ha-follower-source-order-authority-version
-   :ha-follower-last-bootstrap-ms
-   :ha-follower-bootstrap-source-endpoint
-   :ha-follower-bootstrap-snapshot-last-applied-lsn
-   :ha-follower-sync-backoff-ms
-   :ha-follower-next-sync-not-before-ms
-   :ha-follower-degraded?
-   :ha-follower-degraded-reason
-   :ha-follower-degraded-details
-   :ha-follower-degraded-since-ms
-   :ha-follower-last-error
-   :ha-follower-last-error-details
-   :ha-follower-last-error-ms])
+  ;; Store handles and replay diagnostics belong to the server state.
+  (into (conj follower-store-keys :ha-follower-last-apply-readback)
+        dha/ha-follower-state-keys))
 
 (defn state-patch
   [keys expected-state next-state]
@@ -432,10 +399,7 @@
 
 (defn ha-loop-error-backoff!
   [^AtomicBoolean running?]
-  (try
-    (Thread/sleep 250)
-    (catch InterruptedException _
-      (.set running? false))))
+  (sleep-ha-loop! running? 250))
 
 (defn await-ha-loop-stop
   [loop-label db-name latch]
@@ -641,58 +605,23 @@
       (with-ha-follower-replay-quiesced deps server db-name publish!)
       (publish!))))
 
-(defn run-ha-renew-loop
-  [deps server db-name ^AtomicBoolean running? ^CountDownLatch stopped-latch]
-  (try
-    (loop []
-      (when (and (.get running?)
-                 (.get ^AtomicBoolean ((:running-fn deps) server)))
-        (try
-          (let [m (get ((:dbs-fn deps) server) db-name)]
-            (if (or (nil? m)
-                    (nil? (:ha-authority m))
-                    (not (identical? running?
-                                     (:ha-renew-loop-running? m))))
-              (.set running? false)
-              ;; Keep renew work outside `update-db` so HA probes and
-              ;; peer/server
-              ;; operations do not block on control-plane I/O.
-              (let [next-state (binding
-                                 [drep/*ha-current-state-fn*
-                                  #(get ((:dbs-fn deps) server) db-name)
+(defn- renew-and-publish!
+  [deps server db-name m running?]
+  ;; Control-plane I/O must stay outside the database state update.
+  (let [next-state
+        (binding [drep/*ha-current-state-fn*
+                  #(get ((:dbs-fn deps) server) db-name)
+                  drep/*ha-with-local-store-read-fn*
+                  #((:with-db-runtime-store-read-access-fn deps)
+                    server db-name %)]
+          ((:ha-renew-step-fn deps) db-name m))]
+    (publish-ha-renew-state! deps server db-name m next-state running?)))
 
-                                  drep/*ha-with-local-store-read-fn*
-                                  (fn [f]
-                                    ((:with-db-runtime-store-read-access-fn
-                                       deps)
-                                      server
-                                      db-name
-                                      f))]
-                                 ((:ha-renew-step-fn deps) db-name m))
-                    state      (publish-ha-renew-state!
-                                deps server db-name m next-state running?)]
-                (if (or (nil? state)
-                        (nil? (:ha-authority state))
-                        (not (identical? running?
-                                         (:ha-renew-loop-running? state))))
-                  (.set running? false)
-                  (do
-                    (when-not (or (:ha-clock-skew-paused? state)
-                                  (:ha-membership-mismatch? state)
-                                  (:ha-db-identity-mismatch? state))
-                      (ctrl/align-leadership! (:ha-authority state)))
-                    ((:sleep-ha-loop-fn deps)
-                     running?
-                     ((:ha-loop-sleep-ms-fn deps) state)))))))
-          (catch Throwable t
-            ((:log-ha-loop-crash!-fn deps)
-             "HA renew loop crashed; retrying after backoff"
-             db-name
-             t)
-            ((:ha-loop-error-backoff-fn deps) running?)))
-        (recur)))
-    (finally
-      (.countDown stopped-latch))))
+(defn- align-after-renewal! [state]
+  (when-not (or (:ha-clock-skew-paused? state)
+                (:ha-membership-mismatch? state)
+                (:ha-db-identity-mismatch? state))
+    (ctrl/align-leadership! (:ha-authority state))))
 
 (defn- sync-and-publish-follower!
   [deps server db-name m running?]
@@ -729,41 +658,59 @@
                patch)))
           state)))))
 
-(defn run-ha-follower-sync-loop
-  [deps server db-name ^AtomicBoolean running? ^CountDownLatch stopped-latch]
-  (try
-    (loop []
-      (when (and (.get running?)
-                 (.get ^AtomicBoolean ((:running-fn deps) server)))
-        (try
-          (let [m (get ((:dbs-fn deps) server) db-name)]
-            (if (or (nil? m)
-                    (nil? (:ha-authority m))
-                    (not (identical? running?
-                                     (:ha-follower-loop-running? m))))
-              (.set running? false)
-              ;; Follower replay can block on remote txlog fetch and local apply
-              ;; work. Keep it off the authority renew path so lease reads and
-              ;; promotions are not rate-limited by replication latency.
-              (let [state (sync-and-publish-follower! deps server db-name m
-                                                      running?)]
-                (if (or (nil? state)
-                        (nil? (:ha-authority state))
-                        (not (identical? running?
-                                         (:ha-follower-loop-running? state))))
-                  (.set running? false)
+;; Each loop has its own task and ownership token. Follower replay can
+;; block on remote reads and local writes without delaying lease renewal.
+(def ^:private renew-loop
+  {:running-key    :ha-renew-loop-running?
+   :future-key     :ha-renew-loop-future
+   :latch-key      :ha-renew-loop-stopped-latch
+   :step!          renew-and-publish!
+   :after-publish! align-after-renewal!
+   :sleep-ms-key   :ha-loop-sleep-ms-fn
+   :crash-message  "HA renew loop crashed; retrying after backoff"})
+
+(def ^:private follower-loop
+  {:running-key   :ha-follower-loop-running?
+   :future-key    :ha-follower-loop-future
+   :latch-key     :ha-follower-loop-stopped-latch
+   :step!         sync-and-publish-follower!
+   :sleep-ms-key  :ha-follower-loop-sleep-ms-fn
+   :crash-message "HA follower sync loop crashed; retrying after backoff"})
+
+(defn- run-ha-loop!
+  [deps server db-name ^AtomicBoolean running? ^CountDownLatch stopped-latch
+   {:keys [running-key step! after-publish! sleep-ms-key crash-message]}]
+  (let [current? #(and (some? (:ha-authority %))
+                       (identical? running? (running-key %)))]
+    (try
+      (loop []
+        (when (and (.get running?)
+                   (.get ^AtomicBoolean ((:running-fn deps) server)))
+          (try
+            (let [m     (get ((:dbs-fn deps) server) db-name)
+                  state (when (current? m)
+                          (step! deps server db-name m running?))]
+              ;; Publication may have raced a restart or authority removal.
+              (if (current? state)
+                (do
+                  (when after-publish! (after-publish! state))
                   ((:sleep-ha-loop-fn deps)
-                   running?
-                   ((:ha-follower-loop-sleep-ms-fn deps) state))))))
-          (catch Throwable t
-            ((:log-ha-loop-crash!-fn deps)
-             "HA follower sync loop crashed; retrying after backoff"
-             db-name
-             t)
-            ((:ha-loop-error-backoff-fn deps) running?)))
-        (recur)))
-    (finally
-      (.countDown stopped-latch))))
+                   running? ((sleep-ms-key deps) state)))
+                (.set running? false)))
+            (catch Throwable t
+              ((:log-ha-loop-crash!-fn deps) crash-message db-name t)
+              ((:ha-loop-error-backoff-fn deps) running?)))
+          (recur)))
+      (finally
+        (.countDown stopped-latch)))))
+
+(defn run-ha-renew-loop
+  [deps server db-name running? stopped-latch]
+  (run-ha-loop! deps server db-name running? stopped-latch renew-loop))
+
+(defn run-ha-follower-sync-loop
+  [deps server db-name running? stopped-latch]
+  (run-ha-loop! deps server db-name running? stopped-latch follower-loop))
 
 (defn- submit-ha-loop!
   [^ExecutorService executor ^FutureTask task]
@@ -791,149 +738,70 @@
     ;; CallerRunsPolicy silently discards tasks submitted after shutdown.
     (reject-shutdown!)))
 
-(defn ensure-ha-renew-loop
-  [deps server db-name]
-  (let [new-running-v   (volatile! nil)
-        new-future-v    (volatile! nil)
-        stopped-latch-v (volatile! nil)]
-    ((:update-db-fn deps)
-     server
-     db-name
-     (fn [m]
-       (if (and m
-                (:ha-authority m))
-         (let [running?    (:ha-renew-loop-running? m)
-               loop-future (:ha-renew-loop-future m)
-               active?     (and (instance? AtomicBoolean running?)
-                                (.get ^AtomicBoolean running?)
-                                (instance? Future loop-future)
-                                (not (.isDone ^Future loop-future)))]
-           (if active?
-             m
-             (do
-               (when (instance? AtomicBoolean running?)
-                 (.set ^AtomicBoolean running? false))
-               (let [new-running?  (AtomicBoolean. true)
-                     stopped-latch (CountDownLatch. 1)
-                     future-task
-                     (FutureTask.
-                      ^Runnable #(run-ha-renew-loop
-                                   deps
-                                   server
-                                   db-name
-                                   new-running?
-                                   stopped-latch)
-                      nil)]
-                 (vreset! new-running-v new-running?)
-                 (vreset! new-future-v future-task)
-                 (vreset! stopped-latch-v stopped-latch)
-                 (assoc m
-                        :ha-renew-loop-running? new-running?
-                        :ha-renew-loop-stopped-latch stopped-latch
-                        :ha-renew-loop-future future-task)))))
-         m)))
-    (when-let [^FutureTask future @new-future-v]
+(defn- active-loop? [running? task]
+  (and (instance? AtomicBoolean running?)
+       (.get ^AtomicBoolean running?)
+       (instance? Future task)
+       (not (.isDone ^Future task))))
+
+(defn- ensure-ha-loop!
+  [deps server db-name {:keys [running-key future-key latch-key] :as spec}]
+  (let [pending (volatile! nil)
+        update! (:update-db-fn deps)]
+    ;; Publish all three handles under the database lock. Only the caller
+    ;; that installed the task may submit it, after releasing the lock.
+    (update! server db-name
+             (fn [m]
+               (let [old (running-key m)]
+                 (if (and (:ha-authority m)
+                          (not (active-loop? old (future-key m))))
+                   (let [running? (AtomicBoolean. true)
+                         latch    (CountDownLatch. 1)
+                         task     (FutureTask.
+                                    ^Runnable
+                                    #(run-ha-loop! deps server db-name
+                                                   running? latch spec)
+                                    nil)]
+                     (when (instance? AtomicBoolean old)
+                       (.set ^AtomicBoolean old false))
+                     (vreset! pending [running? latch task])
+                     (assoc m running-key running? latch-key latch
+                            future-key task))
+                   m))))
+    (when-let [[^AtomicBoolean running? ^CountDownLatch latch ^FutureTask task]
+               @pending]
       (try
-        (submit-ha-loop! ((:work-executor-fn deps) server) future)
+        (submit-ha-loop! ((:work-executor-fn deps) server) task)
         (catch Throwable t
-          (when-let [^AtomicBoolean running? @new-running-v]
-            (.set running? false))
-          (when-let [^CountDownLatch stopped-latch @stopped-latch-v]
-            (.countDown stopped-latch))
-          (.cancel future true)
-          ((:update-db-fn deps)
-           server
-           db-name
-           (fn [m]
-             (if (and m
-                      (identical? @new-running-v
-                                  (:ha-renew-loop-running? m))
-                      (identical? future
-                                  (:ha-renew-loop-future m)))
-               (assoc m
-                      :ha-renew-loop-future nil
-                      :ha-renew-loop-stopped-latch nil)
-               m)))
+          (.set running? false)
+          (.countDown latch)
+          (.cancel task true)
+          ;; A concurrent restart may already own the new handles.
+          (update! server db-name
+                   (fn [m]
+                     (if (and (identical? running? (running-key m))
+                              (identical? task (future-key m)))
+                       (assoc m future-key nil latch-key nil)
+                       m)))
           (throw t))))))
 
-(defn ensure-ha-follower-sync-loop
-  [deps server db-name]
-  (let [new-running-v   (volatile! nil)
-        new-future-v    (volatile! nil)
-        stopped-latch-v (volatile! nil)]
-    ((:update-db-fn deps)
-     server
-     db-name
-     (fn [m]
-       (if (and m
-                (:ha-authority m))
-         (let [running?    (:ha-follower-loop-running? m)
-               loop-future (:ha-follower-loop-future m)
-               active?     (and (instance? AtomicBoolean running?)
-                                (.get ^AtomicBoolean running?)
-                                (instance? Future loop-future)
-                                (not (.isDone ^Future loop-future)))]
-           (if active?
-             m
-             (do
-               (when (instance? AtomicBoolean running?)
-                 (.set ^AtomicBoolean running? false))
-               (let [new-running?  (AtomicBoolean. true)
-                     stopped-latch (CountDownLatch. 1)
-                     future-task
-                     (FutureTask.
-                      ^Runnable #(run-ha-follower-sync-loop
-                                   deps
-                                   server
-                                   db-name
-                                   new-running?
-                                   stopped-latch)
-                      nil)]
-                 (vreset! new-running-v new-running?)
-                 (vreset! new-future-v future-task)
-                 (vreset! stopped-latch-v stopped-latch)
-                 (assoc m
-                        :ha-follower-loop-running? new-running?
-                        :ha-follower-loop-stopped-latch stopped-latch
-                        :ha-follower-loop-future future-task)))))
-         m)))
-    (when-let [^FutureTask future @new-future-v]
-      (try
-        (submit-ha-loop! ((:work-executor-fn deps) server) future)
-        (catch Throwable t
-          (when-let [^AtomicBoolean running? @new-running-v]
-            (.set running? false))
-          (when-let [^CountDownLatch stopped-latch @stopped-latch-v]
-            (.countDown stopped-latch))
-          (.cancel future true)
-          ((:update-db-fn deps)
-           server
-           db-name
-           (fn [m]
-             (if (and m
-                      (identical? @new-running-v
-                                  (:ha-follower-loop-running? m))
-                      (identical? future
-                                  (:ha-follower-loop-future m)))
-               (assoc m
-                      :ha-follower-loop-future nil
-                      :ha-follower-loop-stopped-latch nil)
-               m)))
-          (throw t))))))
+(defn ensure-ha-renew-loop [deps server db-name]
+  (ensure-ha-loop! deps server db-name renew-loop))
 
-(defn stop-ha-renew-loop
-  [m]
-  (when-let [^AtomicBoolean running? (:ha-renew-loop-running? m)]
-    (.set running? false))
-  (when-let [^Future future (:ha-renew-loop-future m)]
-    (.cancel future true)))
+(defn ensure-ha-follower-sync-loop [deps server db-name]
+  (ensure-ha-loop! deps server db-name follower-loop))
 
-(defn stop-ha-follower-sync-loop
-  [m]
-  (when-let [^AtomicBoolean running? (:ha-follower-loop-running? m)]
+(defn- stop-ha-loop! [m {:keys [running-key future-key]}]
+  (when-let [^AtomicBoolean running? (running-key m)]
     (.set running? false))
-  (when-let [^Future future (:ha-follower-loop-future m)]
-    (.cancel future true)))
+  (when-let [^Future task (future-key m)]
+    (.cancel task true)))
+
+(defn stop-ha-renew-loop [m]
+  (stop-ha-loop! m renew-loop))
+
+(defn stop-ha-follower-sync-loop [m]
+  (stop-ha-loop! m follower-loop))
 
 (defn current-ha-runtime-local-opts
   [deps m]

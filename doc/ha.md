@@ -278,9 +278,13 @@ finishes. A rejection during streaming discards the partial result.
 
 Explicit read transactions keep the same snapshot across requests. The
 client can redirect a default read to the leader before the callback starts.
-Once started, the callback stays on its original server and socket. Explicit
-write transactions validate their base when they acquire the writer and
-can then read their own staged changes.
+Once started, the callback stays on its original server and socket. The
+server checks authority again before acknowledging close. If that check
+fails, the transaction raises `:ha/read-rejected` even if the last read
+succeeded. The client does not replay the callback.
+
+Explicit write transactions validate their base when they acquire the
+writer and can then read their own staged changes.
 
 ### Reading from a follower
 

@@ -157,12 +157,9 @@
    (inspect-ha-local-bootstrap-tail m materialized-lsn nil))
   ([m materialized-lsn trusted-max-lsn]
    (if-let [kv-store (store/local-kv-store m)]
-     (let [persisted-floor-lsn
-           (store/read-ha-local-persisted-lsn kv-store)
-           payload-lsn
-           (store/read-ha-snapshot-payload-lsn m)
-           watermark-lsn
-           (store/read-ha-local-watermark-lsn m)
+     (let [{:keys [payload-lsn watermark-lsn]
+            persisted-floor-lsn :persisted-lsn}
+           (store/fresh-ha-local-watermark-snapshot m kv-store)
            materialized-floor-lsn
            (long-max2 materialized-lsn payload-lsn)
            candidate-floor-lsn-raw
@@ -241,7 +238,9 @@
    (let [{:keys [materialized-floor-lsn verified-floor-lsn tail-records]
           :as   replay}
          (binding [store/*ha-current-state-fn* (fn [] nil)]
-           (inspect-ha-local-bootstrap-tail m materialized-lsn trusted-max-lsn))
+           (store/with-ha-local-store-read
+             #(inspect-ha-local-bootstrap-tail
+                m materialized-lsn trusted-max-lsn)))
          tail-records-to-apply
          (when (and (fn? apply-record-fn)
                     (> (long verified-floor-lsn)
@@ -519,6 +518,14 @@
              (install-snapshot-under-lease! m snapshot-dir))))
       (install-snapshot-under-lease! m snapshot-dir))))
 
+(defn- installed-snapshot-lsns [kv-store read-snapshot-lsn]
+  (if kv-store
+    (kv/with-metadata-reader kv-store
+      (fn []
+        [(max 0 (long (read-snapshot-lsn kv-store)))
+         (max 0 (long (store/read-ha-local-payload-lsn kv-store)))]))
+    [0 0]))
+
 (defn bootstrap-ha-follower-from-snapshot*
   [{:keys [normalize-ha-bootstrap-retry-state
            ha-local-store-reopen-info
@@ -588,38 +595,11 @@
                        installed-raw-local-kv-store
                        (or explicit-raw-local-kv-store raw-local-kv-store)
 
-                       local-snapshot-lsn
-                       (long
-                         (max
-                           0
-                           (long
-                             (if-let [kv-store
-                                      (installed-raw-local-kv-store
-                                        installed-state)]
-                               (read-ha-local-snapshot-current-lsn
-                                 kv-store)
-                               0))))
-
-                       local-payload-lsn
-                       (long
-                         (max
-                           0
-                           (long
-                             (if-let [kv-store
-                                      (installed-raw-local-kv-store
-                                        installed-state)]
-                               (try
-                                 (or
-                                   (i/get-value
-                                     kv-store
-                                     c/kv-info
-                                     c/wal-local-payload-lsn
-                                     :keyword
-                                     :data)
-                                   0)
-                                 (catch Throwable _
-                                   0))
-                               0))))
+                       [local-snapshot-lsn local-payload-lsn]
+                       (store/with-ha-local-store-read
+                         #(installed-snapshot-lsns
+                            (installed-raw-local-kv-store installed-state)
+                            read-ha-local-snapshot-current-lsn))
 
                        manifest-snapshot-lsn
                        (long

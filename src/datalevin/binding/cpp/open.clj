@@ -147,6 +147,14 @@
       (raise "Unable to read VERSION file"
              {:msg (.getMessage e)}))))
 
+(defn- missing-version! [dir]
+  (let [path (str dir)]
+    (raise "Cannot verify database compatibility in " path
+           ". The VERSION file is missing or empty. Restore the original "
+           "VERSION file from a matching backup. See "
+           "https://github.com/datalevin/datalevin/blob/master/doc/upgrade.md"
+           {:error :lmdb/missing-version :dir path})))
+
 ;; Earlier development builds used VERSION itself as the WAL fence.
 (def ^:private legacy-wal-storage-version "1.3.0")
 
@@ -260,7 +268,8 @@
       (protocol/ensure-exclusive-compat-lease! lease dir))))
 
 (defn- refresh-patch-version! [dir-file]
-  (let [version (read-version-file dir-file)]
+  (let [version (or (read-version-file dir-file)
+                    (missing-version! dir-file))]
     (when-not (or (= version c/version)
                   (= version legacy-wal-storage-version))
       (let [stored  (c/parse-version version)
@@ -644,7 +653,4 @@
                 (raise "Corrupt VERSION file" {:input version})))
             (open-persistent! new-lmdb dir dir-file db-file opts))
           :else
-          (raise "Database requires migration. Please follow instruction at "
-                 "https://github.com/datalevin/datalevin/blob/master/doc/upg"
-                 "rade.md"
-                 {:dir dir}))))))
+          (missing-version! dir))))))

@@ -214,9 +214,7 @@
   [kv raw dbi rows kt vt raw-view]
   (let [rows (mapv (fn [row]
                      (if dbi
-                       (let [^KVTxData r (l/->kv-tx-data row kt vt)]
-                         (l/kv-tx (.-op r) dbi (.-k r) (.-v r)
-                                  (.-kt r) (.-vt r) (.-flags r)))
+                       (l/->kv-tx-data row dbi kt vt)
                        (if (instance? DatomKVTxData row)
                          row
                          (l/->kv-tx-data row))))

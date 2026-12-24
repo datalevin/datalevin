@@ -2374,12 +2374,11 @@
         (raise "Internal datom transaction cannot use an explicit DBI"
                {:dbi-name dbi-name}))
       (.add out t))
-    (let [tx (if (instance? datalevin.lmdb.KVTxData t)
-               t
-               (if dbi-name
-                 (l/->kv-tx-data t kt vt)
-                 (l/->kv-tx-data t)))]
-      (.add out (ensure-tx-dbi dbi-name tx))))
+    (.add out (cond
+                (instance? datalevin.lmdb.KVTxData t)
+                (ensure-tx-dbi dbi-name t)
+                dbi-name (l/->kv-tx-data t dbi-name kt vt)
+                :else (l/->kv-tx-data t))))
   out)
 
 (defn- canonicalize-input-kvtxs

@@ -580,7 +580,8 @@
    :ha-leader-fencing-last-error
    :ha-demotion-drain-until-ms])
 
-(def ^:private ha-follower-state-clear-keys
+(def ha-follower-state-keys
+  "Follower progress published by the sync loop and cleared on shutdown."
   [:ha-local-last-applied-lsn
    :ha-local-persisted-lsn
    :ha-local-last-persisted-applied-ms
@@ -638,7 +639,7 @@
     ha-authority-observation-clear-keys
     ha-clock-skew-clear-keys
     ha-leader-state-clear-keys
-    ha-follower-state-clear-keys
+    ha-follower-state-keys
     ha-promotion-state-clear-keys
     ha-runtime-loop-clear-keys)))
 

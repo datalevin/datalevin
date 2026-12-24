@@ -465,6 +465,8 @@
     txs))
 
 (defn ->kv-tx-data
+  "Normalize a transaction row. With explicit types, the row omits the DBI
+  name. Supply it separately when combining rows from multiple DBIs."
   ([x]
    (if (kv-txable? x)
      x
@@ -483,11 +485,13 @@
                     (when (< 6 cnt) (.nth tx 6))))
        (raise "Invalid KV transaction data " x {}))))
   ([x kt vt]
+   (->kv-tx-data x nil kt vt))
+  ([x dbi-name kt vt]
    (if (vector? x)
      (let [tx  ^IPersistentVector x
            cnt (.length tx)]
        (KVTxData. (.nth tx 0)
-                  nil
+                  dbi-name
                   (.nth tx 1)
                   (when (< 2 cnt) (.nth tx 2))
                   kt

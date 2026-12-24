@@ -1,5 +1,16 @@
 # Datalevin Database Upgrade
 
+## Missing or empty VERSION file
+
+If `data.mdb` exists but `VERSION` is absent or blank, Datalevin stops
+with `:lmdb/missing-version`. The native file header alone cannot tell
+Datalevin which release wrote the database or whether migration is needed.
+
+Restore the original `VERSION` file from a matching backup or restore the
+complete database directory. Do not guess the version or stamp the database
+with the installed release. For a database created before version tracking,
+follow the manual migration instructions below.
+
 ## Datalevin 1.2.0: native storage migration
 
 Upgrading from dtlvnative 0.19.x to 1.1.1 requires rebuilding existing
