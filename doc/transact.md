@@ -156,6 +156,11 @@ those opens before entering the callback.
 The server releases the reader on close or disconnect. The default maximum
 lifetime is 60 seconds, configurable with `:read-transaction-timeout-ms`.
 
+On consensus HA databases, ordinary reads use the leader. Pass a positive
+WAL position in `[db conn {:ha-min-lsn n}]` to allow a confirmed snapshot
+on the selected endpoint, including a synchronized follower. See
+[reading from a follower](ha.md#reading-from-a-follower).
+
 The client can renew an expired session before the callback starts.
 After opening, it stays on one server and socket. If the connection breaks
 or the reader expires, the transaction fails with

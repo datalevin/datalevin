@@ -12,6 +12,7 @@
   (:refer-clojure :exclude [sync])
   (:require
    [datalevin.client-op :as cop]
+   [datalevin.client.response :as response]
    [datalevin.client.snapshot :as snapshot]
    [datalevin.util :as u :refer [ deftype+ raise]]
    [datalevin.constants :as c]
@@ -221,24 +222,17 @@
     (str/replace-first s #"(dtlv://.+):(.+)@" "$1:***@")
     s))
 
-(defn- request-datoms
-  [client req datoms]
+(defn- batch-mode [items]
+  (if (< (count items) ^long c/+wire-datom-batch-size+) :request :copy-in))
+
+(defn- request-datoms [client req items]
   (if (= :copy-in (:mode req))
-    (cl/copy-in client req datoms c/+wire-datom-batch-size+)
+    (cl/copy-in client req items c/+wire-datom-batch-size+)
     (cl/request client req)))
 
-(defn- cached-ha-member-endpoints
-  [db-info-or-opts]
-  (let [opts (cond
-               (and (instance? clojure.lang.IDeref db-info-or-opts)
-                    (map? @db-info-or-opts))
-               (or (:opts @db-info-or-opts) @db-info-or-opts)
-
-               (map? db-info-or-opts)
-               (or (:opts db-info-or-opts) db-info-or-opts)
-
-               :else
-               nil)]
+(defn- cached-ha-member-endpoints [source]
+  (let [info (if (instance? clojure.lang.IDeref source) @source source)
+        opts (or (:opts info) info)]
     (->> (:ha-members opts)
          (keep :endpoint)
          distinct
@@ -268,6 +262,14 @@
       (#'cl/disable-ha-write-retry! active-client))
     active-client))
 
+(defn- open-ha-transaction! [client tx-client request-type db-name]
+  (#'cl/sync-ha-routing! client tx-client)
+  (#'request-ha-open tx-client {:type request-type
+                               :args [db-name]
+                               :writing? false})
+  (#'cl/sync-ha-routing! tx-client client)
+  (disable-ha-transaction-retry! tx-client))
+
 (defn- enable-ha-transaction-retry!
   [routing-client]
   (let [active-client (#'cl/active-ha-request-client routing-client)]
@@ -293,115 +295,61 @@
     (finally
       (enable-ha-transaction-retry! routing-client))))
 
+(defn- with-client-op [req payload response-kind]
+  (assoc req
+         :client-op-id (cop/new-client-op-id)
+         :client-op-hash (cop/request-hash payload)
+         :client-op-response-kind response-kind))
+
+(defn- send-write!
+  "Reuse the original request and payload for a replay. Only a write with
+  a client operation ID can be retried after a lost response."
+  [client req ha-source send!]
+  (let [{:keys [type message err-data] :as reply}
+        (try
+          (send! client req)
+          (catch Exception e
+            (or (when (:client-op-id req)
+                  (retry-ha-transport-failure
+                    client req send! (cached-ha-member-endpoints ha-source) e))
+                (throw e))))]
+    (when (and (= :error-response type)
+               (:resized err-data))
+      (raise message err-data))
+    reply))
+
+(defn- write-result [client req send! {:keys [type message err-data] :as reply}]
+  (if (= :error-response type)
+    (cl/retry-ha-write-request client req message err-data send!)
+    (response/request-result req reply)))
+
 (defn- load-datoms*
-  ([client db-name datoms datom-type simulated?]
-   (load-datoms* client db-name datoms datom-type simulated? false nil))
-  ([client db-name datoms datom-type simulated? writing?]
-   (load-datoms* client db-name datoms datom-type simulated? writing? nil))
   ([client db-name datoms datom-type simulated? writing? ha-source]
    (load-datoms* client db-name datoms datom-type simulated? writing? ha-source
                  request-datoms))
   ([client db-name datoms datom-type simulated? writing? ha-source send-fn]
-   (cl/call-with-request client
-                         {:type (case datom-type :txs :tx-data :txs+info
-                                  :tx-data+db-info
-                                      :txs-ack :tx-data-ack :load-datoms)
-                          :args [db-name] :writing? writing?}
-                         (fn []
-                           (let [tx? (#{:txs :txs+info :txs-ack} datom-type)
-                                 t
-                                 (case datom-type
-                                   :txs      :tx-data
-                                   :txs+info :tx-data+db-info
-                                   :txs-ack  :tx-data-ack
-                                   :load-datoms)
-                                 client-op-id
-                                 (when (and tx?
-                                            (not simulated?))
-                                   (cop/new-client-op-id))
-                                 client-op-hash
-                                 (when client-op-id
-                                   (cop/request-hash
-                                     (cop/tx-request-payload
-                                       t
-                                       db-name
-                                       datoms
-                                       simulated?)))
-                                 response-kind
-                                 (case t
-                                   :tx-data-ack
-                                   cop/tx-data-ack-response-kind
-
-                                   :tx-data+db-info
-                                   cop/tx-data+db-info-response-kind
-
-                                   :tx-data
-                                   cop/tx-data-response-kind
-
-                                   nil)
-                                 req
-                                 (if
-                                   (<
-                                     (count datoms)
-                                     ^long
-                                     c/+wire-datom-batch-size+)
-                                   (cond->
-                                     {:type t
-                                      :mode :request
-                                      :writing? writing?
-                                      :args
-                                      (if tx?
-                                        [db-name datoms simulated?]
-                                        [db-name datoms])}
-                                     client-op-id
-                                     (assoc
-                                       :client-op-id   client-op-id
-                                       :client-op-hash client-op-hash
-                                       :client-op-response-kind
-                                       response-kind))
-                                   (cond->
-                                     {:type t
-                                      :mode :copy-in
-                                      :writing? writing?
-                                      :args
-                                      (if tx?
-                                        [db-name simulated?]
-                                        [db-name])}
-                                     client-op-id
-                                     (assoc
-                                       :client-op-id   client-op-id
-                                       :client-op-hash client-op-hash
-                                       :client-op-response-kind
-                                       response-kind)))
-                                 request-fn
-                                 (fn [retry-client req]
-                                   (send-fn retry-client req datoms))
-                                 response
-                                 (try
-                                   (request-fn client req)
-                                   (catch Exception e
-                                     (or
-                                       (and
-                                         client-op-id
-                                         (retry-ha-transport-failure
-                                           client
-                                           req
-                                           request-fn
-                                           (cached-ha-member-endpoints
-                                             ha-source)
-                                           e))
-                                       (throw e))))
-                                 {:keys [type message result err-data]}
-                                 response]
-                             (if (= type :error-response)
-                               (if (:resized err-data)
-                                 (raise message err-data)
-                                 (cl/retry-ha-write-request
-                                   client req message err-data request-fn))
-                               (if tx? (cl/decode-tx-response response)
-                                 result)))))))
-
-
+   (let [[op response-kind]
+         (case datom-type
+           :txs+info [:tx-data+db-info cop/tx-data+db-info-response-kind]
+           :txs-ack  [:tx-data-ack cop/tx-data-ack-response-kind]
+           :raw      [:load-datoms nil])
+         base {:type op :args [db-name] :writing? writing?}]
+     (cl/call-with-request
+       client base
+       (fn []
+         (let [mode  (batch-mode datoms)
+               args  (cond-> [db-name]
+                       (= mode :request) (conj datoms)
+                       response-kind (conj simulated?))
+               req   (cond-> (assoc base :mode mode :args args)
+                       (and response-kind
+                            (not simulated?))
+                       (with-client-op
+                         (cop/tx-request-payload op db-name datoms simulated?)
+                         response-kind))
+               send! #(send-fn %1 %2 datoms)]
+           (write-result client req send!
+                         (send-write! client req ha-source send!))))))))
 
 ;; remote datalog db
 
@@ -655,41 +603,34 @@
 (defn- prepared-write-request
   [client db-name ^datalevin.prepared.Request request input tx-meta writing?
    db-info]
-  (let [args      (assoc (.-args request) 2 {:input input :tx-meta tx-meta})
-        normalize #(if (contains? % :tx-data) % (cl/decode-tx-response %))]
-    (cl/call-with-request client {:type :tx-data-prepared :args args
-                                  :writing? writing?}
+  (let [args (assoc (.-args request) 2 {:input input :tx-meta tx-meta})
+        base {:type :tx-data-prepared :args args :writing? writing?}]
+    (cl/call-with-request
+      client base
       (fn []
-        (let [req  (with-meta {:type :tx-data-prepared :args args
-                               :writing? writing?
-                               :client-op-id (cop/new-client-op-id)
-                               :client-op-hash (cop/request-hash
-                                                 [:tx-data-prepared db-name
-                                                  (force
-                                                    (::txwire/definition-hash
-                                                      (.-metadata request)))
-                                                  input tx-meta])
-                               :client-op-response-kind
-                                 cop/tx-data+db-info-response-kind}
-                              (.-metadata request))
-              send (fn [client req] (cl/request client req))
-              response
-              (try (send client req)
-                   (catch Exception e
-                     (or (retry-ha-transport-failure
-                           client req send
-                           (cached-ha-member-endpoints db-info) e)
-                         (throw e))))]
-          (if (= :error-response (:type response))
-            (let [data (:err-data response)]
-              (cond
-                (= :prepared/unsupported (:error data))
-                (load-datoms* client db-name (txwire/materialize request input)
-                              :txs+info false writing? db-info)
-                (:resized data) (raise (:message response) data)
-                :else (cl/retry-ha-write-request client req (:message response)
-                                                 data send)))
-            (normalize response)))))))
+        (let [metadata (.-metadata request)
+              payload  [:tx-data-prepared db-name
+                        (force (::txwire/definition-hash metadata))
+                        input tx-meta]
+              req      (with-client-op (with-meta base metadata) payload
+                                       cop/tx-data+db-info-response-kind)
+              reply    (send-write! client req db-info cl/request)]
+          (if (and (= :error-response (:type reply))
+                   (= :prepared/unsupported (get-in reply [:err-data :error])))
+            (load-datoms* client db-name (txwire/materialize request input)
+                          :txs+info false writing? db-info)
+            (write-result client req cl/request reply)))))))
+
+(defn- transaction-with-db-info!
+  [cache read-floor-tx simulated? send!]
+  (let [execute (fn []
+                  (let [result (send!)]
+                    (update-read-floor-tx! read-floor-tx
+                                           (get-in result [:db-info :max-tx]))
+                    result))]
+    (if simulated?
+      (execute)
+      (metadata-write! cache execute #(with-db-info %1 (:db-info %2)) false))))
 
 (deftype+ DatalogStore [^String uri
                        ^String db-name
@@ -862,7 +803,7 @@
                      ;; without their add/retract flag. Use the wire's native
                      ;; vector encoding for both request and copy-in loads.
                      #(load-datoms* client db-name (vec datoms)
-                                    :raw false writing?)))
+                                    :raw false writing? nil)))
 
   (defremote-forward (datalog-request read-floor-tx client)
     (fetch [_ datom])
@@ -915,12 +856,10 @@
     (when-not (= db-name (first (.-args ^datalevin.prepared.Request request)))
       (raise "Prepared write target is a different database"
              {:error :prepared/database-mismatch}))
-    (metadata-write! metadata-cache
-      #(let [result (prepared-write-request client db-name request input tx-meta
-                                            writing? open-db-info)]
-         (update-read-floor-tx! read-floor-tx
-                                (get-in result [:db-info :max-tx])) result)
-      #(with-db-info %1 (:db-info %2)) false))
+    (transaction-with-db-info!
+      metadata-cache read-floor-tx false
+      #(prepared-write-request client db-name request input tx-meta
+                               writing? open-db-info)))
 
   IRemoteDB
   (defremote-forward (datalog-request read-floor-tx client)
@@ -951,35 +890,20 @@
         info)))
 
   (tx-data [_ data simulated?]
-    (let [execute #(let [result (load-datoms* client db-name data :txs+info
-                                              simulated?
-                                             writing? open-db-info)]
-                     (update-read-floor-tx! read-floor-tx
-                                            (get-in result [:db-info :max-tx]))
-                     result)]
-      (if simulated?
-        (execute)
-        (metadata-write! metadata-cache execute
-                         #(with-db-info %1 (:db-info %2)) false))))
+    (transaction-with-db-info!
+      metadata-cache read-floor-tx simulated?
+      #(load-datoms* client db-name data :txs+info simulated? writing?
+                     open-db-info)))
 
   (tx-data-ack [_ data]
-    (metadata-write! metadata-cache
-                     #(let [result (load-datoms* client db-name data :txs-ack
-                                                 false
-                                                writing? open-db-info)]
-                        (update-read-floor-tx!
-                          read-floor-tx (get-in result [:db-info :max-tx]))
-                        result)
-                     #(with-db-info %1 (:db-info %2)) false))
+    (transaction-with-db-info!
+      metadata-cache read-floor-tx false
+      #(load-datoms* client db-name data :txs-ack false writing? open-db-info)))
 
   (open-transact [this]
     (snapshot/assert-writable! this)
-    (#'cl/sync-ha-routing! client tx-client)
-    (#'request-ha-open tx-client {:type :open-transact
-                                  :args [db-name]
-                                  :writing? false})
-    (#'cl/sync-ha-routing! tx-client client)
-    (let [active-client (disable-ha-transaction-retry! tx-client)]
+    (let [active-client
+          (open-ha-transaction! client tx-client :open-transact db-name)]
       (DatalogStore. uri db-name active-client active-client
                      (volatile! :remote-dl-mutex) true
                      (volatile! nil)
@@ -1412,39 +1336,14 @@
 
 (defn- update-kv-request
   [client open-db-opts writing? args metadata]
-  (cl/call-with-request client {:type :update-kv :args args :writing? writing?}
-                        (fn []
-                          (let [req        (with-meta
-                                             {:type :update-kv
-                                              :writing? writing?
-                                              :args args
-                                              :client-op-id
-                                                (cop/new-client-op-id)
-                                              :client-op-hash (cop/request-hash
-                                                                [:update-kv
-                                                                 args])
-                                              :client-op-response-kind
-                                                cop/kv-result-response-kind}
-                                             metadata)
-                                request-fn (fn [client req]
-                                             (cl/request client req))
-                                {:keys [type message result err-data]}
-                                (try
-                                  (request-fn client req)
-                                  (catch Exception e
-                                    (or (retry-ha-transport-failure
-                                         client req request-fn
-                                         (cached-ha-member-endpoints
-                                           open-db-opts) e)
-                                        (throw e))))]
-                            (if (= type :error-response)
-                              (if (:resized err-data)
-                                (raise message err-data)
-                                (cl/retry-ha-write-request client req message
-                                                           err-data request-fn))
-                              result)))))
-
-
+  (let [base {:type :update-kv :args args :writing? writing?}]
+    (cl/call-with-request
+      client base
+      (fn []
+        (let [req (with-client-op (with-meta base metadata) [:update-kv args]
+                                  cop/kv-result-response-kind)]
+          (write-result client req cl/request
+                        (send-write! client req open-db-opts cl/request)))))))
 
 (deftype+ KVStore [^String uri
                   ^String db-name
@@ -1588,12 +1487,8 @@
 
   (open-transact-kv [this]
     (snapshot/assert-writable! this)
-    (#'cl/sync-ha-routing! client tx-client)
-    (#'request-ha-open tx-client {:type :open-transact-kv
-                               :args [db-name]
-                               :writing? false})
-    (#'cl/sync-ha-routing! tx-client client)
-    (let [active-client (disable-ha-transaction-retry! tx-client)]
+    (let [active-client
+          (open-ha-transaction! client tx-client :open-transact-kv db-name)]
       (->KVStore uri db-name active-client
                  (volatile! :remote-kv-mutex) true
                  open-db-opts
@@ -1614,59 +1509,31 @@
   (transact-kv [this dbi-name txs k-type]
     (.transact-kv this dbi-name txs k-type :data))
   (transact-kv [_ dbi-name txs k-type v-type]
-    (cl/call-with-request client {:type :transact-kv :args [db-name]
-                                  :writing? writing?}
-     (fn []
-    (let [txs            (l/expand-datom-kv-txs txs)
-          client-op-id   (when writing? (cop/new-client-op-id))
-          client-op-hash (when client-op-id
-                           (cop/request-hash
-                            (cop/kv-request-payload db-name dbi-name txs
-                                                    k-type v-type)))
-          base-req       (if (< (count txs) ^long c/+wire-datom-batch-size+)
-                           {:type     :transact-kv
-                            :mode     :request
-                            :writing? writing?
-                            :args     [db-name dbi-name txs k-type v-type]}
-                           {:type     :transact-kv
-                            :mode     :copy-in
-                            :writing? writing?
-                            ;; Keep arg positions aligned with :request mode.
-                            ;; Slot 2 is reserved for txs when they travel
-                            ;; in-band.
-                            :args     [db-name dbi-name nil k-type v-type]})
-          req            (cond-> base-req
-                           client-op-id
-                           (assoc :client-op-id client-op-id
-                                  :client-op-hash client-op-hash
-                                  :client-op-response-kind
-                                  (if (= :request (:mode base-req))
-                                    cop/kv-result-response-kind
-                                    cop/command-complete-response-kind)))
-          request-fn     (fn [retry-client retry-req]
-                           (if (= :copy-in (:mode retry-req))
-                             (cl/copy-in retry-client retry-req txs
-                                         c/+wire-datom-batch-size+)
-                             (cl/request retry-client retry-req)))
-          {:keys [type message err-data]}
-          (try
-            (request-fn client req)
-            (catch Exception e
-              (or (and client-op-id
-                       (retry-ha-transport-failure
-                        client
-                        req
-                        request-fn
-                        (cached-ha-member-endpoints open-db-opts)
-                        e)
-                       {:type :command-complete})
-                  (throw e))))]
-      (when (= type :error-response)
-        (if (:resized err-data)
-          (raise message err-data)
-          (if (cl/retryable-ha-write-reject? err-data)
-            (cl/retry-ha-write-request client req message err-data request-fn)
-            (raise "Error transacting kv to server:" message {:uri uri}))))))))
+    (let [base {:type :transact-kv :args [db-name] :writing? writing?}]
+      (cl/call-with-request
+        client base
+        (fn []
+          (let [txs     (l/expand-datom-kv-txs txs)
+                mode    (batch-mode txs)
+                inline? (= mode :request)
+                ;; Keep the txs slot even when the payload travels separately.
+                args    [db-name dbi-name (when inline? txs) k-type v-type]
+                req     (cond-> (assoc base :mode mode :args args)
+                          writing?
+                          (with-client-op
+                            (cop/kv-request-payload
+                              db-name dbi-name txs k-type v-type)
+                            (if inline?
+                              cop/kv-result-response-kind
+                              cop/command-complete-response-kind)))
+                send!   #(request-datoms %1 %2 txs)
+                {:keys [type message err-data]}
+                (send-write! client req open-db-opts send!)]
+            (when (= type :error-response)
+              (if (cl/retryable-ha-write-reject? err-data)
+                (cl/retry-ha-write-request client req message err-data send!)
+                (raise "Error transacting kv to server:" message
+                       {:uri uri}))))))))
 
   (i/def-kv-read-defaults)
 
@@ -1795,21 +1662,23 @@
    (KVStore. uri db-name client tx-client write-txn writing? open-db-opts
              owns-client? closed? nil)))
 
-(defn read-transaction [store f]
-  (if (instance? DatalogStore store)
-    (let [^DatalogStore s store]
-      (i/check-remote-read-open! s)
-      (cl/with-read-transaction
-        (.-client s) (.-db-name s) c/db-store-datalog (.-writing? s)
-        (current-read-floor-tx (.-read-floor-tx s)) f))
-    (let [^KVStore s store]
-      (when (.get ^AtomicBoolean (.-closed? s))
-        (raise "Database is closed" {:type :lmdb/closed}))
-      (cl/with-read-transaction
-        (.-client s) (.-db-name s)
-        (if (.-read-floor-tx s) c/db-store-datalog c/db-store-kv)
-        (.-writing? s)
-        (some-> (.-read-floor-tx s) current-read-floor-tx) f))))
+(defn read-transaction
+  ([store f] (read-transaction store nil f))
+  ([store min-lsn f]
+   (if (instance? DatalogStore store)
+     (let [^DatalogStore s store]
+       (i/check-remote-read-open! s)
+       (cl/with-read-transaction
+         (.-client s) (.-db-name s) c/db-store-datalog (.-writing? s)
+         (current-read-floor-tx (.-read-floor-tx s)) min-lsn f))
+     (let [^KVStore s store]
+       (when (.get ^AtomicBoolean (.-closed? s))
+         (raise "Database is closed" {:type :lmdb/closed}))
+       (cl/with-read-transaction
+         (.-client s) (.-db-name s)
+         (if (.-read-floor-tx s) c/db-store-datalog c/db-store-kv)
+         (.-writing? s)
+         (some-> (.-read-floor-tx s) current-read-floor-tx) min-lsn f)))))
 
 (defn datalog-kv
   "Return a KV view sharing a remote Datalog store's clients and transaction."

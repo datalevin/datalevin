@@ -268,7 +268,7 @@
           (prepare-retry-client
             req retry-context host port disconnect-fn new-client-fn ops)]
       (try
-        (let [{:keys [type message result err-data] :as response}
+        (let [{:keys [type message err-data] :as response}
               (request-fn client req)]
           (cr/response! req response)
           (if (= type :error-response)
@@ -276,12 +276,7 @@
              :message  message
              :err-data err-data}
             {:kind   :success
-             ;; Copy-out transaction metadata lives outside :result. Decode
-             ;; it before the retry API discards the response envelope.
-             :result (if (#{:tx-data :tx-data+db-info :tx-data-ack
-                            :tx-data-prepared} (:type req))
-                       (response/decode-tx-response response)
-                       result)}))
+             :result (response/request-result req response)}))
         (catch Exception e
           (cr/failed-exchange! req)
           (when cached?

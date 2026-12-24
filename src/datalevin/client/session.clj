@@ -52,10 +52,31 @@
                 (not (contains? (ex-data e) :msg)))
         (throw e)))))
 
+(defn- checkout-current
+  "A concurrent renewal can retire the pool while checkout waits. Return nil
+  to retry against its replacement before sending a request."
+  [client pool read? {:keys [checkout get-pool]}]
+  (try
+    (checkout pool read?)
+    (catch Exception e
+      (cr/rethrow-interrupted! e)
+      (when (identical? (get-pool client) pool)
+        (throw e))
+      nil)))
+
 (defn- exchange!
   [conn req host port {:keys [send-n-receive close reserve-reader?]}]
   (try
     (let [reply (send-n-receive conn req)]
+      ;; Older servers may accept the open but ignore the requested floor.
+      (when (and reserve-reader?
+                 (:ha-min-lsn req)
+                 (= :command-complete (:type reply)))
+        (let [lsn (get-in reply [:result :ha-snapshot-lsn])]
+          (when-not (and (pos-int? lsn)
+                         (<= (long (:ha-min-lsn req)) (long lsn)))
+            (raise "Server did not confirm the requested LSN floor"
+                   {:error :ha/read-unsupported}))))
       (when (and reserve-reader?
                  (not (#{:command-complete :error-response :reopen :reconnect}
                         (:type reply))))
@@ -88,7 +109,7 @@
 
 (defn request-bound!
   [client req host port
-   {:keys [get-pool checkout release-connection renew!
+   {:keys [get-pool release-connection renew!
            open-database admin-support-for-pool? ensure-admin-support!
            reserve-reader?]
     :as ops}]
@@ -103,19 +124,7 @@
         (file-copy/reset-before-request! file-copy/*receiver*))
       (when admin? (ensure-admin-support! client req))
       (let [pool' (get-pool client)
-            ;; A read can retry after EOF; mutations still probe idle
-            ;; sockets before sending anything with an ambiguous outcome.
-            conn
-            (try
-              (checkout pool' read?)
-              (catch Exception e
-                (cr/rethrow-interrupted! e)
-                ;; A concurrent renewal can retire the
-                ;; observed pool while checkout waits.
-                ;; No request was sent; use the new pool.
-                (when (identical? (get-pool client) pool')
-                  (throw e))
-                nil))
+            conn  (checkout-current client pool' read? ops)
             res
             (try
               (when (and conn
@@ -124,7 +133,9 @@
                 (let [reply (request-on-connection! conn req host port ops)]
                   (if (and reserve-reader?
                            (= :command-complete (:type reply)))
-                    (let [reader {:pool pool' :connection conn}
+                    (let [reader (assoc (select-keys (:result reply)
+                                                     [:ha-snapshot-lsn])
+                                        :pool pool' :connection conn)
                           result (assoc reply :result reader)]
                       (vreset! reserved? true)
                       result)
@@ -178,17 +189,13 @@
 
 (defn copy-in!
   [client req data batch-size
-   {:keys [get-pool checkout send-n-receive close release-connection copy-in*
-           renew! open-database]}]
+   {:keys [get-pool send-n-receive close release-connection copy-in*
+           renew! open-database]
+    :as ops}]
   (loop [busy-delay-ms 25]
     (cr/check! :copy-in)
     (let [pool' (get-pool client)
-          conn  (try (checkout pool' false)
-                     (catch Exception e
-                       (cr/rethrow-interrupted! e)
-                       (when (identical? (get-pool client) pool')
-                         (throw e))
-                       nil))
+          conn  (checkout-current client pool' false ops)
           result
           (when conn
             (try

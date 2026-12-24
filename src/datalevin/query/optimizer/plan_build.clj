@@ -296,7 +296,12 @@
   (let [width (+ (count base-plans) (count groups))
         extend
         (fn [plans prev-key prev-key-set prev-plan]
-          (let [useful? (:prefix-opportunity prev-plan)]
+          ;; Every outgoing edge checks the same prefix bindings.
+          (let [useful?   (:prefix-opportunity prev-plan)
+                prev-plan (if (::join/bindings prev-plan)
+                            prev-plan
+                            (assoc prev-plan ::join/bindings
+                                   (join/plan-bindings prev-plan)))]
             (visit-edges
               (fn [plans ^SearchEdge edge]
                 (let [link-e (.-source edge)
@@ -491,7 +496,8 @@
   (loop [i     n-1
          plan  finish
          plans ()]
-    (let [stage (dissoc plan ::join/key-sources ::population/context
+    (let [stage (dissoc plan ::join/key-sources ::join/bindings
+                        ::population/context
                         ::placement/entries ::memo/check-sites
                         ::memo/rival ::secondary? ::parent)]
       (if (zero? i)

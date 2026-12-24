@@ -178,7 +178,13 @@
       (do
         (log-handled-request-error! e)
         (try
-          (error-response skey (ex-message e) data)
+          ;; An explicit reader retains its publication guard across requests.
+          ;; Rechecking the rejection itself would hide it behind a socket EOF.
+          (if (and connection/*before-response-send*
+                   (= :ha/read-rejected (:error data)))
+            (binding [connection/*before-response-send* nil]
+              (error-response skey (ex-message e) data))
+            (error-response skey (ex-message e) data))
           (catch Exception response-e
             (when-not (client-disconnect? response-e)
               (log/error response-e "Failed to send error response"))

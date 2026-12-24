@@ -514,8 +514,8 @@ Only usable for debug output.
 
 (defn with-read-transaction-fn
   "Call f with the view described by [[with-read-transaction]]."
-  [source f]
-  (conn/read-transaction source f))
+  ([source f] (conn/read-transaction source f))
+  ([source opts f] (conn/read-transaction source opts f)))
 
 (defmacro with-read-transaction
   "Read one consistent revision of a local or remote database on the current
@@ -544,9 +544,15 @@ Only usable for debug output.
   Remote reads reserve one pooled connection for the callback. Use the same
   client and database for all reads. Loss of the connection or expiration
   of the server's reader ends the snapshot with :transaction/snapshot-lost.
-  The body is never replayed."
-  [[view source] & body]
-  `(with-read-transaction-fn ~source (fn [~view] ~@body)))
+  The body is never replayed.
+
+  On a consensus HA connection, [db conn {:ha-min-lsn n}] requests a
+  confirmed snapshot at or beyond positive payload LSN n on this endpoint.
+  This explicitly allows a synchronized follower. No endpoint fallback."
+  [[view source & options] & body]
+  (when (next options)
+    (throw (IllegalArgumentException. "Expected [view source opts?]")))
+  `(with-read-transaction-fn ~source ~@options (fn [~view] ~@body)))
 (u/import-macro conn/with-conn)
 (u/import-macro conn/with-kv)
 

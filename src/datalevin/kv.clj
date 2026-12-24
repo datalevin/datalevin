@@ -776,6 +776,18 @@
     (.-db ^KVLMDB db)
     db))
 
+(defn with-metadata-reader
+  "Keep grouped native metadata lookups on one LMDB revision. Nested reads
+  borrow the same thread reader. Staged copies have no query resources."
+  [store f]
+  (let [raw (raw-lmdb store)]
+    (if (and (instance? datalevin.binding.cpp.CppLMDB raw)
+             (not (l/writing? raw)))
+      (let [reader (i/get-rtx raw)]
+        (try (f)
+             (finally (when reader (i/return-rtx raw reader)))))
+      (f))))
+
 (defn ^:no-doc environment-view
   "Borrow the environment for shared indexes. Its lifetime extends past
   any individual transaction or client handle."

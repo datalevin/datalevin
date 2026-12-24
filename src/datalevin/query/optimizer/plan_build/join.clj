@@ -87,43 +87,44 @@
       (let [rows (or (:result init) (:sample init))]
         (when (seq rows) rows)))))
 
+(defn plan-bindings
+  "Relation keys visible at the end of a plan. Attribute aliases identify
+  storage columns but do not supply additional query variables."
+  [plan]
+  (or (::bindings plan)
+      (into #{} (keep col-var) (:cols (peek (:steps plan))))))
+
 (defn prepare-join-targets
   "Describe each base scan once for repeated use during join enumeration."
   ([bases] (prepare-join-targets bases nil))
   ([bases nodes]
-   (update-vals bases
-                (fn [base]
-                  (let [layout (assoc base ::merge-layout
-                                      (merge-cost-layout (:steps base))
-                                           ::value-columns
-                                      (value-columns base))]
-                    (if-let [rows (dimension-range-keys base nodes)]
-                      (assoc layout ::filtered-keys rows)
-                      layout))))))
+   (update-vals
+     bases
+     (fn [base]
+       (let [rows (dimension-range-keys base nodes)]
+         (cond-> (assoc base
+                        ::bindings (plan-bindings base)
+                        ::merge-layout (merge-cost-layout (:steps base))
+                        ::value-columns (value-columns base))
+           rows (assoc ::filtered-keys rows)))))))
 
 (defn- multi-key-divisor
   "Estimate selectivity contributed by additional equality keys.
   Full independence is too aggressive for graph data, so each extra key
   contributes the square root of its observed value-domain cardinality."
   [db link-e link prev-plan new-base-plan ledger]
-  (let [in-cols     (:cols (peek (:steps prev-plan)))
-        primary-var (case (:type link)
+  (let [primary-var (case (:type link)
                       :val-eq (:var link)
                       :_ref   link-e
                       :ref    (:tgt link)
                       nil)
         columns     (or (::value-columns new-base-plan)
                         (value-columns new-base-plan))
-        ;; With several target columns, index the input once instead of
-        ;; resolving its column variables separately for each equality.
-        input-vars  (when (< 1 (count columns))
-                      (into #{} (map col-var) in-cols))]
+        input-vars  (when (seq columns) (plan-bindings prev-plan))]
     (reduce
       (fn [^double d [v a]]
         (if (and (not= v primary-var)
-                 (if input-vars
-                   (contains? input-vars v)
-                   (some #(= v (col-var %)) in-cols)))
+                 (contains? input-vars v))
           (let [keys (evidence/distinct-values db ledger a v)]
             (* d (Math/sqrt (double (max 1 (long (or keys 1)))))))
           d))
@@ -747,10 +748,9 @@
           (add-plan-cost
             (estimate-link-cost size e-size)
             (if (< 1 (count steps))
-              (let [target (:tgt link)
-                    cols   (cond-> input-cols
-                             (nil? (find-index target input-cols))
-                             (conj target))]
+              ;; The cost only tests membership. Appending an already
+              ;; bound target has no effect on the price.
+              (let [cols (conj input-cols (:tgt link))]
                 (truncate-estimate
                   (prepared-merge-scan-cost cols layout e-size)))
               0)))]

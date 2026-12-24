@@ -72,27 +72,39 @@
 
 (defn read-transaction
   "Call f with a DB or KV handle under one read transaction."
-  [source f]
-  (let [view  (if (instance? clojure.lang.IDeref source) @source source)
-        db?   (instance? DB view)
-        store (when db? (.-store ^DB view))
-        lmdb  (if (instance? Store store) (.-lmdb ^Store store)
-                  (or store view))
-        raw   (kv/raw-lmdb lmdb)]
-    (cond
-      (instance? datalevin.client.snapshot.RemoteView raw)
-      (r/read-transaction raw #(f view))
+  ([source f] (read-transaction source nil f))
+  ([source opts f]
+   (when-not (or (nil? opts)
+                 (= {} opts)
+                 (and (map? opts)
+                      (= #{:ha-min-lsn} (set (keys opts)))
+                      (pos-int? (:ha-min-lsn opts))))
+     (raise "Expected a positive :ha-min-lsn"
+            {:error :transaction/invalid-read-options}))
+   (let [view  (if (instance? clojure.lang.IDeref source) @source source)
+         db?   (instance? DB view)
+         store (when db? (.-store ^DB view))
+         lmdb  (if (instance? Store store) (.-lmdb ^Store store)
+                   (or store view))
+         raw   (kv/raw-lmdb lmdb)]
+     (cond
+       (instance? datalevin.client.snapshot.RemoteView raw)
+       (r/read-transaction raw (:ha-min-lsn opts) #(f view))
 
-      (instance? CppLMDB raw)
-      (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
-        (i/check-ready lmdb)
-        (if db?
-          (db/with-read-view view true run)
-          (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))
+       (:ha-min-lsn opts)
+       (raise "An LSN floor requires a remote HA connection"
+              {:error :ha/read-unsupported})
 
-      :else
-      (raise "A read transaction requires a connection, DB or KV"
-             {:error :transaction/unsupported-read-source}))))
+       (instance? CppLMDB raw)
+       (let [run #(l/with-read-cursors lmdb (fn [] (f view)))]
+         (i/check-ready lmdb)
+         (if db?
+           (db/with-read-view view true run)
+           (snapshot/with-reader lmdb (cache/cache-for-kv lmdb) nil true run)))
+
+       :else
+       (raise "A read transaction requires a connection, DB or KV"
+              {:error :transaction/unsupported-read-source})))))
 
 (defn ^:no-doc assert-writable! [conn]
   (db/assert-store-writable! (:store @conn)))

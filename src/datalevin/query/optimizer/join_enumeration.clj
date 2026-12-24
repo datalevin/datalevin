@@ -165,14 +165,20 @@
     ;; All extensions preserve the prefix. Compare only live target
     ;; bindings. An existence test can supply those from the prefix alone.
     (if-let [live (:required-vars demand)]
-      (let [visible (comp (map scan/col-var) (filter live))
-            kept    (into #{} visible (:cols (peek (:steps previous))))
-            target  (:cols (peek (:steps (.-base facts))))
-            props   (assoc complete :bindings (into kept visible target))]
+      (let [prefix (join/plan-bindings previous)
+            target (join/plan-bindings (.-base facts))
+            bound  (reduce (fn [vars v]
+                             (if (or (contains? target v)
+                                     (contains? prefix v))
+                               vars
+                               (disj vars v)))
+                           live live)
+            props  (assoc complete :bindings bound)]
         (cond-> [(assoc indexed :properties props)]
           hash? (conj (assoc hashed :properties props))
           semi? (conj (assoc semi :properties
-                             (assoc complete :bindings kept)))))
+                             (assoc complete :bindings
+                                    (into #{} (filter prefix) live))))))
       (if hash?
         (if semi? all-leaf expansions)
         (if semi? index-leaf index-only)))))

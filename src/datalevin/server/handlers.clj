@@ -28,6 +28,7 @@
    [datalevin.ha.control :as ctrl]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.kv.txlog :as kvtx]
    [datalevin.lmdb :as l]
    [datalevin.protocol :as p]
@@ -261,23 +262,29 @@
        :now-nanos                  (or now-nanos (System/nanoTime))})))
 
 (defn- ha-read-admission-error
-  [db-name state]
+  [db-name state follower?]
   (when (:ha-authority state)
     (let [role (:ha-role state)
           details
-          (if (= :leader role)
+          (if (or (= :leader role) follower?)
             (let [now-ms (System/currentTimeMillis)]
               (cond
                 (not (ha-auth/ha-authority-read-fresh? state now-ms))
-                (let [failure (ha-auth/ha-authority-read-failure-details
-                                state now-ms)]
-                  (assoc failure :reason (:reason failure)))
+                (ha-auth/ha-authority-read-failure-details state now-ms)
+
+                (:ha-db-identity-mismatch? state)
+                {:reason :db-identity-mismatch}
+
+                (:ha-membership-mismatch? state)
+                {:reason :membership-mismatch}
 
                 (true? (:ha-clock-skew-paused? state))
                 {:reason :clock-skew-paused
                  :ha-clock-skew-last-result (:ha-clock-skew-last-result state)}
 
-                (not= (:ha-node-id state) (:ha-authority-owner-node-id state))
+                (and (not follower?)
+                     (not= (:ha-node-id state)
+                           (:ha-authority-owner-node-id state)))
                 {:reason :owner-mismatch}
 
                 :else (ha-read-lease-error state now-ms)))
@@ -296,11 +303,21 @@
                 :retryable? true}
                details)))))
 
+(defn- follower-read? [state min-lsn]
+  (and (some? min-lsn)
+       (= :follower (:ha-role state))))
+
+(defn- requested-read-lsn [message]
+  (when (= :open-read-transaction (:type message))
+    (:ha-min-lsn message)))
+
 (defn- ensure-ha-read-floor!
   [deps server db-name writing? message dt-store]
   (when-not writing?
     (when-let [state (db-state deps server db-name)]
-      (when-let [err (ha-read-admission-error db-name state)]
+      (when-let [err (ha-read-admission-error
+                       db-name state
+                       (follower-read? state (requested-read-lsn message)))]
         (raise "HA read admission rejected" err))
       (when-let [min-tx (ha-read-min-tx message)]
         (let [min-tx       (long min-tx)
@@ -324,53 +341,114 @@
                       (get-in state [:ha-authority-lease :leader-endpoint])
                       :ha-retry-endpoints
                       (ha-read-retry-endpoints state)}))))
-      (when (and (instance? Store dt-store)
+      (when (and (instance? datalevin.interface.IStore dt-store)
                  (ha-runtime-read-state? state))
         (db/refresh-cache-if-stale dt-store))
       (when (:ha-authority state) state))))
 
-(defn- check-ha-read-publication!
-  [deps server db-name expected ^Store store]
-  ;; The payload and its watermark become visible in the same LMDB commit.
-  ;; The publisher's in-memory watermark can still lag the data just encoded.
-  (let [local     (long (or (i/get-value (kv/raw-lmdb (.-lmdb store)) c/kv-info
-                                         c/wal-local-payload-lsn :keyword :data)
-                            0))
-        ;; :db-state can be the connection's admission-time snapshot.
-        state     (get ((:dbs deps) server) db-name)
+(defn- payload-lsn ^long [^Store store]
+  (long (or (i/get-value (kv/raw-lmdb (.-lmdb store)) c/kv-info
+                         c/wal-local-payload-lsn :keyword :data)
+            0)))
+
+(defn- synced-follower? [state lease ^long local]
+  ;; A former leader can have a private tail. Require a successful replay
+  ;; from this term covering the payload, even if the LSN alone looks fresh.
+  (and (= :follower (:ha-role state))
+       (not (:ha-follower-degraded? state))
+       (nil? (:ha-follower-last-error state))
+       (integer? (:ha-last-authority-refresh-ms state))
+       (or (integer? (:ha-lease-local-deadline-nanos state))
+           (integer? (:ha-lease-local-deadline-ms state)))
+       (= (:ha-follower-last-applied-term state) (:term lease))
+       (= (:ha-follower-leader-endpoint state) (:leader-endpoint lease))
+       (some? (:leader-endpoint lease))
+       (not= (:ha-node-id state) (:leader-node-id lease))
+       (<= local (long (or (:ha-local-last-applied-lsn state) 0)))
+       (< local (long (or (:ha-follower-next-lsn state) 0)))))
+
+(defn- check-publication! [deps server db-name expected local min-lsn]
+  ;; Data stays pinned. Authority must still be live before every frame.
+  (let [state     (get ((:dbs deps) server) db-name)
         lease     (:ha-authority-lease state)
-        confirmed (:leader-last-applied-lsn lease)]
-    (when-let [err (ha-read-admission-error db-name state)]
+        confirmed (:leader-last-applied-lsn lease)
+        follower? (follower-read? expected min-lsn)]
+    (when-let [err (ha-read-admission-error db-name state follower?)]
       (raise "HA read admission rejected" err))
-    (when-not (and (sha/same-ha-runtime-state? state expected :ha-renew-loop-running?)
+    (when-not (and (sha/same-ha-runtime-state?
+                     state expected :ha-renew-loop-running?)
                    (some? (:db-identity lease))
                    (= (:ha-db-identity state) (:db-identity lease))
-                   (= (:ha-node-id state) (:leader-node-id lease))
+                   (= (:ha-authority-owner-node-id state)
+                      (:ha-authority-owner-node-id expected)
+                      (:leader-node-id lease))
                    (integer? (:term lease))
-                   (= (:ha-leader-term expected) (:ha-leader-term state)
+                   (= (:ha-authority-term expected)
                       (:ha-authority-term state) (:term lease))
+                   (if follower?
+                     (and (synced-follower? expected lease local)
+                          (synced-follower? state lease local))
+                     (= (:ha-leader-term expected) (:ha-leader-term state)
+                        (:term lease)))
                    (integer? confirmed)
-                   (<= local (long confirmed)))
+                   (<= (long local) (long confirmed)))
       (raise "HA read includes data without authority confirmation"
              {:error :ha/read-rejected :reason :unconfirmed-read
               :retryable? true :db-name db-name
               :ha-local-payload-lsn local :ha-confirmed-lsn confirmed
               :ha-retry-endpoints (ha-read-retry-endpoints state)}))))
 
+(defn- check-ha-read-publication! [deps server db-name expected store]
+  (check-publication! deps server db-name expected (payload-lsn store) nil))
+
+(defn- admitted-read [deps server db-name message store f]
+  (let [state   (ensure-ha-read-floor! deps server db-name false message store)
+        minimum (requested-read-lsn message)]
+    (when (and minimum
+               (not (and state
+                         (instance? Store store))))
+      (raise "An LSN floor requires a consensus HA database"
+             {:error :ha/read-unsupported :db-name db-name}))
+    (if (and state
+             (instance? Store store))
+      (let [local (payload-lsn store)]
+        (when (and minimum
+                   (< local (long minimum)))
+          (raise "HA snapshot is behind the requested LSN"
+                 {:error :ha/read-rejected :reason :read-lsn-not-satisfied
+                  :retryable? true :db-name db-name :ha-min-lsn minimum
+                  :ha-local-payload-lsn local}))
+        (binding [connection/*before-response-send*
+                  #(check-publication! deps server db-name state local minimum)]
+          (f local)))
+      (f nil))))
+
+(defn- with-pinned-read [deps server db-name message store f]
+  ;; Resolve the HA view first. Resolving it invalidates the thread reader.
+  ;; A KV-only open can leave the Datalog runtime inactive.
+  (let [db     (when (and (instance? Store store)
+                          (:get-db deps))
+                 ((:get-db deps) server db-name false))
+        source (or db (if (instance? Store store) (.-lmdb ^Store store) store))]
+    (d/with-read-transaction [_ source]
+      (binding [connection/*read-view* db
+                connection/*read-db*   db-name]
+        (admitted-read deps server db-name message store f)))))
+
 (defn- with-ha-read-floor
   [deps server db-name writing? message store f]
-  (let [expected (ensure-ha-read-floor! deps server db-name writing? message store)]
-    (if (and expected
-             (nil? connection/*read-db*)
-             (instance? Store store)
-             (or (cmd/read-only? (:type message))
-                 (= :open-read-transaction (:type message))))
-      ;; Prepared reads can access storage during encoding. Check each finished
-      ;; frame before sending any bytes, including streamed result batches.
-      (binding [connection/*before-response-send*
-                #(check-ha-read-publication! deps server db-name expected store)]
-        (f))
-      (f))))
+  (cond
+    ;; Explicit scopes already check their own snapshot on every frame.
+    (or writing? connection/*read-db*) (f)
+
+    (and (instance? Store store)
+         (cmd/read-only? (:type message))
+         (ha-runtime-read-state? (db-state deps server db-name)))
+    (with-pinned-read deps server db-name message store (fn [_] (f)))
+
+    :else
+    (do (ensure-ha-read-floor! deps server db-name false message store)
+        (f))))
 
 (defn- kv-store
   [deps server skey db-name writing?]
@@ -2146,12 +2224,13 @@
         (let [store ((:get-store deps) server db-name)
               raw   (when store
                       (if (instance? Store store) (.-lmdb ^Store store) store))]
-          (assoc identity :open? (boolean store)
-                 :stat (when raw (visible-stat raw nil))
-                 :replica (when store
-                            (replica-status-value
-                              db-name (db-state deps server db-name)))
-                 :watermarks (when raw (kv/txlog-watermarks raw))))
+          (kv/with-metadata-reader raw
+            #(assoc identity :open? (boolean store)
+                    :stat (when raw (visible-stat raw nil))
+                    :replica (when store
+                               (replica-status-value
+                                 db-name (db-state deps server db-name)))
+                    :watermarks (when raw (kv/txlog-watermarks raw)))))
         (catch Exception e
           ;; A diagnostic must never trigger the client's implicit open.
           (throw (ex-info "Unable to read database status"
@@ -2265,7 +2344,7 @@
                          (.put read-cache-store-ids kv id)
                          id)))]
     (write-result! deps skey
-                   [store-id (cpp/committed-txn-id kv)
+                   [store-id (or (snapshot/revision kv) (cpp/committed-txn-id kv))
                     {:custom-dbis (or (:custom-dbis @(i/kv-info kv)) #{})}])))
 
 (defn drop-dbi
@@ -2467,33 +2546,30 @@
 
 (defn- serve-read-transaction! [deps server skey db-name message]
   (let [store   (dt-store deps server skey db-name false)
-        db      (when (instance? Store store)
-                  ((:get-db deps) server db-name false))
-        ;; A KV-only open of a Datalog database leaves its runtime inactive.
-        source  (or db (if (instance? Store store) (.-lmdb ^Store store) store))
         release ((:acquire-transaction-slot! deps) server)]
     (try
       (connection/with-snapshot-deadline skey
         (fn []
-          (d/with-read-transaction [_ source]
-            (with-ha-read-floor deps server db-name false message store
-              (fn []
-                (binding [connection/*read-db*   db-name
-                          connection/*read-view* db]
-                  (write-complete! deps skey)
-                  ;; Never resume ordinary dispatch after a failed read loop.
-                  (try
-                    (when-not (connection/*serve-read* db-name)
-                      (connection/close! skey))
-                    (catch Throwable t
-                      (connection/close! skey)
-                      (throw t)))))))))
+          (with-pinned-read deps server db-name message store
+            (fn [lsn]
+              (if (requested-read-lsn message)
+                (write-result! deps skey {:ha-snapshot-lsn lsn})
+                (write-complete! deps skey))
+              ;; Never resume ordinary dispatch after a failed read loop.
+              (try
+                (when-not (connection/*serve-read* db-name)
+                  (connection/close! skey))
+                (catch Throwable t
+                  (connection/close! skey)
+                  (throw t)))))))
       (finally (release)))))
 
 (defn- open-read-transaction
   [deps server skey {:keys [args] :as message}]
   (let [[db-name] args]
     (when (or (not (string? db-name))
+              (and (contains? message :ha-min-lsn)
+                   (not (pos-int? (:ha-min-lsn message))))
               (not= db-name (or (:db-name message) db-name))
               (seq (:transaction-owners @(skey-state skey))))
       (raise "Invalid read transaction" {:error :transaction/invalid-open}))
@@ -2701,37 +2777,38 @@
            :ha-candidate-pre-cas-wait-until-ms
            :ha-promotion-wait-before-cas-ms]))
 
+(defn- local-ha-diagnostics [state store probe?]
+  (kv/with-metadata-reader store
+    (fn []
+      (let [runtime (when (:ha-authority state)
+                      (dha/fresh-ha-local-watermark-snapshot state store))
+            max-tx  (when (and runtime
+                               (not probe?)
+                               (instance? Store (:store state)))
+                      (st/transaction-max-tx store))
+            log     (if probe?
+                      {:last-applied-lsn (or (:watermark-lsn runtime)
+                                             (kv/txlog-last-applied-lsn store))}
+                      (kv/txlog-watermarks store))]
+        [log (:local-last-applied-lsn runtime) (:payload-lsn runtime)
+         max-tx]))))
+
 (defn ha-watermark
   [deps server skey {:keys [args writing?]}]
-  (let [db-name          (nth args 0)
-        kv-store         (kv-store deps server skey db-name writing?)
-        db-state         (db-state deps server db-name)
-        authority        (:ha-authority db-state)
-        probe?           (= :replication (nth args 1 nil))
-        txlog-watermarks (try
-                           (with-transient-runtime-store-retry
-                             (fn []
-                               (if probe?
-                                 {:last-applied-lsn (kv/txlog-last-applied-lsn
-                                                      kv-store)}
-                                 (kv/txlog-watermarks kv-store))))
-                           (catch Throwable e
-                             (when-not (transient-runtime-store-error? e)
-                               (throw e))
-                             nil))
-        txlog-lsn        (long (or (:last-applied-lsn txlog-watermarks) 0))
-        runtime-lsn      (when authority
-                           (try
-                             (long (with-transient-runtime-store-retry
-                                     (fn []
-                                       (dha/read-ha-local-last-applied-lsn
-                                         db-state))))
-                             (catch Throwable e
-                               (when-not (transient-runtime-store-error? e)
-                                 (throw e))
-                               (long (or (:ha-local-last-applied-lsn
-                                          db-state)
-                                         0)))))
+  (let [db-name   (nth args 0)
+        kv-store  (kv-store deps server skey db-name writing?)
+        db-state  (db-state deps server db-name)
+        authority (:ha-authority db-state)
+        probe?    (= :replication (nth args 1 nil))
+        [txlog-watermarks runtime-lsn payload-lsn max-tx]
+        (try
+          (with-transient-runtime-store-retry
+            #(local-ha-diagnostics db-state kv-store probe?))
+          (catch Throwable e
+            (when-not (transient-runtime-store-error? e)
+              (throw e))
+            [nil (when authority (:ha-local-last-applied-lsn db-state))]))
+        txlog-lsn (long (or (:last-applied-lsn txlog-watermarks) 0))
         watermark
         (cond-> {:last-applied-lsn (long (or runtime-lsn txlog-lsn))
                  :txlog-last-applied-lsn txlog-lsn
@@ -2742,7 +2819,9 @@
           authority
           (merge (ctrl/node-role-status authority)
                  {:ha-local-last-applied-lsn runtime-lsn
-                  :ha-role (:ha-role db-state)}))]
+                  :ha-local-payload-lsn payload-lsn
+                  :ha-role (:ha-role db-state)})
+          max-tx (assoc :ha-local-max-tx max-tx))]
     (write-result!
       deps skey
       (if probe?
@@ -3373,9 +3452,29 @@
    :kv-re-index kv-re-index
    :datalog-re-index datalog-re-index})
 
+(defn- guard-kv-read [handler]
+  ;; Replication probes, log transfers and maintenance remain available on
+  ;; followers. Only application data reads need leader admission.
+  (fn [deps server skey {:keys [args writing?] :as message}]
+    (let [name (first args)]
+      (if (and (not writing?)
+               (nil? connection/*read-db*)
+               (:db-state deps)
+               (ha-runtime-read-state? (db-state deps server name)))
+        (with-ha-read-floor deps server name false message
+          (dt-store deps server skey name false)
+          #(handler deps server skey message))
+        (handler deps server skey message)))))
+
 (def handler-map
-  (merge
-    base-handler-map
-    (into {}
-          (map (fn [[op op-fn]] [op (kv-handler op op-fn)]))
-          kv-ops)))
+  (let [guarded (into (set (keys kv-ops))
+                      [:list-dbis :stat :entries :kv-read-cache-token :batch-kv
+                       :visit-key-range :get-some :range-filter :range-keep
+                       :range-some :range-filter-count :visit :visit-list
+                       :list-range-filter :list-range-some :list-range-keep
+                       :list-range-filter-count :visit-list-range
+                       :doc-indexed? :doc-count :search :vecs-info
+                       :vec-indexed? :search-vec])
+        handlers (reduce-kv (fn [m op impl] (assoc m op (kv-handler op impl)))
+                            base-handler-map kv-ops)]
+    (reduce #(update %1 %2 guard-kv-read) handlers guarded)))

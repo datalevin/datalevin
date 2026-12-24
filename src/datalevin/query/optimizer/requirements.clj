@@ -527,7 +527,9 @@
         needs    (:contributions required)]
     (and (= (:reduction required) (:reduction provided))
          (= (:tuple-columns required) (:tuple-columns provided))
-         (or (empty? bindings)
+         (or (and (identical? bindings (:bindings provided))
+                  (set? bindings))
+             (empty? bindings)
              (set/subset? bindings (or (:bindings provided) #{})))
          (or (:reduction required)
              (and (or (empty? (:basis required))

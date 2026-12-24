@@ -149,9 +149,11 @@
                  (AssertionError. "failed to decode reply")
                  {:type :copy-out-response}
                  {:type :unexpected}
+                 {:type :command-complete}
+                 {:type :command-complete :result {:ha-snapshot-lsn 3}}
                  nil]]
     (let [events (atom [])
-          req    {:type :open-read-transaction :args ["items"]}
+          req    {:type :open-read-transaction :args ["items"] :ha-min-lsn 4}
           send!  (fn [_ _] (if (instance? Throwable reply) (throw reply) reply))
           ops    {:reserve-reader?    true
                   :get-pool           (constantly :pool)
@@ -164,9 +166,11 @@
             (cr/with-budget (cr/budget 5000 0 nil req)
               (session/request-bound! nil req "localhost" 0 ops))
             (catch Throwable t t))]
-      (if (instance? Throwable reply)
-        (is (identical? reply result))
-        (is (= :transaction/invalid-open (:error (ex-data result)))))
+      (cond
+        (instance? Throwable reply) (is (identical? reply result))
+        (= :command-complete (:type reply))
+        (is (= :ha/read-unsupported (:error (ex-data result))))
+        :else (is (= :transaction/invalid-open (:error (ex-data result)))))
       (is (= [[:close :socket] [:release :pool :socket]] @events)))))
 
 (deftest only-reserved-requests-can-open-a-reader
@@ -178,6 +182,18 @@
       (is (= :transaction/invalid-open
              (error-code #(cl/copy-in client req [] 1))))
       (is (= :ok (d/with-read-transaction [_ kv] :ok))))))
+
+(deftest explicit-ha-floor-cannot-be-ignored
+  (d/with-kv [kv (uri) {:client-opts {:pool-size 1 :time-out 5000}}]
+    (doseq [invalid [0 -1 1.2 nil]]
+      (is (= :transaction/invalid-read-options
+             (error-code
+               #(d/with-read-transaction [_ kv {:ha-min-lsn invalid}]
+                  (is false))))))
+    (is (= :ha/read-unsupported
+           (error-code #(d/with-read-transaction [_ kv {:ha-min-lsn 1}]
+                          (is false)))))
+    (is (= :ok (d/with-read-transaction [_ kv] :ok)))))
 
 (deftest reader-cleanup-and-transport-loss
   (d/with-kv [kv (uri) {:client-opts {:pool-size 1 :time-out 5000}}]

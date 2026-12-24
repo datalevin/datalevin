@@ -37,6 +37,14 @@
       :else
       result)))
 
+(defn request-result
+  "Keep transaction metadata from the response envelope on every route."
+  [req reply]
+  (case (:type req)
+    (:tx-data :tx-data+db-info :tx-data-ack :tx-data-prepared)
+    (decode-tx-response reply)
+    (:result reply)))
+
 (defn- sanitize-error-data
   [x]
   (cond
@@ -78,7 +86,8 @@
            message
            (merge req
                   ;; Match the error codes of embedded read transactions.
-                  (when (#{:transaction/active-readers :transaction/read-only
+                  (when (#{:ha/read-unsupported :ha/read-rejected
+                           :transaction/active-readers :transaction/read-only
                            :transaction/snapshot-lost} (:error err-data))
                     (select-keys err-data [:error]))
                   {:err-data (sanitize-error-data err-data)

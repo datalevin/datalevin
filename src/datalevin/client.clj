@@ -1181,24 +1181,22 @@
       #(#'set-preferred-ha-endpoint! client %))
      (raise-normal-request-error req message err-data nil))))
 
+(defn- other-endpoints [{:keys [host port]} endpoints]
+  (let [self (ha/endpoint-key host port)]
+    (filterv #(not= self %) endpoints)))
+
 (defn ^:no-doc retry-ha-transport-failure
   "Internal retry API for replay-safe remote writes after a transport failure.
   The caller must establish replay safety (for example, a client operation ID).
-  request-fn takes [client request] and returns a wire response. Starts with
-  known
-  endpoints other than the failed client's endpoint, returning a
-  command-complete
-  response with transaction metadata, or nil when no retry is available. Native
-  decoding errors, indeterminate writes, and exhausted retries propagate."
+  request-fn takes [client request] and returns a wire response. Tries known
+  endpoints other than the failed client's endpoint. Returns a command-complete
+  response with transaction metadata, or nil when no retry is available.
+  Decoding errors, indeterminate writes, and exhausted retries propagate."
   [client req request-fn known-endpoints throwable]
   (when (or (nv/decoding-error? throwable) (ha/write-indeterminate? throwable))
     (throw throwable))
   (when-let [retry-context (client-retry-context client)]
-    (let [self-endpoint   (ha/endpoint-key (:host retry-context)
-                                        (:port retry-context))
-          retry-endpoints (->> known-endpoints
-                               (remove #(= self-endpoint %))
-                               vec)]
+    (let [retry-endpoints (other-endpoints retry-context known-endpoints)]
       (when (seq retry-endpoints)
         (let [retry-result
               (#'retry-ha-write-request*
@@ -1236,12 +1234,9 @@
   [client req message routing-context known-endpoints
    request-fn disconnect-fn new-client-fn]
   (when-let [db-name (ha/request-db-name req)]
-    (let [self-endpoint   (ha/endpoint-key (:host routing-context)
-                                        (:port routing-context))
-          retry-endpoints (->> (or known-endpoints
-                                   (known-ha-db-endpoints client db-name))
-                               (remove #(= self-endpoint %))
-                               vec)]
+    (let [endpoints       (or known-endpoints
+                              (known-ha-db-endpoints client db-name))
+          retry-endpoints (other-endpoints routing-context endpoints)]
       (when (seq retry-endpoints)
         (retry-ha-write-request*
           req
@@ -1304,25 +1299,28 @@
   (session/request-bound! client req (.-host client) (.-port client)
                           (assoc exchange-ops :reserve-reader? true)))
 
-(defn- open-snapshot! [client db-name db-type floor]
+(defn- open-snapshot! [client db-name db-type floor min-lsn]
   ;; Session recovery and HA routing end before the callback starts.
   (let [req (cond-> {:type :open-read-transaction :args [db-name]
                      :db-type db-type :writing? false}
-              floor (assoc :ha-read-min-tx floor))]
+              floor (assoc :ha-read-min-tx floor)
+              min-lsn (assoc :ha-min-lsn min-lsn))]
     (with-request client req
-      (let [preferred
-            (when (preferred-ha-read-endpoint client db-name)
-              (try-preferred-ha-read-request*
-                client req (client-routing-context client)
-                reserve-reader! disconnect new-client-for-endpoint))]
-        (if (:handled? preferred)
-          (:result preferred)
-          (let [{:keys [message err-data] :as reply}
-                (reserve-reader! client req)]
-            (or (when (ha/retryable-ha-read-reject? err-data)
-                  (retry-ha-read-reject client req message err-data
-                                        reserve-reader!))
-                (checked-result req reply))))))))
+      (if min-lsn
+        (checked-result req (reserve-reader! client req))
+        (let [preferred
+              (when (preferred-ha-read-endpoint client db-name)
+                (try-preferred-ha-read-request*
+                  client req (client-routing-context client)
+                  reserve-reader! disconnect new-client-for-endpoint))]
+          (if (:handled? preferred)
+            (:result preferred)
+            (let [{:keys [message err-data] :as reply}
+                  (reserve-reader! client req)]
+              (or (when (ha/retryable-ha-read-reject? err-data)
+                    (retry-ha-read-reject client req message err-data
+                                          reserve-reader!))
+                  (checked-result req reply)))))))))
 
 (defn- close-snapshot! [{:keys [client db-name] :as scope}]
   (let [req {:type :close-read-transaction :args [db-name] :writing? false}]
@@ -1348,16 +1346,24 @@
               (throw t)))
           (finally (release-connection pool connection)))))))
 
-(defn ^:no-doc with-read-transaction [client db-name db-type writing? floor f]
-  (let [active (snapshot/current client db-name)
-        scope  {:client client :db-name db-name}]
-    (cond
-      active (snapshot/with-scope active f)
-      ;; A writer already owns a session and includes staged changes.
-      writing? (snapshot/with-scope scope f)
-      :else
-      (let [reader (open-snapshot! client db-name db-type floor)]
-        (run-snapshot! (merge scope reader) f)))))
+(defn ^:no-doc with-read-transaction
+  ([client db-name db-type writing? floor f]
+   (with-read-transaction client db-name db-type writing? floor nil f))
+  ([client db-name db-type writing? floor min-lsn f]
+   (let [active (snapshot/current client db-name)
+         scope  {:client client :db-name db-name}]
+     (when (and min-lsn
+                (or active writing?)
+                (< (long (or (:ha-snapshot-lsn active) 0)) (long min-lsn)))
+       (raise "The active transaction cannot satisfy this LSN floor"
+              {:error :ha/read-rejected :reason :read-lsn-not-satisfied}))
+     (cond
+       active (snapshot/with-scope active f)
+       ;; A writer already owns a session and includes staged changes.
+       writing? (snapshot/with-scope scope f)
+       :else
+       (let [reader (open-snapshot! client db-name db-type floor min-lsn)]
+         (run-snapshot! (merge scope reader) f))))))
 
 (defn- normal-request-impl
   [client call args writing? prepared-request]

@@ -333,22 +333,6 @@
       (long-min2 lsn authority-lsn)
       lsn)))
 
-(defn- ha-local-data-lsn-ceiling
-  [m kv-store]
-  (let [role          (:ha-role m)
-        watermark-lsn (read-ha-local-watermark-lsn m)
-        snapshot-lsn  (read-ha-local-snapshot-current-lsn kv-store)
-        payload-lsn   (read-ha-local-payload-lsn kv-store)]
-    {:snapshot-lsn snapshot-lsn
-     :watermark-lsn watermark-lsn
-     :payload-lsn payload-lsn
-     :ceiling-lsn (cap-follower-lsn-to-authority
-                   m
-                   (ha-local-materialized-data-lsn role
-                                                   watermark-lsn
-                                                   snapshot-lsn
-                                                   payload-lsn))}))
-
 (defn- ha-clamped-follower-floor-lsn
   [persisted-lsn _snapshot-lsn ceiling-lsn]
   (let [tracked-lsn (long persisted-lsn)]
@@ -367,7 +351,7 @@
                 nil))
             0)))
 
-(defn fresh-ha-local-watermark-snapshot
+(defn- local-watermarks
   [m kv-store]
   (let [state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
         role          (:ha-role m)
@@ -416,6 +400,9 @@
      :tracked-follower-applied-lsn tracked-follower-applied-lsn
      :replayed-follower-lsn        replayed-follower-lsn
      :local-last-applied-lsn       local-last-applied-lsn}))
+
+(defn fresh-ha-local-watermark-snapshot [m kv-store]
+  (kv/with-metadata-reader kv-store #(local-watermarks m kv-store)))
 
 (defn- cached-ha-local-watermark-snapshot
   [m kv-store]
@@ -467,9 +454,9 @@
   (with-ha-local-store-read
     #(when (not= :leader (:ha-role m))
        (when-let [kv-store (local-kv-store m)]
-         (let [{:keys [ceiling-lsn]}
-               (ha-local-data-lsn-ceiling m kv-store)
-               persisted-lsn (long (read-ha-local-persisted-lsn kv-store))
+         (let [{:keys [ceiling-lsn persisted-lsn]}
+               (fresh-ha-local-watermark-snapshot m kv-store)
+               persisted-lsn (long persisted-lsn)
                state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
                target-lsn    (long-max2 persisted-lsn state-lsn)
                applied-lsn   (long (if (pos? (long ceiling-lsn))
@@ -513,18 +500,10 @@
     #(let [state-lsn (long (or (:ha-local-last-applied-lsn m) 0))]
        (try
          (if-let [kv-store (local-kv-store m)]
-           (let [payload-lsn (read-ha-local-payload-lsn kv-store)
-                 materialized-lsn
-                 ;; For non-leaders, promotion must not treat volatile state or
-                 ;; txlog watermarks as proof that payload data is materialized.
-                 (if (= :leader (:ha-role m))
-                   (ha-local-materialized-data-lsn
-                     (:ha-role m)
-                     (read-ha-local-watermark-lsn* kv-store)
-                     (read-ha-local-snapshot-current-lsn kv-store)
-                     payload-lsn)
-                   payload-lsn)]
-             materialized-lsn)
+           ;; Only the payload proves materialization on a follower.
+           (if (= :leader (:ha-role m))
+             (:ceiling-lsn (fresh-ha-local-watermark-snapshot m kv-store))
+             (read-ha-local-payload-lsn kv-store))
            (if (and (bootstrap-empty-lease? observed-lease)
                     (zero? state-lsn))
              (long-max2 state-lsn (read-ha-local-watermark-lsn m))

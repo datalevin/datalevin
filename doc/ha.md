@@ -268,24 +268,55 @@ or the renew loop stalls too long, the node stops admitting writes and demotes.
 
 ### Read behavior
 
-Consensus-lease Datalog reads require a fresh cached authority observation,
-local leader ownership, and an unexpired lease. They also enforce any client
-transaction floor. Before sending a result, the server checks that the current
-authority lease confirms the latest locally committed payload LSN. A newer
-local commit can therefore cause a read to retry even when its query began
-on a confirmed snapshot. The check uses local LMDB metadata and the cached
-lease. A streamed query repeats the check for each frame and discards a partial
-result on rejection. Explicit Datalog transactions check their base snapshot
-when they acquire the writer, so they can subsequently read their own writes.
+Ordinary Datalog and application KV reads on a consensus HA database
+require a leader with a fresh authority observation and a valid lease.
+The server pins one LMDB snapshot through admission, execution and response
+encoding. Before sending each frame it checks the current lease, term, owner
+and database identity. The lease must confirm the payload LSN of that
+snapshot. Another commit can advance the database while a confirmed read
+finishes. A rejection during streaming discards the partial result.
 
-A rejected read includes leader/retry endpoints; a consensus
-follower does not serve these reads as if it were the leader. Standalone replicas
-without a consensus authority can serve reads through the normal client APIs.
+Explicit read transactions keep the same snapshot across requests. The
+client can redirect a default read to the leader before the callback starts.
+Once started, the callback stays on its original server and socket. Explicit
+write transactions validate their base when they acquire the writer and
+can then read their own staged changes.
 
-The read guard preserves the Datalog cache while its target is current. Normal
-writes invalidate affected entries, and follower replay refreshes the cache
-after applying a batch. Reads refresh only a stale cache; zero-capacity caches
-skip the cache validation and allocation work.
+### Reading from a follower
+
+Use `:ha-min-lsn` to request a confirmed snapshot from a specific endpoint.
+The value is a positive WAL log sequence number for the same database.
+For example, after a write on the leader, use its applied LSN as a lower
+bound for a read on a follower.
+
+```clojure
+(let [floor (:last-applied-lsn (d/txlog-watermarks (d/datalog-kv leader)))]
+  (d/with-read-transaction [db follower {:ha-min-lsn floor}]
+    (d/pull db [:balance] 1)))
+```
+
+The endpoint must satisfy both the LSN and the client's transaction floor.
+A follower needs a fresh observation of the current leader's valid lease,
+successful replay from that term covering the snapshot, and no outstanding
+replication error. It may lag newer writes. After a leadership change it can
+take a new replicated write before followers qualify again.
+
+If the endpoint is behind or cannot confirm the snapshot, the open fails
+with `:ha/read-rejected` before the callback starts. Retry later or request
+a read on the leader. The client never silently redirects a read with an
+explicit LSN requirement. Older servers and databases without consensus HA
+cannot confirm this option. Use ordinary reads for standalone replicas.
+Nested requests can reuse a confirmed snapshot only if it meets their floor.
+
+Replication probes, log transfer and maintenance remain available on
+followers. Watermark probes read the local payload, persisted replay progress
+and LMDB commit markers on one revision. The full HA watermark report
+includes `:ha-local-max-tx` and `:ha-local-payload-lsn` from that revision.
+Lease observations, WAL files and runtime counters remain live.
+
+Snapshot transfer reads its metadata from the captured file before streaming.
+The payload LSN determines the replay point, even if the source has advanced
+or its retention floor differs.
 
 There is no separate "read-only replica client" API. If you want read-only
 enforcement for a user, use RBAC and grant only
@@ -470,9 +501,8 @@ Client behavior is intentionally simple:
 * normal Datalevin remote APIs still apply
 * ordinary one-shot writes may be retried or redirected as leadership changes
 * stale-leader write failures are explicit and retryable
-* direct follower reads are allowed by connecting to that node
-* read requests can also fail over to another known HA endpoint if the current
-  endpoint becomes unreachable; the successful retry may be served by a follower
+* use `:ha-min-lsn` for an explicit read on a synchronized follower
+* default reads may retry on another HA endpoint before a snapshot opens
 
 The retry behavior is bounded rather than open-ended:
 
@@ -492,7 +522,7 @@ in hundreds of milliseconds to seconds, not microseconds.
 The normal HA cluster client story is therefore:
 
 * connect to the leader if you want normal write traffic
-* connect to a follower directly if you want replica reads
+* connect to a follower and supply a minimum LSN for replica reads
 * use RBAC if you need a user to be read-only
 * tune `:ha-write-retry-timeout-ms` and `:ha-write-retry-delay-ms` if your
   failover environment needs a longer or shorter write retry window; the

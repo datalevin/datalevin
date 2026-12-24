@@ -245,14 +245,17 @@
   [dir db-name base-meta]
   (let [raw (cpp/open-existing-raw dir)]
     (try
-      (let [meta        (copy-response-meta db-name raw base-meta)
+      (let [;; The options handle must survive the metadata reader. Open it
+            ;; first so finalization can reuse it after the reader returns.
+            options?    (contains? (set (i/list-dbis raw)) c/opts)
+            _           (when options? (i/get-dbi raw c/opts false))
+            meta        (kv/with-metadata-reader raw
+                          #(copy-response-meta db-name raw base-meta))
             payload     (:payload-last-applied-lsn meta)
             types       [:keyword :data]
             deletes     (for [key source-local-keys kt types]
                           [:del c/kv-info key kt])
-            option-dbis (cond-> [c/kv-info]
-                          (contains? (set (i/list-dbis raw)) c/opts)
-                          (conj c/opts))
+            option-dbis (cond-> [c/kv-info] options? (conj c/opts))
             option-txs
             (mapcat
               (fn [dbi]
