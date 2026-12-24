@@ -11,10 +11,18 @@
   "Programs for native lookups and bounded queries. Literal values,
   attribute IDs and leased readers remain in the invocation.")
 
-(defn point [{:keys [identity projections find-type]}]
-  {:input     {:op :unique-lookup :attribute identity}
-   :operators (mapv (fn [{:keys [attr value]}]
-                      {:op :eav :attr attr :v value}) projections)
+(defn point [{:keys [identity projections find-type lookup entity comparison]}]
+  {:input     (case lookup
+                :entity {:op :entity-lookup}
+                :value  {:op :value-lookup :entity entity
+                         :attribute (:attr (first projections))}
+                {:op :unique-lookup :attribute identity})
+   :operators (if (= lookup :value)
+                []
+                (mapv (fn [{:keys [attr value]}]
+                        (cond-> {:op :eav :attr attr :v value}
+                          comparison (assoc :comparison comparison)))
+                      projections))
    :sink      {:op :project :format find-type
                :outputs (mapv :value projections)}})
 
@@ -26,14 +34,31 @@
        (= (count steps) (count (set (map :v steps))))))
 
 (defn- lookup [{:keys [input operators sink]}]
-  (when (and (keyword? (:attribute input))
-             (fields? operators)
-             (= :project (:op sink))
-             (#{:relation :tuple} (:format sink))
-             (= (mapv :v operators) (:outputs sink)))
-    {:kernel :point-lookup-projection
-     :projections (mapv (fn [{:keys [attr v]}] {:attr attr :value v})
-                        operators)}))
+  (let [{:keys [op attribute entity]} input
+        {:keys [format outputs]}      sink
+        comparison                    (:comparison (first operators))]
+    (when (and (= :project (:op sink))
+               (or (#{:relation :tuple} format)
+                   (and (#{:scalar :collection} format)
+                        (= 1 (count outputs))))
+               (or (= op :entity-lookup)
+                   (keyword? attribute)))
+      (when-let [fields
+                 (if (= op :value-lookup)
+                   (when (and (empty? operators)
+                              (symbol? entity)
+                              (= [entity] outputs))
+                     [{:attr attribute :value entity}])
+                   (when (and (fields? operators)
+                              (or (not-any? #(contains? % :comparison)
+                                            operators)
+                                  (and (= 1 (count operators))
+                                       (#{'< '<= '> '>= '= 'not=} comparison)))
+                              (= (mapv :v operators) outputs))
+                     (mapv (fn [{:keys [attr v]}] {:attr attr :value v})
+                           operators)))]
+        (cond-> {:kernel :point-lookup-projection :projections fields}
+          comparison (assoc :comparison comparison))))))
 
 (defn- term [x] (if (symbol? x) x :literal))
 
@@ -150,7 +175,7 @@
 (defn analyze [{:keys [input operators] :as program}]
   (when (vector? operators)
     (case (:op input)
-      :unique-lookup (lookup program)
+      (:unique-lookup :entity-lookup :value-lookup) (lookup program)
       :bound-keys (distinct-window program)
       :ranked-relation (ranked-relation program)
       :ordered-witnesses (witnesses program)

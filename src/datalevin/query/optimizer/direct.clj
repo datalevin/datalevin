@@ -106,7 +106,8 @@
           work (case kind
                  :column-top-k {:scan rows}
                  :ordered-minimum {:seeks (count roots)}
-                 :point-lookup-projection {:lookup (inc (count projections))}
+                 :point-lookup-projection
+                 {:lookup (+ (if (:lookup shape) 0 1) (count projections))}
                  :bound-limit {:lookup target}
                  :ordered-range {:scan (+ (double size)
                                           (double (or (:offset shape) 0)))})]

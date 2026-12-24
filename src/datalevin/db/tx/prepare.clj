@@ -21,8 +21,7 @@
    [datalevin.validate :as vld])
   (:import
    [java.io Writer]
-   [java.util ArrayList SortedSet]
-   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
+   [java.util ArrayList SortedSet]))
 
 (defn- sf [^SortedSet s] (some #(when (d/datom-added %) %) s))
 
@@ -365,7 +364,7 @@
    (txcommon/flush-batch-prepare!)
    (let [op    (first entity)
          ident (or (:e (sf (.subSet
-                             ^TreeSortedSet (:avet db)
+                             ^SortedSet (:avet db)
                              (d/datom e0 op nil tx0)
                              (d/datom emax op nil txmax))))
                    (txcommon/entid db op))]

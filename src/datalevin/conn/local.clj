@@ -15,7 +15,6 @@
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.execute :as txexec]
-   [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.storage :as s])
   (:import
@@ -101,21 +100,14 @@
         ;; forcing eager encoding when the collector can freeze ordinary datoms.
         ordered?    (and ordered?
                          (nil? preparation))]
+    ;; General execution and many-valued blind inserts already materialized
+    ;; the sorted indexes. Scalar batches defer replay to the next request.
     (when (and preparation
                (not fused?)
-               (not staged?))
-      ;; Scalar preparers already established this for every emitted datom.
-      (when-not independent-scalar?
-        (let [schema (i/schema (:store db))]
-          (when (some #(identical? :db.cardinality/many
-                                   (:db/cardinality (schema (:a %))))
-                      (:tx-data report))
-            (txcommon/materialize-scalar-pending! preparation db))))
-      ;; Simple requests build the hash view at the next request boundary.
-      ;; General bodies materialize before running and retain sorted indexes.
-      (when (txcommon/retain-pending-index? preparation)
-        (txcommon/stage-batch-datoms!
-          (:db-after report) (:tx-data report) preparation)))
+               (not staged?)
+               (txcommon/retain-pending-index? preparation))
+      (txcommon/stage-batch-datoms!
+        (:db-after report) (:tx-data report) preparation))
     (if (and (= s/*enforce-blind-unique-inserts?* fused?)
              (= c/*ordered-datom-writes?* ordered?))
       (db/commit-prepared-tx-data!

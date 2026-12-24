@@ -48,8 +48,7 @@
             #_{:clj-kondo/ignore [:unused-referred-var]}
             sort-late-clauses]]
    [datalevin.query.execute.point-lookup :as point-lookup
-    :refer [execute-point-lookup-projection
-            explain-point-lookup-projection-plan! point-lookup-projection-db
+    :refer [explain-point-lookup-projection-plan! point-lookup-projection-db
             point-lookup-projection-shape]]
    [datalevin.query.execute.ordered-count :as ordered-count]
    [datalevin.query.execute.ordered-minimum :as ordered-minimum]
@@ -1874,52 +1873,48 @@
                 (execute-query parsed-q inputs plans)
                 (result-explain (access-query-plan parsed-q inputs plans))))))))
 
+(defn- run-root [parsed-q inputs point-reader range-reader processor]
+  (let [parsed-q (resolve-window parsed-q inputs)
+        result   (cond
+                   point-reader (point-reader inputs)
+                   (and range-reader
+                        (not qplan/*explain*)
+                        (= default-access-methods *access-methods*))
+                   (range-reader parsed-q inputs)
+                   :else point-lookup/unsupported)]
+    (if (identical? result point-lookup/unsupported)
+      ;; Only general planning needs speculative work and join budgets.
+      (binding [allowance/*account* (allowance/account)
+                placement/*budget* (placement/query-budget)
+                probe/*budget*     (probe/query-budget inputs)
+                *result-processor* processor]
+        (join-columns/execute inputs #(resolve-root parsed-q inputs true)))
+      (do
+        (when point-reader (allowance/record! :point-lookup :proved))
+        result))))
+
 (defn q*
-  ([parsed-q inputs] (q* parsed-q inputs nil))
+  ([parsed-q inputs]
+   (q* parsed-q inputs (point-lookup/reader parsed-q)))
   ([parsed-q inputs point-reader]
-   (binding [allowance/*account* (allowance/account)
-             placement/*budget* (placement/query-budget)
-             probe/*budget*     (probe/query-budget inputs)
-             timeout/*deadline* (timeout/effective-deadline
-                                  (:qtimeout parsed-q))]
-     (let [parsed-q (resolve-window parsed-q inputs)
-           point-result
-           (if point-reader
-             (point-reader inputs)
-             (let [shape    (point-lookup-projection-shape parsed-q)
-                   database (when shape
-                              (point-lookup-projection-db shape inputs))]
-               (if database
-                 (execute-point-lookup-projection
-                   parsed-q shape database (second inputs))
-                 point-lookup/unsupported)))]
-       (if-not (identical? point-lookup/unsupported point-result)
-         (do (allowance/record! :point-lookup :proved) point-result)
-         (join-columns/execute
-           inputs
-           #(resolve-root parsed-q inputs true)))))))
+   (q* parsed-q inputs point-reader nil nil))
+  ([parsed-q inputs point-reader range-reader processor]
+   ;; Without a local timeout the existing deadline already applies.
+   (if-some [ms (:qtimeout parsed-q)]
+     (binding [timeout/*deadline* (timeout/effective-deadline ms)]
+       (run-root parsed-q inputs point-reader range-reader processor))
+     (run-root parsed-q inputs point-reader range-reader processor))))
 
 (defn query-runner
   "Retain result processing, point projections and simple ordered range plans.
   General plans continue to use current inputs, sources and optimizer settings."
   [parsed-q]
-  (let [shape        (point-lookup-projection-shape parsed-q)
-        point-reader (point-lookup/prepared-executor parsed-q shape)
-        range-reader (ordered-range/prepared-executor parsed-q)
+  (let [point-reader (point-lookup/reader parsed-q)
+        range-reader (when-not point-reader
+                       (ordered-range/prepared-executor parsed-q))
         processor    [parsed-q (result-processor parsed-q)]]
     (fn [inputs]
-      (binding [timeout/*deadline* (timeout/effective-deadline
-                                     (:qtimeout parsed-q))
-                *result-processor* processor]
-        (let [parsed-q (resolve-window parsed-q inputs)
-              result   (if (and range-reader
-                                (not qplan/*explain*)
-                                (= default-access-methods *access-methods*))
-                         (range-reader parsed-q inputs)
-                         point-lookup/unsupported)]
-          (if (identical? result point-lookup/unsupported)
-            (q* parsed-q inputs point-reader)
-            result))))))
+      (q* parsed-q inputs point-reader range-reader processor))))
 
 (defn mark-parsing-finished!
   []

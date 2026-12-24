@@ -399,10 +399,10 @@
   ([lmdb retain-cache-datoms?]
    {:pre [(lmdb/writing? lmdb)]}
    (WriteGroup. lmdb (Thread/currentThread) (long-array [-1 0 0]) (FastList.)
-                ;; Store, detached region, independent EID bounds, operation
-                ;; kinds,
-                ;; staged attribute metadata, and its immutable schema snapshot.
-                (object-array 2) (FastList.) (object-array 6)
+                ;; Storage context holds the store, region, independent EID
+                ;; bounds, operation kinds, active attributes, schema snapshot,
+                ;; and frozen attributes for seeding the next region.
+                (object-array 2) (FastList.) (object-array 7)
                 (LongObjectHashMap. 8)
                 (boolean retain-cache-datoms?))))
 
@@ -2877,18 +2877,24 @@
         info)))
 
 (defn- group-storage-attrs!
-  "Resolve one table per group/schema epoch. Frozen regions detach their table."
+  "Give each region a mutable table. Reuse read-only entries until schema
+  identity changes, then resolve the known attributes against the new schema."
   ^HashMap [^objects context store-schema]
-  (let [^HashMap attrs (aget context 4)]
+  (let [attrs        (aget context 4)
+        same-schema? (identical? store-schema (aget context 5))]
     (if (and attrs
-             (identical? store-schema (aget context 5)))
+             same-schema?)
       attrs
-      (let [updated (HashMap.)]
-        (when attrs
-          (doseq [attr (.keySet attrs)]
-            (.put updated attr (group-storage-attr-info store-schema attr))))
+      (let [^HashMap previous (or attrs (aget context 6))
+            updated           (HashMap.)]
+        (when previous
+          (if same-schema?
+            (.putAll updated previous)
+            (doseq [attr (.keySet previous)]
+              (.put updated attr (group-storage-attr-info store-schema attr)))))
         (aset context 4 updated)
         (aset context 5 store-schema)
+        (aset context 6 nil)
         updated))))
 
 (defn ^:no-doc seed-group-storage-attributes!
@@ -3223,14 +3229,14 @@
                             datoms (long (aget context 3)) (aget context 2))
              ;; This is a scheduling bound, not a charge or serialized length.
              bytes        (group-storage-byte-estimate compacted)]
-         ;; The old region belongs exclusively to the frozen plan. Any later
-         ;; staging gets a fresh region, including an unexpected read boundary.
+         ;; The encoder can read attrs concurrently. Copy the table only if
+         ;; the writer starts another region.
          (aset context 1 (FastList. 0))
          (aset context 0 nil)
          (aset context 2 nil)
          (aset context 3 nil)
          (aset context 4 nil)
-         (aset context 5 nil)
+         (aset context 6 attrs)
          {:row-count (.size ^FastList compacted) :native-tail-bytes bytes
           :encode (fn []
                     (encode-group-storage-datoms store-schema compacted attrs

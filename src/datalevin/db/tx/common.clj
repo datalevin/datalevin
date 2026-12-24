@@ -19,7 +19,7 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.utl QueryKey]
+   [datalevin.utl QueryKey ResolverIndex]
    [java.util HashMap SortedSet]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
@@ -99,15 +99,17 @@
 (def ^:dynamic *resolver-index* nil)
 
 (defn copy-resolver-indexes
-  "Copy transaction overlays into an owned DB view, retaining its counters and
-  store. The source remains stable across execution, retries and publication."
+  "Give each resolver its own mutable view. Empty indexes stay on the
+  ordinary write path. A populated index moves to a persistent tree on its
+  first fork, then subsequent versions share the unchanged branches."
   ([db] (copy-resolver-indexes db db))
   ([source target]
    (reduce
      (fn [view key]
        (let [^SortedSet index (key source)]
-         (assoc view key (doto (TreeSortedSet. (.comparator index))
-                           (.addAll index)))))
+         (assoc view key (if (.isEmpty index)
+                           (TreeSortedSet. (.comparator index))
+                           (ResolverIndex/fork index)))))
      target [:eavt :avet])))
 
 (defn resolver-index-active?
@@ -187,8 +189,8 @@
        (when (:db/unique props)
          (.put ^HashMap (pending-unique-index preparation)
                (plan/unique-av-key [(.-a datom) (.-v datom)]) datom)))
-     (let [^TreeSortedSet eavt (:eavt db)
-           ^TreeSortedSet avet (:avet db)
+     (let [^SortedSet eavt (:eavt db)
+           ^SortedSet avet (:avet db)
            ^SortedSet cached
            (.subSet eavt
                     (d/datom (.-e datom) (.-a datom) (.-v datom) tx0)
@@ -220,7 +222,7 @@
 
 (defn- unshadowed-stored
   [db datoms]
-  (let [^TreeSortedSet eavt (:eavt db)]
+  (let [^SortedSet eavt (:eavt db)]
     (remove
       (fn [^Datom d]
         (not (.isEmpty (.subSet eavt
@@ -238,7 +240,7 @@
 (defn- cached-av-first-e
   "Resolve an identity in the transaction index, skipping retracted values."
   [db a v]
-  (let [^SortedSet cached (.subSet ^TreeSortedSet (:avet db)
+  (let [^SortedSet cached (.subSet ^SortedSet (:avet db)
                                   (datom e0 a v tx0) (datom emax a v txmax))]
     (:e (first-added-datom cached))))
 
@@ -249,7 +251,7 @@
    (ea-first-datom db e a stored? (resolver-index-active? db)))
   ([db e a stored? resolver?]
    (if resolver?
-     (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
+     (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
                                       (datom e a nil tx0)
                                       (datom e a nil txmax))]
        (if (.isEmpty cached)
@@ -267,7 +269,7 @@
   [db e a v stored?]
   (let [^Datom pending
         (when (resolver-index-active? db)
-          (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
+          (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
                                            (datom e a v tx0)
                                            (datom e a v txmax))]
             (when-not (.isEmpty cached) (.first cached))))]
@@ -293,7 +295,7 @@
        (if read-stored (read-stored e a)
            (idx/preparation-first-v (:store db) e a)))
      (if resolver?
-       (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
+       (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
                                         (datom e a nil tx0)
                                         (datom e a nil txmax))]
          (if (.isEmpty cached)
@@ -353,7 +355,7 @@
 (defn- visible-av-owner
   [db a v stored-eid]
   (when (and stored-eid
-             (.isEmpty (.subSet ^TreeSortedSet (:eavt db)
+             (.isEmpty (.subSet ^SortedSet (:eavt db)
                                 (datom stored-eid a v tx0)
                                 (datom stored-eid a v txmax))))
     stored-eid))
@@ -409,7 +411,7 @@
     (if (resolver-index-active? db)
       (concatv
         (filter d/datom-added
-                (.subSet ^TreeSortedSet (:eavt db)
+                (.subSet ^SortedSet (:eavt db)
                          (datom e a nil tx0) (datom e a nil txmax)))
         (unshadowed-stored db stored))
       stored)))
@@ -421,7 +423,7 @@
     (if (resolver-index-active? db)
       (concatv
         (filter d/datom-added
-                (.subSet ^TreeSortedSet (:eavt db)
+                (.subSet ^SortedSet (:eavt db)
                          (datom e nil nil tx0) (datom e nil nil txmax)))
         (unshadowed-stored db stored))
       stored)))
@@ -436,7 +438,7 @@
                 ;; Reference attributes are always indexed. Seek each
                 ;; A/V range instead of scanning unrelated writes.
                 (mapcat (fn [a]
-                          (.subSet ^TreeSortedSet (:avet db)
+                          (.subSet ^SortedSet (:avet db)
                                    (datom e0 a e tx0)
                                    (datom emax a e txmax)))
                         (:db.type/ref (rschema (:store db)))))

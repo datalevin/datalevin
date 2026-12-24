@@ -60,7 +60,7 @@
    [datalevin.interface IStore]
    [datalevin.storage Store WriteGroup]
    [datalevin.utl LRUCache QueryKey]
-   [java.util Comparator List]
+   [java.util Comparator List SortedSet]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
 
@@ -404,8 +404,8 @@
 (defrecord-updatable DB [^IStore store
                          ^long max-eid
                          ^long max-tx
-                         ^TreeSortedSet eavt
-                         ^TreeSortedSet avet
+                         ^SortedSet eavt
+                         ^SortedSet avet
                          pull-patterns
                          pull-readers]
 
@@ -419,7 +419,7 @@
   (-is-attr? [db attr property] (contains? (-attrs-by db property) attr))
   (-clear-tx-cache
     [db]
-    (let [clear #(.clear ^TreeSortedSet %)]
+    (let [clear #(.clear ^SortedSet %)]
       (clear eavt)
       (clear avet)
       db))
@@ -1047,10 +1047,10 @@
   [^DB old store]
   (let [same-store?         (identical? store (.-store old))
         ^Comparator eav-cmp (if same-store?
-                              (.comparator ^TreeSortedSet (.-eavt old))
+                              (.comparator ^SortedSet (.-eavt old))
                               (tx-datom-comparator store :eav))
         ^Comparator ave-cmp (if same-store?
-                              (.comparator ^TreeSortedSet (.-avet old))
+                              (.comparator ^SortedSet (.-avet old))
                               (tx-datom-comparator store :ave))]
     (carry-runtime-opts
       ;; eavt/avet are mutable transaction-local overlays, not durable indexes.
@@ -1085,8 +1085,8 @@
     (DB. (.-store committed)
          (.-max-eid old)
          (.-max-tx old)
-         (TreeSortedSet. (.comparator ^TreeSortedSet (.-eavt committed)))
-         (TreeSortedSet. (.comparator ^TreeSortedSet (.-avet committed)))
+         (TreeSortedSet. (.comparator ^SortedSet (.-eavt committed)))
+         (TreeSortedSet. (.comparator ^SortedSet (.-avet committed)))
          (.-pull-patterns old)
          (.-pull-readers old))
     old))
@@ -1552,6 +1552,12 @@
                    (txexec/execute-blind-inserts
                      initial entries (:auto-entity-time? prepared)))]
      (observe-tx-compiler! :execute-blind prepared)
+     ;; Unlike ordered execution, blind inserts can emit many-valued datoms
+     ;; without first consulting the resolver. Use the validated plan here.
+     ;; Fused inserts drain the pending writes only after conditional success.
+     (when (and (not fused?)
+                (:has-many? prepared))
+       (txcommon/materialize-pending-scalars! db))
      report)))
 
 (defn- stamp-blind-upserts
@@ -2148,11 +2154,6 @@
   [report]
   (if (txcommon/resolver-index-active? (:db-after report))
     report
-    ;; Invariant: :eavt/:avet are transaction/simulation overlays, never the
-    ;; stored indexes in Store. new-db/transfer create empty sets; staging and
-    ;; mark-simulated-tx-cache! populate them only from transaction datoms.
-    ;; Copy size follows retained transaction data, which can itself be large.
-    ;; Copies protect prior DB/report views from in-place clears and retries.
     (update report :db-after txcommon/copy-resolver-indexes)))
 
 (defn- execute-current-request-plan
@@ -2470,10 +2471,10 @@
              (let [after  (:db-after initial-report)
                    source (cond (pending-tx-cache? after) after
                                 (pending-tx-cache? db)    db)
-                   owned  (transfer after store)
                    owned  (if source
-                            (txcommon/copy-resolver-indexes source owned)
-                            owned)]
+                            (txcommon/copy-resolver-indexes
+                              source (assoc after :store store))
+                            (transfer after store))]
                (binding [txcommon/*batch-prepare*  nil
                          txcommon/*resolver-index* (:eavt owned)]
                  (prepare-local-report
@@ -2507,13 +2508,7 @@
   [db tx-data]
   {:pre [(db? db)]}
   (vld/validate-tx-data-shape tx-data)
-  (let [initial-report (map->TxReport
-                         {:db-before db
-                          :db-after  (transfer db (.-store ^DB db))
-                          :tx-data   []
-                          :tempids   {}
-                          :tx-meta   nil})]
-    (transact-tx-data initial-report tx-data true)))
+  (transact-tx-data (->TxReport db db [] {} nil) tx-data true))
 
 (defn abort-transact
   [conn]

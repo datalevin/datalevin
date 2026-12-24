@@ -231,15 +231,6 @@
 
       :else (db/-search database pattern))))
 
-(defn- exact-index-key?
-  "Whether an indexed probe preserves this bound key without decoding it.
-  Keep representation-sensitive and generic values on the checked path."
-  [value-type value]
-  (case value-type
-    (:db.type/long :db.type/ref) (int? value)
-    :db.type/boolean (instance? Boolean value)
-    false))
-
 (defn- lookup-pattern-multi-value
   "Perform multiple AV lookups for bound value variable.
    More efficient than full table scan when value is bound to multiple values.
@@ -256,7 +247,7 @@
                        (db/entid db v)
                        v)]
         (if (and native?
-                 (exact-index-key? value-type v'))
+                 (lookup/exact-index-key? value-type v'))
           (let [^List tuples (db/-search-tuples db [nil a v'])]
             (dotimes [i (.size tuples)]
               (.add acc (object-array
@@ -436,7 +427,7 @@
                                   [[bound-entity (first search-pattern)]])
         exact?
         (and (db/native-tuples? database)
-             (exact-index-key?
+             (lookup/exact-index-key?
                (get-in (db/-schema database) [attr :db/valueType])
                resolved-value))
         rows                    (FastList.)]

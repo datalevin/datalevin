@@ -158,6 +158,24 @@
                              [:selected-plan-alternative :physical-ir])))
       (is (nil? (ir/analyze (assoc-in program [:sink :outputs] '[?x ?y])))))))
 
+(deftest point-programs-check-input-and-projection
+  (with-open [^Closeable conn (d/create-conn
+                                nil {:n {:db/valueType :db.type/long}})]
+    (d/transact! conn [{:db/id 1 :n 3}])
+    (let [read-n  '[:find ?n . :in $ ?e :where [?e :n ?n] [(<= ?n 3)]]
+          plan    (d/explain {:run? true} read-n @conn 1)
+          program (verify-program plan :point-lookup-projection)
+          check   [:operators 0 :comparison]]
+      (is (= 3 (:result plan)))
+      (is (= '<= (get-in program check)))
+      (is (nil? (ir/analyze (assoc-in program check 'unknown))))
+      (is (nil? (ir/analyze (assoc program :operators [])))))
+    (let [by-n    '[:find ?e :where [?e :n 3]]
+          plan    (d/explain {:run? true} by-n @conn)
+          program (verify-program plan :point-lookup-projection)]
+      (is (= #{[1]} (:result plan)))
+      (is (nil? (ir/analyze (assoc-in program [:input :entity] '?other)))))))
+
 (deftest aggregation-competes-with-materialization
   (with-open [^Closeable conn (d/create-conn
                                 nil {:g {:db/valueType :db.type/string}

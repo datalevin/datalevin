@@ -38,8 +38,7 @@
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
-   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-   [java.util Arrays HashSet List]))
+   [java.util Arrays HashSet List SortedSet]))
 
 (defn- select-scalar-rows
   [store ids ^ScalarEntityRead layout]
@@ -64,7 +63,7 @@
                       values))
                   nil names))))
     (when (txcommon/resolver-index-active? db)
-      (let [^TreeSortedSet index (:eavt db)]
+      (let [^SortedSet index (:eavt db)]
         (when-not (.isEmpty index)
           (fn [eid names]
             (when-not (.isEmpty (.subSet index (datom eid nil nil c/tx0)
@@ -973,8 +972,8 @@
   "Clear request-owned resolver overlays outside collected preparation."
   [db]
   (when-not txcommon/*batch-prepare*
-    (.clear ^TreeSortedSet (:eavt db))
-    (.clear ^TreeSortedSet (:avet db)))
+    (.clear ^SortedSet (:eavt db))
+    (.clear ^SortedSet (:avet db)))
   db)
 
 (defn staged-resolver-trace?

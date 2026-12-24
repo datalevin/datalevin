@@ -19,6 +19,15 @@
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
 
+(defn exact-index-key?
+  "Whether an indexed probe preserves this bound key without decoding it.
+  Keep representation-sensitive and generic values on the checked path."
+  [value-type value]
+  (case value-type
+    (:db.type/long :db.type/ref) (int? value)
+    :db.type/boolean (instance? Boolean value)
+    false))
+
 ;; Guardrail against pathological per-key work. Within this limit, the cost
 ;; comparison below chooses between indexed probes and a full scan.
 

@@ -20,12 +20,12 @@
   (:import
    [datalevin.datom Datom]
    [datalevin.storage Store]
-   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
+   [java.util SortedSet]))
 
 (defn tx-cache-empty?
   [db]
-  (let [^TreeSortedSet eavt (:eavt db)
-        ^TreeSortedSet avet (:avet db)]
+  (let [^SortedSet eavt (:eavt db)
+        ^SortedSet avet (:avet db)]
     (and (or (nil? eavt) (.isEmpty eavt))
          (or (nil? avet) (.isEmpty avet)))))
 
