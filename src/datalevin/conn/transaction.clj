@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.conn.transaction
-  "Compatibility transactions for local and remote Datalog stores."
+  "Datalog transaction scopes and connection report publication."
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -29,6 +29,43 @@
     (i/abort-transact store)
     (catch Throwable abort-error
       (.addSuppressed ^Throwable primary abort-error))))
+
+(defn- adopt-reader!
+  [before final-db store]
+  (-> (db/transfer final-db store)
+      (db/carry-runtime-opts before)
+      db/adopt-current-db!))
+
+(defn readable-report
+  "Keep the writer's logical counters without returning its expired handle."
+  [report after]
+  (let [before (:db-before report)]
+    (cond-> (assoc report :db-after after)
+      (not (identical? (:store before) (:store after)))
+      (assoc :db-before (db/transfer-report-db before after)))))
+
+(defn run-report!
+  "Run a request against the locked connection and publish its report.
+  A native commit returns a closed writer, or nil when the plan declines.
+  Remote reports use new-db for registration. An owned writer stays private
+  until its enclosing transaction publishes the committed DB."
+  [conn mode execute!]
+  (locking conn
+    (let [before @conn]
+      ;; A structural check avoids a remote freshness probe on every write.
+      (assert (instance? DB before))
+      (when-let [report (execute! before)]
+        (let [result (:db-after report)
+              published
+              (case mode
+                :native
+                (let [kv    (.-lmdb ^Store (:store before))
+                      store (s/transfer (:store result) kv)]
+                  (readable-report report (adopt-reader! before result store)))
+                (:remote :owned)
+                (assoc report :db-after (db/carry-runtime-opts result before)))]
+          (reset! conn (:db-after published))
+          published)))))
 
 (defn- publish-local-db
   "Publish the final writer view when its counters describe the surviving
@@ -53,9 +90,7 @@
     (if (and wrote?
              same-state?
              (== committed-tx (.-max-tx final-db)))
-      (-> (db/transfer final-db store)
-          (db/carry-runtime-opts before)
-          db/adopt-current-db!)
+      (adopt-reader! before final-db store)
       (do
         (s/sync-max-tx-floor! store committed-tx)
         (db/carry-runtime-opts (db/new-db store nil before) before)))))
@@ -69,9 +104,7 @@
     (do
       (cache/ensure-cache store (:last-modified info) (:max-tx info)
                           (:schema-revision info))
-      (-> (db/transfer final-db store)
-          (db/carry-runtime-opts before)
-          db/adopt-current-db!))
+      (adopt-reader! before final-db store))
     (db/carry-runtime-opts (db/new-db store info before) before)))
 
 (defn- remote-transaction!

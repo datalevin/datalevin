@@ -29,26 +29,13 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.site-join :as site-join]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure!]]
    [datalevin.spill :as spill])
   (:import
    [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
     Predicate Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [java.io Closeable]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
-
-(defn- retain!
-  [runtime x]
-  (let [token (rt/charge-copy! runtime x)]
-    (rt/own! runtime #(control/release! token)))
-  x)
-
-(defn- reserve!
-  [runtime bytes]
-  (let [token (control/reserve! (:control runtime) {:retained-bytes bytes})]
-    (rt/own! runtime #(control/release! token))))
 
 (defn- staged!
   "Reserve the copy of a staged row in stage, a volatile vector of tokens.
@@ -416,9 +403,10 @@
                        (set (keys (:constraints response))))
                     (every?
                       #(and (integer? %) (<= 1 % Long/MAX_VALUE))
-                      (vals (:constraints response)))))
-                (retain! runtime response)
-                (rt/own! runtime #(control/release! token))
+                      (vals (:constraints response))))
+                  :planning)
+                (rt/retain-copy! runtime response)
+                (rt/retain! runtime token)
                 (let [grouped (:grouped shape)
                       plan    (when grouped
                                 (relational/local-plan!
@@ -505,9 +493,9 @@
         order   (atom [])]
     (doseq [^objects tuple (:tuples relation)]
       (control/check-active! (:control runtime))
-      (reserve! runtime 2048)
+      (rt/retain-bytes! runtime 2048)
       (let [values (mapv #(aget tuple (int %)) indices)
-            _      (retain! runtime values)
+            _      (rt/retain-copy! runtime values)
             row    (zipmap prefix-vars (value/owned-copy values))
             key    (if aggregate? (mapv row native-find) values)]
         (when (every?
@@ -542,7 +530,7 @@
                           :else                             (row variable)))
                   (:inputs request))]
             (when (.add ^QueryKey$KeySet (:seen group) values)
-              (retain! runtime values)
+              (rt/retain-copy! runtime values)
               (swap! (:bindings group) conj values))))))
     @order))
 
@@ -668,7 +656,8 @@
       (let [cursor (rt/invoke
                      runtime :open #(source/-open-relational-fragment-cursor
                                       (:session group) open))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor))
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
+                 :planning)
         (let [close (rt/own! runtime #(source/-close-cursor! cursor))
               fetch {:control   (:control runtime)
                      :max-rows  (get-in request [:limits :batch-rows])
@@ -684,7 +673,7 @@
                   (doseq [row (:rows b)
                           :while (not (done?))]
                     (control/check-active! (:control runtime))
-                    (ensure! (contains? allowed (first row)))
+                    (ensure! (contains? allowed (first row)) :planning)
                     (emit! row))
                   (diagnostics/batch!
                     runtime trace (:row-count b) (:byte-count b))
@@ -760,7 +749,8 @@
                    ;; A returned group has facts, so even min and max are set.
                    (ensure! (and (every? some? (subvec row n))
                                  (nil? (.put partials (subvec row 0 n)
-                                             (subvec row n))))))
+                                             (subvec row n))))
+                            :planning))
         found    (zipmap (map :variable (drop n (:columns (:grouped shape))))
                          (range))
         place    (zipmap boundary (range))
@@ -780,8 +770,8 @@
                              (found %)  (nth partial (found %))
                              :else      (get (:host group) %))
                       vars)]
-        (retain! runtime row)
-        (reserve! runtime 192)
+        (rt/retain-copy! runtime row)
+        (rt/retain-bytes! runtime 192)
         (.cons ^clojure.lang.IPersistentCollection out
                (value/owned-copy row))))
     out))
@@ -835,7 +825,8 @@
    (let [session (first sessions)]
      (ensure!
        (inl/implements-protocol? source/IRelationalFragmentSession
-                   (:session session)))
+                   (:session session))
+       :planning)
      (describe! runtime compilation shape sessions
                 :relational-fragment-v1 :relational-fragment)
      (cond
@@ -889,7 +880,8 @@
                  (ensure!
                    (and (integer? id)
                         (not (neg? (compare id 0)))
-                        (value/at-most? id (dec (count groups)))))
+                        (value/at-most? id (dec (count groups))))
+                   :planning)
                  (let [host (:host (nth groups (int id)))
                        output
                        (if (:aggregate? shape)

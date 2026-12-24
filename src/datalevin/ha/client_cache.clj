@@ -14,11 +14,12 @@
    [datalevin.client :as cl]
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
+   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [datalevin.utl LRUCache]
    [java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap
-    ExecutionException ExecutorService Executors ForkJoinPool ThreadFactory]
+    ExecutionException ExecutorService Executors ForkJoinPool]
    [java.util.concurrent.atomic AtomicBoolean AtomicLong]
    [java.util.function BiConsumer BiFunction]))
 
@@ -75,21 +76,6 @@
 (defonce ^:private ^AtomicLong ha-client-cache-prune-generation
   (AtomicLong. 0))
 
-(defn- new-ha-client-cache-prune-thread-factory
-  ([] (new-ha-client-cache-prune-thread-factory nil))
-  ([label]
-   (let [^ThreadFactory delegate (Executors/defaultThreadFactory)]
-     (reify ThreadFactory
-       (newThread [_ runnable]
-         (doto (.newThread delegate runnable)
-           (.setName
-            (str "datalevin-ha-client-cache-prune"
-                 (when label (str "-" label))
-                 "-"
-                 (.incrementAndGet ^AtomicLong
-                                   ha-client-cache-prune-thread-seq)))
-           (.setDaemon true)))))))
-
 (def ^:private ^ExecutorService default-ha-client-cache-prune-executor
   (ForkJoinPool/commonPool))
 
@@ -103,8 +89,6 @@
 
 (def ^:dynamic *ha-client-cache-state* nil)
 
-(def ^:private ha-thread-label hu/ha-thread-label)
-
 (defn new-ha-client-cache-state
   [db-name]
   {:cache (ConcurrentHashMap.)
@@ -114,8 +98,9 @@
    :prune-generation (AtomicLong. 0)
    :prune-executor
    (Executors/newSingleThreadExecutor
-    (new-ha-client-cache-prune-thread-factory
-     (ha-thread-label db-name)))})
+     (u/daemon-thread-factory
+       "datalevin-ha-client-cache-prune" (hu/ha-thread-label db-name)
+       ha-client-cache-prune-thread-seq))})
 
 (defn- ha-client-cache-state
   ([] (or *ha-client-cache-state*

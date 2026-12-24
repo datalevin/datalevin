@@ -12,13 +12,10 @@
    [datalevin.query.source.grouped :as grouped]
    [datalevin.query.source.lowering :as lowering]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
   (:import
    [datalevin.parser And Constant DefaultSrc Function Not Or Pattern
     Predicate Rule RuleExpr Variable]))
-
-(defn- ensure! [ok]
-  (when-not ok (fail! :query-source/invalid :planning)))
 
 (defn- vars [node check! reserve!]
   ;; Scope analysis inspects syntax, not nested constant data.
@@ -111,10 +108,12 @@
 (defn- check-rule-header! [entries rules key header]
   (ensure! (and (vector? key)
                 (= 2 (count key))
-                (:native (entries (first key)))))
+                (:native (entries (first key))))
+           :planning)
   (ensure! (and (map? header)
                 (every? #{:head-vars :required-count :input-positions
-                          :observable-positions} (keys header))))
+                          :observable-positions} (keys header)))
+           :planning)
   (let [rule                    (rules (second key))
         {:keys [head-vars required-count input-positions observable-positions]}
         header
@@ -127,11 +126,13 @@
                   (integer? required-count)
                   (= n required-count)
                   (head-segment-matches? head-vars 0 required)
-                  (head-segment-matches? head-vars n free)))
+                  (head-segment-matches? head-vars n free))
+             :planning)
     (let [width (count head-vars)]
-      (ensure! (ordered-positions? input-positions width n))
+      (ensure! (ordered-positions? input-positions width n) :planning)
       (when (some? observable-positions)
-        (ensure! (ordered-positions? observable-positions width 0))))))
+        (ensure! (ordered-positions? observable-positions width 0)
+                 :planning)))))
 
 (defn- like-union-prefilters
   "Derive advisory LIKE disjunctions without replacing their scoped operators.
@@ -205,11 +206,13 @@
                       (vector? rules)
                       (every? #(instance? Rule %) rules)
                       (value/plain-map? bindings)
-                      (set? input-vars)))
+                      (set? input-vars))
+                 :planning)
         (ensure! (and (every? shape/free-var? input-vars)
                       (reduce-kv (fn [_ v _] (if (contains? input-vars v) true
                                                (reduced false)))
-                                 true bindings)))
+                                 true bindings))
+                 :planning)
         (own! (rt/charge-copy! runtime [bindings input-vars]))
         (reserve-node! (+ 4096 (* 1024 (count entries)) (* 1024 (count rules))))
         (let [entries-by-source (reduce (fn [by-source entry]
@@ -223,9 +226,10 @@
               bindings          (value/owned-copy bindings check!)
               node-vars         #(vars % check! reserve-node!)]
           (ensure! (and (= (count entries-by-source) (count entries))
-                        (= (count rules-by-name) (count rules))))
+                        (= (count rules-by-name) (count rules)))
+                   :planning)
           (when compiler-context
-            (ensure! (value/plain-map? compiler-context))
+            (ensure! (value/plain-map? compiler-context) :planning)
             (let [{:keys [default-source rule-relations literal-vars]}
                   compiler-context
                   entry (entries-by-source default-source)]
@@ -233,17 +237,19 @@
                                       :literal-vars} (keys compiler-context))
                             (shape/source? default-source)
                             (or (nil? entry) (:native entry))
-                            (value/plain-map? rule-relations)))
+                            (value/plain-map? rule-relations))
+                       :planning)
               (when (some? literal-vars)
                 (ensure! (and (set? literal-vars)
-                              (every? #(contains? bindings %) literal-vars))))
+                              (every? #(contains? bindings %) literal-vars))
+                         :planning))
               (doseq [[key header] rule-relations]
                 (check!)
                 (check-rule-header! entries-by-source rules-by-name key
                                     header))))
           (doseq [entry entries]
             (own! (rt/charge-metadata! runtime (:symbol entry) :inputs))
-            (ensure! (shape/source? (:symbol entry))))
+            (ensure! (shape/source? (:symbol entry)) :planning))
           (letfn [(external? [node inherited seen depth]
                     (check!)
                     (when (> (long depth) 128)
@@ -252,12 +258,12 @@
                     (let [source (source-symbol node inherited)]
                       (cond
                         (instance? Pattern node)
-                        (do (ensure! (entries-by-source source))
+                        (do (ensure! (entries-by-source source) :planning)
                           (boolean (:descriptor (entries-by-source source))))
                         (instance? RuleExpr node)
                         (let [name (get-in node [:name :symbol])
                               key  [source name]]
-                          (ensure! (rules-by-name name))
+                          (ensure! (rules-by-name name) :planning)
                           ;; Explicit body references already belong to the
                           ;; caller's validated native graph. Their definitions
                           ;; supply headers here; bodies compile separately.
@@ -289,7 +295,7 @@
                         (let [name (get-in node [:name :symbol])
                               key  [source name]
                               rule (rules-by-name name)]
-                          (ensure! rule)
+                          (ensure! rule :planning)
                           (or (contains? stack key)
                               (some #(native-core? % source (conj stack key)
                                                    (inc (long depth)))
@@ -350,7 +356,7 @@
                                                    literal-terms)
                           source        (source-symbol node inherited)
                           entry         (entries-by-source source)]
-                      (ensure! entry)
+                      (ensure! entry :planning)
                       (if-let [descriptor (:descriptor entry)]
                         (let [terms    (mapv term (:pattern node))
                               clause   {:id (next-occurrence!) :kind :pattern
@@ -487,7 +493,7 @@
                             (let [name (get-in node [:name :symbol])
                                   rule (rules-by-name name)
                                   key  [source name]]
-                              (ensure! rule)
+                              (ensure! rule :planning)
                               (if (or (contains?
                                         (:rule-relations compiler-context) key)
                                       (and (not (external? node inherited
@@ -496,7 +502,7 @@
                                 (add-core! id node location)
                                 (do
                                   (when (contains? stack key)
-                                    (fail! :query-source/unsupported :planning))
+                                    (unsupported!))
                                   (let [args (mapv term (:args node))
                                         branches
                                         (mapv
@@ -505,7 +511,8 @@
                                                   _        (ensure!
                                                              (=
                                                                (count head)
-                                                               (count args)))
+                                                               (count args))
+                                                             :planning)
                                                   mapping  (zipmap head args)
                                                   inputs
                                                   (into
@@ -624,7 +631,7 @@
                                               (set/intersection
                                                 positive (node-vars node)))]
                               (when (empty? inputs)
-                                (fail! :query-source/unsupported :planning))
+                                (unsupported!))
                               (if (external? node inherited (volatile! #{}) 0)
                                 (do
                                   ;; Complete fact bodies and their bounded
@@ -780,7 +787,8 @@
     (ensure! (and descriptor
                   (seq patterns)
                   (identical? descriptor
-                              (get-in region [:owner :descriptors alias]))))
+                              (get-in region [:owner :descriptors alias])))
+             :planning)
     (ensure! (and (identical? ctl (:control context))
                   (= (:query-id runtime) (:query-id context))
                   (every? #(contains? context %) [:spi-version :features
@@ -788,7 +796,8 @@
                                                   :consistency :control
                                                   :limits])
                   (= (control/limits ctl) (:limits context))
-                  (= 2 (:spi-version context))))
+                  (= 2 (:spi-version context)))
+             :planning)
     (let [exported
           (into patterns
                 (keep (fn [[p used]] (when (set/subset? used visible)
@@ -820,11 +829,11 @@
 (defn- available-input-vars! [runtime region available-inputs check!]
   (let [token (rt/charge-metadata! runtime available-inputs :planning)]
     (try
-      (ensure! (vector? available-inputs))
+      (ensure! (vector? available-inputs) :planning)
       (when (seq available-inputs) (contract/binding-columns!
                                      available-inputs check!))
       (let [inputs (into #{} (map :variable) available-inputs)]
-        (ensure! (set/subset? inputs (:available-vars region)))
+        (ensure! (set/subset? inputs (:available-vars region)) :planning)
         inputs)
       (finally (control/release! token)))))
 
@@ -853,7 +862,8 @@
                   (not @(:closed? owner))
                   (:live? region)
                   (integer? maximum)
-                  (<= 1 maximum Long/MAX_VALUE)))
+                  (<= 1 maximum Long/MAX_VALUE))
+             :planning)
     (if (empty? patterns)
       []
       (let [scratch (control/reserve!

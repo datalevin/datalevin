@@ -159,6 +159,9 @@
       (d/open-dbi (d/datalog-kv conn) "app")
       (d/with-transaction [tx conn]
         (d/transact! tx [{:db/id 1 :name "staged"}])
+        (let [writer (:store @tx)
+              current (get @db/dbs (i/db-name writer))]
+          (is (not (identical? writer (:store current)))))
         (d/transact-kv (d/datalog-kv tx) "app" [[:put :version "staged"]])
         (d/with-read-transaction [view tx]
           (is (= {:name "staged"} (d/pull view [:name] 1)))

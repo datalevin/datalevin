@@ -16,9 +16,7 @@
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :clauses)))
+   [datalevin.query.source.value :as value :refer [ensure! fail!]]))
 
 (defn- term!
   [term]
@@ -29,7 +27,8 @@
            :var    (and (= 2 (count term))
                         (shape/free-var? (second term)))
            :const  (= 2 (count term))
-           false))))
+           false))
+    :clauses))
 
 (defn- disjoint-types?
   [a b check!]
@@ -141,19 +140,22 @@
              (integer? (:id clause))
              (<= 0 (:id clause) Long/MAX_VALUE)
              (vector? (:terms clause))
-             (= 3 (count (:terms clause)))))
+             (= 3 (count (:terms clause))))
+        :clauses)
       (ensure!
         (and (value/plain-map? bindings)
              (every? shape/free-var? (keys bindings))
              (set? available-vars)
-             (every? shape/free-var? available-vars)))
+             (every? shape/free-var? available-vars))
+        :clauses)
       (doseq [term (:terms clause)]
         (term! term))
       (let [attributes (get-in descriptor [:pattern-contract :attributes])]
         (ensure!
           (and (= :eav (get-in descriptor [:pattern-contract :kind]))
                (value/plain-map? attributes)
-               (seq attributes)))
+               (seq attributes))
+          :clauses)
         (let [clause    (value/owned-copy clause check!)
               bindings  (value/owned-copy bindings check!)
               [tag x]   (second (:terms clause))
@@ -163,7 +165,7 @@
               attribute (if (= :const tag) x (when known? (get bindings x)))
 
               _         (when known?
-                          (ensure! (keyword? attribute)))
+                          (ensure! (keyword? attribute) :clauses))
               _
               (keep!
                 (control/reserve!
@@ -173,7 +175,7 @@
                              (long (if known? 1 (count attributes)))))}))
               _         (when-not captured?
                           (doseq [a (keys attributes)]
-                            (check!) (ensure! (keyword? a))))
+                            (check!) (ensure! (keyword? a) :clauses)))
 
               mode      (cond
                           known?                             :fixed

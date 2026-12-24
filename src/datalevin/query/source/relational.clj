@@ -19,7 +19,7 @@
    [datalevin.query.source.result-window :as window]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure! fail!]]
    [datalevin.spill :as spill])
   (:import
    [datalevin.parser Aggregate Constant FindColl FindRel FindScalar
@@ -27,9 +27,6 @@
    [java.io Closeable]
    [java.util List]
    [java.util.concurrent TimeUnit]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
 
 (defn projection [element]
   (cond
@@ -571,14 +568,14 @@
                                     (assoc :distinct? true)))]
         (let [request-token
               (rt/charge-copy! runtime (dissoc request :control))
-              _        (retain! runtime request-token)
+              _        (rt/retain! runtime request-token)
               parsed   (:parsed input)
               ;; An exact window must apply HAVING before offset and limit.
               window   (when-not (seq (:qhaving parsed))
                          (window/specification
                            (get-in compilation [:compiled :parsed])))
               _
-              (when window (retain! runtime (rt/charge-copy! runtime window)))
+              (when window (rt/retain-copy! runtime window))
               bounded  (when
                          (and window
                               (inl/implements-protocol?
@@ -601,12 +598,13 @@
                         (= #{:plan :columns} (set (keys response)))
                         (value/plain-map? (:plan response))
                         (vector? (:columns response))
-                        (= (:columns request) (:columns response))))
+                        (= (:columns request) (:columns response)))
+                   :planning)
           (let [borrowed (control/reserve! (:control runtime)
                                            {:retained-bytes (value/value-charge
                                                               response)})
                 response (try
-                           (retain! runtime (rt/charge-copy! runtime response))
+                           (rt/retain-copy! runtime response)
                            (value/owned-copy response #(control/check-active!
                                                         (:control runtime)))
                            (finally (control/release! borrowed)))
@@ -628,7 +626,8 @@
                 (when (seq (get-in compilation [:prepared :native-extrema]))
                   (extrema/prepare! runtime compilation groups))]
             (ensure! (inl/implements-protocol? source/IRelationalQuerySession
-                                 (:session group)))
+                                 (:session group))
+                     :planning)
             (when (:diagnostics runtime)
               (diagnostics/sources! runtime
                 (mapv (fn [description]
@@ -686,7 +685,7 @@
                    query {:result-set                 collected
                           :terminal-collected-symbols vars})
          owner   (if internal? runtime (:result-owner runtime runtime))
-         keep!   (or hold! #(retain! owner %))
+         keep!   (or hold! #(rt/retain! owner %))
          pending (volatile! 0)
          ;; Rows are charged in chunks. An internal row retains only its
          ;; owned copy; a result row whose copy is the row itself is
@@ -797,7 +796,8 @@
     (try
       (let [cursor (rt/invoke runtime :open #(source/-open-relational-cursor
                                               (:session group) open))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor))
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
+                 :planning)
         (vreset! close-cursor (rt/own! runtime #(source/-close-cursor! cursor)))
         (let [bounded   (window/collector! runtime query)
               collected (when-not bounded (spill/new-spillable-set
@@ -807,7 +807,7 @@
               abandoned (volatile! false)
               keep!
               (fn [token]
-                (let [release (retain! runtime token)]
+                (let [release (rt/retain! runtime token)]
                   (when row-releases (vswap! row-releases conj release))))
               fetch     {:control ctl
                          :max-rows (get-in request [:limits :batch-rows])
@@ -854,9 +854,8 @@
                                    (value/owned-copy row check!))
                         bounded ((:add! bounded) row)
                         :else
-                        (do (retain! runtime (rt/charge-copy! runtime row))
-                            (retain! runtime (control/reserve!
-                                               ctl {:retained-bytes 128}))
+                        (do (rt/retain-copy! runtime row)
+                            (rt/retain-bytes! runtime 128)
                             (.cons ^clojure.lang.IPersistentCollection collected
                                    (value/owned-copy row check!)))))))
                 (diagnostics/batch! runtime trace (:row-count batch)
@@ -954,9 +953,10 @@
                           (= #{:plan :columns} (set (keys response)))
                           (value/plain-map? (:plan response))
                           (vector? (:columns response))
-                          (= (:columns request) (:columns response))))
-            (retain! runtime (rt/charge-copy! runtime response))
-            (retain! runtime token)
+                          (= (:columns request) (:columns response)))
+                     :planning)
+            (rt/retain-copy! runtime response)
+            (rt/retain! runtime token)
             (vreset! retained? true)
             {:group group :request request :parsed parsed
              :response (value/owned-copy response #(control/check-active!
@@ -1092,7 +1092,8 @@
                                                              (peek row))))))
                                                hint)
                                        (= (set (range (count hint)))
-                                          (set (map first hint)))))
+                                          (set (map first hint))))
+                                  :planning)
                          (ensure! (and (value/plain-map? hint)
                                        (every? #(contains? hint %)
                                                [:rows :row-bytes :request-ns
@@ -1116,7 +1117,8 @@
                                            (compare (get hint :startup-cost 0)
                                                     (get hint :source-cost 0))))
                                        (pos? (compare (:fetch-rows hint) 0))
-                                       (pos? (compare (:request-ns hint) 0)))))
+                                       (pos? (compare (:request-ns hint) 0)))
+                                  :planning))
                        (value/owned-copy hint)))
                    (finally (control/release! scratch))))
                (finally (vreset! nanos (- (long @nanos)

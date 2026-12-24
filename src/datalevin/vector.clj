@@ -641,19 +641,12 @@
           (not (vec-filter (if (= display :refs) item (first item))))))))
   results)
 
-(defn- legacy-giant-ref
-  [vec-ref]
-  (when (and (vector? vec-ref)
-             (identical? :g (first vec-ref))
-             (< 3 (count vec-ref)))
-    [:g (second vec-ref)]))
-
 (defn- stored-vec-entry
   [lmdb vecs-dbi vec-ref]
   (let [ids (vec (i/get-list lmdb vecs-dbi vec-ref :data :id))]
     (if (seq ids)
       [vec-ref ids]
-      (if-let [legacy-ref (legacy-giant-ref vec-ref)]
+      (if-let [legacy-ref (si/legacy-giant-ref vec-ref 4)]
         (let [legacy-ids (vec (i/get-list lmdb vecs-dbi legacy-ref :data :id))]
           (if (seq legacy-ids)
             [legacy-ref legacy-ids]

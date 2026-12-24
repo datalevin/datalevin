@@ -21,8 +21,7 @@
    [java.nio.file Files Path Paths LinkOption CopyOption FileSystemException
     DirectoryNotEmptyException NoSuchFileException]
    [java.nio.file.attribute FileAttribute PosixFilePermissions]
-   [java.util.concurrent Callable Executors ExecutorService Future
-    ThreadFactory TimeUnit]
+   [java.util.concurrent Callable Executors ExecutorService Future TimeUnit]
    [java.util.concurrent.atomic AtomicBoolean]))
 
 (def cli-options
@@ -342,11 +341,7 @@
   [request connection targets concurrency emit]
   (let [executor (Executors/newFixedThreadPool
                    concurrency
-                   (reify ThreadFactory
-                     (newThread [_ runnable]
-                       (doto (Thread. ^Runnable runnable
-                                      "datalevin-admin-status")
-                         (.setDaemon true)))))
+                   (u/daemon-thread-factory "datalevin-admin-status"))
         stopped? (AtomicBoolean. false)
         submit   (fn [target]
                    (let [^Callable task

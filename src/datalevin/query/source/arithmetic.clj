@@ -124,8 +124,7 @@
           ;; Arithmetic values are immutable but newly allocated, and may
           ;; outlive scratch in a following scalar step or aggregate.
           (when (wide-number? result)
-            (let [retained (rt/charge! runtime result)]
-              (rt/own! runtime #(source/release! retained))))
+            (rt/retain! runtime (rt/charge! runtime result)))
           result)
         (finally (when token (source/release! token)))))))
 
@@ -144,8 +143,7 @@
           (let [result (f (checked-values control values))]
             (source/check-active! control)
             (when (wide-number? result)
-              (let [retained (rt/charge! runtime result)]
-                (rt/own! runtime #(source/release! retained))))
+              (rt/retain! runtime (rt/charge! runtime result)))
             result)
           (finally (when token (source/release! token))))))
     f))

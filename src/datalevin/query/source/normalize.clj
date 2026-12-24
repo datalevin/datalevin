@@ -12,7 +12,6 @@
   (:require
    [datalevin.parser :as parser]
    [datalevin.query.shape :as shape]
-   [datalevin.query.source :as source]
    [datalevin.query.source.expression :as expression]
    [datalevin.query.source.runtime :as rt]))
 
@@ -59,8 +58,7 @@
         where   (:where qm)
         ;; Reserve before building the set index, fresh symbols or clauses.
         ;; The original syntax bounds the number and size of generated nodes.
-        budget  (delay (let [token (rt/charge! runtime qm 2048 8)]
-                         (rt/own! runtime #(source/release! token))))
+        budget  (delay (rt/retain! runtime (rt/charge! runtime qm 2048 8)))
         admit!  #(force budget)
         symbols (delay (into #{} (filter symbol?) (tree-seq coll? seq qm)))
         fresh   (fn [] (loop [v (gensym "?scalar__")]

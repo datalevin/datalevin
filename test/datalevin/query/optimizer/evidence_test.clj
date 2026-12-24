@@ -62,10 +62,16 @@
           (let [present '[:find ?r ?s :where [1 :rank ?r] [1 :score ?s]]
                 absent  '[:find ?r ?s :where [1 :missing ?r] [1 :score ?s]]
                 fields  (juxt :entity :scope :kind :value)]
-            (is (= [1 :entity-attribute :exact 1]
-                   (fields (explain present :rank))))
-            (is (= [1 :entity-attribute :exact 0]
-                   (fields (explain absent :missing))))
+            ;; A direct projection needs no counts. Ordering still asks
+            ;; the general planner to compare the two attribute scans.
+            (doseq [[form attr n] [[present :rank 1] [absent :missing 0]]]
+              (let [plan (d/explain {:evidence? true} form db)
+                    path [:selected-plan-alternative :physical-ir :input :op]]
+                (is (= :bound-projection (get-in plan path)))
+                (is (empty? (get-in plan [:evidence :observations]))))
+              (is (= [1 :entity-attribute :exact n]
+                     (fields (explain (into form '[:order-by [?r :asc]])
+                                      attr)))))
             (is (= #{[7 10]} (d/q present db)))
             (is (empty? (d/q absent db)))))
         (testing "simulated additions and retractions stay in their view"

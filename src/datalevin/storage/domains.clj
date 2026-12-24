@@ -21,13 +21,55 @@
 
 (declare provider-spec-for-domain)
 
-(defn embedding-attr-domains
-  [attr props]
-  (vec
-    (distinct
-      (cond-> (or (seq (props :db.embedding/domains))
-                  [c/default-domain])
-        (props :db.embedding/autoDomain) (conj (v/attr-domain attr))))))
+(defn- text-domains
+  [listed auto]
+  ;; Preserve write order. Auto precedes explicit domains but follows the
+  ;; implicit default.
+  (if-let [domains (seq listed)]
+    (vec (distinct (if auto (cons auto domains) domains)))
+    (cond-> [c/default-domain]
+      (and auto
+           (not= auto c/default-domain)) (conj auto))))
+
+(defn attr-index-domains
+  "Return the distinct domains for an attribute in write order, or nil
+  when this kind of index is disabled."
+  [attr props kind]
+  (case kind
+    :fulltext
+    (when (:db/fulltext props)
+      (text-domains (:db.fulltext/domains props)
+                    (when (:db.fulltext/autoDomain props)
+                      (u/keyword->string attr))))
+
+    :embedding
+    (when (:db/embedding props)
+      (text-domains (:db.embedding/domains props)
+                    (when (:db.embedding/autoDomain props)
+                      (v/attr-domain attr))))
+
+    :vector
+    (when (identical? :db.type/vec (:db/valueType props))
+      (let [domain (v/attr-domain attr)
+            listed (:db.vec/domains props)]
+        (if (seq listed)
+          (vec (distinct (conj (vec listed) domain)))
+          [domain])))
+
+    :idoc
+    (when (identical? :db.type/idoc (:db/valueType props))
+      [(or (:db/domain props) (u/keyword->string attr))])))
+
+(defn reduce-index-domains
+  "Call f with the accumulator, domain name and attribute properties for
+  each attribute participating in this kind of index."
+  [f init schema kind]
+  (reduce-kv
+    (fn [acc attr props]
+      (if-let [domains (attr-index-domains attr props kind)]
+        (reduce #(f %1 %2 props) acc domains)
+        acc))
+    init schema))
 
 (def ^:private persisted-embedding-space-keys
   #{:dimensions :embedding-metadata})
@@ -69,45 +111,17 @@
                 :actual-dimensions   dimensions}))
     vec-data))
 
-(defn- default-search-domain
-  [dms search-opts search-domains]
-  (let [new-opts (assoc (or (get search-domains c/default-domain)
-                            search-opts
-                            {})
-                        :domain c/default-domain)]
-    (assoc dms c/default-domain (if-let [opts (dms c/default-domain)]
-                                  (merge opts new-opts)
-                                  new-opts))))
-
-(defn- listed-search-domains
-  [dms domains search-domains]
-  (reduce (fn [m domain]
-            (let [new-opts (assoc (get search-domains domain {})
-                                  :domain domain)]
-              (assoc m domain (if-let [opts (m domain)]
-                                (merge opts new-opts)
-                                new-opts))))
-          dms domains))
-
 (defn- init-search-domains
   [search-domains0 schema search-opts search-domains]
-  (reduce-kv
-    (fn [dms attr
-        {:keys [db/fulltext db.fulltext/domains db.fulltext/autoDomain]}]
-      (if fulltext
-        (cond-> (if (seq domains)
-                  (listed-search-domains dms domains search-domains)
-                  (default-search-domain dms search-opts search-domains))
-          autoDomain (#(let [domain (u/keyword->string attr)]
-                         (assoc
-                           % domain
-                           (let [new-opts (assoc (get search-domains domain {})
-                                                 :domain domain)]
-                             (if-let [opts (% domain)]
-                               (merge opts new-opts)
-                               new-opts))))))
-        dms))
-    (or search-domains0 {}) schema))
+  (reduce-index-domains
+    (fn [dms domain props]
+      (let [defaults (when (and (= domain c/default-domain)
+                                (not (seq (:db.fulltext/domains props))))
+                       search-opts)
+            opts     (or (get search-domains domain) defaults)]
+        (assoc dms domain (assoc (merge (get dms domain) opts)
+                                 :domain domain))))
+    (or search-domains0 {}) schema :fulltext))
 
 (defn init-engines
   [lmdb domains runtime-opts]
@@ -121,81 +135,35 @@
                  (assoc :udf-registry (:udf-registry runtime-opts))))))
     {} domains))
 
-(defn- listed-vector-domains
-  [dms domains vector-opts vector-domains]
-  (reduce (fn [m domain]
-            (let [new-opts (assoc (get vector-domains domain vector-opts)
-                                  :domain domain)]
-              (assoc m domain (if-let [opts (m domain)]
-                                (merge opts new-opts)
-                                new-opts))))
-          dms domains))
-
 (defn- init-vector-domains
   [vector-domains0 schema vector-opts vector-domains]
-  (reduce-kv
-    (fn [dms attr {:keys [db/valueType db.vec/domains]}]
-      (if (identical? valueType :db.type/vec)
-        (if (seq domains)
-          (listed-vector-domains dms domains vector-opts vector-domains)
-          (let [domain (v/attr-domain attr)]
-            (assoc dms domain (assoc (merge (get dms domain)
-                                             (get vector-domains domain
-                                                  vector-opts))
-                                     :domain domain))))
-        dms))
-    (or vector-domains0 {}) schema))
+  (reduce-index-domains
+    (fn [dms domain _]
+      (let [opts (get vector-domains domain vector-opts)]
+        (assoc dms domain (assoc (merge (get dms domain) opts)
+                                 :domain domain))))
+    (or vector-domains0 {}) schema :vector))
 
 (def ^:private default-embedding-opts
   {:provider    :default
    :metric-type :cosine})
 
-(def ^:private embedding-index-prefix
-  "__embedding__")
-
-(defn- embedding-index-domain
+(defn embedding-index-domain
   [domain]
-  (str embedding-index-prefix "/" domain))
-
-(defn- default-embedding-domain
-  [dms embedding-opts]
-  (if (contains? dms c/default-domain)
-    dms
-    (assoc dms c/default-domain
-           (assoc (merge default-embedding-opts (or embedding-opts {}))
-                  :domain c/default-domain))))
-
-(defn- listed-embedding-domains
-  [dms domains embedding-opts embedding-domains]
-  (reduce
-    (fn [m domain]
-      (if (contains? m domain)
-        m
-        (assoc m domain
-               (assoc (merge default-embedding-opts
-                             (get embedding-domains domain)
-                             embedding-opts)
-                      :domain domain))))
-    dms
-    domains))
+  (str "__embedding__/" domain))
 
 (defn- init-embedding-domain-refs
   [embedding-domains0 schema embedding-opts embedding-domains]
-  (reduce-kv
-    (fn [dms attr
-         {:keys [db/embedding db.embedding/domains db.embedding/autoDomain]}]
-      (if embedding
-        (let [dms (if (seq domains)
-                    (listed-embedding-domains dms domains embedding-opts
-                                              embedding-domains)
-                    (default-embedding-domain dms embedding-opts))]
-          (if autoDomain
-            (listed-embedding-domains dms [(v/attr-domain attr)] embedding-opts
-                                      embedding-domains)
-            dms))
-        dms))
-    (or embedding-domains0 {})
-    schema))
+  (reduce-index-domains
+    (fn [dms domain props]
+      (if (contains? dms domain)
+        dms
+        (let [listed (when-not (and (= domain c/default-domain)
+                                    (not (seq (:db.embedding/domains props))))
+                       (get embedding-domains domain))
+              opts   (merge default-embedding-opts listed embedding-opts)]
+          (assoc dms domain (assoc opts :domain domain)))))
+    (or embedding-domains0 {}) schema :embedding))
 
 (defn- provider-spec-for-domain
   [dir runtime-providers domain {:keys [provider] :as domain-opts}]
@@ -379,28 +347,20 @@
   [schema opts]
   (let [default-opts (:idoc-opts opts)
         domain-opts  (:idoc-domains opts)]
-    (reduce-kv
-      (fn [dms attr {:keys [db/valueType db/domain db/idocFormat] :as props}]
-        (if (identical? valueType :db.type/idoc)
-          (let [domain      (or domain (u/keyword->string attr))
-                fmt         (or idocFormat :edn)
-                prior       (get dms domain)
-                schema-opts (idoc-schema-domain-opts props)
-                opts        (merge default-opts
-                                   schema-opts
-                                   (get domain-opts domain))
-                opts        (assoc opts :domain domain :format fmt)]
-            (cond
-              (nil? prior) (assoc dms domain opts)
-              (= (:format prior) fmt)
-              (assoc dms domain (merge-idoc-domain-opts prior opts))
-              :else
-              (assoc dms domain
-                     (merge-idoc-domain-opts prior
-                                             (assoc opts :format :mixed)))))
-          dms))
-      {}
-      schema)))
+    (reduce-index-domains
+      (fn [dms domain props]
+        (let [prior (get dms domain)
+              fmt   (or (:db/idocFormat props) :edn)
+              fmt   (if (and prior
+                             (not= (:format prior) fmt))
+                      :mixed fmt)
+              opts  (merge default-opts
+                           (idoc-schema-domain-opts props)
+                           (get domain-opts domain))
+              opts  (assoc opts :domain domain :format fmt)]
+          (assoc dms domain
+                 (if prior (merge-idoc-domain-opts prior opts) opts))))
+      {} schema :idoc)))
 
 (def ^:private ^java.util.Map idoc-domains-cache
   ;; Schema and options maps are stable per open store, so identity is the right

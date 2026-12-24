@@ -19,7 +19,7 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.recursion :as recursion]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [fail! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.rules.relation :as rule-relation])
   (:import
@@ -51,20 +51,15 @@
   (vec (distinct (keep #(when (instance? Variable %) (:symbol %))
                        (:args node)))))
 
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
-
 (defn- containers!
   [runtime ^long rows ^long width]
   (when (> rows Integer/MAX_VALUE)
     (fail! :query-source/limit :reserve))
-  (retain!
+  (rt/retain-bytes!
     runtime
-    (control/reserve!
-      (:control runtime)
-      {:retained-bytes
-       (value/add-charge
-         (+ 2048 (* 128 width))
-         (value/multiply-charge rows (+ 512 (* 64 width))))})))
+    (value/add-charge
+      (+ 2048 (* 128 width))
+      (value/multiply-charge rows (+ 512 (* 64 width))))))
 
 (defn- checked
   [check! rel]
@@ -78,7 +73,7 @@
   (mapv
     (fn [arg]
       (when-not (instance? Variable arg)
-        (fail! :query-source/unsupported :planning))
+        (unsupported!))
       {:variable (:symbol arg) :type :data :nullable? true})
     (distinct
       (remove
@@ -204,7 +199,7 @@
                   (instance? Pattern node)
                   (when-not (and (contains? entries source)
                                  (:native (get entries source)))
-                    (fail! :query-source/unsupported :planning))
+                    (unsupported!))
                   (instance? RuleExpr node)
                   (let [key [source (get-in node [:name :symbol])]]
                     (vswap! calls conj key)
@@ -231,7 +226,7 @@
                   (doseq [branch (:branches rule)]
                     (when (not= (count (head-vars branch))
                                 (count (set (head-vars branch))))
-                      (fail! :query-source/unsupported :planning)))
+                      (unsupported!)))
                   (swap! graph assoc key {:head-vars head})
                   (let [calls     (volatile! #{})
                         negatives (volatile! #{})]
@@ -417,7 +412,7 @@
         (cond
           (not= inputs next) (recur next)
           (or (seq pending) (seq missing))
-          (fail! :query-source/unsupported :planning)
+          (unsupported!)
           :else              inputs)))))
 
 (defn- dependency-inputs!
@@ -510,7 +505,7 @@
               (fail! :query-source/limit :planning))
             levels)
           (>= round (count ids))
-          (fail! :query-source/unsupported :planning)
+          (unsupported!)
           :else
           (recur next (inc round)))))))
 
@@ -704,7 +699,7 @@
         (when-not (or (nil? column) (literal-key-safe? x check!)
                       (and (= :long (:type column))
                            (int? x)))
-          (fail! :query-source/unsupported :planning))))))
+          (unsupported!))))))
 
 (defn- requests!
   "Own distinct correlated demand tuples before a body workspace closes.

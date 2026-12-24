@@ -21,6 +21,7 @@
    [datalevin.db :as db]
    [datalevin.datom :as dd]
    [datalevin.lmdb :as l]
+   [datalevin.storage.domains :as domains]
    [datalevin.storage.options :as options]
    [datalevin.interface :as i :refer [dir]])
   (:import
@@ -52,49 +53,11 @@
   [dbi]
   (str/starts-with? dbi "datalevin/"))
 
-(defn- attr-domain
-  [attr]
-  (str/replace (u/keyword->string attr) "/" "_"))
-
-(defn- fulltext-attr-domains
-  [attr props]
-  (when (:db/fulltext props)
-    (vec
-      (distinct
-        (cond-> (vec (or (seq (:db.fulltext/domains props))
-                         [c/default-domain]))
-          (:db.fulltext/autoDomain props) (conj (u/keyword->string attr)))))))
-
-(defn- vector-attr-domains
-  [attr props]
-  (when (identical? :db.type/vec (:db/valueType props))
-    (vec (distinct (conj (vec (:db.vec/domains props)) (attr-domain attr))))))
-
-(defn- embedding-attr-domains
-  [attr props]
-  (when (:db/embedding props)
-    (vec
-      (distinct
-        (cond-> (vec (or (seq (:db.embedding/domains props))
-                         [c/default-domain]))
-          (:db.embedding/autoDomain props) (conj (attr-domain attr)))))))
-
-(defn- idoc-attr-domain
-  [attr props]
-  (when (identical? :db.type/idoc (:db/valueType props))
-    (or (:db/domain props) (u/keyword->string attr))))
-
 (defn- domains-from-schema
-  [schema f]
-  (reduce-kv
-    (fn [domains attr props]
-      (let [v (f attr props)]
-        (cond
-          (nil? v) domains
-          (coll? v) (into domains v)
-          :else (conj domains v))))
-    #{}
-    schema))
+  [schema kind configured]
+  (domains/reduce-index-domains
+    (fn [names domain _] (conj names domain))
+    (set (keys configured)) schema kind))
 
 (defn- fulltext-dbis
   [domain]
@@ -113,29 +76,18 @@
    (str domain "/" c/idoc-doc-index)
    (str domain "/" c/idoc-path-dict)])
 
-(defn- embedding-index-domain
-  [domain]
-  (str "__embedding__/" domain))
-
 (defn- datalog-derived-dbis
   [schema opts]
-  (let [search-domains
-        (into (set (keys (:search-domains opts)))
-              (domains-from-schema schema fulltext-attr-domains))
-        vector-domains
-        (into (set (keys (:vector-domains opts)))
-              (domains-from-schema schema vector-attr-domains))
-        embedding-domains
-        (into (set (keys (:embedding-domains opts)))
-              (domains-from-schema schema embedding-attr-domains))
-        idoc-domains
-        (domains-from-schema schema idoc-attr-domain)]
+  (let [search (domains-from-schema schema :fulltext (:search-domains opts))
+        vecs   (domains-from-schema schema :vector (:vector-domains opts))
+        embeds (domains-from-schema schema :embedding (:embedding-domains opts))
+        idoc   (domains-from-schema schema :idoc nil)]
     (set
       (concat
-        (mapcat fulltext-dbis search-domains)
-        (mapcat vector-dbis vector-domains)
-        (mapcat #(vector-dbis (embedding-index-domain %)) embedding-domains)
-        (mapcat idoc-dbis idoc-domains)))))
+        (mapcat fulltext-dbis search)
+        (mapcat vector-dbis vecs)
+        (mapcat (comp vector-dbis domains/embedding-index-domain) embeds)
+        (mapcat idoc-dbis idoc)))))
 
 (defn- user-kv-dbis
   [dbis schema opts]

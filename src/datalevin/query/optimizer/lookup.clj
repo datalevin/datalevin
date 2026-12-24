@@ -19,6 +19,8 @@
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
 
+(def ^:const ^long merged-eav-lookup-threshold 256)
+
 (defn exact-index-key?
   "Whether an indexed probe preserves this bound key without decoding it.
   Keep representation-sensitive and generic values on the checked path."

@@ -11,24 +11,11 @@
   "Shared v2 request fields and type, column and pattern validation."
   (:require
    [datalevin.query.shape :as shape]
-   [datalevin.query.source.value :as v :refer [fail!]]))
+   [datalevin.query.source.value :as v :refer [ensure! fail! fields!]]))
 
 (def context-keys
   [:spi-version :features :query-id :authorization :consistency :control
    :limits])
-
-(defn- ensure! [ok phase]
-  (when-not ok (fail! :query-source/invalid phase)))
-
-(defn- fields!
-  [m required optional phase]
-  (ensure! (and (v/plain-map? m)
-                (every? #(contains? m %) required)
-                (every? #(or (contains? required %)
-                             (contains? optional %)
-                             (qualified-keyword? %))
-                        (keys m)))
-           phase))
 
 (defn- nonempty-string? [x] (and (string? x)
                                  (pos? (count x))))

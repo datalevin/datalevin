@@ -14,24 +14,12 @@
   grant no permissions. These helpers do not acquire sessions or open cursors."
   (:require
    [datalevin.query.source.control :as control]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! fields!]])
   (:import
    [datalevin.query.source.control Control]
    [java.io Closeable]
    [java.math BigInteger]
    [java.util LinkedList]))
-
-(defn- ensure!
-  [condition phase]
-  (when-not condition (fail! :query-source/invalid phase)))
-
-(defn- fields!
-  [m required phase]
-  (ensure!
-    (and (value/plain-map? m)
-         (every? #(contains? m %) required)
-         (every? #(or (required %) (qualified-keyword? %)) (keys m)))
-    phase))
 
 (defn- positive-long? [x] (and (integer? x)
                                (<= 1 x Long/MAX_VALUE)))
@@ -74,11 +62,11 @@
   ([constraints] (request-constraints! constraints nil))
   ([constraints check!]
    (when check! (check!))
-   (fields! constraints #{:max-concurrent-requests :rate-limit} :session)
+   (fields! constraints #{:max-concurrent-requests :rate-limit} #{} :session)
    (ensure! (positive-long? (:max-concurrent-requests constraints)) :session)
    (when-some [rate (:rate-limit constraints)]
      (when check! (check!))
-     (fields! rate #{:requests :per-ms} :session)
+     (fields! rate #{:requests :per-ms} #{} :session)
      (ensure!
        (and (positive-long? (:requests rate))
             (positive-long? (:per-ms rate)))
@@ -268,7 +256,7 @@
     (try
       (ensure! (not= default? explicit?) :session)
       (if default?
-        (fields! declarations #{:opens :max-open-cursors} :session)
+        (fields! declarations #{:opens :max-open-cursors} #{} :session)
         (ensure! (and (vector? declarations)
                       (<= 2 (count declarations)))
                  :session))
@@ -278,7 +266,7 @@
               (fn [m group]
                 (fields! group (cond-> #{:opens :max-open-cursors}
                                  explicit? (conj :id))
-                         :session)
+                         #{} :session)
                 (let [{:keys [id opens max-open-cursors]} group]
                   (ensure!
                     (and (#{:once :many} opens)

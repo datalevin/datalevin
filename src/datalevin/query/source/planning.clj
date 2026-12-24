@@ -29,15 +29,13 @@
    [datalevin.query.source.scope-selection :as scopes]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.union-selection :as unions]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
   (:import
    [java.util IdentityHashMap]))
 
 (defrecord ^:private Compilation [runtime entries compiled prepared state
                                   close])
 (defrecord ^:private Planned [compilation groups schedules])
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
 (defn- own-syntax!
   [runtime syntax]
@@ -104,10 +102,8 @@
   Each fresh ledger must account for the definitions it inherits."
   [runtime ^IdentityHashMap descriptors]
   (doseq [info (.values descriptors)]
-    (let [token (rt/charge-metadata! runtime info :descriptor 1024)]
-      (rt/own! runtime #(control/release! token)))
-    (let [token (rt/charge-copy! runtime info)]
-      (rt/own! runtime #(control/release! token))))
+    (rt/retain! runtime (rt/charge-metadata! runtime info :descriptor 1024))
+    (rt/retain-copy! runtime info))
   (assoc runtime ::descriptors descriptors))
 
 (defn- capture-descriptors!
@@ -123,7 +119,7 @@
                              (.put seen source info)
                              info))))]
           (assoc entry :descriptor info))
-        (do (ensure! (some? (:native entry))) entry)))
+        (do (ensure! (some? (:native entry)) :planning) entry)))
     entries))
 
 (defn capture!
@@ -158,23 +154,16 @@
                                 (throw error)))))]
      (try
        (control/check-active! (:control runtime))
-       (ensure! (vector? entries))
+       (ensure! (vector? entries) :planning)
        (let [parsed   (own-syntax! child parsed)
              rules    (own-syntax! child rules)
              compiler-context
              (when compiler-context
-               (let [token (rt/charge-metadata!
-                             child compiler-context :planning)]
-                 (rt/own! child #(control/release! token))
-                 (value/owned-copy
-                   compiler-context
-                   #(control/check-active! (:control child)))))
-             token
-             (control/reserve!
-               (:control runtime)
-               {:retained-bytes (+ 2048 (* 1024 (count entries)))})
-
-             _        (rt/own! child #(control/release! token))
+               (rt/retain!
+                 child (rt/charge-metadata! child compiler-context :planning))
+               (value/owned-copy
+                 compiler-context #(control/check-active! (:control child))))
+             _        (rt/retain-bytes! child (+ 2048 (* 1024 (count entries))))
              _        (doseq [entry entries]
                         (ensure!
                           (and (value/plain-map? entry)
@@ -182,7 +171,8 @@
                                               :source
                                               :native)}
                                   (set (keys entry)))
-                               (shape/source? (:symbol entry)))))
+                               (shape/source? (:symbol entry)))
+                          :planning))
 
              entries  (collection/capture-entries! child entries)
              seen     (or (::descriptors runtime) (IdentityHashMap.))
@@ -205,7 +195,8 @@
          (identical? (:control runtime) (get-in compilation
                                                 [:runtime :control]))
          (= (:query-id runtime) (get-in compilation [:runtime :query-id]))
-         (= :captured @(:state compilation))))
+         (= :captured @(:state compilation)))
+    :planning)
   (let [{:keys [runtime compiled close]} compilation]
     (try
       (assoc compilation
@@ -226,10 +217,11 @@
                 (identical? (:control runtime)
                             (get-in compilation [:runtime :control]))
                 (= (:query-id runtime)
-                   (get-in compilation [:runtime :query-id]))))
+                   (get-in compilation [:runtime :query-id])))
+           :planning)
   (let [{:keys [runtime entries compiled prepared state close]} compilation]
     (control/check-active! (:control runtime))
-    (ensure! (compare-and-set! state :captured :planning))
+    (ensure! (compare-and-set! state :captured :planning) :planning)
     (try
       (let [live           (filterv :live? (:regions compiled))
             ;; The root region's input row count, when several: reads that
@@ -255,7 +247,8 @@
             _              (ensure!
                              (and (value/plain-map? interfaces)
                                   (= (set (map :region-id live))
-                                     (set (keys interfaces)))))
+                                     (set (keys interfaces))))
+                             :planning)
 
             ;; Build and validate all requests while acquisition is still pure.
             prepared-groups
@@ -274,10 +267,12 @@
                                    (= #{:inputs :operators :core}
                                       (set (keys interface)))
                                    (value/plain-map? core)
-                                   (vector? operators)))
+                                   (vector? operators))
+                              :planning)
 
-                      token (rt/charge-metadata! runtime core :planning)
-                      _     (rt/own! runtime #(control/release! token))
+                      _     (rt/retain!
+                              runtime
+                              (rt/charge-metadata! runtime core :planning))
                       paths (into
                               (set (map :path (:core-clauses r)))
                               (comp (filter
@@ -286,9 +281,10 @@
                               (:sites compiled))
 
                       _     (when-not (= paths (set (keys core)))
-                              (fail! :query-source/unsupported :planning))
+                              (unsupported!))
                       _
-                      (ensure! (every? (set (map :id operators)) (vals core)))
+                      (ensure! (every? (set (map :id operators)) (vals core))
+                               :planning)
 
                       available
                       (access/available-inputs! runtime r inputs operators)
@@ -447,7 +443,7 @@
                     (filter
                       #(= (:region-id region) (:region-id %))
                       all-schedules))))
-          (control/release! (:reservation index)))
+          ((:release! index)))
         (reset! state :planned)
         (->Planned compilation groups schedules))
       (catch Throwable e (close-after-error! runtime close e)))))
@@ -461,6 +457,7 @@
                      (get-in planned [:compilation :runtime :control]))
          (= (:query-id runtime)
             (get-in planned [:compilation :runtime :query-id]))
-         (= :planned @(get-in planned [:compilation :state]))))
+         (= :planned @(get-in planned [:compilation :state])))
+    :planning)
   (control/check-active! (:control runtime))
   (:schedules planned))

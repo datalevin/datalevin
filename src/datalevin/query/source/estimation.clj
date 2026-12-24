@@ -114,9 +114,8 @@
                        (or (nil? v) (finite-nonnegative? v))))
         (fail! :query-source/invalid :planning))
 
-      (let [token (rt/charge-copy! runtime info)]
-        (rt/own! runtime #(control/release! token))
-        (value/owned-copy info)))))
+      (rt/retain-copy! runtime info)
+      (value/owned-copy info))))
 
 (defn- driver-groups
   [requests]

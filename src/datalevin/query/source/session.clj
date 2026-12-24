@@ -13,7 +13,7 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.schema :as schema]
    [datalevin.query.source.value :as value
-    :refer [fail! nonnegative-long? positive-long?]])
+    :refer [ensure! fail! fields! nonnegative-long? positive-long?]])
   (:import
    [java.io Closeable]
    [java.util IdentityHashMap]))
@@ -22,15 +22,6 @@
 
 (defrecord Prepared [control query-id groups requirements native-requirements
                      planning state])
-
-(defn- ensure! [ok phase]
-  (when-not ok (fail! :query-source/invalid phase)))
-
-(defn- fields! [m required optional phase]
-  (ensure! (and (value/plain-map? m)
-                (every? #(contains? m %) required)
-                (every? #(or (required %) (optional %) (qualified-keyword? %))
-                        (keys m))) phase))
 
 (defn- at-least? [actual minimum]
   (>= (long (rank actual)) (long (rank minimum))))
@@ -113,9 +104,8 @@
   [runtime options aliases]
   (let [ctl        (:control runtime)
         normalized (options! ctl options (into #{} (map #(with-meta % nil))
-                                               aliases))
-        token      (rt/charge-copy! runtime normalized)]
-    (rt/own! runtime #(control/release! token))
+                                               aliases))]
+    (rt/retain-copy! runtime normalized)
     (InvocationOptions. ctl (value/owned-copy normalized
                                               #(control/check-active! ctl)))))
 
@@ -384,15 +374,12 @@
   [runtime prepared]
   (let [ctl       (:control runtime)
         closers   (volatile! [])
-        own!
-        (fn [runtime action]
-          (let [close (rt/own! runtime action)] (vswap! closers conj close)
-            close))
+        track!    (fn [close] (vswap! closers conj close) close)
+        own!      (fn [runtime action] (track! (rt/own! runtime action)))
         snapshot! (fn [runtime identifier]
-                    (let [token (rt/charge-copy! runtime identifier)]
-                      (own! runtime #(control/release! token))
-                      (value/diagnostic-copy identifier
-                                             #(control/check-active! ctl))))]
+                    (track! (rt/retain-copy! runtime identifier))
+                    (value/diagnostic-copy identifier
+                                           #(control/check-active! ctl)))]
     (try
       (let [groups
             (mapv
@@ -424,10 +411,8 @@
                                 _
                                 (own! runtime
                                       #(.close ^Closeable consumption))
-                                retained    (control/reserve!
-                                              ctl {:retained-bytes 2048})
-                                _
-                                (own! runtime #(control/release! retained))
+                                _           (track!
+                                              (rt/retain-bytes! runtime 2048))
                                 constraints (:request-constraints info)]
                             (assoc group :session session :consumption
                                    consumption
@@ -514,6 +499,6 @@
                                              :consistency actual-consistency
                                              :data-version data-version}))
                                         aliases))) groups)]
-        (rt/own! runtime #(control/release! token))
+        (rt/retain! runtime token)
         result)
       (catch Throwable e (control/release! token) (throw e)))))

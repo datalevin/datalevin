@@ -17,12 +17,12 @@
     :refer [ha-request-timeout-ms ha-thread-label saturated-long-add
             shutdown-ha-executor!]]
    [datalevin.remote :as r]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.net ConnectException URI]
    [java.nio.channels ClosedChannelException]
    [java.util.concurrent Callable ExecutorCompletionService
-    ExecutorService Executors ForkJoinPool Future ThreadFactory TimeUnit]
+    ExecutorService Executors ForkJoinPool Future TimeUnit]
    [java.util.concurrent.atomic AtomicLong]))
 
 (def ^:private endpoint-pattern
@@ -151,20 +151,6 @@
 (def ^:private ^AtomicLong ha-probe-thread-seq
   (AtomicLong. 0))
 
-(defn- new-ha-probe-thread-factory
-  ([] (new-ha-probe-thread-factory nil))
-  ([label]
-   (let [^ThreadFactory delegate (Executors/defaultThreadFactory)]
-     (reify ThreadFactory
-       (newThread [_ runnable]
-         (doto (.newThread delegate runnable)
-           (.setName
-            (str "datalevin-ha-probe"
-                 (when label (str "-" label))
-                 "-"
-                 (.incrementAndGet ^AtomicLong ha-probe-thread-seq)))
-           (.setDaemon true)))))))
-
 (def ^:private ^ExecutorService default-ha-probe-executor
   (ForkJoinPool/commonPool))
 
@@ -179,8 +165,9 @@
 (defn new-ha-probe-executor
   [db-name]
   (Executors/newFixedThreadPool
-   (int ha-probe-max-threads)
-   (new-ha-probe-thread-factory (ha-thread-label db-name))))
+    (int ha-probe-max-threads)
+    (u/daemon-thread-factory
+      "datalevin-ha-probe" (ha-thread-label db-name) ha-probe-thread-seq)))
 
 (defn- ha-probe-executor-for
   [m]

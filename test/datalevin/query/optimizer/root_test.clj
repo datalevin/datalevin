@@ -176,6 +176,26 @@
       (is (= #{[1]} (:result plan)))
       (is (nil? (ir/analyze (assoc-in program [:input :entity] '?other)))))))
 
+(deftest bound-programs-retain-input-correlations
+  (let [schema {:k {:db/valueType :db.type/long
+                    :db/unique :db.unique/identity}
+                :n {:db/valueType :db.type/long}}
+        form   '[:find ?k ?n :in $ [[?min ?k]]
+                 :where [?e :k ?k] [?e :n ?n] [(>= ?n ?min)]]]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn [{:k 10 :n 1} {:k 20 :n 2}])
+      (let [args    [[2 10] [2 20] [3 20]]
+            plan    (d/explain {:run? true} form @conn args)
+            program (verify-program plan :point-lookup-projection)]
+        (is (= #{[20 2]} (:result plan)))
+        (is (= 1 (get-in program [:input :key-column])))
+        (is (= 0 (get-in program [:sink :checks 0 :column])))
+        (doseq [[path value] [[[:input :key-column] 2]
+                              [[:sink :checks 0 :column] 2]
+                              [[:operators 0 :e] '?missing]
+                              [[:sink :outputs] '[?missing]]]]
+          (is (nil? (ir/analyze (assoc-in program path value)))))))))
+
 (deftest aggregation-competes-with-materialization
   (with-open [^Closeable conn (d/create-conn
                                 nil {:g {:db/valueType :db.type/string}

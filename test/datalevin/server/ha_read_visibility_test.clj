@@ -226,6 +226,23 @@
     (is (= :ha/store-unavailable (probe! true)))
     (is (= :read-failed (probe! false)))))
 
+(deftest kv-info-lsn-tolerates-only-missing-markers-and-close-races
+  (let [read! (fn [closed? get!]
+                (repl/read-kv-info-lsn
+                  (reify i/ILMDB
+                    (closed-kv? [_] closed?)
+                    (get-value [_ dbi key kt vt]
+                      (is (= [c/kv-info c/wal-local-payload-lsn :keyword :data]
+                             [dbi key kt vt]))
+                      (get!)))
+                  c/wal-local-payload-lsn))
+        fail! #(throw (ex-info "Read failed" {}))]
+    (is (zero? (read! true fail!)))
+    (is (zero? (read! false (constantly nil))))
+    (is (zero? (read! false #(throw (ex-info "LMDB env is closed" {})))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Read failed"
+                          (read! false fail!)))))
+
 (deftest bootstrap-reads-installed-markers-on-one-revision
   (let [dir (u/tmp-dir (str "ha-markers-" (random-uuid)))]
     (try
@@ -235,7 +252,8 @@
         (let [state  {:store kv :ha-role :leader}
               before (repl/fresh-ha-local-watermark-snapshot state kv)
               read!  (fn [store]
-                       (let [lsn (repl/read-ha-local-payload-lsn store)]
+                       (let [lsn (repl/read-kv-info-lsn
+                                   store c/wal-local-payload-lsn)]
                          @(future (d/transact-kv kv "values" [[:put 1 20]]))
                          lsn))]
           (is (= (repeat 2 (:payload-lsn before))

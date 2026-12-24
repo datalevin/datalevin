@@ -23,6 +23,7 @@
     :refer [open-dbi open-list-dbi get-value visit transact-kv]]
    [datalevin.lmdb :as l]
    [datalevin.query.snapshot :as snapshot :refer [map+]]
+   [datalevin.secondary-index :as si]
    [datalevin.spill :as sp]
    [datalevin.util :refer [raise]])
   (:import
@@ -468,10 +469,7 @@
 
 (defn- legacy-giant-doc-ref
   [doc-ref]
-  (when (and (vector? doc-ref)
-             (identical? :g (first doc-ref))
-             (< 2 (count doc-ref)))
-    [:g (second doc-ref)]))
+  (si/legacy-giant-ref doc-ref 3))
 
 (defn- doc-ref-lookups
   [doc-ref]

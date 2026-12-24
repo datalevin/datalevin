@@ -6,11 +6,49 @@
    [datalevin.db :as db]
    [datalevin.db.tx.common :as common]
    [datalevin.interface :as i]
-   [datalevin.test.core :refer [db-fixture]])
+   [datalevin.lmdb :as l]
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.tx-group.batch.embedded :as embedded]
+   [datalevin.tx-group.compat :as group]
+   [datalevin.udf :as udf])
   (:import
    [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
+
+(deftest direct-reports-retain-readable-views-and-runtime-options
+  (binding [embedded/*defer-attachment?* true
+            group/*enabled?*           false]
+    (doseq [wal? [false true]]
+      (let [registry (udf/create-registry)
+            opts     {:wal? wal? :runtime-opts {:udf-registry registry}}
+            schema   {:v {:db/valueType :db.type/long}}]
+        (with-open [^Closeable conn (d/create-conn nil schema opts)]
+          (doseq [forms [[{:v 1}] [[:db/add 1 :v 2]] [[:db/cas 1 :v 2 3]]]]
+            (let [before @conn
+                  report (d/transact! conn forms)]
+              (is (identical? @conn (:db-after report)))
+              (is (= (:max-tx before) (:max-tx (:db-before report))))
+              (doseq [view [(:db-before report) (:db-after report)]]
+                (is (identical? registry (db/udf-registry view)))
+                (is (not (l/writing? (d/datalog-kv view))))
+                (is (= (:v (d/entity @conn 1)) (:v (d/entity view 1)))))))
+          (let [committed @conn
+                db-name   (i/db-name (:store committed))]
+            (d/with-transaction [tx conn]
+              (let [report (d/transact! tx [[:db/add 1 :v 4]])]
+                (is (identical? @tx (:db-after report)))
+                (is (identical? registry (db/udf-registry @tx)))
+                (is (l/writing? (d/datalog-kv @tx)))
+                (is (identical? committed @conn))
+                (is (identical? committed (@db/dbs db-name)))
+                (d/with-transaction [nested tx]
+                  (d/transact! nested [[:db/add 1 :v 5]]))
+                (is (= 5 (:v (d/entity @tx 1))))
+                (is (identical? committed (@db/dbs db-name)))
+                (d/abort-transact tx)))
+            (is (= 3 (:v (d/entity @conn 1))))
+            (is (not (l/writing? (d/datalog-kv (@db/dbs db-name)))))))))))
 
 (deftest ordered-scalar-commit-does-not-recheck-cardinality
   (let [reads  (atom 0)

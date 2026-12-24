@@ -11,6 +11,7 @@
   "Prove complete point projections from syntax, schema and current inputs."
   (:require
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.lookup :as lookup])
   (:import
    [datalevin.parser BindScalar Constant DefaultSrc FindColl FindRel
@@ -29,7 +30,8 @@
 (defn- projection-variables [{:keys [qfind qwith qreturn-map qhaving
                                      qorder qlimit qoffset]}]
   (when (and (nil? qwith)
-             (nil? qreturn-map)
+             (or (nil? qreturn-map)
+                 (instance? FindRel qfind))
              (empty? qhaving)
              (nil? qorder)
              (nil? qlimit)
@@ -127,21 +129,26 @@
                (#{'< '<= '> '>= '= 'not=} op))
       (assoc shape :comparison op :bound (:value bound)))))
 
-(defn recognize-projection [{:keys [qin qwhere qfind] :as parsed}]
+(defn- simple-projection [qin qwhere variables format]
   (when (<= 1 (count qin) 2)
-    (when-let [variables (projection-variables parsed)]
-      (let [patterns (vec qwhere)
-            tail     (peek patterns)
-            test?    (instance? Predicate tail)
-            where    (if test? (pop patterns) patterns)]
-        (when-let [shape (point-patterns qin where variables)]
-          (let [shape (assoc shape :find-type (projection-type qfind))]
-            (if test? (with-comparison shape variables tail) shape)))))))
+    (let [patterns (vec qwhere)
+          tail     (peek patterns)
+          test?    (instance? Predicate tail)
+          where    (if test? (pop patterns) patterns)]
+      (when-let [shape (point-patterns qin where variables)]
+        (let [shape (assoc shape :find-type format)]
+          (if test? (with-comparison shape variables tail) shape))))))
+
+(defn recognize-projection [{:keys [qin qwhere qfind] :as parsed}]
+  (when-let [variables (projection-variables parsed)]
+    (let [format (projection-type qfind)]
+      (or (simple-projection qin qwhere variables format)
+          (bound/recognize parsed variables format)))))
 
 (defn key-attr [{:keys [identity projections]}]
   (or identity (:attr (first projections))))
 
-(defn usable-schema?
+(defn- simple-schema?
   [{:keys [lookup projections find-type comparison] :as shape} schema]
   (let [props (get schema (key-attr shape))]
     (and (case lookup
@@ -163,17 +170,21 @@
                                     (:db/cardinality field))))))
                  projections))))
 
+(defn usable-schema? [shape schema]
+  (if (= :bound (:lookup shape))
+    (bound/usable-schema? shape schema)
+    (simple-schema? shape schema)))
+
 (defn usable-input? [{:keys [lookup find-type projections] :as shape}
-                      schema value]
-  (if (= :entity lookup)
-    (and (instance? Long value)
-         (pos? (long value)))
+                     schema value]
+  (case lookup
+    :bound (bound/usable-input? shape schema value)
+    :entity (bound/entity-key? schema value)
     (let [props (get schema (key-attr shape))
           type  (:db/valueType props)]
       (or (lookup/exact-index-key? type value)
           (and (:db/unique props)
-               (= :db.type/string type)
-               (string? value))
+               (bound/exact-key? props value))
           ;; Keep the existing tuple reader for other unique key codecs.
           (and (:identity shape)
                (not (#{:db.type/long :db.type/boolean :db.type/string} type))

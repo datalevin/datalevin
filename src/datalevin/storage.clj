@@ -53,7 +53,7 @@
    [datalevin.storage.columns :as columns]
    [datalevin.storage.entity :as entity]
    [datalevin.storage.domains
-    :refer [embedding-attr-domains ensure-embedding-vector!
+    :refer [attr-index-domains ensure-embedding-vector!
             init-embedding-indices init-embedding-providers init-engines
             init-idoc-domains init-idoc-indices init-indices
             init-store-domains transfer-engines transfer-idoc-indices
@@ -94,7 +94,7 @@
             validate-schema-operations]]
    [datalevin.storage.tuples :as tuples]
    [datalevin.tx-state.protocol :as protocol]
-   [datalevin.util :as u :refer [conjv raise]]
+   [datalevin.util :as u :refer [raise]]
    [datalevin.validate :as vld]
    [datalevin.vector :as v])
   (:import
@@ -2714,8 +2714,9 @@
                                                         (.containsKey
                                                           skipped datom))))
                                      (schema attr))]
-                         (if (and props
-                                  (props :db/embedding))
+                         (if-let [domains (when props
+                                            (attr-index-domains
+                                              attr props :embedding))]
                            (let [v (.-v datom)]
                              (reduce
                                (fn [m domain]
@@ -2728,7 +2729,7 @@
                                           :domain domain}))
                                m
                                (remove #(async-embedding-domain? store %)
-                                       (embedding-attr-domains attr props))))
+                                       domains)))
                            m)))
                      {}
                      datoms)]
@@ -3163,22 +3164,20 @@
                vt      (if info (aget info 1) (idx/value-type props))
                noindex?
                (if info (aget info 2) (:db/noindex props))
-               encoded (b/encode-storage-avg aid (.-v datom) vt buffer
-                                             utf8-context)
-               avg     (if (bytes? encoded)
-                         encoded
-                         (b/indexable-bytes
-                           (if (instance? EncodedGiant encoded)
-                             (b/indexable nil aid (.-v datom) vt c/g0
-                                          (.-bytes ^EncodedGiant encoded))
-                             (b/indexable nil aid (.-v datom) vt c/g0)) buffer))
-               added?  (d/datom-added datom)
-               row     (if (and noindex?
-                                compact-eav?)
-                         (FrozenEAV. (.-e datom) avg added?)
-                         (lmdb/datom-kv-tx (.-e datom) avg added? false
-                                           noindex?))]
-           (.add ^FastList (if noindex? unindexed txs) row)))
+               avg     (b/encode-storage-value aid (.-v datom) vt buffer
+                                               utf8-context)]
+           ;; Staging excludes giants. A detached encoder cannot allocate
+           ;; an ID for an add or look up the stored ID for a retraction.
+           (when-not (bytes? avg)
+             (raise "Giant value reached grouped storage encoding"
+                    {:error :storage/group-giant :e (.-e datom) :aid aid}))
+           (let [added? (d/datom-added datom)
+                 row    (if (and noindex?
+                                 compact-eav?)
+                          (FrozenEAV. (.-e datom) avg added?)
+                          (lmdb/datom-kv-tx (.-e datom) avg added? false
+                                            noindex?))]
+             (.add ^FastList (if noindex? unindexed txs) row))))
        (.addAll txs ^FastList unindexed)
        txs
        (finally (bf/return-array-buffer buffer))))))
@@ -3192,55 +3191,61 @@
       (ensure-current! (if lmdb (transfer store lmdb) store))
       store)))
 
+(defn- frozen-storage-plan
+  [store-schema ^FastList compacted attrs compact-eav?]
+  {:row-count (.size compacted)
+   ;; The byte estimate only determines scheduling.
+   :native-tail-bytes (group-storage-byte-estimate compacted)
+   :encode (fn []
+             (encode-group-storage-datoms store-schema compacted attrs
+                                          compact-eav?))})
+
+(defn- detach-group-storage!
+  "Reset the pending region only after encoding or freezing succeeds."
+  [^WriteGroup group lmdb mode compact-eav?]
+  (let [^objects context (.-storage-context group)
+        ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
+    (when-not (.isEmpty datoms)
+      (let [store-schema (schema (group-storage-store context lmdb))
+            attrs        (group-storage-attrs! context store-schema)
+            compacted    (compact-group-storage-datoms
+                           datoms (long (aget context 3)) (aget context 2))
+            result
+            (case mode
+              :eager
+              (let [rows (encode-group-storage-datoms
+                           store-schema compacted attrs)]
+                ;; The writer can reuse both the list and the attribute table.
+                (.clear datoms)
+                rows)
+
+              :freeze
+              (let [plan (frozen-storage-plan
+                           store-schema compacted attrs compact-eav?)]
+                ;; The encoder may still read both. Replace the list and keep
+                ;; the table as a read-only seed for the next region.
+                (aset context 1 (FastList. 0))
+                (aset context 4 nil)
+                (aset context 6 attrs)
+                plan))]
+        (aset context 0 nil)
+        (aset context 2 nil)
+        (aset context 3 nil)
+        result))))
+
 (defn ^:no-doc take-group-storage-rows!
   "Encode and detach the group's pending datoms without advancing metadata
   again."
   ([group] (take-group-storage-rows! group nil))
-  ([^WriteGroup group lmdb]
-   (let [^objects context (.-storage-context group)
-         ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
-     (when-not (.isEmpty datoms)
-       (let [store        (group-storage-store context lmdb)
-             store-schema (schema store)
-             attrs        (group-storage-attrs! context store-schema)
-             compacted    (compact-group-storage-datoms
-                            datoms (long (aget context 3)) (aget context 2))
-             rows
-             (encode-group-storage-datoms store-schema compacted attrs)]
-         (.clear datoms)
-         (aset context 0 nil)
-         (aset context 2 nil)
-         (aset context 3 nil)
-         rows)))))
+  ([group lmdb] (detach-group-storage! group lmdb :eager false)))
 
 (defn ^:no-doc freeze-group-storage-datoms!
   "Detach bounded ordinary datoms for encoding after dispatch. Schema refresh
   stays on the native owner. The encoder uses immutable metadata only."
   ([group] (freeze-group-storage-datoms! group nil))
   ([group lmdb] (freeze-group-storage-datoms! group lmdb false))
-  ([^WriteGroup group lmdb compact-eav?]
-   (let [^objects context (.-storage-context group)
-         ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
-     (when-not (.isEmpty datoms)
-       (let [store        (group-storage-store context lmdb)
-             store-schema (schema store)
-             attrs        (group-storage-attrs! context store-schema)
-             compacted    (compact-group-storage-datoms
-                            datoms (long (aget context 3)) (aget context 2))
-             ;; This is a scheduling bound, not a charge or serialized length.
-             bytes        (group-storage-byte-estimate compacted)]
-         ;; The encoder can read attrs concurrently. Copy the table only if
-         ;; the writer starts another region.
-         (aset context 1 (FastList. 0))
-         (aset context 0 nil)
-         (aset context 2 nil)
-         (aset context 3 nil)
-         (aset context 4 nil)
-         (aset context 6 attrs)
-         {:row-count (.size ^FastList compacted) :native-tail-bytes bytes
-          :encode (fn []
-                    (encode-group-storage-datoms store-schema compacted attrs
-                                                 compact-eav?))})))))
+  ([group lmdb compact-eav?]
+   (detach-group-storage! group lmdb :freeze compact-eav?)))
 
 (defn ^:no-doc commit-empty-tx!
   "Consume a Datalog transaction ID without preparing any datom/index work.
@@ -3359,19 +3364,14 @@
     (aset info 0 props)
     (aset info 1 vt)
     (aset info 2 (:db/aid props))
-    (when (:db/embedding props)
-      (aset info 3 (embedding-attr-domains attr props)))
-    (when (:db/fulltext props)
-      (let [domains (seq (:db.fulltext/domains props))
-            auto?   (:db.fulltext/autoDomain props)]
-        (aset info 4
-              (if (or domains auto?)
-                (vec (distinct (cond-> (or domains [c/default-domain])
-                                 auto? (conj (u/keyword->string attr)))))
-                [c/default-domain]))))
+    (aset info 3 (attr-index-domains attr props :embedding))
+    (aset info 4 (attr-index-domains attr props :fulltext))
     (aset info 5 (:db/noindex props))
-    (when (identical? vt :db.type/vec)
-      (aset info 6 (conjv (:db.vec/domains props) (v/attr-domain attr))))
+    ;; Vector and document domains are mutually exclusive by value type.
+    (case vt
+      :db.type/vec  (aset info 6 (attr-index-domains attr props :vector))
+      :db.type/idoc (aset info 6 (attr-index-domains attr props :idoc))
+      nil)
     info))
 
 (defn- write-attr-info
@@ -3414,28 +3414,14 @@
         embedding-domains (when embedding-work? (aget ai 3))
         fulltext-domains  (when embedding-work? (aget ai 4))
         noindex?          (aget ai 5)
-        encoded           (b/encode-storage-avg aid v vt avg-bf utf8-context)
-        avg               (when (bytes? encoded) encoded)
-        vb                (if (instance? EncodedGiant encoded)
-                            (.-bytes ^EncodedGiant encoded)
-                            (when-not avg (b/value-bytes v vt)))
-        ^Indexable i      (when-not avg
-                           (b/indexable nil aid v vt (or max-gt c/g0) vb))
-        giant?            (and i
-                               (b/giant? i))
+        encoded           (b/encode-storage-value aid v vt avg-bf utf8-context)
+        giant?            (instance? EncodedGiant encoded)
         ;; Inline writes leave allocation untouched. The first giant asks
         ;; for the next ID under the shared writer lock.
-        refresh?          (and giant?
-                               (nil? max-gt))
-        max-gt            (if refresh?
+        max-gt            (if (and giant?
+                                   (nil? max-gt))
                             (giant-id-for-write! store)
                             max-gt)
-        ;; Reuse the encoded prefix when the refreshed ID differs from the
-        ;; probe. In particular, do not serialize a user value a second time.
-        ^Indexable i      (if (and refresh?
-                                   (not= (.-g i) (long max-gt)))
-                            (Indexable. nil aid v (.-f i) (.-b i) max-gt)
-                            i)
         key               (when giant? (giant-datom-key e attr v))
         ^GiantWrites giant-writes
         (when giant? (aget state giant-writes-slot))
@@ -3446,11 +3432,11 @@
              (not (.isEmpty giants))
              (.containsKey giants key))
       max-gt
-      (do
+      (let [vb           (when giant? (.-bytes ^EncodedGiant encoded))
+            ^Indexable i (when giant? (b/indexable nil aid v vt max-gt vb))
+            avg          (if giant? (b/indexable-bytes i avg-bf) encoded)]
         (.add txs (lmdb/datom-kv-tx
-                    e
-                    (or avg (b/indexable-bytes i avg-bf))
-                    true
+                    e avg true
                     (boolean (and enforce-unique?
                                   (:db/unique props)))
                     noindex?))
@@ -3491,7 +3477,7 @@
               (if giant? [:g max-gt e aid] [e aid v]) true embedding-plan
               candidate))
           (when (identical? vt :db.type/idoc)
-            (let [domain (or (props :db/domain) (u/keyword->string attr))
+            (let [domain (first (aget ai 6))
                   op     (if giant?
                            [:g [e aid max-gt v]]
                            [:a [e aid v]])
@@ -3518,7 +3504,6 @@
   (let [e                 (.-e d)
         attr              (.-a d)
         v                 (.-v d)
-        props             (aget ai 0)
         vt                (aget ai 1)
         aid               (aget ai 2)
         embedding-domains (when embedding-work? (aget ai 3))
@@ -3544,15 +3529,14 @@
                             candidate-key)
         prefix-key        (when-not retained-key
                             (b/retraction-indexable aid v vt avg-bf))
-        encoded           (when-not (or retained-key prefix-key)
-                            (b/encode-storage-avg aid v vt avg-bf utf8-context))
+        encoded
+        (when-not (or retained-key prefix-key)
+          (b/encode-storage-value aid v vt avg-bf utf8-context))
         inline-avg        (when (bytes? encoded) encoded)
-        ^Indexable i      (when-not (or retained-key inline-avg)
-                            (or prefix-key
-                                (if (instance? EncodedGiant encoded)
-                                  (b/indexable nil aid v vt c/g0
-                                               (.-bytes ^EncodedGiant encoded))
-                                  (b/indexable nil aid v vt c/g0))))
+        ^Indexable i
+        (or prefix-key
+            (when (instance? EncodedGiant encoded)
+              (b/indexable nil aid v vt c/g0 (.-bytes ^EncodedGiant encoded))))
         giant?            (or retained-key (and i
                                                 (b/giant? i)))
         d-eav             (or plan-key
@@ -3605,9 +3589,8 @@
         store state embedding-domains d (if gt [:g gt e aid] [e aid v])
         false nil candidate))
     (when (identical? vt :db.type/idoc)
-      (let [domain (or (props :db/domain) (u/keyword->string attr))]
-        (collect-idoc store state domain
-                      (if gt [:r [e aid gt v]] [:d [e aid v]]))))
+      (collect-idoc store state (first (aget ai 6))
+                    (if gt [:r [e aid gt v]] [:d [e aid v]])))
     (let [avg (or retained-key inline-avg
                   (b/indexable-bytes
                     (if gt (Indexable. nil aid v (.-f i) (.-b i) gt) i)

@@ -1003,6 +1003,17 @@
    (TreeSortedSet.
      ^Comparator (tx-datom-comparator store :ave schema-fn resolver-kv))])
 
+(defn ^:no-doc adopt-current-db!
+  "Register a readable DB for entity deserialization. A nested transaction
+  can finish while its caller still owns the writer and may abort."
+  [^DB db]
+  (let [store  (.-store db)
+        handle (if (instance? Store store) (.-lmdb ^Store store) store)]
+    (when-not (and (instance? datalevin.lmdb.IWriting handle)
+                   (l/writing? handle))
+      (swap! dbs assoc (db-name store) db)))
+  db)
+
 (defn new-db
   "Construct a current DB view. Rebuilds of the same database can supply
   `previous` to retain its parsed pull patterns; pull checks schema identity
@@ -1033,7 +1044,7 @@
             (if previous
               (.-pull-readers previous)
               (LRUCache. 64))})]
-     (swap! dbs assoc (db-name store) db)
+     (adopt-current-db! db)
      (cache/ensure-cache
        store (if info (:last-modified info) (last-modified store))
        (when info (:max-tx info))
@@ -1090,13 +1101,6 @@
          (.-pull-patterns old)
          (.-pull-readers old))
     old))
-
-(defn ^:no-doc adopt-current-db!
-  "Register an already constructed current DB value without repeating the
-  store-open lifecycle work performed by `new-db`."
-  [^DB db]
-  (swap! dbs assoc (db-name (.-store db)) db)
-  db)
 
 (defn empty-db
   ([] (empty-db nil nil))

@@ -289,88 +289,146 @@ Only usable for debug output.
 
 ;; Creating DB
 
+(def ^:private datalog-options-doc
+  "  The `opts` map accepts the following options.
+
+  * `:validate-data?`, a boolean, instructing the system to validate data type
+    during transaction. Default is `false`.
+
+  * `:closed-schema?`, a boolean, instructing the system to only allow entity
+    attributes defined in the schema during transaction. Default is `false`.
+
+  * `:auto-entity-time?`, a boolean indicating whether to maintain
+    `:db/created-at` and `:db/updated-at` values for each entity. Default is
+    `false`.
+
+  * `:search-domains`, an option map from domain names to search option maps of
+    those domains, which will be passed to the corresponding full-text search
+    engines. See [[new-search-engine]].
+
+  * `:search-opts` is the default options passed to [[fulltext]] function for
+    the default search domains in case `:search-domains` above is not
+    specified.
+
+  * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
+    Supported idoc domain options include `:indexed-paths` and
+    `:excluded-paths`, each a collection of keyword, string, or vector path
+    prefix selectors.
+
+  * `:idoc-opts`, default idoc options applied to idoc domains when
+    `:idoc-domains` does not override them.
+
+  * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
+    for LMDB flags and virtual-thread reads.")
+
+(def ^:private columnar-option-doc
+  "  * `:columnar-memory-mib` limits in-memory columns for grouped scans,
+    scalar aggregates, joins and bounded recursive inputs per database.
+    The default is 256 MiB, allocated on demand. Zero disables projections.")
+
+(def ^:private wal-options-doc
+  "  * `:wal?` enables the write-ahead log (WAL). It defaults to `false` for
+    new local stores.
+
+  * `:wal-durability-profile` selects `:strict` (the default), `:relaxed`,
+    or `:extra`. With `:strict`, each transaction waits for durable WAL
+    acknowledgement with fsync semantics. With `:relaxed`, the store
+    batches durability for higher throughput. A crash can lose a small
+    number of recent transactions. With `:extra`, the store requests
+    additional durability, such as fullsync on macOS.
+
+  * `:wal-group-commit` sets the maximum transactions per durability batch
+    in `:relaxed` mode. The default is
+    `datalevin.constants/*wal-group-commit*`.
+
+  * `:wal-group-commit-ms` sets the maximum milliseconds per durability
+    batch in `:relaxed` mode. The default is
+    `datalevin.constants/*wal-group-commit-ms*`.")
+
+(def ^:private client-option-doc
+  "  * `:client-opts` supplies client options when `dir` is a remote URI.")
+
+(def ^:private ha-options-doc
+  "  * `:ha-mode`, when set to `:consensus-lease`, enables consensus-lease HA
+    behavior (server/replica workflows).
+
+  * `:ha-lease-renew-ms`, lease renew interval in milliseconds. Default is
+    `datalevin.constants/*ha-lease-renew-ms*`.
+
+  * `:ha-lease-timeout-ms`, lease timeout in milliseconds. Default is
+    `datalevin.constants/*ha-lease-timeout-ms*`.
+
+  * `:ha-promotion-base-delay-ms`, base delay before promotion attempt.
+    Default is `datalevin.constants/*ha-promotion-base-delay-ms*`.
+
+  * `:ha-promotion-rank-delay-ms`, per-rank delay for deterministic promotion.
+    Default is `datalevin.constants/*ha-promotion-rank-delay-ms*`.
+
+  * `:ha-max-promotion-lag-lsn`, maximum allowed LSN lag for promotion.
+    Default is `datalevin.constants/*ha-max-promotion-lag-lsn*`.
+
+  * `:ha-client-credentials`, optional `{:username ... :password ...}` map
+    used for HA inter-node replication and snapshot-copy requests when server
+    auth is not using the built-in default account.
+
+  * `:ha-fencing-hook`, optional command hook executed locally by the
+    CAS-winning candidate after lease acquisition and before leader write
+    admission. Hooks must be idempotent across retries. Use
+    `DTLV_FENCE_SHARED_OP_ID` to dedupe destructive actions for one observed
+    lease transition and `DTLV_FENCE_OP_ID` to dedupe retries on one node.
+
+  * `:ha-demotion-drain-ms`, grace period after leader demotion before the
+    node becomes a follower, allowing already-admitted writes to drain.
+    Default is `datalevin.constants/*ha-demotion-drain-ms*`.
+
+  * `:ha-clock-skew-budget-ms`, maximum tolerated absolute clock skew in
+    milliseconds before auto-failover pauses. In consensus-lease mode,
+    `2 * :ha-clock-skew-budget-ms` must not exceed
+    `(:ha-lease-timeout-ms - :ha-lease-renew-ms)`. Default is
+    `datalevin.constants/*ha-clock-skew-budget-ms*`.
+
+  * `:ha-clock-skew-hook`, optional command hook that reports observed clock
+    skew in milliseconds on stdout. The hook runs on follower/candidate renew
+    steps and is skipped for leaders.
+
+  * `:ha-control-plane`, consensus control-plane configuration map required
+    when `:ha-mode` is `:consensus-lease`.")
+
+(def ^:private planner-options-doc
+  "  * On fresh local plans for eligible three-entity reverse-reference chains,
+    the planner tests one retained join order using at most eight sampling
+    walks. Plan-cache hits reuse the selected order. To disable this
+    default, pass
+    `:runtime-opts {:terminal-join-probe? false}`.
+
+  * When two reverse-reference joins share a filtered parent and a second
+    join variable, the local planner checks child posting counts for costly
+    repeated lookups. Disable this check with
+    `:runtime-opts {:fanout-overlap-probe? false}`.")
+
+(def ^:private local-writes-doc
+  "  Local idle writes can take a direct path. Under concurrent load, the
+  writer combines queued transactions. The `:relaxed` durability thresholds
+  apply in either case. Consensus-lease HA stores require WAL and use
+  `:strict` by default.")
+
 (def ^{:arglists '([]
                    [dir]
                    [dir schema]
                    [dir schema opts])
-       :doc      "Open a Datalog database at the given location.
+       :doc
+       (str
+         "Open a Datalog database at the given location.
 
  `dir` could be a local directory path or a dtlv connection URI string.
   Creates an empty database there if it does not exist yet. Update the
-  schema if one is given. Return reference to the database.
-
- `opts` map has keys:
-
-   * `:validate-data?`, a boolean, instructing the system to validate data
- type during transaction. Default is `false`.
-
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity
-     attributes defined in the schema during transaction. Default is `false`.
-
-   * `:auto-entity-time?`, a boolean indicating whether to maintain
- `:db/created-at` and `:db/updated-at` values for each entity. Default
- is `false`.
-
-   * `:search-domains`, an option map from domain names to search option maps of
-     those domains, which will be passed to the corresponding full-text search
-     engines. See [[new-search-engine]]
-
-   * `:search-opts` is the default options passed to [[fulltext]] function for
-     the default search domains in case `:search-domains` above is not
-     specified.
-
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
-     Supported idoc domain options include `:indexed-paths` and
-     `:excluded-paths`, each a collection of keyword, string, or vector path
-     prefix selectors.
-
-   * `:idoc-opts`, default idoc options applied to idoc domains when
-     `:idoc-domains` does not override them.
-
-   * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
-   for LMDB flags and virtual-thread reads.
-
-   * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
-
-   * `:wal-durability-profile`, one of `:strict`, `:relaxed`, or `:extra`.
- `:strict` waits for durable WAL acknowledgement per transaction with fsync
- semantics; `:relaxed` improves throughput by batching durability and may lose
- a small tail of recent transactions on a crash; `:extra` is stricter than
- `:strict` (SQLite-style extra durability, e.g. fullsync on macOS). For local
- single-thread idle writes, all three profiles may take a direct fast path;
- concurrent pressure falls back to queue combining. Relaxed WAL durability is
- still grouped by the txn-log thresholds below. When omitted, the default is
- `:strict`.
-
-   * `:wal-group-commit`, maximum transactions per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit*`.
-
-   * `:wal-group-commit-ms`, maximum milliseconds per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit-ms*`.
-
-   * `:client-opts` is the option map passed to the client if `dir` is a
- remote URI string.
-
-   * On fresh local plans for eligible three-entity reverse-reference chains,
-   the planner tests one retained join order using at most eight sampling walks.
-   Plan-cache hits reuse the selected order. To disable this default, pass
-   `:runtime-opts {:terminal-join-probe? false}`.
-
-   * When two reverse-reference joins share a filtered parent and a second
-   join variable, the local planner checks child posting counts for costly
-   repeated lookups. Disable this check with
-   `:runtime-opts {:fanout-overlap-probe? false}`.
-
-  For Datalog stores opened through this API, the default for a new local
-  store is `:wal? false`. When WAL is enabled explicitly, the default
-  durability profile is `:strict`; specify `:relaxed` only when accepting its
-  bounded crash-loss window for higher throughput. Consensus-lease HA stores
-  require WAL and also use `:strict` by default.
-
-
-  Usage:
+  schema if one is given. Return reference to the database."
+         "\n\n" datalog-options-doc
+         "\n\n" wal-options-doc
+         "\n\n" client-option-doc
+         "\n\n" planner-options-doc
+         "\n\n" local-writes-doc "\n\n"
+         "  Usage:
 
              (empty-db)
 
@@ -381,7 +439,7 @@ Only usable for debug output.
 
              (empty-db \"dtlv://datalevin:secret@example.host/mydb\" {}
         {:auto-entity-time? true :search-opts {:analyzer
-        blank-space-analyzer}})"}
+        blank-space-analyzer}})")}
   empty-db db/empty-db)
 
 (def ^{:arglists '([x])
@@ -422,7 +480,9 @@ Only usable for debug output.
                    [datoms dir]
                    [datoms dir schema]
                    [datoms dir schema opts])
-       :doc      "Low-level function for creating a Datalog database quickly
+       :doc
+       (str
+         "Low-level function for creating a Datalog database quickly
   from a sequence of trusted datoms, useful for bulk data loading. `dir` could
   be a local directory path or a dtlv connection URI string. Does no validation
   on inputs, so `datoms` must be well-formed and match schema.
@@ -434,55 +494,11 @@ Only usable for debug output.
  All datom batches commit in one transaction, for both local and remote loads.
  If a batch fails, all datoms written by this load are rolled back. Database
  creation and schema setup precede the load and are not rolled back.
- Remote loads preserve the server's WAL and durability settings.
-
- `opts` map has keys:
-
-   * `:validate-data?`, a boolean, instructing the system to validate data type
-     during transaction. Default is `false`.
-
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity
-     attributes defined in the schema during transaction. Default is `false`.
-
-   * `:auto-entity-time?`, a boolean indicating whether to maintain
-     `:db/created-at` and `:db/updated-at` values for each entity. Default is
-     `false`.
-
-   * `:search-domains`, an option map from domain names to search option maps of
-     those domains, which will be passed to the corresponding full-text search
-     engines. See [[new-search-engine]]
-
-   * `:search-opts` is the default options passed to [[fulltext]] function for
-     the default search domains in case `:search-domains` above is not
-     specified.
-
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
-     Supported idoc domain options include `:indexed-paths` and
-     `:excluded-paths`, each a collection of keyword, string, or vector path
-     prefix selectors.
-
-   * `:idoc-opts`, default idoc options applied to idoc domains when
-     `:idoc-domains` does not override them.
-
-   * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
-   for LMDB flags and virtual-thread reads.
-
-   * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
-
-   * `:wal-durability-profile`, one of `:strict`, `:relaxed`, or `:extra`.
- local idle writes may take a direct fast path; concurrent pressure falls back
- to queue combining. Relaxed WAL durability remains grouped independently by
- the txn-log thresholds below. When omitted, the default is `:strict`.
-
-   * `:wal-group-commit`, maximum transactions per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit*`.
-
-   * `:wal-group-commit-ms`, maximum milliseconds per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit-ms*`.
-
- See also [[datom]], [[new-search-engine]]."}
+ Remote loads preserve the server's WAL and durability settings."
+         "\n\n" datalog-options-doc
+         "\n\n" wal-options-doc
+         "\n\n" local-writes-doc "\n\n"
+         " See also [[datom]], [[new-search-engine]].")}
   init-db db/init-db)
 
 (def ^{:arglists '([db datoms])
@@ -1059,191 +1075,38 @@ Only usable for debug output.
                    [datoms dir]
                    [datoms dir schema]
                    [datoms dir schema opts])
-       :doc      "Create a mutable reference to a Datalog database with the
+       :doc
+       (str
+         "Create a mutable reference to a Datalog database with the
   given datoms added to it.
-  `dir` could be a local directory path or a dtlv connection URI string.
-
-  `opts` map has keys:
-
-   * `:validate-data?`, a boolean, instructing the system to validate data type
-     during transaction. Default is `false`.
-
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity
-     attributes defined in the schema during transaction. Default is `false`.
-
-   * `:auto-entity-time?`, a boolean indicating whether to maintain
-     `:db/created-at` and `:db/updated-at` values for each entity. Default is
-     `false`.
-
-   * `:search-domains`, an option map from domain names to search option maps of
-     those domains, which will be passed to the corresponding full-text search
-     engines. See [[new-search-engine]]
-
-   * `:search-opts` is the default options passed to [[fulltext]] function for
-     the default search domains in case `:search-domains` above is not
-     specified.
-
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
-     Supported idoc domain options include `:indexed-paths` and
-     `:excluded-paths`, each a collection of keyword, string, or vector path
-     prefix selectors.
-
-   * `:idoc-opts`, default idoc options applied to idoc domains when
-     `:idoc-domains` does not override them.
-
-   * `:kv-opts`, an option map that will be passed to the underlying kV store
-
-   * `:columnar-memory-mib` limits in-memory columns for grouped scans,
-     scalar aggregates, joins and bounded recursive inputs per database.
-     The default is 256 MiB, allocated on demand. Zero disables projections.
-
-   * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
-
-   * `:wal-durability-profile`, one of `:strict`, `:relaxed`, or `:extra`.
- local idle writes may take a direct fast path; concurrent pressure falls back
- to queue combining. Relaxed WAL durability remains grouped independently by
- the txn-log thresholds below. When omitted, the default is `:strict`.
-
-   * `:wal-group-commit`, maximum transactions per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit*`.
-
-   * `:wal-group-commit-ms`, maximum milliseconds per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit-ms*`.
-
-  "}
+  `dir` could be a local directory path or a dtlv connection URI string."
+         "\n\n" datalog-options-doc
+         "\n\n" columnar-option-doc
+         "\n\n" wal-options-doc
+         "\n\n" local-writes-doc)}
   conn-from-datoms conn/conn-from-datoms)
 
 (def ^{:arglists '([]
                    [dir]
                    [dir schema]
                    [dir schema opts])
-       :doc      "Creates a mutable reference (a “connection”) to a Datalog
+       :doc
+       (str
+         "Creates a mutable reference (a “connection”) to a Datalog
   database at the given
   location and opens the database. Creates the database if it doesn't
   exist yet. Update the schema if one is given. Return the connection.
 
-  `dir` could be a local directory path or a dtlv connection URI string.
-
-  `opts` map may have keys:
-
-   * `:validate-data?`, a boolean, instructing the system to validate data type
-     during transaction. Default is `false`.
-
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity
-     attributes defined in the schema during transaction. Default is `false`.
-
-   * `:auto-entity-time?`, a boolean indicating whether to maintain
-     `:db/created-at` and `:db/updated-at` values for each entity. Default is
-     `false`.
-
-   * `:search-domains`, an option map from domain names to search option maps of
-     those domains, which will be passed to the corresponding full-text search
-     engines. [[new-search-engine]]
-
-   * `:search-opts` is the default options passed to [[fulltext]] function for
-     the default search domains in case `:search-domains` above is not
-     specified.
-
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
-     Supported idoc domain options include `:indexed-paths` and
-     `:excluded-paths`, each a collection of keyword, string, or vector path
-     prefix selectors.
-
-   * `:idoc-opts`, default idoc options applied to idoc domains when
-     `:idoc-domains` does not override them.
-
-   * `:kv-opts`, an option map that will be passed to the underlying kV store
-
-   * `:columnar-memory-mib` limits in-memory columns for grouped scans,
-     scalar aggregates, joins and bounded recursive inputs per database.
-     The default is 256 MiB, allocated on demand. Zero disables projections.
-
-   * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
-
-   * `:wal-durability-profile`, one of `:strict`, `:relaxed`, or `:extra`.
- `:strict` maximizes durability with fsync semantics; `:relaxed` improves write
- throughput with a small risk of losing the latest transactions on a crash;
- `:extra` is stricter than `:strict` (SQLite-style extra durability, e.g.
- fullsync on macOS). Local idle calls to [[transact!]] may take a direct fast
- path; concurrent pressure falls back to queue combining. Relaxed WAL
- durability remains grouped independently by the txn-log thresholds below.
- When omitted, the default is `:strict`.
-
-   * `:wal-group-commit`, maximum transactions per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit*`.
-
-   * `:wal-group-commit-ms`, maximum milliseconds per durability batch in
- `:relaxed` mode. Default comes from
- `datalevin.constants/*wal-group-commit-ms*`.
-
-   * `:client-opts` is the option map passed to the client if `dir` is a remote
-     URI string.
-
-   * `:ha-mode`, when set to `:consensus-lease`, enables consensus-lease HA
-   behavior (server/replica workflows).
-
-   * `:ha-lease-renew-ms`, lease renew interval in milliseconds. Default is
-   `datalevin.constants/*ha-lease-renew-ms*`.
-
-   * `:ha-lease-timeout-ms`, lease timeout in milliseconds. Default is
-   `datalevin.constants/*ha-lease-timeout-ms*`.
-
-   * `:ha-promotion-base-delay-ms`, base delay before promotion attempt.
-   Default is `datalevin.constants/*ha-promotion-base-delay-ms*`.
-
-   * `:ha-promotion-rank-delay-ms`, per-rank delay for deterministic promotion.
-   Default is `datalevin.constants/*ha-promotion-rank-delay-ms*`.
-
-   * `:ha-max-promotion-lag-lsn`, maximum allowed LSN lag for promotion.
-   Default is `datalevin.constants/*ha-max-promotion-lag-lsn*`.
-
-   * `:ha-client-credentials`, optional `{:username ... :password ...}` map
-   used for HA inter-node replication and snapshot-copy requests when server
-   auth is not using the built-in default account.
-
-   * `:ha-fencing-hook`, optional command hook executed locally by the
-   CAS-winning candidate after lease acquisition and before leader write
-   admission. Hooks must be idempotent across retries; use
-   `DTLV_FENCE_SHARED_OP_ID` to dedupe destructive actions for one observed
-   lease transition and `DTLV_FENCE_OP_ID` to dedupe retries on one node.
-
-   * `:ha-demotion-drain-ms`, grace period after leader demotion before the
-   node becomes a follower, allowing already-admitted writes to drain.
-   Default is `datalevin.constants/*ha-demotion-drain-ms*`.
-
-   * `:ha-clock-skew-budget-ms`, maximum tolerated absolute clock skew in
-   milliseconds before auto-failover pauses. In consensus-lease mode,
-   `2 * :ha-clock-skew-budget-ms` must not exceed
-   `(:ha-lease-timeout-ms - :ha-lease-renew-ms)`. Default is
-   `datalevin.constants/*ha-clock-skew-budget-ms*`.
-
-   * `:ha-clock-skew-hook`, optional command hook that reports observed clock
-   skew in milliseconds on stdout. The hook runs on follower/candidate renew
-   steps and is skipped for leaders.
-
-   * `:ha-control-plane`, consensus control-plane configuration map required
-   when `:ha-mode` is `:consensus-lease`.
-
-   * On fresh local plans for eligible three-entity reverse-reference chains,
-   the planner tests one retained join order using at most eight sampling walks.
-   Plan-cache hits reuse the selected order. To disable this default, pass
-   `:runtime-opts {:terminal-join-probe? false}`.
-
-   * When two reverse-reference joins share a filtered parent and a second
-   join variable, the local planner checks child posting counts for costly
-   repeated lookups. Disable this check with
-   `:runtime-opts {:fanout-overlap-probe? false}`.
-
-  For Datalog stores opened through this API, the default for a new local
-  store is `:wal? false`. When WAL is enabled explicitly, the default
-  durability profile is `:strict`; specify `:relaxed` only when accepting its
-  bounded crash-loss window for higher throughput. Consensus-lease HA stores
-  require WAL and also use `:strict` by default.
-
-  Please note that the connection should be managed like a stateful resource.
+  `dir` could be a local directory path or a dtlv connection URI string."
+         "\n\n" datalog-options-doc
+         "\n\n" columnar-option-doc
+         "\n\n" wal-options-doc
+         "\n\n" client-option-doc
+         "\n\n" ha-options-doc
+         "\n\n" planner-options-doc
+         "\n\n" local-writes-doc "\n\n"
+         "  Please note that the connection should be managed like a
+  stateful resource.
   Application should hold on to the same connection rather than opening
   multiple connections to the same database in the same process.
 
@@ -1264,7 +1127,7 @@ Only usable for debug output.
         :db.cardinality/many}})
 
              (create-conn \"dtlv://datalevin:secret@example.host/mydb\" {}
-        {:auto-entity-time? true})"}
+        {:auto-entity-time? true})")}
   create-conn conn/create-conn)
 
 (def ^{:arglists '([conn])
@@ -1670,7 +1533,9 @@ Only usable for debug output.
 
 (def ^{:arglists '([dir]
                    [dir opts])
-       :doc      "Open a LMDB key-value database, return the connection.
+       :doc
+       (str
+         "Open a LMDB key-value database, return the connection.
 
   `dir` is a directory path or a dtlv connection URI string.
 
@@ -1695,50 +1560,13 @@ Only usable for debug output.
    data persisted to disk. `dir` may be `nil`, in which case a unique temporary
    path is generated automatically. If `dir` is provided, it is used as the
    environment path and will be created if it does not exist. Passing `nil` as
-   `dir` also implies in-memory mode without needing to set this option.
-  * `:wal?` is a boolean, enabling WAL mode for direct KV writes. Default is
-   `false` for `open-kv`.
-  * `:wal-durability-profile` is one of `:strict`, `:relaxed`, or `:extra`.
-   `:strict` waits for durable WAL acknowledgement per write transaction with
-   fsync semantics; `:relaxed` batches durability for higher throughput with a
-   small crash window; `:extra` is stricter than `:strict` (SQLite-style extra
-   durability, e.g. fullsync on macOS). Relaxed WAL durability remains grouped
-   by the txn-log thresholds below. When WAL is enabled and this option is
-   omitted, the default is `:strict`.
-  * `:wal-group-commit` sets the max transactions per durability batch in
-   `:relaxed` mode. Default comes from
-   `datalevin.constants/*wal-group-commit*`.
-  * `:wal-group-commit-ms` sets the max milliseconds per durability batch in
-   `:relaxed` mode. Default comes from
-   `datalevin.constants/*wal-group-commit-ms*`.
-  * `:client-opts` is the option map passed to the client if `dir` is a
-   remote server URI string.
-  * `:ha-mode`, when set to `:consensus-lease`, enables consensus-lease HA
-   behavior (server/replica workflows).
-  * `:ha-lease-renew-ms`, lease renew interval in milliseconds.
-  * `:ha-lease-timeout-ms`, lease timeout in milliseconds.
-  * `:ha-promotion-base-delay-ms`, base delay before promotion attempt.
-  * `:ha-promotion-rank-delay-ms`, per-rank delay for deterministic promotion.
-  * `:ha-max-promotion-lag-lsn`, maximum allowed LSN lag for promotion.
-  * `:ha-client-credentials`, optional `{:username ... :password ...}` map
-   for HA inter-node server authentication when the cluster does not use the
-   built-in default account.
-  * `:ha-fencing-hook`, optional post-CAS pre-write command hook. Hooks must
-   be idempotent across retries; use `DTLV_FENCE_SHARED_OP_ID` for one
-   observed lease transition and `DTLV_FENCE_OP_ID` for same-node retries.
-  * `:ha-demotion-drain-ms`, grace period after leader demotion before the
-   node becomes a follower.
-  * `:ha-clock-skew-budget-ms`, maximum tolerated absolute clock skew before
-   auto-failover pauses; in consensus-lease mode,
-   `2 * :ha-clock-skew-budget-ms` must not exceed
-   `(:ha-lease-timeout-ms - :ha-lease-renew-ms)`.
-  * `:ha-clock-skew-hook`, optional command hook that reports observed clock
-   skew in milliseconds on stdout. The hook runs on follower/candidate renew
-   steps and is skipped for leaders.
-  * `:ha-control-plane`, consensus control-plane configuration map required
-   when `:ha-mode` is `:consensus-lease`.
-  * `:runtime-opts` supplies local runtime bindings, including `:udf-registry`
-    for registered custom type functions. These options are not persisted.
+   `dir` also implies in-memory mode without needing to set this option."
+         "\n\n" wal-options-doc
+         "\n\n" client-option-doc
+         "\n\n" ha-options-doc "\n\n"
+         "  * `:runtime-opts` supplies local runtime bindings, including
+    `:udf-registry` for registered custom type functions. These options
+    are not persisted.
   * `:spill-opts` is the option map that controls the spill-to-disk behavior
    for `get-range` and `range-filter` functions, which may have the following
    keys:
@@ -1765,7 +1593,7 @@ Only usable for debug output.
   [component](https://github.com/stuartsierra/component),
   [mount](https://github.com/tolitius/mount),
   [integrant](https://github.com/weavejester/integrant), or something similar
-  to hold on to and manage the connection. "}
+  to hold on to and manage the connection. ")}
   open-kv conn/open-kv)
 
 (def ^{:arglists '([db])
@@ -2222,20 +2050,23 @@ set of keywords. See [[set-env-flags]] for their meanings."}
         ;;==> [[1 \"val1\"] [5 \"val2\"] [10 \"val3\"]] "}
   sample-kv i/sample-kv)
 
+(def ^:private key-range-doc
+  "`k-range` is a vector `[range-type k1 k2]`. Omit unused bounds.
+Use `[:all]` for all keys, `:at-least`, `:at-most`, `:greater-than`, or
+`:less-than` with one bound, and `:closed`, `:closed-open`, `:open`, or
+`:open-closed` with two bounds. Append `-back` to any range type to scan
+backwards, for example `[:all-back]`.")
+
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?])
-       :doc      "Return the first kv pair in the specified key range in the
-  key-value store;
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;
-
-    `k-type` and `v-type` are data types of `k` and `v`, respectively.
+       :doc
+       (str
+         "Return the first kv pair in the specified key range in the
+  key-value store;"
+         "\n\n" key-range-doc "\n\n"
+         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
      The allowed data types are described in [[read-buffer]].
 
      Only the value will be returned if `ignore-key?` is `true`
@@ -2261,25 +2092,21 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
               ;; ignore both, this is like testing if the range is empty
               (get-first lmdb \"a\" [:greater-than 5] :long :ignore true)
-              ;;==> true"}
+              ;;==> true")}
   get-first i/get-first)
 
 (def ^{:arglists '([db dbi-name n k-range]
                    [db dbi-name n k-range k-type]
                    [db dbi-name n k-range k-type v-type]
                    [db dbi-name n k-range k-type v-type ignore-key?])
-       :doc      "Return the first `n` kv pairs in the specified key range in
+       :doc
+       (str
+         "Return the first `n` kv pairs in the specified key range in
   the key-value store;
 
-     `n` is a positive natural number.
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;
-
-    `k-type` and `v-type` are data types of `k` and `v`, respectively.
+     `n` is a positive natural number."
+         "\n\n" key-range-doc "\n\n"
+         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
      The allowed data types are described in [[read-buffer]].
 
      Only the value will be returned if `ignore-key?` is `true`
@@ -2292,28 +2119,25 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
 
               (get-first-n lmdb \"c\" 2 [:all] :long :long)
-              ;;==> [[0 1] [2 9]]"}
+              ;;==> [[0 1] [2 9]]")}
   get-first-n i/get-first-n)
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?])
-       :doc      "Return a seq of kv pairs in the specified key range in the
+       :doc
+       (str
+         "Return a seq of kv pairs in the specified key range in the
   key-value store.
 
 This function is eager and attempts to load all data in range into memory. When
 the memory pressure is high, the remaining data is spilled on to a temporary
 disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
-to [[open-kv]]. See [[range-seq]] for a lazy version of this function.
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`.
-
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
-data types are described in [[read-buffer]].
+to [[open-kv]]. See [[range-seq]] for a lazy version of this function."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
+The allowed data types are described in [[read-buffer]].
 
 Only the value will be returned if `ignore-key?` is `true`, default is `false`.
 
@@ -2336,46 +2160,40 @@ If value is to be ignored, put `:ignore` as `v-type`.
 
               ;; out of range
               (get-range lmdb \"c\" [:greater-than 1500] :long :ignore)
-              ;;==> [] "}
+              ;;==> [] ")}
   get-range i/get-range)
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type])
-       :doc      "Returns a seq of keys in the specified key range in the
+       :doc
+       (str
+         "Returns a seq of keys in the specified key range in the
   key-value store. This does not read the values, so it is faster than
   [[get-range]].
 
 This function is eager and attempts to load all data in range into memory. When
 the memory pressure is high, the remaining data is spilled on to a temporary
 disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
-to [[open-kv]].
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`.
-
-`k-type` is data type of `k`. The allowed data types are described in
+to [[open-kv]]."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` is data type of `k`. The allowed data types are described in
 [[read-buffer]].
 
      Examples:
 
               (key-range lmdb \"c\" [:greater-than 9] :long)
-              ;;==> [11 15 14]"}
+              ;;==> [11 15 14]")}
   key-range i/key-range)
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type cap])
-       :doc      "Returns the number of keys in the specified key range in the
-  key-value store.
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`.
-
-`k-type` is data type of key. The allowed data types are described in
+       :doc
+       (str
+         "Returns the number of keys in the specified key range in the
+  key-value store."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` is data type of key. The allowed data types are described in
 [[read-buffer]].
 
 `cap` is a number, over which the count will stop.
@@ -2383,30 +2201,29 @@ suffix to each of the above, e.g. `:all-back`.
      Examples:
 
               (key-range lmdb \"c\" [:greater-than 9] :long)
-              ;;==> 1002"}
+              ;;==> 1002")}
   key-range-count i/key-range-count)
 
 (def ^{:arglists '([db dbi-name k-range k-type]
                    [db dbi-name k-range k-type cap])
-       :doc      "Returns the number of list items for the specified key range
+       :doc
+       (str
+         "Returns the number of list items for the specified key range
   in the key-value store. This function is only applicable for dbi opened with
-  `open-list-dbi`.
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`.
-
-`k-type` is data type of key. The allowed data types are described in
+  `open-list-dbi`."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` is data type of key. The allowed data types are described in
 [[read-buffer]].
 
-`cap` is a number, over which the count will stop."}
+`cap` is a number, over which the count will stop.")}
   key-range-list-count i/key-range-list-count)
 
 (def ^{:arglists '([db dbi-name visitor k-range]
                    [db dbi-name visitor k-range k-type]
                    [db dbi-name visitor k-range k-type raw-pred?])
-       :doc      "Call `visitor` function on each key in the specified key
+       :doc
+       (str
+         "Call `visitor` function on each key in the specified key
   range, presumably for side effects. Return `nil`. If `raw-pred?` is true
   (default), `visitor` takes a single `ByteBuffer` as the key, otherwise, takes
   the decoded value of the key.
@@ -2419,13 +2236,8 @@ suffix to each of the above, e.g. `:all-back`.
       should be used.
 
     `k-type` indicates data type of `k` and the allowed data types are described
-    in [[read-buffer]].
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;"}
+    in [[read-buffer]]."
+         "\n\n" key-range-doc)}
   visit-key-range i/visit-key-range)
 
 (def ^{:arglists '([db dbi-name k-range]
@@ -2433,7 +2245,9 @@ suffix to each of the above, e.g. `:all-back`.
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?]
                    [db dbi-name k-range k-type v-type ignore-key? opts])
-       :doc      "Return a seq of kv pairs in the specified key range in the
+       :doc
+       (str
+         "Return a seq of kv pairs in the specified key range in the
   key-value store. This function is similar to `get-range`, but the result is
   lazy, as it loads the data items in batches into memory. `:batch-size` in
   `opts` controls the batch size (default 100).
@@ -2448,14 +2262,9 @@ transaction, later pages can reflect newer commits. To read one snapshot
 remotely, open and consume the range inside [[with-read-transaction]].
 
 Use `with-open` to close the range promptly on the thread that opened it.
-You cannot fetch more pages after the read transaction ends.
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`;
-
-`k-type` and `v-type` are data types of `k` and `v`, respectively.
+You cannot fetch more pages after the read transaction ends."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
 
 The allowed data types are described in [[read-buffer]].
 
@@ -2471,28 +2280,24 @@ See [[get-range]] for usage of the augments.
         :long)]
                 (doseq [item range]
                   ;; do processing on each item
-                  ))"}
+                  ))")}
   range-seq i/range-seq)
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type])
-       :doc      "Return the number of kv pairs in the specified key range in
-  the key-value store, does not process the kv pairs.
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;
-
-    `k-type` and `v-type` are data types of `k` and `v`, respectively.
+       :doc
+       (str
+         "Return the number of kv pairs in the specified key range in
+  the key-value store, does not process the kv pairs."
+         "\n\n" key-range-doc "\n\n"
+         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
      The allowed data types are described in [[read-buffer]].
 
      Examples:
 
 
               (range-count lmdb \"c\" [:at-least 9] :long)
-              ;;==> 10 "}
+              ;;==> 10 ")}
   range-count i/range-count)
 
 (def ^{:arglists '([db dbi-name pred k-range]
@@ -2502,7 +2307,8 @@ See [[get-range]] for usage of the augments.
                    [db dbi-name pred k-range k-type v-type ignore-key?
                     raw-pred?])
        :doc
-       "Return the first kv pair that has logical true value of calling `pred`
+       (str
+         "Return the first kv pair that has logical true value of calling `pred`
   in
         the key-value store, where `pred` is a function. When `raw-pred?` is
         true (default), `pred` takes an `IKV`
@@ -2510,15 +2316,9 @@ See [[get-range]] for usage of the augments.
         `ByteBuffer`, otherwise, it takes already decoded `k` and `v`.
 
       To access store on a server, [[interpret.inter-fn]] should be used to
-      define the `pred`.
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;
-
-    `k-type` and `v-type` are data types of `k` and `v`, respectively.
+      define the `pred`."
+         "\n\n" key-range-doc "\n\n"
+         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
      The allowed data types are described in [[read-buffer]].
 
      Only the value will be returned if `ignore-key?` is `true`;
@@ -2537,7 +2337,7 @@ See [[get-range]] for usage of the augments.
 
               ;; ignore key
               (get-some lmdb \"c\" pred [:greater-than 9] :long :data true)
-              ;;==> 16 "}
+              ;;==> 16 ")}
   get-some i/get-some)
 
 (def ^{:arglists '([db dbi-name pred k-range]
@@ -2546,7 +2346,9 @@ See [[get-range]] for usage of the augments.
                    [db dbi-name pred k-range k-type v-type ignore-key?]
                    [db dbi-name pred k-range k-type v-type ignore-key?
                     raw-pred?])
-       :doc      "Return a seq of kv pair in the specified key range in the
+       :doc
+       (str
+         "Return a seq of kv pair in the specified key range in the
   key-value store, for only those
      return true value for `pred` call, where `pred` is a function. When
      `raw-pred?` is true (default), the call is `(pred kv)`, where `kv`
@@ -2560,15 +2362,10 @@ temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
 map passed to [[open-kv]].
 
 To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`.
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`;
-
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
-data types are described in [[read-buffer]].
+`pred`."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
+The allowed data types are described in [[read-buffer]].
 
 Only the value will be returned if `ignore-key?` is `true`;
 
@@ -2587,14 +2384,16 @@ If value is to be ignored, put `:ignore` as `v-type`
 
               ;; ignore key
               (range-filter lmdb \"a\" pred [:greater-than 9] :long :data true)
-              ;;==> [16 17] "}
+              ;;==> [16 17] ")}
   range-filter i/range-filter)
 
 (def ^{:arglists '([db dbi-name pred k-range]
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
-       :doc      "Return a seq of non-nil results of calling `pred` in the
+       :doc
+       (str
+         "Return a seq of non-nil results of calling `pred` in the
   specified key range in the key-value store, where `pred` is a function. If
   `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise,
   takes a pair of decoded `k` and `v` values.
@@ -2605,40 +2404,32 @@ temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
 map passed to [[open-kv]].
 
 To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`.
+`pred`."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
+The allowed data types are described in [[read-buffer]].
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`;
-
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
-data types are described in [[read-buffer]].
-
-See also [[range-filter]] "}
+See also [[range-filter]] ")}
   range-keep i/range-keep)
 
 (def ^{:arglists '([db dbi-name pred k-range]
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
-       :doc      "Return the first logical true esult of calling `pred` in the
+       :doc
+       (str
+         "Return the first logical true esult of calling `pred` in the
   specified key range in the key-value store, where `pred` is a function. If
   `raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
   otherwise, takes a pair of decoded `k` and `v` values.
 
 To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`.
+`pred`."
+         "\n\n" key-range-doc "\n\n"
+         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
+The allowed data types are described in [[read-buffer]].
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`;
-
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
-data types are described in [[read-buffer]].
-
-See also [[range-filter]] "}
+See also [[range-filter]] ")}
   range-some i/range-some)
 
 (def ^{:arglists '([db dbi-name pred k-range]
@@ -2646,7 +2437,8 @@ See also [[range-filter]] "}
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
        :doc
-       "Return the number of kv pairs in the specified key range in the
+       (str
+         "Return the number of kv pairs in the specified key range in the
 key-value store, for only those return true value for `pred` function call. If
 `raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
 otherwise, takes a pair of decoded `k` and `v` values.
@@ -2655,14 +2447,9 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
 `pred`.
 
 `k-type` indicates data type of `k` and the allowed data types are described in
-[[read-buffer]].
-
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
-`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
-suffix to each of the above, e.g. `:all-back`;
-
-     Examples:
+[[read-buffer]]."
+         "\n\n" key-range-doc "\n\n"
+         "     Examples:
 
               (require '[datalevin.interpret :as i])
 
@@ -2671,14 +2458,16 @@ suffix to each of the above, e.g. `:all-back`;
                           (> lk 15))))
 
               (range-filter-count lmdb \"a\" pred [:less-than 20] :long)
-              ;;==> 3"}
+              ;;==> 3")}
   range-filter-count i/range-filter-count)
 
 (def ^{:arglists '([db dbi-name pred k-range]
                    [db dbi-name pred k-range k-type]
                    [db dbi-name visitor k-range k-type v-type]
                    [db dbi-name visitor k-range k-type v-type raw-pred?])
-       :doc      "Call `visitor` function on each kv pairs in the specified key
+       :doc
+       (str
+         "Call `visitor` function on each kv pairs in the specified key
   range, presumably for side effects. Return `nil`. Each kv pair is an `IKV`,
   with both key and value fields being a `ByteBuffer`. If `raw-pred?` is true
   (default), `visitor` takes a single raw `IKV` object, otherwise, takes a pair
@@ -2692,15 +2481,9 @@ suffix to each of the above, e.g. `:all-back`;
       should be used.
 
     `k-type` indicates data type of `k` and the allowed data types are described
-    in [[read-buffer]].
-
-     `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
-     `:greater-than`,
-     `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
-     `-back` suffix to each of the above, e.g. `:all-back`;
-
-     Examples:
+    in [[read-buffer]]."
+         "\n\n" key-range-doc "\n\n"
+         "     Examples:
 
               (require '[datalevin.interpret :as i])
               (import '[java.util Hashmap])
@@ -2711,7 +2494,7 @@ suffix to each of the above, e.g. `:all-back`;
                                    ^long v (b/read-buffer (l/v kv) :long)]
                                   (.put hashmap k v))))
               (visit lmdb \"a\" visitor [:closed 11 19] :long)
-              "}
+              ")}
   visit i/visit)
 
 ;; List related functions

@@ -40,9 +40,6 @@
 
 (declare with-store-runtime-bindings)
 
-(def ^:private read-ha-local-snapshot-current-lsn
-  store/read-ha-local-snapshot-current-lsn)
-
 (def ^:redef ha-local-watermark-snapshot-key
   store/ha-local-watermark-snapshot-key)
 (def ^:redef fresh-ha-local-watermark-snapshot
@@ -587,7 +584,8 @@
         :raw-local-kv-store
         raw-local-kv-store
         :read-ha-local-snapshot-current-lsn
-        read-ha-local-snapshot-current-lsn
+        (fn [kv-store]
+          (store/read-kv-info-lsn kv-store c/wal-snapshot-current-lsn))
         :reconcile-ha-installed-snapshot-state
         reconcile-ha-installed-snapshot-state
         :persist-ha-local-applied-lsn!

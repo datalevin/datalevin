@@ -52,7 +52,7 @@
    [datalevin.query.source.session :as session]
    [datalevin.query.source.semijoin :as semijoin]
    [datalevin.query.source.site-join :as site-join]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.rules :as rules]
    [datalevin.spill :as spill]
@@ -63,10 +63,6 @@
    [datalevin.utl QueryKey QueryKey$KeySet]
    [java.util AbstractList List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :execution)))
-
-(defn- unsupported! [] (fail! :query-source/unsupported :planning))
 
 (defn- fail-program!
   [runtime compilation error]
@@ -117,8 +113,6 @@
              {:category :retained-bytes :maximum maximum :attempted attempted}))
     (control/reserve! ctl {:retained-bytes bytes})))
 
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
-
 (defn- containers!
   [runtime ^long rows ^long width]
   (reserve!
@@ -152,7 +146,7 @@
   (join/hash-join-bounded left right
                           {:check!   check!
                            :reserve! #(reserve! runtime %1 %2)
-                           :retain!  #(retain! runtime %)
+                           :retain!  #(rt/retain! runtime %)
                            :release! control/release!}))
 
 (defrecord ^:private StepFactory [in cols build]
@@ -184,9 +178,11 @@
   (let [variables (mapv :variable (:columns spec))]
     (->StepFactory (set (map :variable (:requires spec))) variables
       (fn [input-cols]
-        (let [_         (retain! runtime (containers! runtime 0
-                                                      (+ (count input-cols)
-                                                         (count (:args node)))))
+        (let [_         (rt/retain!
+                          runtime
+                          (containers! runtime 0
+                                       (+ (count input-cols)
+                                          (count (:args node)))))
               positions (native-rules/select-inputs spec node input-cols)
               _         (reset! (:selected-inputs spec) positions)
               output-cols
@@ -206,7 +202,8 @@
                                  (relation/relation! (zipmap input-cols (range))
                                                      tuples) result)]
                     (ensure! (= output-cols
-                                (mapv key (sort-by val (:attrs result)))))
+                                (mapv key (sort-by val (:attrs result))))
+                             :execution)
                     (:tuples result))))))))))
 
 (defn- negation-factory [runtime check! {:keys [requires program]}]
@@ -222,7 +219,7 @@
                     (let [result
                           (rt/with-workspace runtime [(:runtime program)]
                             (fn [workspace]
-                              (retain! workspace
+                              (rt/retain! workspace
                                 (reserve! workspace (.size tuples)
                                   (value/add-charge
                                     (+ 2048 (* 128 (count variables)))
@@ -245,7 +242,8 @@
                                                               variables))]
                                 (ensure! (or (.isEmpty ^List (:tuples body))
                                              (= (set variables)
-                                                (set (keys (:attrs bad))))))
+                                                (set (keys (:attrs bad)))))
+                                         :execution)
                                 (join/subtract-rel-bounded outer bad
                                   {:check! check!
                                    :reserve! #(reserve! workspace %1 %2)
@@ -254,7 +252,7 @@
                                    ;; resources.
                                    :retain! #(vreset! output-token %)
                                    :release! control/release!}))))]
-                      (retain! runtime @output-token)
+                      (rt/retain! runtime @output-token)
                       (:tuples result))
                     (catch Throwable e
                       (when-let [token @output-token] (control/release! token))
@@ -361,7 +359,7 @@
                               (object-array
                                 (mapv #(aget row (int (get (:attrs result) %)))
                                       output-cols)))))
-                    (retain! runtime token)
+                    (rt/retain! runtime token)
                     (vreset! success? true)
                     output)
                   (finally (when-not @success?
@@ -398,14 +396,16 @@
                                     (do (ensure! (and (or (not renamed?)
                                                           (= :var tag))
                                                       (contains?
-                                                        attrs source)))
+                                                        attrs source))
+                                                 :execution)
                                         (aget outer (int (attrs source)))))]
                               (ensure! (if (nil? x) nullable?
-                                         (value/matches-type? type x check!)))
+                                         (value/matches-type? type x check!))
+                                       :execution)
                               x)) columns)]
                 (when (.add seen values)
                   (.add output (object-array values)))))))
-        (retain! runtime token)
+        (rt/retain! runtime token)
         (vreset! success? true)
         (relation/relation! (zipmap (map :variable columns) (range)) output))
       (finally (when-not @success? (control/release! token))))))
@@ -433,7 +433,8 @@
                   result (scope/finish! runtime boundary results)
                   outer  (relation/relation! (zipmap input-cols (range)) tuples)
                   result (joined! runtime check! outer result)]
-              (ensure! (= output-cols (mapv key (sort-by val (:attrs result)))))
+              (ensure! (= output-cols (mapv key (sort-by val (:attrs result))))
+                       :execution)
               (:tuples result))))))))
 
 (declare finish-relation!)
@@ -455,8 +456,10 @@
                                  {} (doto (FastList.) (.add (object-array 0)))))
                     rows   (finish-relation! runtime (:query site)
                                              (run-region child seed) nil)
-                    _      (retain! runtime (containers! runtime (count rows)
-                                                         (count variables)))
+                    _      (rt/retain!
+                             runtime
+                             (containers! runtime (count rows)
+                                          (count variables)))
                     tuples (FastList. (count rows))]
                 (doseq [row rows] (check!) (.add tuples (object-array row)))
                 (:tuples (joined! runtime check!
@@ -639,12 +642,13 @@
           width  (count (:available-vars region))]
       ;; The returned column vector survives the temporary proof workspace.
       ;; Keep its container lease with the compilation until cleanup.
-      (retain! runtime (containers! runtime 1 width))
+      (rt/retain! runtime (containers! runtime 1 width))
       (rt/with-workspace runtime
         (fn [workspace]
           ;; Bound all retained proof maps/queues before iterative propagation.
-          (retain! workspace (containers! workspace (inc (count nodes))
-                                          (+ width (count nodes))))
+          (rt/retain! workspace
+                      (containers! workspace (inc (count nodes))
+                                   (+ width (count nodes))))
           (loop [known   (by-variable inputs)
                  pending nodes]
             (check!)
@@ -696,11 +700,13 @@
           (fn [workspace]
             (let [sites (filter #(= (:region-id r) (:parent-region %))
                                 (:sites compiled))
-                  _     (retain! workspace (containers! workspace
-                                             (+ (count sites)
-                                                (count (:core-clauses r))
-                                                (count (:patterns r)))
-                                             (count (:available-vars r))))
+                  _     (rt/retain!
+                          workspace
+                          (containers! workspace
+                                       (+ (count sites)
+                                          (count (:core-clauses r))
+                                          (count (:patterns r)))
+                                       (count (:available-vars r))))
                   operations
                   (into (mapv (fn [{:keys [node path]}]
                                 (check!)
@@ -887,12 +893,11 @@
         maximal       (scope/interfaces! runtime compiled index potential
                                          branch-outputs)
         columns       (:inputs maximal)]
-    (retain! runtime (containers! runtime (inc (count region-inputs))
-                                  (+ (count columns)
-                                     (long
-                                       (reduce + 0
-                                               (map count
-                                                    (vals region-inputs)))))))
+    (rt/retain!
+      runtime
+      (containers! runtime (inc (count region-inputs))
+                   (+ (count columns)
+                      (long (reduce + 0 (map count (vals region-inputs)))))))
     {:boundary maximal
      :columns columns :optional? (not= (set (map :variable columns))
                                        (set (map :variable (:inputs boundary))))
@@ -1035,7 +1040,8 @@
                 (ensure! (or (nil? x) (= -1 x)
                              (and (integer? x)
                                   (<= (if (= key :qlimit) 1 0) x
-                                      Long/MAX_VALUE))))
+                                      Long/MAX_VALUE)))
+                         :execution)
                 (assoc parsed key x))) parsed [:qlimit :qoffset])))
 
 (defn- input! [runtime check! compiled input-columns input-tuples]
@@ -1050,25 +1056,28 @@
                                      (set (keys supplied))) check!))
         _
         (ensure! (set/subset? (set (map :variable columns))
-                             (get-in compiled [:regions root :input-vars])))
+                             (get-in compiled [:regions root :input-vars]))
+                 :execution)
         tuples     (FastList.)
-        source     (if (nil? input-tuples) (do (ensure! (empty? input-columns))
+        source     (if (nil? input-tuples) (do (ensure! (empty? input-columns)
+                                                        :execution)
                                              [[]]) input-tuples)
         input-vars (mapv :variable input-columns)
         read-item! (inputs/item-reader source)]
     (loop []
       (check!)
       (when-let [[tuple] (read-item!)]
-        (retain! runtime (containers! runtime 1 (count columns)))
+        (rt/retain! runtime (containers! runtime 1 (count columns)))
         (let [row    (inputs/tuple-row (:control runtime) input-vars tuple)
               values (mapv (fn [{:keys [variable type nullable?]}]
                              (let [x (if (contains? row variable)
                                        (get row variable)
                                        (get constants variable))]
                                (ensure! (if (nil? x) nullable?
-                                          (value/matches-type? type x check!)))
+                                          (value/matches-type? type x check!))
+                                        :execution)
                                x)) columns)]
-          (retain! runtime (rt/charge-copy! runtime values))
+          (rt/retain-copy! runtime values)
           (.add tuples (object-array (value/owned-copy values check!))))
         (recur)))
     {:columns columns :relation
@@ -1128,7 +1137,8 @@
                         (:regions compiled))]
     (if (empty? empty-ids) compilation
         (do
-          (retain! runtime (containers! runtime (count (:regions compiled)) 4))
+          (rt/retain!
+            runtime (containers! runtime (count (:regions compiled)) 4))
           (planning/refine! runtime
             (assoc compilation :compiled
                    (update compiled :regions
@@ -1151,7 +1161,8 @@
   (ensure! (and (identical? (:control runtime)
                             (get-in compilation [:runtime :control]))
                 (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id]))))
+                                               [:runtime :query-id])))
+           :execution)
   (let [runtime      (:runtime compilation)
         compiled     (:compiled compilation)
         root         (:root-region compiled)
@@ -1159,9 +1170,9 @@
         state        (atom :compiling)
         program-id   (diagnostics/program! runtime)
         check!       #(do (control/check-active! (:control runtime))
-                          (ensure! (not= :closed @state)))
+                          (ensure! (not= :closed @state) :execution))
         run-region
-        (fn [id input] (check!) (ensure! @runner) (@runner id input))
+        (fn [id input] (check!) (ensure! @runner :execution) (@runner id input))
         _
         (rt/own! runtime #(do (reset! state :closed) (reset! runner nil)))
         _            (terminal-query! compiled)
@@ -1187,7 +1198,7 @@
              :core-specs (:core-specs program)
              :run! (fn [seeds]
                      (check!)
-                     (ensure! (= :ready @(:state program)))
+                     (ensure! (= :ready @(:state program)) :execution)
                      (if (get (:regions program) (:root program))
                        (@(:runner program) (:root program)
                          (or seeds (:input program)))
@@ -1517,7 +1528,7 @@
                                (get-in @tables [id :inputs]))
                            operators
                            (:operators schedule)
-                           _    (retain!
+                           _    (rt/retain!
                                   runtime
                                   (reserve!
                                     runtime
@@ -1630,7 +1641,8 @@
         (let [{:keys [inputs cols steps]} (get executable id)]
           (ensure!
             (and inputs
-                 (= inputs (mapv key (sort-by val (:attrs input))))))
+                 (= inputs (mapv key (sort-by val (:attrs input)))))
+            :execution)
           (let [tuples (loop [tuples (:tuples input)
                               index  0]
                          (check!)
@@ -1687,7 +1699,8 @@
    (ensure! (and (identical? (:control runtime)
                              (get-in compilation [:runtime :control]))
                  (= (:query-id runtime) (get-in compilation
-                                                [:runtime :query-id]))))
+                                                [:runtime :query-id])))
+            :execution)
    (try (compile-program! runtime compilation input-columns input-tuples
                           snapshots nil)
         (catch Throwable e (fail-program! (:runtime compilation) compilation
@@ -1702,7 +1715,8 @@
                             (get-in program [:runtime :control]))
                 (= (:query-id runtime) (get-in program [:runtime :query-id]))
                 (= :planned @(get-in program [:compilation :state]))
-                (compare-and-set! (:state program) :ready :running)))
+                (compare-and-set! (:state program) :ready :running))
+           :execution)
   (control/check-active! (:control runtime))
   (try
     (if (get (:regions program) (:root program))
@@ -1735,7 +1749,7 @@
         token    (reserve! runtime n
                    (value/add-charge (+ 8192 (* 512 width))
                      (value/multiply-charge n (+ 512 (* 64 width)))))
-        _        (retain! runtime token)
+        _        (rt/retain! runtime token)
         collected
         (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE
                                       :initial-capacity n})
@@ -1778,7 +1792,7 @@
         raw      (process parsed context)
         ;; Rows are charged one by one but reserved in chunks.
         owner    (if public-program (:result-owner runtime runtime) runtime)
-        charge!  (rt/chunked-charger owner #(retain! owner %))
+        charge!  (rt/chunked-charger owner #(rt/retain! owner %))
         own-row! (fn [row]
                    (check!)
                    (if public-program
@@ -1807,7 +1821,8 @@
   (ensure! (and (instance? Program program)
                 (identical? (:control runtime)
                             (get-in program [:runtime :control]))
-                (= (:query-id runtime) (get-in program [:runtime :query-id]))))
+                (= (:query-id runtime) (get-in program [:runtime :query-id])))
+           :execution)
   (try
    (let [rel    (execute! runtime program)
          parsed (terminal-query! (get-in program [:compilation :compiled]))]
@@ -1822,7 +1837,8 @@
   (ensure! (and (identical? (:control runtime)
                             (get-in compilation [:runtime :control]))
                 (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id]))))
+                                               [:runtime :query-id])))
+           :execution)
   (try
     (native/with-views (filter db/db? (keep :native (:entries compilation)))
       (fn [snapshots]
@@ -1838,7 +1854,7 @@
         body    (planning/capture! runtime [] parsed [] {} (set fetched) nil)
         program (compile! runtime body columns [])]
     (fn [rows]
-      (retain! runtime (containers! runtime (count rows) (count fetched)))
+      (rt/retain! runtime (containers! runtime (count rows) (count fetched)))
       (let [tuples (FastList. (count rows))]
         (doseq [row rows]
           (control/check-active! (:control runtime))
@@ -1907,7 +1923,7 @@
         inlined (when (seq raw) (rules/inline-calls raw where))]
     (if (or (nil? inlined) (= inlined where))
       input
-      (let [_     (retain! runtime (rt/charge-copy! runtime inlined))
+      (let [_     (rt/retain-copy! runtime inlined)
             where (:where (normalize/normalize runtime {:where inlined}
                                                check!))]
         (assoc input
@@ -1923,11 +1939,11 @@
 
 (defn- prepare-query!
   [runtime query options explain-options check!]
-  (retain! runtime (rt/charge-metadata! runtime options :context))
-  (retain! runtime (rt/charge-copy! runtime options))
+  (rt/retain! runtime (rt/charge-metadata! runtime options :context))
+  (rt/retain-copy! runtime options)
   (let [options (value/owned-copy options check!)
         query   (value/query-form query check!)
-        _       (retain! runtime (rt/charge-copy! runtime query))
+        _       (rt/retain-copy! runtime query)
         query   (value/owned-copy query check!)
         parsed  (input-program/parse!
                   #(parser/parse-query (normalize/normalize runtime % check!))
@@ -1937,7 +1953,8 @@
                       (:qin parsed))
         session-options (session/invocation-options! runtime options aliases)]
     (when (some? explain-options)
-      (retain! runtime (rt/charge-metadata! runtime explain-options :explain))
+      (rt/retain!
+        runtime (rt/charge-metadata! runtime explain-options :explain))
       (when-not (value/plain-map? explain-options)
         (fail! :query-source/invalid :explain))
       (when-not (every? #{:run? :intermediate-counts?} (keys explain-options))
@@ -2063,7 +2080,7 @@
   "Negotiate and price a delegated aggregate without opening a cursor.
   The selected stage runs the exact plan in its original workspace."
   [runtime query arguments explain-options]
-  (ensure! (::snapshots runtime))
+  (ensure! (::snapshots runtime) :execution)
   (let [estimate (::estimate runtime)
         {:keys [estimate-max-requests estimate-budget-ms]} (estimate)]
     (when (and (pos? (long estimate-max-requests))
@@ -2106,7 +2123,7 @@
   Only its output reservations survive the stage's workspace."
   ([runtime query arguments] (stage! runtime query arguments nil))
   ([runtime query arguments mode]
-   (ensure! (::snapshots runtime))
+   (ensure! (::snapshots runtime) :execution)
    (let [stage (assoc runtime :result-owner runtime :cleanup (atom []))]
      (rt/with-workspace stage
        (fn [child]

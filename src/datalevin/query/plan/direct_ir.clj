@@ -11,7 +11,8 @@
   "Programs for native lookups and bounded queries. Literal values,
   attribute IDs and leased readers remain in the invocation.")
 
-(defn point [{:keys [identity projections find-type lookup entity comparison]}]
+(defn- simple-point
+  [{:keys [identity projections find-type lookup entity comparison]}]
   {:input     (case lookup
                 :entity {:op :entity-lookup}
                 :value  {:op :value-lookup :entity entity
@@ -25,6 +26,75 @@
                       projections))
    :sink      {:op :project :format find-type
                :outputs (mapv :value projections)}})
+
+(defn point [{:keys [lookup identity entity batch steps checks find-type
+                     projections columns params] :as shape}]
+  (if (= lookup :bound)
+    {:input     {:op :bound-projection :entity entity
+                 :attribute identity :batch batch :columns columns
+                 :key-column (:column (first params))}
+     :operators (mapv #(assoc % :op :eav) steps)
+     :sink      {:op :project :format find-type
+                 :checks (mapv #(assoc %1 :column (:column %2))
+                               checks (next params))
+                 :outputs (mapv :value projections)}}
+    (simple-point shape)))
+
+(defn- bound-fields [entity operators]
+  (reduce
+    (fn [fields {:keys [op e attr v]}]
+      (if (and (= :eav op)
+               (keyword? attr)
+               (or (= e entity)
+                   (contains? fields e))
+               (or (nil? v)
+                   (and (symbol? v)
+                        (not= entity v)
+                        (not (contains? fields v)))))
+        (if v (assoc fields v attr) fields)
+        (reduced nil)))
+    {} operators))
+
+(defn- bound-projection [{:keys [input operators sink]}]
+  (let [{:keys [entity attribute batch columns key-column]} input
+        {:keys [format checks outputs]} sink
+        visible (cond-> (if (vector? columns) (set columns) #{})
+                  attribute (conj entity))]
+    (when-let [attrs (bound-fields entity operators)]
+      (when (and (or (symbol? entity) (= :literal entity))
+                 (or (nil? attribute) (keyword? attribute))
+                 (seq operators)
+                 (vector? columns)
+                 (every? symbol? columns)
+                 (= (count columns) (count (set columns)))
+                 (not-any? attrs columns)
+                 (case batch
+                   nil (and (empty? columns)
+                            (nil? key-column))
+                   :collection (and (= 1 (count columns))
+                                    (= 0 key-column))
+                   :relation (get columns key-column)
+                   false)
+                 (= :project (:op sink))
+                 (vector? outputs)
+                 (seq outputs)
+                 (every? #(or (visible %) (attrs %)) outputs)
+                 (or (= :relation format)
+                     (and (= :collection format)
+                          (= 1 (count outputs)))
+                     (and (nil? batch)
+                          (or (= :tuple format)
+                              (and (= :scalar format)
+                                   (= 1 (count outputs))))))
+                 (vector? checks)
+                 (every? #(and (attrs (:v %))
+                               (or (nil? (:column %))
+                                   (get columns (:column %)))
+                               (#{'< '<= '> '>= '= 'not=} (:comparison %)))
+                         checks))
+        {:kernel :point-lookup-projection :steps operators :checks checks
+         :entity entity :columns columns :key-column key-column
+         :projections (mapv (fn [v] {:value v :attr (attrs v)}) outputs)}))))
 
 (defn- fields? [steps]
   (and (seq steps)
@@ -176,6 +246,7 @@
   (when (vector? operators)
     (case (:op input)
       (:unique-lookup :entity-lookup :value-lookup) (lookup program)
+      :bound-projection (bound-projection program)
       :bound-keys (distinct-window program)
       :ranked-relation (ranked-relation program)
       :ordered-witnesses (witnesses program)

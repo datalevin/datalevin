@@ -24,7 +24,7 @@
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value
-    :refer [fail! nonnegative-long?]]
+    :refer [ensure! fail! nonnegative-long? unsupported!]]
    [datalevin.relation :as relation])
   (:import
    [datalevin.utl QueryKey]
@@ -33,11 +33,6 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
-
-(defn- ensure!
-  [ok phase]
-  (when-not ok
-    (fail! :query-source/invalid phase)))
 
 (defn- matching-column? [column supplied]
   (when (and (value/plain-map? column)
@@ -524,14 +519,11 @@
                           (fn [j v] (when-some [i (positions v)] [i j])))
                         returned)
         n         (.size tuples)
-        ctl       (:control runtime)
-        ;; One bit and at most one borrowed output slot per input. Reserve the
-        ;; output list, bitmap and key projection scratch before allocating.
-        token     (control/reserve!
-                    ctl {:retained-bytes
-                         (+ 2048 (* 16 n)
-                            (* 128 (+ (count input-cols) (count returned))))})]
-    (rt/own! runtime #(control/release! token))
+        ctl       (:control runtime)]
+    ;; One bit and at most one borrowed output slot per input. Reserve the
+    ;; output list, bitmap and key projection scratch before allocating.
+    (rt/retain-bytes!
+      runtime (+ 2048 (* 16 n) (* 128 (+ (count input-cols) (count returned)))))
     (let [matched (BitSet. n)]
       (lookup-keys!
         runtime group (captured! runtime group (:path plan) true) ids
@@ -569,7 +561,7 @@
   [runtime group ids]
   (reify
     access/IAccessMethod
-    (-access-plans [_ _] (fail! :query-source/unsupported :planning))
+    (-access-plans [_ _] (unsupported!))
     (-open-access [_ _ _ _ _ _] (fail! :query-source/unsupported :open))
     (-frontier-satisfies? [_ _ _ _ _] false)
     IWitnessLookup

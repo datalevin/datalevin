@@ -17,7 +17,8 @@
    [datalevin.query.access :as access]
    [datalevin.query.access.function :as function]
    [datalevin.storage :as st]
-   [datalevin.util :as u :refer [raise]])
+   [datalevin.storage.domains :refer [attr-index-domains]]
+   [datalevin.util :refer [raise]])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
@@ -25,23 +26,18 @@
 
 (def ^:private ^:const ^long default-batch-size 512)
 
-(defn- attr-domain
-  [^Store store attr]
-  (let [props ((schema store) attr)]
-    (when (identical? (:db/valueType props) :db.type/idoc)
-      (or (:db/domain props) (u/keyword->string attr)))))
-
 (defn- planning-domains
   [^Store store indices args]
   (when-let [[arg1 arg2 arg3] (function/search-arguments args)]
     (let [attr?    (keyword? arg1)
-          domain   (when attr? (attr-domain store arg1))
-          domains0 (if attr? [domain] (:domains arg2))
+          domains0 (if attr?
+                     (attr-index-domains arg1 ((schema store) arg1) :idoc)
+                     (:domains arg2))
           opts     (if attr? arg3 arg2)
           domains  (or (when (map? opts) (:domains opts))
                        domains0
                        (keys indices))]
-      (when (and (or (not attr?) domain)
+      (when (and (or (not attr?) domains0)
                  (every? indices domains))
         (vec domains)))))
 

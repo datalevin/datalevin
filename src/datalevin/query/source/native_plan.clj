@@ -19,7 +19,7 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.native :as native]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.storage.scan :as scans])
   (:import
@@ -29,10 +29,6 @@
    [datalevin.utl QueryKey QueryKey$KeySet]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn- unsupported! [] (fail! :query-source/unsupported :planning))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :native-view)))
 
 (defn- private-variable
   [prefix variables check!]
@@ -405,10 +401,11 @@
   (let [snapshot        (get snapshots (.-store ^DB database))
 
         _               (native/check-view! (:control runtime) snapshot)
-        token           (rt/charge!
-                          runtime (mapv :variable columns)
-                          (+ 16384 (* 1024 (count core-clauses))) 1)
-        _               (rt/own! runtime #(control/release! token))
+        _               (rt/retain!
+                          runtime
+                          (rt/charge!
+                            runtime (mapv :variable columns)
+                            (+ 16384 (* 1024 (count core-clauses))) 1))
 
         [e attribute v] (:pattern node)
 
@@ -513,7 +510,8 @@
                                result (join! left right)]
                            (ensure!
                              (= output-cols
-                                (mapv key (sort-by val (:attrs result)))))
+                                (mapv key (sort-by val (:attrs result))))
+                             :native-view)
                            (:tuples result)))))))))
            ;; An independent mapped producer can bound this read before
            ;; decoding.

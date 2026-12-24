@@ -146,17 +146,15 @@
   (or (closed-kv-store? kv-store)
       (closed-kv-message-race? t)))
 
-(defn read-ha-local-persisted-lsn
-  [kv-store]
+(defn read-kv-info-lsn
+  "Read an LSN from KV metadata. Missing markers and closed stores yield zero."
+  ^long [kv-store key]
   (long (or (try
               (when-not (closed-kv-store? kv-store)
-                (i/get-value kv-store c/kv-info
-                             c/ha-local-applied-lsn
-                             :keyword :data))
+                (i/get-value kv-store c/kv-info key :keyword :data))
               (catch Throwable t
                 (when-not (closed-kv-race? t kv-store)
-                  (throw t))
-                nil))
+                  (throw t))))
             0)))
 
 (defn persist-ha-local-applied-lsn!
@@ -190,9 +188,7 @@
     m
     (assoc m
            :ha-local-persisted-lsn
-           (long (if-let [kv-store (local-kv-store m)]
-                   (read-ha-local-persisted-lsn kv-store)
-                   0))
+           (read-kv-info-lsn (local-kv-store m) c/ha-local-applied-lsn)
            :ha-local-last-persisted-applied-ms (long now-ms)
            :ha-follower-batches-since-persist 0)))
 
@@ -251,32 +247,6 @@
          tracked-m persisted-applied-lsn now-ms)
         (assoc tracked-m :ha-follower-batches-since-persist next-batch-count))
       (assoc tracked-m :ha-follower-batches-since-persist next-batch-count))))
-
-(defn read-ha-local-snapshot-current-lsn
-  [kv-store]
-  (long (or (try
-              (when-not (closed-kv-store? kv-store)
-                (i/get-value kv-store c/kv-info
-                             c/wal-snapshot-current-lsn
-                             :keyword :data))
-              (catch Throwable t
-                (when-not (closed-kv-race? t kv-store)
-                  (throw t))
-                nil))
-            0)))
-
-(defn read-ha-local-payload-lsn
-  [kv-store]
-  (long (or (try
-              (when-not (closed-kv-store? kv-store)
-                (i/get-value kv-store c/kv-info
-                             c/wal-local-payload-lsn
-                             :keyword :data))
-              (catch Throwable t
-                (when-not (closed-kv-race? t kv-store)
-                  (throw t))
-                nil))
-            0)))
 
 (def ha-local-watermark-snapshot-key
   ::ha-local-watermark-snapshot)
@@ -356,9 +326,9 @@
   (let [state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
         role          (:ha-role m)
         watermark-lsn (read-ha-local-watermark-lsn* kv-store)
-        snapshot-lsn  (read-ha-local-snapshot-current-lsn kv-store)
-        payload-lsn   (read-ha-local-payload-lsn kv-store)
-        persisted-lsn (long (read-ha-local-persisted-lsn kv-store))
+        snapshot-lsn  (read-kv-info-lsn kv-store c/wal-snapshot-current-lsn)
+        payload-lsn   (read-kv-info-lsn kv-store c/wal-local-payload-lsn)
+        persisted-lsn (read-kv-info-lsn kv-store c/ha-local-applied-lsn)
         ceiling-lsn   (cap-follower-lsn-to-authority
                         m
                         (ha-local-materialized-data-lsn role
@@ -420,9 +390,7 @@
 (defn read-ha-snapshot-payload-lsn
   [m]
   (with-ha-local-store-read
-    #(if-let [kv-store (local-kv-store m)]
-       (read-ha-local-payload-lsn kv-store)
-       0)))
+    #(read-kv-info-lsn (local-kv-store m) c/wal-local-payload-lsn)))
 
 (defn read-ha-local-last-applied-lsn
   [m]
@@ -503,7 +471,7 @@
            ;; Only the payload proves materialization on a follower.
            (if (= :leader (:ha-role m))
              (:ceiling-lsn (fresh-ha-local-watermark-snapshot m kv-store))
-             (read-ha-local-payload-lsn kv-store))
+             (read-kv-info-lsn kv-store c/wal-local-payload-lsn))
            (if (and (bootstrap-empty-lease? observed-lease)
                     (zero? state-lsn))
              (long-max2 state-lsn (read-ha-local-watermark-lsn m))

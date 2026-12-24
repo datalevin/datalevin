@@ -247,18 +247,6 @@
       (nil? @conn)
       (i/closed? ^Store (.-store ^DB @conn))))
 
-(defn- active-conn-structural?
-  "Cheap transaction-path check that avoids remote cache refreshes.
-
-  `conn?` may call `last-modified` on remote stores to refresh caches, which
-  adds an extra round-trip and can stall writes while HA leadership is
-  converging. Transaction internals only need to know that the connection
-  still derefs to a DB value."
-  [conn]
-  (and (instance? clojure.lang.IDeref conn)
-       (let [db @conn]
-         (instance? DB db))))
-
 (defn abort-open-datalog-transaction!
   [store primary]
   (transaction/abort-open-datalog-transaction! store primary))
@@ -327,28 +315,23 @@
   [db tx-data]
   (:db-after (with db tx-data)))
 
-(def ^:private with-isolated-tx-cache local/with-isolated-tx-cache)
+(defn- transact-in-scope!
+  "Keep the connection locked through capture of this commit's DB. The
+  transaction scope handles the watchdog, commit and reader publication."
+  [conn execute!]
+  (locking conn
+    (let [report (with-transaction [tx conn]
+                   (transaction/run-report! tx :owned execute!))]
+      (transaction/readable-report report @conn))))
 
 (defn- direct-local-transact!
-  "Resolve and commit a general request under the shared native writer."
+  "Acquire the native writer before resolving entity reads such as CAS."
   [conn tx-data tx-meta request-shape outcome]
-  (locking conn
-    (let [report
-          (with-transaction [tx conn]
-            ;; General resolution reads entity state (including CAS).
-            ;; Acquiring the writer only during commit lets another
-            ;; connection invalidate those reads before they are written.
-            ;; This standalone path already owns a fresh writer DB.
-            (let [db     ^DB @tx
-                  report (db/transact-tx-data
-                           (db/->TxReport db db [] {} tx-meta)
-                           tx-data false (:max-eid db) request-shape outcome)]
-              (reset! tx (db/carry-runtime-opts (:db-after report) db))
-              report))
-          after @conn]
-      (assoc report
-             :db-before (db/transfer-report-db (:db-before report) after)
-             :db-after after))))
+  (transact-in-scope!
+    conn
+    (fn [db]
+      (db/transact-tx-data (db/->TxReport db db [] {} tx-meta)
+                           tx-data false (:max-eid db) request-shape outcome))))
 
 (def ^:private direct-local-blind-transact! local/direct-blind-transact!)
 
@@ -384,13 +367,7 @@
 
 (defn- direct-remote-transact!
   [conn tx-data tx-meta]
-  (locking conn
-    (assert (active-conn-structural? conn))
-    (let [db     ^DB @conn
-          report (with-isolated-tx-cache db tx-data tx-meta false)
-          after  (db/carry-runtime-opts (:db-after report) db)]
-      (reset! conn after)
-      (assoc report :db-after after))))
+  (transaction/run-report! conn :remote #(with % tx-data tx-meta)))
 
 ;; Expose the blind writer entry point to the focused connection regressions.
 #_{:clj-kondo/ignore [:unused-private-var]}
@@ -401,18 +378,10 @@
 
 (defn- ^:redef transact-local-in-write-txn!
   "Execute one request through its compiler-selected or caller-bound plan."
-  ([db tx-data tx-meta]
-   (transact-local-in-write-txn! db tx-data tx-meta nil nil))
-  ([db tx-data tx-meta kind]
-   (transact-local-in-write-txn! db tx-data tx-meta kind nil))
-  ([db tx-data tx-meta kind outcome]
-   (transact-local-in-write-txn!
-     db tx-data tx-meta kind outcome
-     (when-not (identical? :general kind) kind)))
-  ([db tx-data tx-meta kind outcome request-shape]
-   (local/transact-in-write-txn!
-     db tx-data tx-meta kind outcome request-shape *local-wal-identity-upsert?*
-     *local-wal-patch-idoc?* observe-local-wal-tx-path!)))
+  [db tx-data tx-meta kind outcome request-shape]
+  (local/transact-in-write-txn!
+    db tx-data tx-meta kind outcome request-shape *local-wal-identity-upsert?*
+    *local-wal-patch-idoc?* observe-local-wal-tx-path!))
 
 (def ^:private local-owned-compile-eligible? local/owned-compile-eligible?)
 (def ^:private guarded-local-request? local/guarded-request?)
@@ -449,60 +418,60 @@
           report))))
 
 (defn- transact-local-in-owned-txn!
-  ([conn tx-data tx-meta kind outcome]
-   (transact-local-in-owned-txn!
-     conn tx-data tx-meta kind outcome
-     (when-not (identical? :general kind) kind)))
-  ([conn tx-data tx-meta kind outcome request-shape]
-   (local/transact-in-owned-txn!
-     conn tx-data tx-meta kind outcome request-shape
-     #'transact-local-in-write-txn!)))
+  [conn tx-data tx-meta kind outcome request-shape]
+  (transaction/run-report!
+    conn :owned
+    #(transact-local-in-write-txn!
+       % tx-data tx-meta kind outcome request-shape)))
+
+(defn- initial-request-shape
+  "Classify once at entry. :general selects a route without specifying a
+  shape. A nil result leaves mutable input for the writer to snapshot."
+  [tx-data kind outcome]
+  (or (when-not (identical? :general kind) kind)
+      (when-not outcome (txcompile/stable-request-shape tx-data))))
 
 (defn- -transact!
-  ([conn tx-data tx-meta] (-transact! conn tx-data tx-meta nil nil nil))
+  ([conn tx-data tx-meta] (-transact! conn tx-data tx-meta nil nil))
   ([conn tx-data tx-meta kind]
    (-transact! conn tx-data tx-meta kind nil))
   ([conn tx-data tx-meta kind outcome]
-   (-transact! conn tx-data tx-meta kind outcome
-               (when-not (identical? :general kind) kind)))
+   (let [shape (initial-request-shape tx-data kind outcome)]
+     (-transact! conn tx-data tx-meta (when-not outcome (or kind shape))
+                 outcome shape)))
   ([conn tx-data tx-meta kind outcome request-shape]
    ;; A nil kind leaves binding to the owned compiler hook. Standalone direct
    ;; paths retain their caller admission and native commit policies.
-   (let [request-shape (or request-shape
-                           (when-not outcome
-                             (txcompile/stable-request-shape tx-data)))
-         kind          (when-not outcome (or kind request-shape))
-         direct?       (local/direct-transact-eligible? conn)
-         wal?          (and (not direct?)
-                            (local/wal-transact-eligible? conn))]
-     (if (or direct? wal?)
-       (execute-standalone-request!
-         conn tx-data tx-meta kind wal?
-         (db/prepare-standalone-request @conn tx-data outcome kind request-shape
-                                        wal? *local-wal-identity-upsert?*
-                                        *local-wal-patch-idoc?*))
-       (let [store (.-store ^DB @conn)]
-         (if (and (instance? Store store)
-                  (l/writing? (.-lmdb ^Store store))
-                  (Thread/holdsLock (l/write-txn (.-lmdb ^Store store)))
-                  ;; Keep the nested watchdog when a global timeout is enabled.
-                  ;; An explicit outer timeout is still enforced by its owner.
-                  (nil? (l/explicit-transaction-timeout)))
-           ;; The owner commits and publishes this request's resulting view.
-           (transact-local-in-owned-txn!
-             conn tx-data tx-meta kind outcome request-shape)
-           (let [report (with-transaction [c conn]
-                          (assert (active-conn-structural? c))
-                          (let [before ^DB @c
-                                report (if (instance? Store (.-store before))
-                                         (transact-local-in-write-txn!
-                                           before tx-data tx-meta kind outcome
-                                           request-shape)
-                                         (with before tx-data tx-meta))]
-                            (reset! c (db/carry-runtime-opts (:db-after report)
-                                                             before))
-                            report))]
-             (assoc report :db-after @conn))))))))
+   (let [^DB database @conn
+         store        (.-store database)
+         mode         (local/standalone-transact-mode store)]
+     (cond
+       mode
+       (let [wal? (identical? mode :wal)]
+         (execute-standalone-request!
+           conn tx-data tx-meta kind wal?
+           (db/prepare-standalone-request
+             database tx-data outcome kind request-shape wal?
+             *local-wal-identity-upsert?* *local-wal-patch-idoc?*)))
+
+       (and (instance? Store store)
+            (l/writing? (.-lmdb ^Store store))
+            (Thread/holdsLock (l/write-txn (.-lmdb ^Store store)))
+            ;; Keep the nested watchdog when a global timeout is enabled.
+            ;; An explicit outer timeout is still enforced by its owner.
+            (nil? (l/explicit-transaction-timeout)))
+       ;; The owner commits and publishes this request's resulting view.
+       (transact-local-in-owned-txn!
+         conn tx-data tx-meta kind outcome request-shape)
+
+       :else
+       (transact-in-scope!
+         conn
+         (fn [before]
+           (if (instance? Store (:store before))
+             (transact-local-in-write-txn!
+               before tx-data tx-meta kind outcome request-shape)
+             (with before tx-data tx-meta))))))))
 
 (defn- notify-listeners!
   [conn report]
@@ -541,6 +510,25 @@
       :relaxed (if batched? :queued-relaxed :direct-wal-idle-relaxed)
       :extra (if batched? :queued-extra :direct-wal-idle-extra)
       (if batched? :queued-no-wal :direct-no-wal))))
+
+(defn- observe-path!
+  [db-or-conn control]
+  (let [observe *txlog-sync-path-observer*]
+    (when (fn? observe)
+      (let [database (if (instance? DB db-or-conn) db-or-conn @db-or-conn)
+            store    (.-store ^DB database)
+            ;; A collector owns its writer even for a single request.
+            ;; Nested direct writes leave WAL handling to the outer writer.
+            opts
+            (when (or control
+                      (and (instance? Store store)
+                           (not (l/writing? (.-lmdb ^Store store)))
+                           (not (local/holds-store-write-lock? store))))
+              (l/read-env-opts (.-lmdb ^Store store)))
+            profile  (when (or control (:wal? opts))
+                       (:wal-durability-profile opts))
+            batched? (when control (datalog/batched? control))]
+        (observe-embedded-path! observe profile batched?)))))
 
 (defn- ensure-group-secondary-safe!
   [store]
@@ -599,11 +587,7 @@
 
 (defn- stamp-compiled-local!
   [control before outcome tx-data tx-meta]
-  (let [observe *txlog-sync-path-observer*]
-    (when (fn? observe)
-      (let [opts (l/read-env-opts (.-lmdb ^Store (:store before)))]
-        (observe-embedded-path!
-          observe (:wal-durability-profile opts) (datalog/batched? control)))))
+  (observe-path! before control)
   (let [report
         (db/prepare-local-tx-data
           before tx-data tx-meta (System/currentTimeMillis) outcome nil
@@ -683,24 +667,23 @@
          (notify-listeners! conn report)
          report)
        (let [owned?        (local-owned-compile-eligible? conn)
-             request-shape (when-not submitted
-                             (txcompile/stable-request-shape tx-data))
+             request-shape (initial-request-shape tx-data nil submitted)
+             ;; A mutable request needs a fresh writer snapshot. After a
+             ;; template miss, compile it there once, including any fallback.
              outcome       (or submitted
-                               (when-not owned?
+                               (when (and request-shape
+                                          (not owned?))
                                  (db/admit @conn tx-data :standalone
                                            {:request-shape request-shape})))
              control       (datalog/control conn)
-             outcome       (if control
+             outcome       (if (and control
+                                    outcome)
                              (db/admit @conn tx-data :collected
                                        {:outcome outcome})
                              outcome)
              scalar?       (txcompile/scalar-update-strategy?
                              (:strategy outcome))
-             kind
-             (when-not (or outcome
-                           (and (not owned?)
-                                (guarded-local-request? conn)))
-               request-shape)]
+             kind          (when-not outcome request-shape)]
          ;; Owned scalar requests retain the enclosing writer's staging and
          ;; failure partition rather than entering the standalone scalar runner.
          (if (and scalar?
@@ -708,29 +691,20 @@
                   (nil? (l/explicit-transaction-timeout)))
            (transact-compiled-local! conn tx-data tx-meta outcome control)
            (if control
-             (let [observe!
-                   (fn [database]
-                     (let [observe *txlog-sync-path-observer*]
-                       (when (fn? observe)
-                         (let [opts (l/read-env-opts
-                                      (.-lmdb ^Store (:store database)))]
-                           (observe-embedded-path!
-                             observe (:wal-durability-profile opts)
-                             (datalog/batched? control))))))
-                   opts {:context {:datalog-prepare? true :datalog-fast? true}}
+             (let [opts {:context {:datalog-prepare? true :datalog-fast? true}}
                    report
                    (if (nil? (l/explicit-transaction-timeout))
                      (datalog/transact!
                        control conn
                        (fn [database]
-                         (observe! database)
+                         (observe-path! database control)
                          (transact-local-in-write-txn!
                            database tx-data tx-meta kind outcome request-shape))
                        opts)
                      (datalog/with-transaction!
                        control conn
                        (fn [tx]
-                         (observe! @tx)
+                         (observe-path! tx control)
                          ;; Preserve the timed runner's nested transaction
                          ;; rules.
                          (if scalar?
@@ -745,19 +719,7 @@
                (transact-embedded-group!
                  g conn tx-data tx-meta kind outcome request-shape)
                (do
-                 (let [observe *txlog-sync-path-observer*]
-                   (when (fn? observe)
-                     (let [store (.-store ^DB @conn)
-                           opts
-                           (when (and (instance? Store store)
-                                      (not (l/writing? (.-lmdb ^Store store)))
-                                      (not (local/holds-store-write-lock?
-                                             store)))
-                             (l/read-env-opts (.-lmdb ^Store store)))]
-                       (observe-embedded-path!
-                         observe
-                         (when (:wal? opts) (:wal-durability-profile opts))
-                         false))))
+                 (observe-path! conn nil)
                  (run-transact-now!
                    conn tx-data tx-meta kind outcome request-shape))))))))))
 
@@ -788,20 +750,14 @@
   "Use the remote transaction's ordinary report publication and listener path."
   [conn request input tx-meta]
   (assert-writable! conn)
-  (let [report (locking conn
-                 (assert (active-conn-structural? conn))
-                 (let [database ^DB @conn
-                       store    (:store database)
-                       report
-                       (db/remote-tx-report
-                         (db/->TxReport
-                           database (db/transfer database store) [] {} tx-meta)
-                         false
-                         #(i/tx-data-prepared store request input tx-meta))
-                       after
-                       (db/carry-runtime-opts (:db-after report) database)]
-                   (reset! conn after)
-                   (assoc report :db-after after)))]
+  (let [report
+        (transaction/run-report!
+          conn :remote
+          (fn [database]
+            (db/remote-tx-report
+              (db/->TxReport database database [] {} tx-meta)
+              false
+              #(i/tx-data-prepared (:store database) request input tx-meta))))]
     (notify-listeners! conn report)
     report))
 
@@ -811,7 +767,7 @@
    (if (standalone-remote-transaction? conn)
      (let [_      (assert-writable! conn)
            report (locking conn
-                    (assert (active-conn-structural? conn))
+                    (assert (instance? DB @conn))
                     (if (seq (some-> (:listeners (meta conn)) deref))
                       (direct-remote-transact! conn tx-data tx-meta)
                       (do (reset! conn (db/transact-ack @conn tx-data))

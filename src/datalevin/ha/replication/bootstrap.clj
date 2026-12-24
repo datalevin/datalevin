@@ -215,9 +215,8 @@
 (defn- persist-ha-local-bootstrap-floor!
   [m applied-lsn]
   (when-let [kv-store (store/raw-local-kv-store m)]
-    (let [existing-payload-lsn (long (store/read-ha-local-payload-lsn kv-store))
-          payload-lsn          (long (max (long applied-lsn)
-                                          existing-payload-lsn))]
+    (let [existing    (store/read-kv-info-lsn kv-store c/wal-local-payload-lsn)
+          payload-lsn (max (long applied-lsn) existing)]
       (i/transact-kv kv-store
                      c/kv-info
                      [[:put c/wal-local-payload-lsn payload-lsn]
@@ -523,7 +522,7 @@
     (kv/with-metadata-reader kv-store
       (fn []
         [(max 0 (long (read-snapshot-lsn kv-store)))
-         (max 0 (long (store/read-ha-local-payload-lsn kv-store)))]))
+         (max 0 (store/read-kv-info-lsn kv-store c/wal-local-payload-lsn))]))
     [0 0]))
 
 (defn bootstrap-ha-follower-from-snapshot*

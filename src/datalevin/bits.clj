@@ -1035,6 +1035,11 @@
   (.write w "#datalevin/Indexable ")
   (.write w (pr-str (pr-indexable i))))
 
+(defn- giant-payload?
+  [^bytes vb]
+  (and vb
+       (> (alength vb) c/+val-bytes-wo-hdr+)))
+
 (defn indexable
   "Turn datom parts into a form that is suitable for putting in indices,
   where aid is the integer id of an attribute, vt is its :db/valueType
@@ -1047,15 +1052,10 @@
      (indexable eid aid val vt max-gt (value-bytes val vt))))
   ([eid aid val vt max-gt vb]
    (let [hdr (long (or (val-header val vt) c/type-nil))]
-     (if vb
-       (let [bl   (alength ^bytes vb)
-             cut? (> bl c/+val-bytes-wo-hdr+)
-             bas  (if cut?
-                    (Arrays/copyOf ^bytes vb c/+val-bytes-trunc+)
-                    vb)
-             gid  (if cut? max-gt c/normal)]
-         (Indexable. eid aid val hdr bas gid))
-       (Indexable. eid aid val hdr nil c/normal)))))
+     (if (giant-payload? vb)
+       (Indexable. eid aid val hdr
+                   (Arrays/copyOf ^bytes vb c/+val-bytes-trunc+) max-gt)
+       (Indexable. eid aid val hdr vb c/normal)))))
 
 (defn giant? [^Indexable i] (not= (.-g i) c/normal))
 
@@ -1219,6 +1219,16 @@
     (fixed-avg aid value vt buffer)
 
     :else (encode-avg aid value vt buffer utf8-context)))
+
+(defn ^:no-doc encode-storage-value
+  "Encode a built-in value as inline AVG bytes or an EncodedGiant with the
+  complete payload. Only the writer can assign or resolve a giant ID."
+  [aid value vt ^ByteBuffer buffer utf8-context]
+  (or (encode-storage-avg aid value vt buffer utf8-context)
+      (let [vb (value-bytes value vt)]
+        (if (giant-payload? vb)
+          (EncodedGiant. vb)
+          (indexable-bytes (indexable nil aid value vt c/normal vb) buffer)))))
 
 (defn- put-utf8-prefix
   [^ByteBuffer buffer ^String value]

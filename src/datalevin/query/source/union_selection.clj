@@ -34,11 +34,10 @@
         {:keys [columns branches build]}
         (or group (:conditional-union
                     (:step operator)))
-        token       (control/reserve! (:control runtime)
-                      {:retained-bytes (+ 16384 (* 4096 (count branches)
-                                                   (bit-shift-left
-                                                     1 (count columns))))})
-        _           (rt/own! runtime #(control/release! token))
+        _           (rt/retain-bytes!
+                      runtime
+                      (+ 16384 (* 4096 (count branches)
+                                  (bit-shift-left 1 (count columns)))))
         independent (mapv base branches)
         scan        (mapv #(branch-model runtime % planning) independent)]
     (when (every? #(and % (not (:dependent? %))) scan)
@@ -123,10 +122,8 @@
   operators to the suffix, and validate every typed dependency and work fence
   in that exact order. Never search for a different independent baseline."
   [runtime schedule operators planning]
-  (let [token    (control/reserve! (:control runtime)
-                   {:retained-bytes (+ 2048
-                                       (* 1024 (count (:operators schedule))))})
-        _        (rt/own! runtime #(control/release! token))
+  (let [_        (rt/retain-bytes!
+                   runtime (+ 2048 (* 1024 (count (:operators schedule)))))
         by-id    (into {} (map (juxt :id identity)) operators)
         choices  (mapv (fn [{:keys [kind value] :as choice}]
                          (if (= :core kind)

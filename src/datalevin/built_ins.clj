@@ -21,6 +21,7 @@
    [datalevin.db :as db]
    [datalevin.datom :as dd]
    [datalevin.storage :as st]
+   [datalevin.storage.domains :refer [attr-index-domains]]
    [datalevin.search :as ft]
    [datalevin.idoc :as idoc]
    [datalevin.embedding :as emb]
@@ -463,13 +464,6 @@
      (embedding-neighbors-request
        db arg1 arg2 arg3 (extract-needed arg3 arg2 arg1)))))
 
-(defn- idoc-domain
-  [store attr]
-  (let [props ((schema store) attr)]
-    (when-not (clojure.core/identical? (:db/valueType props) :db.type/idoc)
-      (raise "Attribute is not an idoc type: " attr {:attribute attr}))
-    (or (:db/domain props) (u/keyword->string attr))))
-
 (defn- idoc-match-context
   [^Store store ^IdocIndex index query domain ^ints needed]
   (let [{:keys [ids exact? verify]} (idoc/candidate-ids* index query)
@@ -739,7 +733,10 @@
         indices      (st/store-idoc-indices store)
         attr?        (keyword? arg1)
         domains0     (if attr?
-                       [(idoc-domain store arg1)]
+                       (clojure.core/or
+                         (attr-index-domains arg1 ((schema store) arg1) :idoc)
+                         (raise "Attribute is not an idoc type: " arg1
+                                {:attribute arg1}))
                        (:domains arg2))
         query        (if attr? arg2 arg1)
         opts         (if attr? arg3 arg2)

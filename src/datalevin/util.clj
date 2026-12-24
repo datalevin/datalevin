@@ -25,6 +25,7 @@
    [java.util.concurrent Executors ExecutorService Future TimeUnit
     ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy ArrayBlockingQueue
     ThreadFactory]
+   [java.util.concurrent.atomic AtomicLong]
    [java.io File]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel]
@@ -61,6 +62,25 @@
       (.shutdownNow pool)
       (.awaitTermination pool 100 TimeUnit/MILLISECONDS))))
 
+(defn daemon-thread-factory
+  "Create daemon threads with a fixed name or a numbered prefix. Numbered
+  pools can share a counter and optionally include a label before the number."
+  (^ThreadFactory [thread-name]
+   (daemon-thread-factory thread-name nil nil))
+  (^ThreadFactory [prefix label ^AtomicLong counter]
+   (let [^String base (if label (str prefix "-" label) prefix)
+         ^ThreadFactory delegate
+         (when counter (Executors/defaultThreadFactory))]
+     (reify ThreadFactory
+       (newThread [_ task]
+         (let [thread (if delegate
+                        (.newThread delegate task)
+                        (Thread. ^Runnable task base))]
+           (when counter
+             (.setName thread (str base "-" (.incrementAndGet counter))))
+           (.setDaemon thread true)
+           thread))))))
+
 (defonce udf-callback-thread-pool-atom (atom nil))
 
 (defn get-udf-callback-thread-pool
@@ -71,10 +91,7 @@
       (if (or (nil? pool) (.isShutdown pool))
         (reset! udf-callback-thread-pool-atom
                 (Executors/newCachedThreadPool
-                  (reify ThreadFactory
-                    (newThread [_ runnable]
-                      (doto (Thread. ^Runnable runnable "datalevin-js-udf")
-                        (.setDaemon true))))))
+                  (daemon-thread-factory "datalevin-js-udf")))
         pool))))
 
 (defn shutdown-udf-callback-thread-pool

@@ -5,7 +5,7 @@
    [datalevin.query.source.access :as access]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :refer [fail!]]))
+   [datalevin.query.source.value :refer [fail! unsupported!]]))
 
 (def ^:private max-variants 4096)
 
@@ -35,9 +35,7 @@
                  (when (>= (long @variants) (long max-variants))
                    (fail! :query-source/limit :planning))
                  (vreset! variants (inc (long @variants)))
-                 (let [token (control/reserve! (:control runtime)
-                               {:retained-bytes (+ 2048 (* 256 width))})]
-                   (rt/own! runtime #(control/release! token))))]
+                 (rt/retain-bytes! runtime (+ 2048 (* 256 width))))]
     (letfn [(keys! [columns]
               (reduce (fn [sets column]
                         (into sets (map (fn [keys]
@@ -101,19 +99,9 @@
                                                               0
                                                               (map
                                                                 count
-                                                                children)))
-                                                    token (control/reserve!
-                                                            (:control runtime)
-                                                            {:retained-bytes
-                                                             (+
-                                                               1024
-                                                               (*
-                                                                 64
-                                                                 size))})]
-                                                (rt/own!
-                                                  runtime
-                                                  #(control/release!
-                                                     token))
+                                                                children)))]
+                                                (rt/retain-bytes!
+                                                  runtime (+ 1024 (* 64 size)))
                                                 (assoc
                                                   choice
                                                   :scope-plans
@@ -122,7 +110,7 @@
                                                       children))))))))
                                   (keys! columns))]
                             (when (empty? choices)
-                              (fail! :query-source/unsupported :planning))
+                              (unsupported!))
                             (assoc (first choices) :scope-alternatives choices))
                           operator)) (:operators w))
                     schedule (access/schedule-work! runtime w inputs operators

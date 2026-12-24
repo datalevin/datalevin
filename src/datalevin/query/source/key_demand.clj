@@ -103,11 +103,10 @@
 
 (defn- demand!
   [runtime columns size limit schedules producers plans]
-  (let [token (control/reserve! (:control runtime) {:retained-bytes 4096})]
-    (rt/own! runtime #(control/release! token))
-    {:columns   columns :size size :limit limit :schedules schedules
-     :producers (mapv #(assoc %1 :initial %2) producers plans)
-     :stats     (atom {:windows 0 :qualified-keys 0 :fallback? false})}))
+  (rt/retain-bytes! runtime 4096)
+  {:columns   columns :size size :limit limit :schedules schedules
+   :producers (mapv #(assoc %1 :initial %2) producers plans)
+   :stats     (atom {:windows 0 :qualified-keys 0 :fallback? false})})
 
 (defn- optional-schedule
   [f]
@@ -387,21 +386,14 @@
                                           (rt/with-workspace runtime
                                             (fn [batch-runtime]
                                               (let [batch (first batches)
-                                                    token
-                                                    (control/reserve!
-                                                      ctl
-                                                      {:retained-bytes
-                                                       (+ 1024
-                                                          (* (+ 256
-                                                                (* 16
-                                                                   (count
-                                                                     columns)))
-                                                             (count batch)))})
-
-                                                    _     (rt/own!
-                                                            batch-runtime
-                                                            #(control/release!
-                                                               token))
+                                                    width (count columns)
+                                                    _
+                                                    (rt/retain-bytes!
+                                                      batch-runtime
+                                                      (+ 1024
+                                                         (* (+ 256
+                                                               (* 16 width))
+                                                            (count batch))))
 
                                                     input (FastList.)]
                                                 (doseq [row batch]
@@ -457,9 +449,7 @@
       (do (swap! (:stats demand) assoc :fallback? true)
           (fallback!))
       (let [rows   ((:rows collector))
-            token  (control/reserve!
-                     ctl {:retained-bytes (+ 1024 (* 256 (count rows)))})
-            _      (rt/own! runtime #(control/release! token))
+            _      (rt/retain-bytes! runtime (+ 1024 (* 256 (count rows))))
             tuples (FastList.)]
         (doseq [row rows]
           (.add tuples (object-array row)))

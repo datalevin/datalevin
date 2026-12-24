@@ -1132,18 +1132,11 @@
     (get-value (.-lmdb engine) (.-docs-dbi engine)
                doc-ref :data :int)))
 
-(defn- legacy-giant-doc-ref
-  [doc-ref]
-  (when (and (vector? doc-ref)
-             (identical? :g (first doc-ref))
-             (< 3 (count doc-ref)))
-    [:g (second doc-ref)]))
-
 (defn- stored-doc-entry
   [^SearchEngine engine doc-ref]
   (if-let [doc-id (doc-ref->id engine doc-ref)]
     [doc-id doc-ref]
-    (when-let [legacy-ref (legacy-giant-doc-ref doc-ref)]
+    (when-let [legacy-ref (si/legacy-giant-ref doc-ref 4)]
       (when-let [doc-id (doc-ref->id engine legacy-ref)]
         [doc-id legacy-ref]))))
 

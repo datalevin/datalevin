@@ -14,8 +14,10 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
    [datalevin.inline :refer [assoc]]
+   [datalevin.query.execute.bound-projection :as bound]
    [datalevin.query.execute.result
-    :refer [query-result-size result-explain tuple->persistent-vector]]
+    :refer [query-result-size result-explain tuple->persistent-vector
+            tuples->return-map]]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.point-lookup :as point]
    [datalevin.query.plan :as qplan]
@@ -47,10 +49,16 @@
       shape)))
 
 (defn- input-value [shape inputs]
-  (if (contains? shape :literal) (:literal shape) (second inputs)))
+  (cond
+    (= :bound (:lookup shape)) inputs
+    (contains? shape :literal) (:literal shape)
+    :else (second inputs)))
+
+(defn- input-count [shape]
+  (or (:arity shape) (if (contains? shape :literal) 1 2)))
 
 (defn point-lookup-projection-db [shape inputs]
-  (when (= (if (contains? shape :literal) 1 2) (count inputs))
+  (when (= (input-count shape) (count inputs))
     (let [database (first inputs)]
       (when (and (db/db? database)
                  (db/native-tuples? database))
@@ -69,7 +77,7 @@
     (tuple->persistent-vector result)))
 
 (defn- point-projection-result
-  [{:keys [find-type]} ^List tuples ^ints result-indexes]
+  [{:keys [find-type batch] :as shape} ^List tuples ^ints result-indexes]
   (let [size (.size tuples)]
     (case find-type
       :scalar
@@ -77,8 +85,11 @@
         (aget ^objects (.get tuples 0) (aget result-indexes 0)))
 
       :collection
-      (let [col (aget result-indexes 0)]
-        (mapv #(aget ^objects % col) tuples))
+      (if batch
+        (mapv first (point-projection-result
+                      (assoc shape :find-type :relation) tuples result-indexes))
+        (let [col (aget result-indexes 0)]
+          (mapv #(aget ^objects % col) tuples)))
 
       :tuple
       (when (pos? size)
@@ -104,7 +115,7 @@
 
 (defn- point-lookup-projection-summary
   ([shape]
-   (merge (select-keys shape [:identity :lookup :comparison])
+   (merge (select-keys shape [:identity :lookup :comparison :batch])
           {:attributes (mapv :attr (:projections shape))
            :find-type  (:find-type shape)}))
   ([shape output-tuples]
@@ -130,8 +141,11 @@
   [schema attrs-v ^ints result-indexes scan encode memo])
 
 (defn- bind-projection [schema original memo encoded?]
-  (if (= :value (:lookup original))
-    (ProjectionLayout. schema [] (int-array [0]) nil nil memo)
+  (case (:lookup original)
+    :bound
+    (let [[scan indexes] (bound/prepare schema original (direct/layout memo))]
+      (ProjectionLayout. schema [] indexes scan nil memo))
+    :value (ProjectionLayout. schema [] (int-array [0]) nil nil memo)
     (let [shape            (merge original (direct/layout memo))
           scan-projections (vec
                              (sort-by #(get-in schema [(:attr %) :db/aid])
@@ -164,22 +178,24 @@
 
 (defn- project-tuples
   [database shape lookup-value ^ProjectionLayout layout]
-  (if (= :value (:lookup shape))
-    (db/-search-tuples database [nil (point/key-attr shape) lookup-value])
+  (case (:lookup shape)
+    :bound ((.-scan layout) database lookup-value)
+    :value (db/-search-tuples database
+                              [nil (point/key-attr shape) lookup-value])
     (when-some [eid (if (= :entity (:lookup shape))
-                      lookup-value
+                      (if (vector? lookup-value)
+                        (db/entid database lookup-value)
+                        lookup-value)
                       (db/entid database [(:identity shape) lookup-value]))]
       (let [input (doto (FastList.) (.add (object-array [eid])))]
         (db/-eav-scan-v-list
           database input 0 (.-attrs-v layout) (.-scan layout))))))
 
-(defn- execute-projection
-  [parsed-q shape database lookup-value ^ProjectionLayout layout]
-  (timeout/assert-time-left)
-  (begin-point-lookup-projection-explain!)
-  (let [tuples (or (project-tuples database shape lookup-value layout)
-                   (FastList.))
-        result (point-projection-result shape tuples (.-result-indexes layout))]
+(defn- finish-projection [parsed-q shape tuples ^ProjectionLayout layout]
+  (let [rows   (point-projection-result shape tuples (.-result-indexes layout))
+        result (if-let [m (:qreturn-map parsed-q)]
+                 (tuples->return-map m rows)
+                 rows)]
     (timeout/assert-time-left)
     (when qplan/*explain*
       (explain-projection! shape (.-memo layout) true
@@ -188,6 +204,18 @@
     result))
 
 (def unsupported (Object.))
+
+(defn- execute-projection
+  [parsed-q shape database lookup-value ^ProjectionLayout layout]
+  (timeout/assert-time-left)
+  (begin-point-lookup-projection-explain!)
+  (let [rows (project-tuples database shape lookup-value layout)]
+    (if (and (nil? rows)
+             (or (= :bound (:lookup shape))
+                 (and (= :entity (:lookup shape))
+                      (vector? lookup-value))))
+      unsupported
+      (finish-projection parsed-q shape (or rows (FastList.)) layout))))
 
 (defn prepared-executor
   "Compile the projection layout by schema identity. General or transaction
@@ -198,11 +226,12 @@
    (if (and shape
             (or (not encoded?)
                 (and (:identity shape)
+                     (not= :bound (:lookup shape))
                      (= :tuple (:find-type shape))
                      (nil? (:comparison shape))
                      (nil? (:qtimeout parsed-q)))))
      (let [state (AtomicReference.)
-           arity (if (contains? shape :literal) 1 2)]
+           arity (input-count shape)]
        (fn [inputs]
          (let [database (first inputs)]
            (if (and (= arity (count inputs))

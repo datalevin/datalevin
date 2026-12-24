@@ -122,7 +122,8 @@
 ;; Amortize cursor setup over medium and large entity domains. Smaller domains
 ;; still use point probes to avoid sorting and projecting an input batch.
 
-(def ^:const ^long merged-eav-lookup-threshold 256)
+(def ^:const ^long merged-eav-lookup-threshold
+  lookup/merged-eav-lookup-threshold)
 
 (def ^:dynamic *range-first-domain-filter?*
   "Apply the bound value filter during a scan driven by an indexed range."

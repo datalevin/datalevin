@@ -752,7 +752,7 @@
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
   (case (:op input)
-    (:unique-lookup :entity-lookup :value-lookup :bound-keys
+    (:unique-lookup :entity-lookup :value-lookup :bound-projection :bound-keys
      :ranked-relation :ordered-witnesses :ordered-index)
     (direct/analyze plan)
     (:empty :merged-datoms :native-components :posting-input

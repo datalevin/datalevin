@@ -19,10 +19,6 @@
 (defn- variables [patterns]
   (into #{} (mapcat contract/variables) patterns))
 
-(defn- charge! [runtime n]
-  (let [token (control/reserve! (:control runtime) {:retained-bytes n})]
-    (rt/own! runtime #(control/release! token))))
-
 (defn- connected? [patterns]
   (loop [known     (variables (take 1 patterns))
          remaining (next patterns)]
@@ -146,7 +142,7 @@
   (when (every? #(inl/implements-protocol? source/IRelationalQuerySource
                              (get-in % [:entries 0 :source]))
                 (cons fact leaves))
-    (charge! runtime (+ 8192 (* 2048 (long clause-count))))
+    (rt/retain-bytes! runtime (+ 8192 (* 2048 (long clause-count))))
     (let [by-alias   (session/groups-by-alias groups)
           plan       #(local-plan! runtime by-alias shape %)
           leaf-plans (reduce (fn [plans leaf]
@@ -164,7 +160,8 @@
         vars   (mapv :variable (get-in plan [:request :columns]))
         rows   (relational/rows! runtime (assoc plan :group (groups alias)))
         _
-        (charge! runtime (+ 256 (* (count rows) (+ 48 (* 8 (count vars))))))
+        (rt/retain-bytes!
+          runtime (+ 256 (* (count rows) (+ 48 (* 8 (count vars))))))
         tuples (FastList. (count rows))]
     (doseq [row rows]
       (control/check-active! (:control runtime))
@@ -224,7 +221,7 @@
                                     []
                                     (keep
                                       (fn [[rel key id]]
-                                        (charge!
+                                        (rt/retain-bytes!
                                           runtime
                                           (+
                                             128

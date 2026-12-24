@@ -136,6 +136,17 @@
            cleanup)
     (fn [] (cleanup))))
 
+(defn retain!
+  "Attach an existing reservation to this runtime and return its cleanup."
+  [runtime token]
+  (own! runtime #(control/release! token)))
+
+(defn retain-bytes!
+  "Reserve retained bytes until runtime cleanup or explicit release."
+  [runtime bytes]
+  (retain! runtime (control/reserve! (:control runtime)
+                                     {:retained-bytes bytes})))
+
 (defn with-workspace
   "Run synchronous work with an isolated cleanup stack on the same control.
   Consume or copy borrowed results before returning. Completed workspaces do
@@ -266,6 +277,11 @@
   ([runtime x] (charge-copy! runtime x 256))
   ([runtime x overhead]
    (charge-value! runtime x value/copy-charge overhead 1 false)))
+
+(defn retain-copy!
+  "Keep the reservation for an owned copy until runtime cleanup."
+  [runtime x]
+  (retain! runtime (charge-copy! runtime x)))
 
 (defn charge-result!
   "Check all output limits while sizing, then atomically reserve one result row

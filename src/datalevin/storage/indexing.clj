@@ -20,7 +20,7 @@
    [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]))
 
 (defn- op-ref
-  "Extract the document reference from a fulltext or idoc index operation."
+  "Extract the shared reference for a fulltext, vector or IDoc operation."
   [op]
   (let [kind (nth op 0)
         d    (nth op 1)]
@@ -246,15 +246,13 @@
 
 (defn- apply-vector-op!
   [vector-indices res]
-  (let [op (peek res)
-        d  (nth op 1)]
+  (let [op  (peek res)
+        ref (op-ref op)]
     (doseq [domain (nth res 0)
             :let   [index (vector-indices domain)]]
       (case (nth op 0)
-        :a (add-vec index d (peek d))
-        :d (remove-vec index d)
-        :g (add-vec index [:g (nth d 2) (nth d 0) (nth d 1)] (peek d))
-        :r (remove-vec index [:g (nth d 2) (nth d 0) (nth d 1)])))))
+        (:a :g) (add-vec index ref (peek (nth op 1)))
+        (:d :r) (remove-vec index ref)))))
 
 (defn vector-index
   ([vector-indices vi-ds]

@@ -5,7 +5,23 @@
   (:import
    [java.io File]
    [java.nio.charset StandardCharsets]
-   [java.nio.file Path]))
+   [java.nio.file Path]
+   [java.util.concurrent.atomic AtomicLong]))
+
+(deftest daemon-thread-factory-preserves-names-and-shared-numbering
+  (let [counter (AtomicLong.)
+        fixed   (u/daemon-thread-factory "worker")
+        named   (u/daemon-thread-factory "probe" "orders" counter)
+        unnamed (u/daemon-thread-factory "probe" nil counter)
+        task    (fn [])
+        threads [(.newThread fixed task)
+                 (.newThread fixed task)
+                 (.newThread named task)
+                 (.newThread unnamed task)
+                 (.newThread named task)]]
+    (is (every? #(.isDaemon ^Thread %) threads))
+    (is (= ["worker" "worker" "probe-orders-1" "probe-2" "probe-orders-3"]
+           (mapv #(.getName ^Thread %) threads)))))
 
 (deftest lisp-case-preserves-name-normalization-test
   (doseq [[input expected]
