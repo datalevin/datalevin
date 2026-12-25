@@ -671,6 +671,18 @@
             (is (= 8 (execute/count-component
                        db {:selected {:kind :anchor :plan plan}})))))))))
 
+(deftest mixed-count-suffix-can-overlap-independent-scans
+  (let [schedules (fn [size modes]
+                    (#'anchor/schedules
+                      10.0 100
+                      [[{:access :key-scan :cost 10.0 :estimated-rows 100}]]
+                      {:size size
+                       :branches (mapv #(hash-map :access %) modes)}))]
+    (is (seq (schedules 50 [:dense :indexed])))
+    (is (empty? (schedules 49 [:dense :indexed])))
+    (is (empty? (schedules 50 [:indexed :indexed])))
+    (is (empty? (schedules 50 [:dense :dense])))))
+
 (deftest anchor-schedules-preserve-admission-conditions
   (let [base   (fn [n] {:size n :steps [{:mcount n :cols '[?k]}]})
         shape  {:anchor '[?k] :keys '{?a ?k ?b ?k}}

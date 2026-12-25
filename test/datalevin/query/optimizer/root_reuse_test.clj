@@ -27,6 +27,30 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest prepared-tuple-preserves-find-order-and-missing-fields
+  (let [schema {:key {:db/unique :db.unique/identity}
+                :a   {:db/valueType :db.type/long}
+                :b   {:db/valueType :db.type/boolean}}]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :key "x" :a 10 :b false}
+                         {:db/id 2 :key "y" :a 20}])
+      (let [read-ab (d/prepare-q
+                      @conn '[:find [?a ?b] :in $ ?k
+                              :where [?e :key ?k] [?e :a ?a] [?e :b ?b]])
+            read-ba (d/prepare-q
+                      @conn '[:find [?b ?a] :in $ ?k
+                              :where [?e :key ?k] [?e :a ?a] [?e :b ?b]])
+            first-x (read-ab ["x"])]
+        (is (= [10 false] first-x))
+        (is (= [false 10] (read-ba ["x"])))
+        (is (nil? (read-ab ["y"])))
+        (is (nil? (read-ba ["absent"])))
+        (d/transact! conn [[:db/retract 1 :key "x"]
+                           [:db/add 2 :key "x"]
+                           [:db/add 2 :b true]])
+        (is (= [20 true] (read-ab ["x"])))
+        (is (= [10 false] first-x))))))
+
 (def ^:private schema
   {:g {:db/valueType :db.type/long}
    :v {:db/valueType :db.type/long}})

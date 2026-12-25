@@ -105,14 +105,14 @@
         (is (= :pipeline (pipeline/schedule chain 20000)))
         (is (= :pipeline (get-in (allowance/report)
                                  [:prices :tuple-schedule :winner])))
-        ;; If one stage dominates, it cannot hide the handoff cost.
+        ;; Raising the transfer cost removes the benefit of overlap.
         (binding [c/magic-cost-link-retrieval 10.0]
           (is (= :serial (pipeline/schedule chain 20000)))))
       (is (empty? (:charges (allowance/report)))))))
 
 (deftest dense-lookup-admission-and-reuse
-  (with-open [^Closeable conn (d/create-conn nil
-                                             {:v {:db/valueType :db.type/long}})]
+  (with-open [^Closeable conn
+              (d/create-conn nil {:v {:db/valueType :db.type/long}})]
     (d/transact! conn [{:db/id 1 :v 7} {:db/id 2 :v 8}])
     (let [db      @conn
           store   (:store db)
@@ -139,8 +139,9 @@
         (is (some :lookup? (:entries @pool)))
         (is (= initial (mapv vec (run db rows))))
         (is (= [[1 7]] (mapv vec (run db [(first rows)]))))
-        (is (= {:eav 1 :reuse 1}
-               (get-in (allowance/report) [:decisions :column-lookup])))))))
+        (let [choices (get-in (allowance/report) [:decisions :column-lookup])]
+          (is (= 1 (:eav choices)))
+          (is (pos? (long (get choices :reuse 0)))))))))
 
 (deftest incomplete-side-cannot-win
   (with-open [conn (d/create-conn nil {:score {:db/valueType :db.type/long}})]

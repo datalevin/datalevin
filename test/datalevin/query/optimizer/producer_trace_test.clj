@@ -1,6 +1,7 @@
 (ns datalevin.query.optimizer.producer-trace-test
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
@@ -129,7 +130,7 @@
          '[?message :message/hasCreator ?person]
          '[?message :message/marker _]]))
 
-(deftest trial-work-includes-discarded-rows
+(defn- check-trial-work []
   (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
     (d/transact!
       conn
@@ -191,6 +192,12 @@
           (if (= :selected outcome)
             (is (= {:rows-read 12 :rows-materialized 10} work))
             (is (= {:rows-read 1 :rows-materialized 1} work))))))))
+
+(deftest trial-work-includes-discarded-rows
+  ;; The default hash join cost scales with CPU count. Use a fixed price
+  ;; so the common tag exercises preflight rejection even on small hosts.
+  (binding [c/magic-cost-hash-join 20.0]
+    (check-trial-work)))
 
 (deftest discarded-domain-includes-the-overflow-row
   (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]

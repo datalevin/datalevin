@@ -402,9 +402,15 @@
                  (transient {}) winners))))
 
 (defn- limit-wide-layer [plans]
-  ;; Rank the layer after merging equivalent prefixes. Stable sorting preserves
-  ;; the existing traversal order for equal accumulated costs.
-  (if (> (count plans) 128)
+  ;; Once the order budget has forced subset search, keep the beam bounded
+  ;; on subsequent layers too. Each subset can still carry a useful rival.
+  ;; Stable sorting preserves traversal order on ties.
+  (if (and (> (count plans) 32)
+           (or (> (count plans) 128)
+               (let [key (ffirst plans)]
+                 (if (instance? DPKey key)
+                   (not (.isOrdered ^DPKey key))
+                   (set? key)))))
     (into (empty plans) (take 32 (sort-by (comp :cost val) plans)))
     plans))
 
@@ -694,7 +700,18 @@
                                          (siblings/prefer-filtered-sibling
                                            db sources rules base-plans ratios
                                            build-cache ordinary))
-                                       ordinary)]
+                                       ordinary)
+                         incumbent
+                         (if memo/*select-plan*
+                           (memo/*select-plan*
+                             :join-order incumbent
+                             (->> finals
+                                  (mapcat memo/prefixes)
+                                  (sort-by :cost)
+                                  (map trace)
+                                  (remove #(= incumbent %))
+                                  distinct))
+                           incumbent)]
                      (cond-> {:plan incumbent}
                        ;; Avoid replaying small joins whose prefixes
                        ;; fit the existing eager execution allowance.

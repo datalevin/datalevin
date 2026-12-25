@@ -255,8 +255,8 @@
   "Serve a sorted batch only if every requested ID has every column.
   Validate and lease the group on the calling worker's read snapshot."
   [pool lmdb ^List batch key attrs predicates equal skips width]
-  (let [entries (:entries @pool)
-        n       (.size batch)]
+  (let [{:keys [entries version demand]} @pool
+        n (.size batch)]
     (when (and (pos? n)
                (seq entries))
       (let [low  (long (aget ^objects (.get batch 0) (int key)))
@@ -267,11 +267,12 @@
                           %)
                        entries)
             reuse? (:reuse? *lookup-policy*)]
-        (when (and hit
-                   (or (nil? reuse?) (reuse? pool attrs n)))
+        (when hit
           (lmdb/with-read-txn [rtx lmdb :reader]
             (let [snapshot (parallel/snapshot-id rtx)]
-              (when (acquire! pool snapshot nil hit nil)
+              (when (and (= version snapshot)
+                         (or (nil? reuse?) (reuse? attrs n (get demand attrs)))
+                         (acquire! pool snapshot nil hit nil))
                 (try
                   (EavColumns/join
                     (:ordered-parts hit) batch key

@@ -67,14 +67,27 @@
              (identical? (.-v low-datom) c/v0)
              (identical? (.-v high-datom) c/vmax))
       (when (ea->avg-buffer schema lmdb e a) true)
-      (let [lk (index->k index lmdb schema low-datom false)
-            hk (index->k index lmdb schema high-datom true)
-            lv (index->v index lmdb schema low-datom false)
-            hv (index->v index lmdb schema high-datom true)]
-        (list-range-first
-          lmdb (index->dbi index)
-          [:closed lk hk] (index->ktype index)
-          [:closed lv hv] (index->vtype index))))))
+      (let [lk  (index->k index lmdb schema low-datom false)
+            hk  (index->k index lmdb schema high-datom true)
+            lv  (index->v index lmdb schema low-datom false)
+            hv  (index->v index lmdb schema high-datom true)
+            eav (= index :eav)
+            v   (.-v low-datom)]
+        ;; Exact giant bounds cover every ID with the same encoded prefix.
+        ;; A different value in that bucket cannot prove membership.
+        (if (and (b/giant? (if eav lv lk))
+                 (= a (.-a high-datom))
+                 (write/value-equal? v (.-v high-datom)))
+          (list-range-some
+            lmdb (index->dbi index)
+            (fn [k value]
+              (write/value-equal? v (idx/retrieved->v lmdb (if eav value k))))
+            [:closed lk hk] (index->ktype index)
+            [:closed lv hv] (index->vtype index) false)
+          (list-range-first
+            lmdb (index->dbi index)
+            [:closed lk hk] (index->ktype index)
+            [:closed lv hv] (index->vtype index)))))))
 
 (defn size
   [lmdb schema index low-datom high-datom]

@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
    [datalevin.query.execute.late :as late]
+   [datalevin.query.plan-cases :as plans]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -32,7 +33,17 @@
               keep? (fn [p q] (swap! calls inc) (not= p q))]
           (is (= expect (d/q (conj plain '[(not= ?p ?q)]) @conn)))
           (is (= expect (d/q (conj query '[(?keep ?p ?q)]) @conn keep?)))
-          (is (<= 1 (long @calls) (count pairs)) (pr-str link)))))))
+          (is (<= 1 (long @calls) (count pairs)) (pr-str link))
+          (reset! calls 0)
+          (doseq [n [1 20000]]
+            (plans/visit-plans!
+              {:cardinality-estimates n}
+              (conj query '[(?keep ?p ?q)]) @conn [keep?]
+              (fn [{:keys [result decisions]}]
+                (testing (pr-str [link n decisions])
+                  (is (= expect result))
+                  (is (<= 1 (long @calls) (count pairs)))
+                  (reset! calls 0))))))))))
 
 (deftest negation-waits-for-outer-bindings
   (let [bind-x   '[(str "Ann") ?x]

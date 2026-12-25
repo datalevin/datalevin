@@ -18,6 +18,15 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest piped-lookup-budget-scales-with-bitmap-scan
+  (let [target {:lookup true :bitmap? true :initial-rows 524288}]
+    (is (nil? (probe/input-limit (dissoc target :lookup))))
+    (is (= 4096 (probe/input-limit (dissoc target :bitmap?))))
+    (is (= 4096 (probe/input-limit (assoc target :initial-rows 256))))
+    (is (= 8192 (probe/input-limit target)))
+    (binding [c/hash-join-max-probe-keys 6000]
+      (is (= 6000 (probe/input-limit target))))))
+
 (deftest posting-bitmap-competes-only-on-a-complete-domain
   (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]
     (let [target {:attr :owner :initial-rows 1244716 :bitmap? true}

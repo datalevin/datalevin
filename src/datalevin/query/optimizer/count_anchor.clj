@@ -256,21 +256,23 @@
   "Keep overlapping scans and dependent probes until the work limit and
   critical path are both known. A bridge applies its limits to the pair."
   [anchor-cost size methods original]
-  (let [needs-key? (and original
+  (let [branches   (:branches original)
+        needs-key? (and original
                         (> (* 2.0 (double size)) (double (:size original))))
         row-limit  (if original (* 8.0 (double size)) Double/MAX_VALUE)
         initial    {:work anchor-cost :elapsed anchor-cost :branches []
                     :needs-key? needs-key?}]
-    ;; A dense suffix already scans every target. Allow the anchor to
-    ;; overlap those scans within the existing 20% switching margin.
-    ;; Indexed branches can avoid that work on sparse inputs.
+    ;; A mixed suffix pays for a dense scan and dependent indexed probes.
+    ;; Consider overlapping independent scans for up to twice the prefix
+    ;; size. Keep the tighter switching margin for all-dense suffixes.
     (when (or (not needs-key?)
-              (and (< 1 (count (:branches original)))
+              (and (< 1 (count branches))
                    (or (<= (double size) (double (:size original)))
-                       (and (<= (* 0.8 (double size))
-                                (double (:size original)))
-                            (every? #(= :dense (:access %))
-                                    (:branches original))))))
+                       (and (<= (* 0.8 (double size)) (double (:size original)))
+                            (every? #(= :dense (:access %)) branches))
+                       (and (<= (* 0.5 (double size)) (double (:size original)))
+                            (some #(= :dense (:access %)) branches)
+                            (some #(= :indexed (:access %)) branches)))))
       (reduce
         (fn [frontier choices]
           (reduce (partial memo/retain dominates?) []

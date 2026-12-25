@@ -97,22 +97,22 @@
     {:eav eav :reuse (+ (* 0.5 eav) 400.0 (* 12.0 (count attrs)))}))
 
 (defn- reuse?
-  [pool attrs rows]
-  (let [sample (get-in @pool [:demand attrs])
-        prices (lookup-prices attrs rows sample)]
+  [attrs rows sample]
+  (let [prices (lookup-prices attrs rows sample)]
     (= :reuse (:kind (cost/choose :column-lookup
                                   {:kind :eav :cost (:eav prices)}
                                   {:kind :reuse :cost (:reuse prices)})))))
 
-(defn- savings
+(defn- forecast
   "Forecast eight revisits. Credit longer observed runs up to a bounded
   scan volume, so a sparse, wide interval cannot accrue unlimited credit."
-  ^double [attrs {:keys [rows visits] :as sample}]
+  [attrs {:keys [rows visits] :as sample}]
   (let [visits   (long visits)
         volume   (* history-size (long workers/*scan-rows-per-worker*))
         forecast (max 8 (min visits (quot volume (span sample))))
         prices   (lookup-prices attrs (quot (long rows) visits) sample)]
-    (* forecast (- (double (:eav prices)) (double (:reuse prices))))))
+    {:eav   (* forecast (double (:eav prices)))
+     :reuse (* forecast (double (:reuse prices)))}))
 
 (defn- cost
   "Estimated dense scan and packing time in ns, calibrated on SF1 with
@@ -129,31 +129,37 @@
 (defn- candidate [[attrs sample]]
   (when (and (zero? (long (:age sample)))
              (repeated? sample))
-    ;; Compare incremental work. Both plans pay for reading the output.
-    (let [saved (savings attrs sample)
-          build (cost attrs sample)
+    (let [{:keys [eav reuse]} (forecast attrs sample)
+          build (+ (double reuse) (cost attrs sample))
           best  (cost/choose :column-build
-                             {:kind :eav :cost (max 0.0 saved)}
+                             {:kind :eav :cost eav}
                              {:kind :build :cost build})]
       (when (= :build (:kind best))
-        {:attrs attrs :bounds sample :gain (- saved build) :groups [attrs]}))))
+        {:attrs attrs :bounds sample :gain (- (double eav) build)
+         :groups [attrs]}))))
 
 (defn- share
-  "Combine overlapping requests only if their incremental savings cover
-  the extra columns. A selective group can ride a profitable wider scan."
-  [{:keys [attrs bounds] :as plan} demand]
+  "Price adding a second group against building the first alone. Compare
+  the gains of winning pairs since their baseline populations differ."
+  [{:keys [attrs bounds gain] :as plan} demand]
   (reduce-kv
     (fn [best fields sample]
       (if (and (not= attrs fields)
                (<= (long (:age sample)) 1)
                (repeated? sample)
-               (some (set attrs) fields))
+               (some (set attrs) fields)
+               (<= (span (combine bounds sample))
+                   (* 1.01 (min (span bounds) (span sample)))))
         (let [both (combine bounds sample)
               cols (vec (distinct (into attrs fields)))
-              net  (- (+ (savings attrs bounds) (savings fields sample))
-                      (cost cols both))]
-          (if (and (<= (span both)
-                       (* 1.01 (min (span bounds) (span sample))))
+              {:keys [eav reuse]} (forecast fields sample)
+              base (+ (cost attrs bounds) (double eav))
+              wide (+ (cost cols both) (double reuse))
+              pick (cost/choose :column-sharing
+                                {:kind :separate :cost base}
+                                {:kind :shared :cost wide})
+              net  (+ (double gain) (- base wide))]
+          (if (and (= :shared (:kind pick))
                    (> net (double (:gain best))))
             {:attrs cols :bounds both :gain net :groups [attrs fields]}
             best))

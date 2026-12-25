@@ -21,12 +21,21 @@
    [datalevin.query.resolve :as resolve]
    [datalevin.test.core :refer [db-fixture]])
   (:import
-   [datalevin.utl LRUCache]
+   [datalevin.utl DPKey LRUCache]
    [java.io Closeable]
    [java.util IdentityHashMap]
    [java.util.concurrent ConcurrentHashMap]))
 
 (use-fixtures :each db-fixture)
+
+(deftest subset-search-keeps-the-cheapest-prefixes
+  (let [layer   (fn [key]
+                  (into {} (for [i (range 40)] [(key i) {:cost i}])))
+        ordered (layer #(DPKey/ordered %))
+        subsets (layer #(DPKey/canonical (bit-set 0 %)))]
+    (is (identical? ordered (#'build/limit-wide-layer ordered)))
+    (is (= (set (range 32))
+           (set (map :cost (vals (#'build/limit-wide-layer subsets))))))))
 
 (defn- prefix []
   (plan/->Plan

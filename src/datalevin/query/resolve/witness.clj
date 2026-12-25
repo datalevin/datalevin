@@ -124,13 +124,14 @@
                   ^List tuples (:tuples keys)
                   key-idx      (int ((:attrs keys) key-var))
                   valid?       (case index
-                                 :probe (constantly true)
+                                 :probe nil
                                  :eav entity-id?
                                  (if (= :db.type/string (:db/valueType props))
                                    string?
                                    int?))]
               ;; Check the entire domain before taking the specialized path.
-              (when (every? #(valid? (aget ^objects % key-idx)) tuples)
+              (when (or (nil? valid?)
+                        (every? #(valid? (aget ^objects % key-idx)) tuples))
                 (let [matches (FastList.)
                       store   (:store database)]
                   (doseq [^objects tuple tuples]

@@ -734,6 +734,12 @@ Only usable for debug output.
       * `:intermediate-counts?` controls collection of intermediate result sizes
         when the query is run. Default is `true`. Set it to `false` when timing
         execution without per-tuple counting overhead.
+      * `:cardinality-estimates` replans a native query in a private cache.
+        Supply a nonnegative integer for all scan and unexecuted star row
+        estimates, or an attribute map such as `{:age 1 :name 20000}` for
+        individual scan estimates. Omitted attributes use native estimates.
+        The estimates affect costs only. Combine with `:run? true` to check
+        the answer and `:evidence? true` to see the estimates used.
       * `:evidence?` replans a native query with a private plan cache and
         returns optimizer observations under `:evidence` and initial scan
         and materialization decisions under `:producer-search`. Each

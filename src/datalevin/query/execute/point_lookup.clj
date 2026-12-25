@@ -13,6 +13,7 @@
   (:require
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
+   [datalevin.db.tx.common :as tx]
    [datalevin.inline :refer [assoc]]
    [datalevin.query.execute.bound-projection :as bound]
    [datalevin.query.execute.result
@@ -24,10 +25,12 @@
    [datalevin.read-encode :as enc]
    [datalevin.spill :as sp]
    [datalevin.storage :as storage]
+   [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
    [clojure.lang IPersistentCollection]
    [datalevin.db DB]
+   [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent.atomic AtomicReference]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -141,14 +144,35 @@
     (explain-projection! shape memo false 0)))
 
 (deftype ^:no-doc ProjectionLayout
-  [schema attrs-v ^ints result-indexes scan encode memo])
+  [schema attrs-v ^ints result-indexes scan read-tuple encode memo])
+
+(defn- identity-eid [database shape value]
+  ;; Layout binding proved uniqueness. The query already owns the reader.
+  (when (some? value)
+    (tx/lookup-ref-eid database (:identity shape) value)))
+
+(defn- tuple-reader [schema shape fields ^ints indexes]
+  (when (and (:identity shape)
+             (= :tuple (:find-type shape))
+             (nil? (:comparison shape)))
+    (when-let [read-row (scan/prepare-scalar-row schema (mapv :attr fields))]
+      ;; The batch layout reserves slot zero for the entity id.
+      (let [order (when-not (= fields (:projections shape))
+                    (int-array (map #(dec (long %)) indexes)))]
+        (fn [^DB database value]
+          (when-some [eid (identity-eid database shape value)]
+            (let [lmdb (.-lmdb ^Store (.-store database))]
+              (when-let [row (read-row lmdb eid)]
+                (if order
+                  (point-projection-row row order)
+                  (tuple->persistent-vector row))))))))))
 
 (defn- bind-projection [schema original memo encoded?]
   (case (:lookup original)
     :bound
     (let [[scan indexes] (bound/prepare schema original (direct/layout memo))]
-      (ProjectionLayout. schema [] indexes scan nil memo))
-    :value (ProjectionLayout. schema [] (int-array [0]) nil nil memo)
+      (ProjectionLayout. schema [] indexes scan nil nil memo))
+    :value (ProjectionLayout. schema [] (int-array [0]) nil nil nil memo)
     (let [shape            (merge original (direct/layout memo))
           scan-projections (vec
                              (sort-by #(get-in schema [(:attr %) :db/aid])
@@ -166,10 +190,15 @@
           pred             (when-let [f compare-fn]
                              (let [bound (:bound shape)] #(f % bound)))
           opts             (cond-> {:skip? false} pred (assoc :pred pred))
-          attrs-v          (mapv #(vector (:attr %) opts) scan-projections)]
+          attrs-v          (mapv #(vector (:attr %) opts) scan-projections)
+          read-tuple       (when-not encoded?
+                             (tuple-reader schema shape scan-projections
+                                           result-indexes))]
       (ProjectionLayout.
         schema attrs-v result-indexes
-        (storage/prepare-eav-scan-v-list schema attrs-v)
+        (when-not read-tuple
+          (storage/prepare-eav-scan-v-list schema attrs-v))
+        read-tuple
         (when encoded?
           (storage/prepare-tuple-writer schema
                                         (mapv :attr (:projections shape))))
@@ -189,14 +218,13 @@
                       (if (vector? lookup-value)
                         (db/entid database lookup-value)
                         lookup-value)
-                      (db/entid database [(:identity shape) lookup-value]))]
+                      (identity-eid database shape lookup-value))]
       (let [input (doto (FastList.) (.add (object-array [eid])))]
         (db/-eav-scan-v-list
           database input 0 (.-attrs-v layout) (.-scan layout))))))
 
-(defn- finish-projection [parsed-q shape tuples ^ProjectionLayout layout]
-  (let [rows   (point-projection-result shape tuples (.-result-indexes layout))
-        result (if-let [m (:qreturn-map parsed-q)]
+(defn- finish-projection [parsed-q shape rows ^ProjectionLayout layout]
+  (let [result (if-let [m (:qreturn-map parsed-q)]
                  (tuples->return-map m rows)
                  rows)]
     (timeout/assert-time-left)
@@ -212,13 +240,19 @@
   [parsed-q shape database lookup-value ^ProjectionLayout layout]
   (timeout/assert-time-left)
   (begin-point-lookup-projection-explain!)
-  (let [rows (project-tuples database shape lookup-value layout)]
-    (if (and (nil? rows)
-             (or (= :bound (:lookup shape))
-                 (and (= :entity (:lookup shape))
-                      (vector? lookup-value))))
-      unsupported
-      (finish-projection parsed-q shape (or rows (FastList.)) layout))))
+  (if-let [read-tuple (.-read-tuple layout)]
+    (finish-projection parsed-q shape (read-tuple database lookup-value) layout)
+    (let [rows (project-tuples database shape lookup-value layout)]
+      (if (and (nil? rows)
+               (or (= :bound (:lookup shape))
+                   (and (= :entity (:lookup shape))
+                        (vector? lookup-value))))
+        unsupported
+        (finish-projection
+          parsed-q shape
+          (point-projection-result shape (or rows (FastList.))
+                                   (.-result-indexes layout))
+          layout)))))
 
 (defn prepared-executor
   "Compile the projection layout by schema identity. General or transaction
@@ -254,7 +288,8 @@
                            (or (when (point/usable-schema? shape schema)
                                  (projection-layout
                                    parsed-q shape schema encoded?))
-                               (ProjectionLayout. schema nil nil nil nil nil))]
+                               (ProjectionLayout.
+                                 schema nil nil nil nil nil nil))]
                        (.set state layout)
                        layout))]
                (cond

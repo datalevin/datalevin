@@ -1,0 +1,307 @@
+(ns datalevin.query.reference-cases
+  "Generate safe queries together with schemas, facts and arguments. Every
+  shrink is another complete, replayable example."
+  (:require
+   [clojure.test.check :as tc]
+   [clojure.test.check.generators :as gen]
+   [clojure.test.check.properties :as prop]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.query :as q]
+   [datalevin.query.plan-cases :as plans]
+   [datalevin.query.reference :as ref]
+   [datalevin.storage.scan :as scan])
+  (:import
+   [java.io Closeable]))
+
+(def ^:private number-gen (gen/choose -3 5))
+(def ^:private id-gen (gen/choose 1 6))
+(def ^:private text-gen
+  (gen/elements ["" "a" "aa" "ab" "b" "B" "a_b" "a%" "!" "é" "💡" "a\nb"]))
+
+(def ^:private domains
+  {:db.type/long    number-gen
+   :db.type/ref     id-gen
+   :db.type/boolean gen/boolean
+   :db.type/string  text-gen})
+
+(def ^:private scalar-type
+  (gen/elements [:db.type/long :db.type/string :db.type/boolean]))
+
+(defn- attr [type many?]
+  (cond-> {:db/valueType type}
+    many? (assoc :db/cardinality :db.cardinality/many)))
+
+(defn- values-for [{:db/keys [valueType cardinality]}]
+  (let [values (domains valueType)]
+    (if (= :db.cardinality/many cardinality)
+      (gen/fmap distinct (gen/vector values 0 4))
+      (gen/vector values 0 1))))
+
+(defn- facts-for [schema]
+  ;; One generator per column keeps cardinality-one valid during shrinking.
+  ;; Missing attributes are common. Keep the value domains small for joins.
+  (let [attrs (vec (keys schema))
+        row   (apply gen/tuple (map #(values-for (schema %)) attrs))]
+    (gen/fmap
+      (fn [rows]
+        (vec (for [[i cells] (map-indexed vector rows)
+                   [a vs]    (map vector attrs cells)
+                   v         vs]
+               [(inc (long i)) a v])))
+      (gen/vector row 0 6))))
+
+(defn- example
+  ([schema query] (example schema query []))
+  ([schema query args]
+   (gen/let [datoms (facts-for schema)]
+     {:schema schema :datoms datoms :query query :args args})))
+
+(def repeated-attributes
+  ;; #376 and #402. Projecting away either value must preserve existence.
+  (gen/let [type    scalar-type
+            many?   gen/boolean
+            other?  gen/boolean
+            same?   gen/boolean
+            find    (gen/elements '[[?e] [?e ?x] [?e ?x ?z] [[?x ...]]])
+            clauses (gen/shuffle [['?e :a '?x] ['?e :b (if same? '?x '?y)]
+                                  '[?e :a ?z]])]
+    (example {:a (attr type many?) :b (attr type other?)}
+             {:find find :where clauses})))
+
+(def bound-inputs
+  (gen/let [type   scalar-type
+            many?  gen/boolean
+            x      (gen/one-of [(domains type) (gen/return nil)])
+            y      (domains type)
+            id     id-gen
+            [input args]
+            (gen/elements [['[?x] [x]]
+                           ['[[?x ...]] [[x y]]]
+                           ['[[[?e ?x]]] [[[id y]]]]
+                           ['[[?e ?x]] [[id y]]]])
+            clauses (gen/one-of
+                      [(gen/shuffle '[[?e :a ?x] [?e :a ?v]])
+                       (gen/return '[[?e :a ?v] [(= ?v ?x)]])])]
+    (example {:a (attr type many?)}
+             {:find '[?e ?v] :in (into '[$] input) :where clauses}
+             args)))
+
+(defn- restriction [type]
+  (gen/let [op (gen/elements (cond-> '[< <= > >= = not= in not-in]
+                               (= type :db.type/string) (conj 'like 'not-like)))
+            arg (case op
+                  (in not-in) (gen/vector (domains type) 1 5)
+                  (like not-like)
+                  (gen/elements ["%" "_" "a%" "%a%" "a_" "%!%" "%!_" "!!"])
+                  (domains type))]
+    [(list op '?v arg)]))
+
+(def intersections
+  ;; #405. Shrink the number, order and operands of additional predicates.
+  (gen/let [type   (gen/elements [:db.type/long :db.type/string])
+            many?  gen/boolean
+            points (gen/vector (domains type) 1 6)
+            more   (gen/vector (restriction type) 1 3)
+            tests  (gen/shuffle (conj more [(list 'in '?v points)]))
+            fields (gen/elements '[[?e ?v] [?v] [?e]])]
+    (example {:a (attr type many?)}
+             {:find fields :where (into '[[?e :a ?v]] tests)})))
+
+(def correlations
+  ;; #400. Both join variables are already bound. The ?p in the final arm
+  ;; is private even when it has the same name as an outer variable.
+  (gen/let [type (gen/elements [:db.type/ref :db.type/long :db.type/string])
+            many? gen/boolean
+            arm (gen/elements
+                  '[(or-join [?e ?x] [?e :b ?x])
+                    (or-join [?e ?x] [?e :b ?x] [?e :c ?x])
+                    (or-join [?e ?x] [?e :b ?x]
+                      (and [?p :c ?x] [?e :edge ?p]))])
+            fields (gen/elements '[[?e] [?e ?x] [?e ?p]])]
+    (example {:a (attr type many?) :b (attr type true)
+              :c (attr type false) :edge (attr :db.type/ref true)}
+             {:find fields
+              :where ['[?e :a ?x] '[?e :edge ?p] arm]})))
+
+(def functions-and-negation
+  (gen/let [n       number-gen
+            many?   gen/boolean
+            call    (gen/elements [(list 'ground n) '(inc ?v)
+                                   (list '+ '?v n) '(identity ?v)])
+            consume (gen/elements '[(not [?e :b ?x])
+                                    (not-join [?e ?x] [?e :b ?x])
+                                    (not [(= ?x ?v)])
+                                    [?e :b ?x] [?other :b ?x]])
+            fields  (gen/elements '[[?e ?x] [?v] [?e]])]
+    (example {:a (attr :db.type/long many?) :b (attr :db.type/long true)}
+             {:find fields :where ['[?e :a ?v] [call '?x] consume]})))
+
+(def reference-joins
+  (gen/let [many?    gen/boolean
+            boundary number-gen
+            patterns (gen/shuffle '[[?e :edge ?f] [?e :a ?v] [?f :a ?v]])
+            tests    (gen/shuffle
+                       [[(list '> '?v boundary)] [(list '> '?e boundary)]])]
+    (example {:edge (attr :db.type/ref true) :a (attr :db.type/long many?)}
+             {:find '[?e ?f] :where (into patterns tests)})))
+
+(def ^:private operation
+  (gen/tuple (gen/elements [:add :ground :lookup :predicate :not :or])
+             (gen/elements [:a :b]) number-gen))
+
+(defn- append-operation
+  "Compile after shrinking. Removing a producer rewires later references
+  to the preceding value, so no shrink can leave an unbound variable."
+  [[clauses v] [op attr n]]
+  (let [out     (symbol (str "?v" (count clauses)))
+        pattern ['?e attr v]
+        clause  (case op
+                  :add       [(list '+ v n) out]
+                  :ground    [(list 'ground n) out]
+                  :lookup    ['?e attr out]
+                  :predicate [(list 'not= v n)]
+                  :not       (list 'not pattern)
+                  :or        (list 'or-join ['?e v] pattern
+                                   (list 'and ['?e :a '_] [(list '= v n)])))]
+    [(conj clauses clause) (if (#{:add :ground :lookup} op) out v)]))
+
+(def mixed-clauses
+  (gen/let [a-many?  gen/boolean
+            b-many?  gen/boolean
+            ops      (gen/vector operation 1 5)
+            grouped? gen/boolean]
+    (let [[where v] (reduce append-operation ['[[?e :a ?v]] '?v] ops)
+          fields    (if grouped? ['?e (list 'count v)] ['?e v])]
+      (example {:a (attr :db.type/long a-many?)
+                :b (attr :db.type/long b-many?)}
+               {:find fields :where where}))))
+
+(def recursive-rules
+  (gen/let [recursive (gen/elements
+                        '[[(path ?x ?y) [?x :edge ?m] (path ?m ?y)]
+                          [(path ?x ?y) (path ?x ?m) (path ?m ?y)]])
+            [find call] (gen/elements
+                          '[[[?x ?y] (path ?x ?y)]
+                            [[?x] (path ?x _)]
+                            [[?y] (path 1 ?y)]
+                            [[?x] (linked ?x)]])]
+    (example {:edge (attr :db.type/ref true)}
+             {:find find :in '[$ %] :where [call]}
+             [['[(path ?x ?y) [?x :edge ?y]] recursive
+               '[(linked ?x) (path ?x _)]]])))
+
+(def aggregates
+  (gen/let [group? gen/boolean
+            with?  gen/boolean
+            shape  (gen/elements [:relation :scalar :tuple])
+            many?  gen/boolean
+            calls  (gen/vector-distinct
+                     (gen/elements '[(count ?v) (sum ?v) (min ?v) (max ?v)
+                                     (count-distinct ?v) (avg ?v)])
+                     {:min-elements 1 :max-elements 3})]
+    (example (cond-> {:a (attr :db.type/long many?)}
+               group? (assoc :group (attr :db.type/long false)))
+             (cond-> {:find (cond
+                              group? (into '[?g] calls)
+                              (= shape :scalar) [(first calls) '.]
+                              (= shape :tuple) [calls]
+                              :else calls)
+                      :where '[[?e :a ?v]]}
+               group? (update :where conj '[?e :group ?g])
+               with? (assoc :with '[?e])))))
+
+(def skewed-ranges
+  ;; Keep whole postings at both bounds even after shrinking. Include
+  ;; neighbors on both sides and enough interior values for rank splits.
+  (gen/let [lo     number-gen
+            width  (gen/choose 2 6)
+            left   (gen/elements '[< <=])
+            right  (gen/elements '[< <=])
+            n      (gen/choose 16 51)
+            values (gen/shuffle
+                     (let [hi (+ lo width)]
+                       (into [(dec lo) lo (inc lo) (dec hi) hi (inc hi)]
+                             (take (- n 6) (cycle [lo lo lo hi (inc lo)])))))]
+    {:chunks 4
+     :schema {:a (attr :db.type/long false)}
+     :datoms (mapv (fn [i v] [i :a v]) (iterate inc 1) values)
+     :query  {:find '[?e ?v] :in '[$ ?lo ?hi]
+              :where ['[?e :a ?v] [(list left '?lo '?v)]
+                      [(list right '?v '?hi)]]}
+     :args   [lo (+ lo width)]}))
+
+(def threshold-joins
+  ;; Cross the eager execution threshold with live rows. Estimates alone
+  ;; cannot change the population used for sampling.
+  (gen/let [limit (gen/elements [16 32])
+            delta (gen/elements [-1 0 1])
+            bound number-gen
+            arms  (gen/shuffle '[[?e :edge ?f] [?f :a ?v]])]
+    (let [n (+ limit delta)]
+      {:threshold limit
+       :schema    {:edge (attr :db.type/ref false)
+                   :a    (attr :db.type/long false)}
+       :datoms    (into []
+                        (mapcat (fn [i v]
+                                  [[i :edge (inc (mod i n))] [i :a v]])
+                                (range 1 (inc n))
+                                (cycle [bound bound (dec bound) (inc bound)])))
+       :query     {:find '[?e ?f ?v] :in '[$ [?v ...]] :where arms}
+       :args      [[nil bound (inc bound)]]})))
+
+(def families
+  [[:repeated repeated-attributes] [:inputs bound-inputs]
+   [:intersection intersections] [:correlation correlations]
+   [:function functions-and-negation] [:join reference-joins]
+   [:rule recursive-rules] [:aggregate aggregates] [:mixed mixed-clauses]
+   [:skewed-range skewed-ranges] [:threshold-join threshold-joins]])
+
+(defn- answers-agree? [query expected actual]
+  (if (#{:relation :collection} (ref/result-shape query))
+    (and (coll? actual)
+         (= (frequencies expected) (frequencies actual)))
+    (= expected actual)))
+
+(defn check!
+  "Replay one case. Compare unordered relations as bags so duplicate output
+  rows cannot disappear. Return true or throw with both answers."
+  [{:keys [schema datoms query args chunks threshold]}]
+  (let [expected (apply ref/q query datoms args)]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? false :cache-limit 0})]
+      (when (seq datoms)
+        (d/transact! conn (mapv #(into [:db/add] %) datoms)))
+      (binding [q/*cache?* false
+                c/init-exec-size-threshold
+                (or threshold c/init-exec-size-threshold)
+                scan/*ave-scan-participants* (when chunks (constantly chunks))]
+        (letfn [(verify [actual estimates decisions]
+                  (when-not (answers-agree? query expected actual)
+                    (throw (ex-info "Datalog result mismatch"
+                                    {:expected expected :actual actual
+                                     :estimates estimates
+                                     :decisions decisions}))))]
+          (verify (apply d/q query @conn args) nil nil)
+          (doseq [n [1 20000]]
+            (plans/visit-plans!
+              {:cardinality-estimates n :max-plans 8} query @conn args
+              #(verify (:result %) n (:decisions %))))))))
+  true)
+
+(defn failure
+  "Run a family with shrinking. On failure, return an executable replay
+  form containing the smallest failing example, including database input."
+  [generator trials seed]
+  (let [property (prop/for-all* [generator] check!)
+        result   (tc/quick-check trials property :seed seed)]
+    (when-not (:pass? result)
+      (let [shrunk  (:shrunk result)
+            example (first (or (:smallest shrunk) (:fail result)))
+            error   (or (:result shrunk) (:result result))]
+        {:seed   (:seed result)
+         :trial  (:num-tests result)
+         :replay (list 'datalevin.query.reference-cases/check!
+                       (list 'quote example))
+         :error  (ex-message error)
+         :data   (ex-data error)}))))

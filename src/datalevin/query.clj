@@ -120,12 +120,10 @@
                       #(population/describe (merge (req/result root) %)))
         (not run?) (dissoc :actual-result-size :execution-time)))))
 
-(defn- explain*
+(defn- explain-native
   [opts & args]
   (if (:evidence? opts)
-    ;; Trace fresh observations without evicting a cached application plan.
-    (binding [pc/*plan-cache*     (LRUCache. 16)
-              allowance/*account* (allowance/account true)
+    (binding [allowance/*account* (allowance/account true)
               producers/*trace*   (producers/new-trace)
               producers/*trial*   nil
               evidence/*trace*    (atom {:observations [] :omitted 0 :work {}})]
@@ -133,6 +131,21 @@
              :evidence (assoc @evidence/*trace* :allowance (allowance/report))
              :producer-search @producers/*trace*))
     (apply explain-plan opts args)))
+
+(defn- explain*
+  [opts query & inputs]
+  (let [estimates (:cardinality-estimates opts)]
+    (if (or (:evidence? opts) (some? estimates))
+      ;; Never read or publish an application plan during an experiment.
+      (binding [pc/*plan-cache* (LRUCache. 16)]
+        (if (some? estimates)
+          (let [predict (evidence/cardinality-estimator estimates)
+                view    #(if (db/-searchable? %)
+                           (evidence/with-estimator % :explain predict)
+                           %)]
+            (apply explain-native opts query (mapv view inputs)))
+          (apply explain-native opts query inputs)))
+      (apply explain-plan opts query inputs))))
 
 (defn- only-remote-db
   "Return [remote-db [updated-inputs]] if the inputs contain only one db

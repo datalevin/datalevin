@@ -781,6 +781,11 @@
         (parallel/check!)
         (.finish writer)))))
 
+(def ^:dynamic *ave-scan-participants*
+  "Optional test function of the live range size. Only the number of
+  chunks changes. Rank calculations always use the real population."
+  nil)
+
 (defn ave-tuples-parallel
   "Scan large AVE value ranges in rank-split key chunks on the common pool.
   Pass each chunk's tuples to emit in index order, as soon as the chunks
@@ -797,7 +802,9 @@
                                       lmdb c/ave % :avg))
                              k-ranges)
           total        (long (reduce + 0 totals))
-          participants (parallel-scan-participant-count total)]
+          participants (if *ave-scan-participants*
+                         (min total (long (*ave-scan-participants* total)))
+                         (parallel-scan-participant-count total))]
       (when (< 1 participants)
         (let [^List chunks
               (into []
@@ -1301,6 +1308,31 @@
             :else nil))
         (when (== ai na)
           (if (zero? nvs) :skip res))))))
+
+(defn prepare-scalar-row
+  "Read required scalar fields in aid order without a batch or input
+  prefix. Return a fresh array, or nil if the entity lacks a field."
+  [schema attrs]
+  (let [fields (mapv schema attrs)
+        aids   (mapv :db/aid fields)
+        n      (count aids)]
+    (when (and (pos? n)
+               (every? some? aids)
+               (apply < aids)
+               (not-any? #(= :db.cardinality/many (:db/cardinality %))
+                         fields))
+      (let [dimensions (EavScanDimensions. n n 0)
+            ids        (int-array aids)
+            empty-opts (object-array n)
+            skips      (boolean-array n)]
+        (fn [lmdb eid]
+          (scan/scan lmdb c/eav
+            (with-open [^AutoCloseable iter
+                        (lmdb/val-iterator
+                          (lmdb/iterate-list-val-full dbi rtx cur))]
+              (read-scalar-attributes lmdb iter dimensions nil eid ids
+                                      empty-opts empty-opts skips false))
+            (raise "Fail to read scalar fields: " e {:eid eid})))))))
 
 (defn filter-projected-reference
   "Read a scalar projection once, decoding its payload only for references

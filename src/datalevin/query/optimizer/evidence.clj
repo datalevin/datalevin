@@ -38,6 +38,21 @@
   [database id predict]
   (acq/install database ::estimator id predict))
 
+(defn cardinality-estimator
+  "Compile explain estimates once for all native sources in this invocation."
+  [estimates]
+  (if (map? estimates)
+    (do
+      (doseq [[attr n] estimates]
+        (when-not (keyword? attr)
+          (throw (ex-info "Expected an attribute keyword" {:attr attr})))
+        (cardinality n))
+      (fn [{:keys [quantity attr]}]
+        (when (= quantity :scan-entries) (get estimates attr))))
+    (let [n (cardinality estimates)]
+      (fn [{:keys [quantity]}]
+        (when (#{:scan-entries :star-rows} quantity) n)))))
+
 (defn with-provider
   "Supply a count or bound map for :scan-entries or :distinct-values,
   a nonnegative finite :fanout-ratio, AVE ranks for :star-sample or a

@@ -4,7 +4,7 @@
 
 ### Added
 - [Storage] `d/with-read-transaction` to ensure all reads are against a
-  consistent snapshot.
+  consistent snapshot, used across read calls.
 
 ### Fixed
 - [CLI] broken dtlv binary.
@@ -12,21 +12,21 @@
 [#400](https://github.com/datalevin/datalevin/issues/400).
 - [Datalog] a number of query correctness issues
 [#402](https://github.com/datalevin/datalevin/issues/402).
-- [Datalog] Preserve the scope of variables in `not` when reordering clauses,
+- [Datalog] preserve the scope of variables in `not` when reordering clauses,
   including inside `or` and `or-join`
   [#403](https://github.com/datalevin/datalevin/issues/403).
-- [Datalog] Exclude rows equal to a strict lower bound when splitting a
+- [Datalog] exclude rows equal to a strict lower bound when splitting a
   parallel index scan [#404](https://github.com/datalevin/datalevin/issues/404).
-- [Datalog] Join relations through a ready function binding before evaluating
+- [Datalog] join relations through a ready function binding before evaluating
   a predicate over their Cartesian product
   [#406](https://github.com/datalevin/datalevin/issues/406).
 
 ### Changed
+- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
+  optimizer framework that considers the cost of evidence acquisition.
 - [Datalog] removed background sampler, collecting during txn instead.
 
 ### Improved
-- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
-  optimizer framework that considers the cost of evidence acquisition.
 - [Datalog] avoid slow down when transacting values containing
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
 - [Datalog] Port applicable fixes from Datascript up to 1.8.1.

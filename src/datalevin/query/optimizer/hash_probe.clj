@@ -22,8 +22,14 @@
 
 (defn input-limit
   "Bound how long a secondary lookup can hold back a piped target scan."
-  [target]
-  (when (:lookup target) 4096))
+  [{:keys [lookup bitmap? initial-rows]}]
+  (when lookup
+    ;; A bitmap can avoid decoding a large point union. Allow one buffered
+    ;; row per 64 scan entries, bounded by the existing probe key budget.
+    (if bitmap?
+      (max 4096 (min (long c/hash-join-max-probe-keys)
+                     (quot (long initial-rows) 64)))
+      4096)))
 
 (defn- above-sip-threshold?
   "Compare nonnegative row estimates without overflowing the cutoff."
