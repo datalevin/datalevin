@@ -51,6 +51,9 @@ The current benchmark suite includes:
   queries.
 * [Math Genealogy](math-bench)  compares Datascript, Datomic and Datalevin on
   Datalog rule processing using a realistic Math Genealogy data set.
+* [Datahike](datahike-bench) compares Datalevin and Datahike on 33 in-memory
+  Datalog reads. It checks complete answers for queries, reference joins,
+  aggregates, and recursive rules before timing each case.
 * [Datascript](datascript-bench) is the benchmark inherited from Datascript,
   that compares Datascript, Datomic and Datalevin on Datalog transaction and
   queries, as well as rule processing using a synthetic data set.

@@ -911,11 +911,40 @@
         :db.type/keyword :keyword
         :db.type/symbol  :symbol} t t))
 
+(defn- tuple-ref-slot?
+  [x]
+  (or (nil? x)
+      (integer? x)
+      (identical? x :db.value/sysMin)
+      (identical? x :db.value/sysMax)))
+
+(defn- check-tuple-value
+  "Reject a tuple that the schema's element types cannot encode. Typed
+  encoding would otherwise drop extra elements or fail on a lookup ref."
+  [v t]
+  (when-not (sequential? v)
+    (raise "Tuple value must be a vector, got: " v {:value v :types t}))
+  (when (and (< 1 (count t))
+             (not= (count t) (count v)))
+    (raise "Tuple value " v " has " (count v) " elements, expected "
+           (count t) {:value v :types t}))
+  (dorun
+    (map (fn [tt x]
+           (when (and (identical? tt :db.type/ref)
+                      (not (tuple-ref-slot? x)))
+             (raise "Tuple ref slots take entity ids, got: " x " in " v
+                    ". Lookup refs and idents are not resolved inside "
+                    "tuple values; resolve the entity id with entid first"
+                    {:value v :types t})))
+         (if (= 1 (count t)) (repeat (nth t 0)) t)
+         v)))
+
 (defn- tuple-bytes
   [v t]
   (wrap-extrema
     v c/min-bytes c/max-bytes
-    (let [t (into [] (map dl-type->raw) t)]
+    (let [_ (check-tuple-value v t)
+          t (into [] (map dl-type->raw) t)]
       (loop [^ByteBuffer tuple-bf (bf/get-array-buffer)]
         (let [encoded (try
                         (if (= 1 (count t))

@@ -749,8 +749,16 @@
                vs      vs
                v'      []]
           (if-let [[[tuple-type v] & vs] vs]
-            (if (and (identical? tuple-type :db.type/ref)
-                     (txprep/tempid? v))
+            (cond
+              (not (identical? tuple-type :db.type/ref))
+              (recur report' vs (conj v' v))
+
+              (tx-id? v)
+              (let [resolved (current-tx report')]
+                (recur (allocate-eid tx-time report' v resolved context)
+                       vs (conj v' resolved)))
+
+              (txprep/tempid? v)
               ;; Each component must see allocations from earlier components.
               (if-some [resolved (get (:tempids report') v)]
                 (recur report' vs (conj v' resolved))
@@ -759,9 +767,51 @@
                       (-> (allocate-eid tx-time report' v resolved context)
                           (update ::runtime/value-tempids assoc resolved v))]
                   (recur report' vs (conj v' resolved))))
+
+              :else
               (recur report' vs (conj v' v)))
             [report' v']))]
     [report' (cons [op e a v'] entities)]))
+
+(defn- tuple-slot-types
+  [props]
+  (or (:db/tupleTypes props)
+      (when-let [t (:db/tupleType props)] (repeat t))))
+
+(defn- tuple-ref-pending?
+  [x]
+  (or (tx-id? x)
+      (txprep/tempid? x)))
+
+(defn- resolve-known-tuple-refs
+  "Resolve the ref slots an identity probe can see before execution: tempids
+  allocated by earlier operations and idents. Returns the value and whether a
+  ref slot is still pending, in which case no stored tuple can match it."
+  [report db slot-types v]
+  (if-not (sequential? v)
+    [v false]
+    (let [[v' pending?]
+          (reduce
+            (fn [[v' pending?] [t x]]
+              (if (identical? t :db.type/ref)
+                (cond
+                  (tx-id? x)
+                  [(conj v' x) true]
+
+                  (txprep/tempid? x)
+                  (if-some [resolved (get (:tempids report) x)]
+                    [(conj v' resolved) pending?]
+                    [(conj v' x) true])
+
+                  (keyword? x)
+                  [(conj v' (txcommon/entid-strict db x)) pending?]
+
+                  :else
+                  [(conj v' x) pending?])
+                [(conj v' x) pending?]))
+            [[] false]
+            (map vector slot-types v))]
+      [(if (= v' v) v v') pending?])))
 
 (defn- handle-tuple-ref-idents
   [db entity vs]
@@ -1068,6 +1118,30 @@
        (let [resolved (txcommon/entid-strict db v)]
          [report (cons [op e a resolved] entities)])
 
+       :let [slot-types (when (and (or tuple-type? tuple-types?)
+                                   (not (::runtime/internal (meta entity))))
+                          (tuple-slot-types props))
+             _          (when (and slot-types
+                                   (not tuple-attr?)
+                                   (some? v))
+                          (vld/validate-tuple-value a props v entity))
+             ;; Identity probes encode the tuple, so resolve what is known
+             ;; now. A pending ref slot cannot match a stored tuple.
+             [probe-v pending-ref?]
+             (if (and slot-types
+                      unique-identity?
+                      (identical? op :db/add))
+               (resolve-known-tuple-refs report db slot-types v)
+               [v false])
+             unique-identity? (and unique-identity?
+                                   (not pending-ref?))
+             entity (if (identical? probe-v v)
+                      entity
+                      (with-meta (assoc (vec (plan/operation-form entity)) 3
+                                        probe-v)
+                        (meta entity)))
+             v probe-v]
+
        :let [identity-add? (and unique-identity?
                                 (identical? op :db/add)
                                 (or (txprep/tempid? e)
@@ -1124,7 +1198,7 @@
                   (partition 2 (interleave tuple-types v)))]
 
        (some #(and (identical? (first %) :db.type/ref)
-                   (txprep/tempid? (second %))) vs)
+                   (tuple-ref-pending? (second %))) vs)
        (handle-tuple-ref-tempids
          report db tempids entity entities vs tx-time context)
 

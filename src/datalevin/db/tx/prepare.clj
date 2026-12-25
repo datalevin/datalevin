@@ -125,6 +125,37 @@
               (if (reduced? result) @result (recur (+ i 3) result)))))
         acc))))
 
+(defn- tuple-upsert-value
+  "Resolve the ref slot idents of an identity tuple. Return nil while a slot
+  holds a tempid: only execution knows its entity, and a pending entity cannot
+  own a stored tuple."
+  [db entity a props v]
+  (let [types (or (:db/tupleTypes props)
+                  (when-let [t (:db/tupleType props)] (repeat t)))]
+    (if (and types
+             (sequential? v)
+             (or (:db/tupleType props)
+                 (= (count types) (count v))))
+      (reduce
+        (fn [acc [t x]]
+          (if (identical? t :db.type/ref)
+            (cond
+              (sequential? x)
+              (vld/validate-tuple-ref-slot a x entity)
+
+              (or (tempid? x)
+                  (identical? x :db/current-tx))
+              (reduced nil)
+
+              (keyword? x)
+              (conj acc (txcommon/entid-strict db x))
+
+              :else
+              (conj acc x))
+            (conj acc x)))
+        [] (map vector types v))
+      v)))
+
 (defn- resolve-upsert-value
   [db entity ctx a v]
   (vld/validate-val v entity)
@@ -132,7 +163,9 @@
         value (if (identical? :db.type/ref (:db/valueType props))
                 (when-not (or (tempid? v) (map? v))
                   (txcommon/entid db v))
-                (coreprep/correct-value-with-props (:opts ctx) props a v))]
+                (when-some [v (tuple-upsert-value db entity a props v)]
+                  (coreprep/correct-value-with-props
+                    (:opts ctx) props a v)))]
     (when (some? value)
       (when-some [eid (txcommon/av-first-e db a value)]
         (when (:db.attr/preds props)

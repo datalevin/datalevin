@@ -17,13 +17,15 @@
   [#403](https://github.com/datalevin/datalevin/issues/403).
 
 ### Changed
-- [Datalog] remove background sampler, collecting during txn instead.
+- [Datalog] removed background sampler, collecting during txn instead.
 
 ### Improved
-- [Datalog] developed Demand-Evidence Optimization (DEO) decision-theoretical
-  optimizer framework that considers the cost of planning.
+- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
+  optimizer framework that considers the cost of evidence acquisition.
 - [Datalog] avoid slow down when transacting values containing
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
+- [Datalog] Port applicable fixes from Datascript up to 1.8.1.
+- [Bench] add datahike benchmark.
 
 ## 1.2.13 (2026-12-16)
 

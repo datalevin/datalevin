@@ -1237,9 +1237,21 @@
   ([^DB db tx-data report independent?]
    (let [store   (.-store db)
          ensures (report-ensures report)]
-     (if (and ensures
-              (instance? Store store)
-              (not (l/writing? (.-lmdb ^Store store))))
+     (cond
+       ;; A no-op writes nothing and spends no transaction ID. An idempotent
+       ;; client operation still commits, since retries read its response.
+       (and (empty? tx-data)
+            (not (:client-op/id (:tx-meta report))))
+       (do
+         (when ensures
+           (run-report-ensures! (transfer (:db-after report) store) report))
+         (assoc db :max-tx (if report
+                             (:max-tx (:db-before report))
+                             (max-tx store))))
+
+       (and ensures
+            (instance? Store store)
+            (not (l/writing? (.-lmdb ^Store store))))
        (let [kv             (.-lmdb ^Store store)
              prepared-store (volatile! nil)
              prepared-db    (volatile! nil)]
@@ -1254,6 +1266,8 @@
            (carry-runtime-opts
              (transfer ^DB @prepared-db new-store)
              db)))
+
+       :else
        (if (instance? Store store)
          (let [tx-meta   (:tx-meta report)
                staged-ms (when (and txcommon/*batch-prepare*

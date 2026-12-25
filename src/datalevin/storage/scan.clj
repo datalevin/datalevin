@@ -359,7 +359,7 @@
                 lmdb c/ave
                 (fn [^ByteBuffer row]
                   (let [tuple (object-array 2)]
-                    (aset tuple 0 (.getLong row 0))
+                    (aset tuple 0 (Long/valueOf (.getLong row 0)))
                     (aset tuple 1 v)
                     (.add out tuple)))
                 key :avg :id true))
