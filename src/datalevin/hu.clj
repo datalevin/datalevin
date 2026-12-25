@@ -108,7 +108,18 @@
   [^long n ^longs freqs]
   (let [^"[Ldatalevin.hu.TreeNode;" work      (make-array TreeNode n)
         ^"[Ldatalevin.hu.TreeNode;" terminals (make-array TreeNode n)
-        ^LeftistHeap mpq                      (master-pq)]
+        ^LeftistHeap mpq                      (master-pq)
+        rebuild!
+        (fn [^LeftistHeap heap node ^long l ^long r]
+          (.insert heap node)
+          ;; The last merge leaves only the root, with no pair to queue.
+          (when-let [^TreeNode b (.findNextMin heap)]
+            (let [^TreeNode a (.findMin heap)
+                  sn          (SeqNode. (+ (.-freq a) (.-freq b))
+                                        (.-idx a) (.-idx b) l r heap)]
+              (when-not (= l -1) (set-right-seq (aget terminals l) sn))
+              (when-not (= r n) (set-left-seq (aget terminals r) sn))
+              (.insert mpq sn))))]
     (init-queues n freqs work terminals mpq)
     (dotimes [_ (dec n)]
       (let [m  ^SeqNode (.findMin mpq)
@@ -137,62 +148,35 @@
                 _      (doto ^LeftistHeap (.-heap ^SeqNode (left-seq tr))
                          (.deleteElement tr))
                 rr-seq ^SeqNode (right-seq tr)
-                r      (if rr-seq (.r rr-seq) n)
+                r      (if rr-seq (.-r rr-seq) n)
                 rr-hpq (when rr-seq
                          (doto ^LeftistHeap (.-heap rr-seq)
-                           (.deleteElement tr)))
-                n-hpq  ^LeftistHeap (doto lr-hpq
-                                      (.merge ll-hpq) (.merge rr-hpq)
-                                      (.insert nn))
-                minn   ^TreeNode (.findMin n-hpq)
-                minn1  ^TreeNode (.findNextMin n-hpq)
-                sn     (SeqNode. (+ (.-freq minn) (.-freq minn1))
-                                 (.-idx minn) (.-idx minn1) l r n-hpq)]
-            (when-not (= l -1) (set-right-seq (aget terminals l) sn))
-            (when-not (= r n) (set-left-seq (aget terminals r) sn))
+                           (.deleteElement tr)))]
             (doto mpq
               (.deleteElement ll-seq) (.deleteElement rr-seq)
-              (.deleteMin) (.insert sn)))
+              (.deleteMin))
+            (rebuild! (doto lr-hpq (.merge ll-hpq) (.merge rr-hpq)) nn l r))
           ;; combine 2 internal nodes, no seq merge needed
           (and (not (leaf? nl))
                (not (leaf? nr)))
-          (let [hpq   ^LeftistHeap (.-heap m)
-                n-hpq (doto hpq
-                        (.deleteMin) (.deleteMin) (.insert nn))
-                minn  ^TreeNode (.findMin n-hpq)
-                minn1 ^TreeNode (.findNextMin n-hpq)
-                l     (.-l m)
-                r     (.-r m)
-                sn    (when minn1
-                        (SeqNode. (+ (.-freq minn) (.-freq minn1))
-                                  (.-idx minn) (.-idx minn1) l r n-hpq))]
-            (when-not (= l -1) (set-right-seq (aget terminals l) sn))
-            (when-not (= r n) (set-left-seq (aget terminals r) sn))
-            (doto mpq (.deleteMin) (.insert sn)))
+          (let [hpq ^LeftistHeap (.-heap m)]
+            (.deleteMin mpq)
+            (rebuild! (doto hpq (.deleteMin) (.deleteMin)) nn
+                      (.-l m) (.-r m)))
           ;; combine a terminal and an internal node, need to merge two seqs
           :else
           (let [hpq   ^LeftistHeap (.-heap m)
                 t     ^TreeNode (if (leaf? nl) nl nr)
                 l-seq ^SeqNode (left-seq t)
-                l     (if l-seq (.l l-seq) -1)
-                l-hpq (when l-seq ^LeftistHeap (.-heap l-seq))
+                l     (if l-seq (.-l l-seq) -1)
                 r-seq ^SeqNode (right-seq t)
-                r     (if r-seq (.r r-seq) n)
-                r-hpq (when r-seq ^LeftistHeap (.-heap r-seq))
-                o-hpq ^SeqNode (if (= hpq l-hpq) r-hpq l-hpq)
-                o-seq (if (= o-hpq r-hpq) r-seq l-seq)
-                _     (when o-hpq (.deleteElement o-hpq t))
-                n-hpq (doto hpq
-                        (.deleteMin) (.deleteMin)
-                        (.merge o-hpq) (.insert nn))
-                minn  ^TreeNode (.findMin n-hpq)
-                minn1 ^TreeNode (.findNextMin n-hpq)
-                sn    (SeqNode. (+ (.-freq minn) (.-freq minn1))
-                                (.-idx minn) (.-idx minn1) l r n-hpq)]
-            (when-not (= l -1) (set-right-seq (aget terminals l) sn))
-            (when-not (= r n) (set-left-seq (aget terminals r) sn))
-            (doto mpq
-              (.deleteMin) (.deleteElement o-seq) (.insert sn))))))
+                r     (if r-seq (.-r r-seq) n)
+                o-seq ^SeqNode (if (identical? m l-seq) r-seq l-seq)
+                o-hpq ^LeftistHeap (when o-seq (.-heap o-seq))]
+            (when o-hpq (.deleteElement o-hpq t))
+            (doto mpq (.deleteMin) (.deleteElement o-seq))
+            (rebuild! (doto hpq (.deleteMin) (.deleteMin) (.merge o-hpq))
+                      nn l r)))))
     (aget work 0)))
 
 (defn create-levels

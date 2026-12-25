@@ -22,27 +22,25 @@
         opts  (runner/parse-args
                 ["--systems" "datalevin"
                  "tc:tiny-cyclic-ff" "sg:tiny-cyclic-ff"])
-        calls (atom [])]
-    (with-redefs-fn
-      {#'runner/run-child
-       (fn [system child-opts supported]
-         (swap! calls conj [(:warmup child-opts)
-                            (:iterations child-opts)
-                            supported])
-         {:host {:child system}
-          :results (mapv (fn [spec]
-                           {:system (name system)
-                            :benchmark spec
-                            :status :ok
-                            :time-ms 1.0
-                            :result-count 1
-                            :input-digest spec})
-                         supported)})}
-      (fn []
-        (let [report (#'runner/run-system :datalevin opts)]
-          (is (= [[1 1 tasks]] @calls))
-          (is (= [{:child :datalevin}] (:child-hosts report)))
-          (is (every? #(= :ok (:status %)) (:results report))))))))
+        calls (atom [])
+        child!
+        (fn [system child-opts supported]
+          (swap! calls conj [(:warmup child-opts)
+                             (:iterations child-opts)
+                             supported])
+          {:host {:child system}
+           :results (mapv (fn [spec]
+                            {:system (name system)
+                             :benchmark spec
+                             :status :ok
+                             :time-ms 1.0
+                             :result-count 1
+                             :input-digest spec})
+                          supported)})
+        report (#'runner/run-system child! :datalevin opts)]
+    (is (= [[1 1 tasks]] @calls))
+    (is (= [{:child :datalevin}] (:child-hosts report)))
+    (is (every? #(= :ok (:status %)) (:results report)))))
 
 (deftest child-jvm-uses-fixed-initial-heap-test
   (let [command (#'runner/child-command

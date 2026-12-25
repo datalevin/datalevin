@@ -17,7 +17,8 @@
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.datom :as d :refer [datom]]
-   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.blind :as blind]
+   [datalevin.db.tx.compile.scalar :as scalar]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.prepare :as txprep]
    [datalevin.db.tx.plan :as plan]
@@ -644,7 +645,7 @@
   "Require distinct normalized unique AVs before probing the current view."
   ([db avs] (blind-unique-values-absent? db avs nil))
   ([db avs proof]
-   (and (compile/blind-unique-avs-distinct? avs proof)
+   (and (blind/blind-unique-avs-distinct? avs proof)
         (nil? (first-blind-owner db avs)))))
 
 (defn- append-blind-identity-upsert!
@@ -721,7 +722,7 @@
                       (when (.-stored? owner)
                         (if layouts
                           (nth layouts (mod i (count layouts)))
-                          (compile/blind-projection-attrs
+                          (blind/blind-projection-attrs
                             (.get entities i) (.-attr owner))))]
                   (recur (inc i) (if layout (assoc! out eid layout) out)))
                 (persistent! out)))]
@@ -731,7 +732,7 @@
                   (reduce-projected-rows
                     (projection-reader db) entity-layouts
                     (if layouts layout-attributes identity)
-                    (if layouts identity #(compile/prepare-scalar-entity-read
+                    (if layouts identity #(scalar/prepare-scalar-entity-read
                                            store-schema %))
                     (fn [out eid _ row] (assoc! out eid (or row {})))
                     (transient {})))]
@@ -835,7 +836,7 @@
   [db entities ^List identity-avs store-schema proof ^BlindOwnerHit first-owner
    ^FastList resolutions]
   (let [n         (count entities)
-        seen-avs  (when-not (compile/proven-unique-avs? identity-avs proof)
+        seen-avs  (when-not (blind/proven-unique-avs? identity-avs proof)
                     (QueryKey$EquivSet.))
         ;; Only immutable, row-aligned AVs can reuse the absence scan.
         hit-row   (if (and first-owner
@@ -855,7 +856,7 @@
         (when-let [[a v :as av]
                    (if identity-avs
                      (.get identity-avs i)
-                     (compile/blind-identity-upsert-av
+                     (blind/blind-identity-upsert-av
                        store-schema (.get ^FastList entities i)))]
           (when (or (nil? seen-avs)
                     (.add seen-avs (plan/unique-av-key av)))

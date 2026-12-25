@@ -40,13 +40,10 @@
     :refer [plan-post-top-k-enrichment]]
    [datalevin.query.execute.group-reduction
     :refer [plan-keyed-group-reduction resolve-terminal-keyed-group-reduction]]
-   [datalevin.query.execute.late
+   [datalevin.query.execute.late :as late
     :refer [cheaper-late-producer isolated-range-context
             isolated-union-context late-or-join-branch-selector
-            sort-planned-late-clauses
-            ;; Resolved here by query-resolve-test in the sibling test project.
-            #_{:clj-kondo/ignore [:unused-referred-var]}
-            sort-late-clauses]]
+            sort-planned-late-clauses]]
    [datalevin.query.execute.point-lookup :as point-lookup
     :refer [explain-point-lookup-projection-plan! point-lookup-projection-db
             point-lookup-projection-shape]]
@@ -56,10 +53,7 @@
    [datalevin.query.execute.result :as result
     :refer [*deferred-result-explain* adaptive-limit-query?
             indexed-unique-result-set order-comps order-result pull pull-many
-            query-result-size result-window spillable-result-set tuple-get
-            ;; Resolved here by query-resolve-test in the sibling test project.
-            #_{:clj-kondo/ignore [:unused-referred-var]}
-            tuple->persistent-vector]]
+            query-result-size result-window spillable-result-set tuple-get]]
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.execute.shared-neighbor :as shared-neighbor]
    [datalevin.query.execute.triangle :as triangle]
@@ -99,17 +93,8 @@
 (declare access-batch-query access-outer-query
          execute-query execute-planned-query)
 
-;; Retain the existing entry points for query callers.
 (defn prepare-query [parsed]
   (-> parsed point-lookup/prepare-query minimum-plan/prepare-query))
-(def -collect-tuples result/-collect-tuples)
-(def -collect result/-collect)
-(def collect result/collect)
-(def tuples->return-map result/tuples->return-map)
-(def resolve-redudants rewrite/resolve-redudants)
-(def result-explain result/result-explain)
-
-(def ^:private plugin-inputs qo/plugin-inputs)
 
 (def ^:private function-access-method
   (qfunction/access-method {:fulltext qfulltext/access-method
@@ -128,17 +113,6 @@
 (def ^:dynamic ^:private *result-processor* nil)
 
 (def ^:dynamic ^:no-doc *terminal-result-collection?* true)
-
-(def ^:private materialize-input-bound-patterns
-  qo/materialize-input-bound-patterns)
-
-(def ^:private materialize-selective-value-lookups
-  qo/materialize-selective-value-lookups)
-
-(def ^:private push-down-equality-disjunctions
-  qo/push-down-equality-disjunctions)
-
-(def ^:private rewrite-unused-vars qo/rewrite-unused-vars)
 
 (definterface IProjectedDistinctSink
   (^Object finishResult []))
@@ -452,7 +426,7 @@
                 (aset row j (if (= k bound) value (aget tuple k)))))
             ;; For :with the result processor takes a subvector of each
             ;; distinct row and never needs a set index.
-            (.add rows (if with? (tuple->persistent-vector row) row))))))
+            (.add rows (if with? (result/tuple->persistent-vector row) row))))))
     (assoc context
            :rels [] :late-clauses []
            :terminal-collected-symbols symbols
@@ -848,7 +822,7 @@
                         (root/filtered-product context demand))
           context     (if filtered
                         context
-                        (materialize-selective-value-lookups context))
+                        (qo/materialize-selective-value-lookups context))
           early       (or filtered
                           (when (and specialize?
                                      (nil? (:result-set context)))
@@ -887,7 +861,7 @@
   (-post-process [_ return-map tuples]
     (if (nil? return-map)
       tuples
-      (tuples->return-map return-map tuples)))
+      (result/tuples->return-map return-map tuples)))
 
   FindColl
   (-post-process [_ _ tuples]
@@ -900,9 +874,8 @@
   FindTuple
   (-post-process [_ return-map tuples]
     (if (some? return-map)
-      (first (tuples->return-map return-map [(first tuples)]))
+      (first (result/tuples->return-map return-map [(first tuples)]))
       (first tuples))))
-
 
 (defn- access-outer-query
   [parsed-q {:keys [outer-cols outer-joins]}]
@@ -1309,7 +1282,7 @@
   [parsed-q context]
   (if-let [{:keys [clauses candidate-vars ordering offset limit] :as plan}
            (:post-top-k-enrichment context)]
-    (let [candidate-context (collect context candidate-vars)
+    (let [candidate-context (result/collect context candidate-vars)
           candidates        (:result-set candidate-context)
           selected          (order-result candidate-vars candidates ordering
                                           limit offset)
@@ -1345,7 +1318,7 @@
     (if (and ordered?
              return-map
              (instance? FindRel find))
-      (tuples->return-map return-map tuples nil true)
+      (result/tuples->return-map return-map tuples nil true)
       (-post-process find return-map tuples))))
 
 (defn ^:no-doc result-processor
@@ -1422,7 +1395,7 @@
                (assoc context
                       :explain-actual-result-size (:input-tuples reduced)
                       :unique-group-aggregation (dissoc reduced :rows))
-               (collect context all-vars))
+               (result/collect context all-vars))
              result
              (cond->> (if reduced (:rows reduced) (:result-set context))
                ;; Find expressions can consume several input columns while
@@ -1473,7 +1446,7 @@
                  (result-window result (:qlimit parsed-q) (:qoffset parsed-q)))
 
                :else result)]
-         (result-explain context final)
+         (result/result-explain context final)
          final)))))
 
 (defn- finish-query
@@ -1538,7 +1511,7 @@
       (requires-datom-resolution? inputs)
       (let [context (rules/rewrite context)
             _       (build-explain)
-            clauses (sort-late-clauses
+            clauses (late/sort-late-clauses
                       (qresolve/bound-vars context) (:rules context)
                       (get-in context [:parsed-q :qorig-where])
                       (:sources context))
@@ -1560,13 +1533,13 @@
       (-> context
           (rewrite/share-independent-relations)
           (rewrite/materialize-independent-subqueries)
-          (materialize-input-bound-patterns)
-          (resolve-redudants)
+          (qo/materialize-input-bound-patterns)
+          (rewrite/resolve-redudants)
           (rules/rewrite)
           (enrichment/plan-aggregate-enrichment)
-          (push-down-equality-disjunctions)
+          (qo/push-down-equality-disjunctions)
           (or-branches/rewrite)
-          (rewrite-unused-vars)
+          (qo/rewrite-unused-vars)
           (existence/rewrite)
           (-q execute?)))))
 
@@ -1574,7 +1547,7 @@
   ([parsed-q inputs]
    (execute-query parsed-q inputs []))
   ([original inputs access-plans]
-   (let [[parsed-q inputs] (plugin-inputs original inputs)
+   (let [[parsed-q inputs] (qo/plugin-inputs original inputs)
          udf-db            (first (filter db/-searchable? inputs))
          context
          (binding [built-ins/*udf-db* udf-db]
@@ -1584,7 +1557,7 @@
 
 (defn- access-query-plan
   [original inputs access-plans]
-  (let [[parsed-q inputs] (plugin-inputs original inputs)
+  (let [[parsed-q inputs] (qo/plugin-inputs original inputs)
         udf-db            (first (filter db/-searchable? inputs))]
     (binding [built-ins/*udf-db* udf-db]
       (prepare-context parsed-q inputs access-plans false original))))
@@ -1748,7 +1721,7 @@
                      (access-execution-plan
                        planned-context alternative @execution
                        actual-size))]
-          (result-explain explained-context result)
+          (result/result-explain explained-context result)
           result)
         (let [deferred         (volatile! nil)
               result
@@ -1757,7 +1730,7 @@
                   parsed-q inputs (:access-plans planned-context)
                   alternative))
               executed-context (:context @deferred)]
-          (result-explain
+          (result/result-explain
             (assoc executed-context
                    :property-memo (:property-memo planned-context))
             result)
@@ -1833,7 +1806,7 @@
           (when explain (vswap! explain assoc kind summary))
           (when (or (not run?) (some? result))
             (when explain
-              (result-explain
+              (result/result-explain
                 (assoc (if (and fallback @fallback)
                          (select-keys @fallback
                                       [:access-plans :preferred-access-plan
@@ -1847,7 +1820,7 @@
         (when-let [context (and fallback @fallback)]
           (if run?
             (execute-access-choice parsed inputs context)
-            (result-explain context)))))))
+            (result/result-explain context)))))))
 
 (defn- try-window [parsed inputs run?]
   (when (:qlimit parsed)
@@ -1867,11 +1840,12 @@
           (let [planned (access-query-plan parsed-q inputs plans)]
             (if run?
               (execute-access-choice parsed-q inputs planned)
-              (result-explain planned)))
+              (result/result-explain planned)))
           (or (try-direct parsed-q inputs run? :ordered-minimum)
               (if run?
                 (execute-query parsed-q inputs plans)
-                (result-explain (access-query-plan parsed-q inputs plans))))))))
+                (result/result-explain
+                  (access-query-plan parsed-q inputs plans))))))))
 
 (defn- run-root [parsed-q inputs point-reader range-reader processor]
   (let [parsed-q (resolve-window parsed-q inputs)

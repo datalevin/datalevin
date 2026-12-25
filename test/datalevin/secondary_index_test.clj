@@ -9,6 +9,24 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest single-and-batched-docs-share-index-keys
+  (d/with-kv [kv nil {:wal? false}]
+    (let [index   (idoc/new-idoc-index kv {:domain "docs"})
+          doc     {:x 1}
+          batch   [[:b doc] [:c doc]]
+          matches #(idoc/ids-count (idoc/candidate-ids index {:x %}))]
+      (is (= :doc-added (idoc/add-doc index :a doc)))
+      ;; Both the stored :a and the pending :b must keep their first value.
+      (is (= :docs-added
+             (idoc/add-docs index (conj batch [:a {:x 2}] [:b {:x 2}]))))
+      (is (= 3 (idoc/doc-count index) (matches 1)))
+      (is (zero? (matches 2)))
+      (is (= :doc-exists (idoc/add-doc index :c doc)))
+      (is (= :docs-removed (idoc/remove-docs index batch)))
+      (is (= 1 (idoc/doc-count index) (matches 1)))
+      (is (= :doc-removed (idoc/remove-doc index :a doc)))
+      (is (zero? (matches 1))))))
+
 (deftest legacy-giant-ref-requires-an-extended-tagged-vector
   (doseq [ref [nil [:g] [:g 7] [7 1 2 3] '(:g 7 1 2)]]
     (is (nil? (si/legacy-giant-ref ref 3))))

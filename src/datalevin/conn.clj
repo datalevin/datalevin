@@ -218,15 +218,10 @@
             (stop!)))
         (when-not (closed? conn)
           (when-let [store (.-store ^DB @conn)]
-            (case (lifecycle/release-shared-local-store! store)
-              :detached
-              (vreset! detached? true)
-
-              :close
-              (do
-                (i/close store)
-                (when (i/closed? store)
-                  (vreset! detached? true))))))
+            (i/close store)
+            ;; A local handle can stay open for another connection.
+            (when (or (instance? Store store) (i/closed? store))
+              (vreset! detached? true))))
         (finally
           (when (or @detached? (closed? conn))
             ;; Clearing the state releases the current database's cache owner.
@@ -372,7 +367,7 @@
   (local/commit-blind-insert! db prepared tx-meta fuse-unique?
                              observe-local-wal-tx-path!))
 
-(defn- ^:redef transact-local-in-write-txn!
+(defn- transact-local-in-write-txn!
   "Execute one request through its compiler-selected or caller-bound plan."
   [db tx-data tx-meta kind outcome request-shape]
   (local/transact-in-write-txn!

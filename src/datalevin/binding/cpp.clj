@@ -54,7 +54,6 @@
 (def open-local-kv-handle lifecycle/open-local-kv-handle)
 (def register-shutdown-close! lifecycle/register-shutdown-close!)
 (def shutdown-hooks lifecycle/shutdown-hooks)
-(def add-only-datom-batch? write/add-only-datom-batch?)
 
 (defn needs-migration?
   "Check the version marker for startup scheduling. The actual open rechecks
@@ -368,10 +367,6 @@
   [^Rtx rtx lease]
   (.add ^ArrayList (.-native-leases rtx) lease))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private read-transaction-acquisition-error
-  reader/read-transaction-acquisition-error)
-
 (defn- count-key-range
   "Count distinct keys or all values using ascending native bounds. Reverse
   scans swap both the endpoints and their inclusion flags."
@@ -680,8 +675,7 @@
           (lifetime/close! guard (or (:wal-close-timeout-ms @info) 30000)
                            #(.close-kv this)))
         (let [dir         (env-dir this)
-              dir-key     (lifecycle/local-kv-handle-key
-                            (u/file dir) (@info :flags))
+              dir-key     (:local-handle-key @info)
               close-error (volatile! nil)]
           ;; The shutdown hook can race an explicit close. All marked-write
           ;; views
@@ -770,7 +764,7 @@
             :custom-value-id
             :custom-type-cache :custom-payload-dbi-open? :runtime-opts
             :write-groups :catalog-lock :native-lifetime :close-independent!
-            :independent-control
+            :independent-control :local-handle-key
             :compat-open-lease :wal-writer-lock :manual-writer-lock
             :unpublished-reader-lsn :await-native-publication!))
 

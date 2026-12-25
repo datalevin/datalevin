@@ -14,6 +14,7 @@
    [datalevin.tx-group.batch :as batch]
    [datalevin.tx-group.batch.wal :as batch-wal]
    [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.tx-group.phase :refer [phase!]]
    [datalevin.txlog :as wal]
    [datalevin.txlog.codec :as codec]
    [datalevin.txlog.segment :as segment]
@@ -31,10 +32,6 @@
 (def ^:private copy-options
   (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
                           StandardCopyOption/REPLACE_EXISTING]))
-
-(defn ^:redef phase!
-  "Snapshot/restore fault and progress seam; disabled calls allocate nothing."
-  [_event _context] nil)
 
 (defn root [opts]
   (str (or (:snapshot-dir opts) (str (:dir opts) "/snapshots"))

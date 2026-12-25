@@ -12,7 +12,8 @@
   (:require
    [datalevin.datom :refer [datom]]
    [datalevin.db.tx.common :as common]
-   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.mixed :as mixed]
+   [datalevin.db.tx.compile.shared :as shared]
    [datalevin.db.tx.plan :as plan]
    [datalevin.interface :as i]
    [datalevin.index :as idx]
@@ -142,7 +143,7 @@
   "Validate unique additions before preparing any old-value reads. Neither
   request duplicates nor native/pending owners can enter the mixed report."
   [db ^ArrayList additions ^HashMap infos]
-  (or (not (compile/ordinary-unique-attrs-present? infos))
+  (or (not (shared/ordinary-unique-attrs-present? infos))
       (loop [index 0
              seen  nil]
         (if (< index (.size additions))
@@ -251,7 +252,7 @@
                                                  (i/init-max-eid store))))
           tx                      (inc (long (:max-tx db)))]
       (when (<= (.-required-eid operands) before)
-        (if (compile/direct-mixed? operands)
+        (if (mixed/direct-mixed? operands)
           (execute-direct-mixed report db before tx operands)
           (when-let [bound (bind-mixed-additions
                              operands (:ctx plan) before tx (.-infos operands))]

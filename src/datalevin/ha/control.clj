@@ -56,16 +56,6 @@
     "Replace authoritative control-plane voters using a manual
   reconfiguration."))
 
-;; Preserve the internal entry points used by the sibling HA tests.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private apply-try-acquire-transition state/apply-try-acquire-transition)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private apply-renew-transition state/apply-renew-transition)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private apply-release-transition state/apply-release-transition)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private parse-peer-id! raft/parse-peer-id!)
-
 (defn current-term
   "Helper read: current authoritative term for db-identity, defaulting to 0."
   [authority db-identity]
@@ -86,12 +76,17 @@
   [group-id]
   (lease/membership-hash-key group-id))
 
-(defn ^:redef control-now-ms [] (System/currentTimeMillis))
+(defn control-now-ms [] (System/currentTimeMillis))
 
-(defn ^:redef authoritative-command
+(defn- lease-clock
+  "Lease timestamps share the authority's clock. RPC deadlines stay live."
+  [authority]
+  (or (:now-ms-fn authority) control-now-ms))
+
+(defn authoritative-command
   [authority cmd]
   (state/stamp-lease-command cmd (:clock-skew-budget-ms authority)
-                             #(control-now-ms)))
+                             (lease-clock authority)))
 
 (defn- apply-state-command
   [state cmd]
@@ -104,30 +99,21 @@
 
 (def ^:private initial-command-retry-delay-ms 20)
 
+(defn- rpc-budget-ms
+  ^long [remaining rpc-timeout-ms]
+  (let [timeout (or rpc-timeout-ms raft/max-command-attempt-timeout-ms)]
+    (max 1 (min (long remaining) (long timeout)))))
+
 (defn- command-retry-delay-ms
   ^long [attempt remaining rpc-timeout-ms]
-  (let [attempt  (max 0 (int attempt))
-        cap-ms   (long (max 1
-                            (min (long remaining)
-                                 (long
-                                   (or
-                                     rpc-timeout-ms
-                                     raft/max-command-attempt-timeout-ms)))))
-        delay-ms (loop [delay-ms (long initial-command-retry-delay-ms)
-                        attempt  attempt]
-                   (if (or (zero? attempt)
-                           (>= delay-ms cap-ms))
-                     delay-ms
-                     (let [doubled-delay (* 2 delay-ms)]
-                       (recur (if (< doubled-delay cap-ms)
-                                doubled-delay
-                                cap-ms)
-                              (dec attempt)))))]
-    (if (> (long delay-ms) cap-ms)
-      cap-ms
-      (long delay-ms))))
+  (let [cap-ms (rpc-budget-ms remaining rpc-timeout-ms)]
+    (loop [delay-ms (long initial-command-retry-delay-ms)
+           attempt  (long attempt)]
+      (if (or (<= attempt 0) (>= delay-ms cap-ms))
+        (min delay-ms cap-ms)
+        (recur (* 2 delay-ms) (dec attempt))))))
 
-(defn- ^:redef sleep-command-retry!
+(defn- sleep-command-retry!
   [attempt remaining rpc-timeout-ms]
   (Thread/sleep
     (long (command-retry-delay-ms attempt remaining rpc-timeout-ms))))
@@ -140,36 +126,16 @@
              (min (long operation-timeout-ms)
                   (long (or timeout-ms operation-timeout-ms))))))
 
-(defn ^:redef atomic-move-replace-existing-paths!
+(defn atomic-move-replace-existing-paths!
   [from-path to-path]
   (snapshot/atomic-move-replace-existing-paths! from-path to-path))
-
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- move-replace-existing!
-  [^String from ^String to]
-  (snapshot/move-replace-existing! from to atomic-move-replace-existing-paths!))
-
-(def ^:private forward-request-code forwarding/forward-request-code)
-(def ^:private forward-response-code forwarding/forward-response-code)
-(def ^:private forward-request-tag forwarding/forward-request-tag)
-
-(defn- control-message
-  [code payload]
-  (forwarding/control-message code payload))
-
-(defn- control-payload
-  [^RpcRequests$ErrorResponse msg]
-  (forwarding/control-payload msg))
-
-(def ^:private invoke-forward-with-fresh-rpc-client
-  forwarding/invoke-forward-with-fresh-rpc-client)
 
 (defn- invoke-forward-request
   [^RpcClient rpc-client rpc-timeout-ms ^PeerId leader request
    invoke-timeout attempt]
   (forwarding/invoke-forward-request
     rpc-client rpc-timeout-ms leader request invoke-timeout attempt
-    invoke-forward-with-fresh-rpc-client))
+    forwarding/invoke-forward-with-fresh-rpc-client))
 
 (defrecord CommandClosure [result-v result-p]
   Closure
@@ -201,7 +167,18 @@
   [cmd]
   (ByteBuffer/wrap ^bytes (b/serialize cmd)))
 
-(defn- ^:redef apply-local-command-once!
+(defn- local-result
+  [status success failure-error]
+  (cond
+    (= ::timeout status) {:ok? false :error :timeout}
+    (nil? status)        {:ok? false :error :missing-status}
+    (.isOk ^Status status) success
+    :else
+    {:ok?    false
+     :error  (if (raft/not-leader-status? status) :not-leader failure-error)
+     :status status}))
+
+(defn- apply-local-command-once!
   [^Node node cmd timeout-ms]
   (let [result-p (promise)
         closure  (->CommandClosure (volatile! nil) result-p)
@@ -209,27 +186,9 @@
                    (.setData (command->byte-buffer cmd))
                    (.setDone closure))]
     (.apply node task)
-    (let [outcome (deref result-p (long timeout-ms) ::timeout)]
-      (if (= ::timeout outcome)
-        {:ok? false
-         :error :timeout}
-        (let [^Status status (:status outcome)]
-          (cond
-            (nil? status)
-            {:ok? false :error :missing-status}
-
-            (.isOk status)
-            {:ok? true :result (:result outcome)}
-
-            (raft/not-leader-status? status)
-            {:ok? false
-             :error :not-leader
-             :status status}
-
-            :else
-            {:ok? false
-             :error :apply-failed
-             :status status}))))))
+    (let [{:keys [status result]}
+          (deref result-p (long timeout-ms) {:status ::timeout})]
+      (local-result status {:ok? true :result result} :apply-failed))))
 
 (defn- change-peers-once!
   [^Node node peer-ids timeout-ms]
@@ -238,27 +197,8 @@
         conf     (raft/peer-ids->configuration peer-ids
                                                :ha-control-plane-voters)]
     (.changePeers node conf closure)
-    (let [outcome (deref status-p (long timeout-ms) ::timeout)]
-      (if (= ::timeout outcome)
-        {:ok? false
-         :error :timeout}
-        (let [^Status status outcome]
-          (cond
-            (nil? status)
-            {:ok? false :error :missing-status}
-
-            (.isOk status)
-            {:ok? true}
-
-            (raft/not-leader-status? status)
-            {:ok? false
-             :error :not-leader
-             :status status}
-
-            :else
-            {:ok? false
-             :error :change-peers-failed
-             :status status}))))))
+    (local-result (deref status-p (long timeout-ms) ::timeout)
+                  {:ok? true} :change-peers-failed)))
 
 (defn- authority-fsm-snapshot
   [{:keys [fsm-state]}]
@@ -266,7 +206,7 @@
 
 (declare authority-diagnostics submit-command!)
 
-(defn ^:redef linearizable-read-snapshot!
+(defn linearizable-read-snapshot!
   "Return the FSM snapshot captured by a successful Raft read barrier."
   ([authority]
    (linearizable-read-snapshot! authority nil))
@@ -335,25 +275,13 @@
                            :authority (authority-diagnostics
                                         authority)})))))))))))
 
-(defn ^:redef await-read-state-barrier!
+(defn await-read-state-barrier!
   ([authority]
    (linearizable-read-snapshot! authority))
   ([authority timeout-ms]
    (linearizable-read-snapshot! authority timeout-ms)))
 
-(defn- await-read-state-barrier-compat!
-  [authority timeout-ms]
-  (if (some? timeout-ms)
-    (try
-      (await-read-state-barrier! authority timeout-ms)
-      (catch clojure.lang.ArityException e
-        ;; Test overrides may still provide the older one-arg shape.
-        (if (re-find #"Wrong number of args" (or (ex-message e) ""))
-          (await-read-state-barrier! authority)
-          (throw e))))
-    (await-read-state-barrier! authority)))
-
-(defn ^:redef submit-read-state-command!
+(defn submit-read-state-command!
   [authority db-identity]
   (submit-command! authority {:op :read-state
                               :db-identity db-identity}))
@@ -361,115 +289,101 @@
 (defn- forward-request-processor
   [authority]
   (forwarding/forward-request-processor
-    authority
-    (fn [authority cmd] (authoritative-command authority cmd))
-    (fn [node cmd timeout-ms] (apply-local-command-once! node cmd timeout-ms))
+    authority authoritative-command apply-local-command-once!
     change-peers-once!))
 
-(defn- submit-command!
-  [{:keys [rpc-timeout-ms operation-timeout-ms] :as authority}
-   {:keys [timeout-ms] :as cmd}]
-  (let [start-ms (long (control-now-ms))
-        deadline (+ start-ms
-                    (long (command-operation-timeout-ms
-                            operation-timeout-ms
-                            timeout-ms)))]
-    (loop [attempt 0
-           now-ms  start-ms]
-      (let [remaining (- deadline now-ms)]
-        (when (<= remaining 0)
-          (raise "HA control command timed out"
-                 {:error   :ha/control-timeout
+(defn- forward-once!
+  "Return a successful reply or nil to retry with the current leader."
+  [rpc-client rpc-timeout-ms leader payload budget-ms attempt timeout-error]
+  (let [request  (forwarding/control-message
+                   forwarding/forward-request-code
+                   (assoc payload :tag forwarding/forward-request-tag))
+        response (invoke-forward-request rpc-client rpc-timeout-ms leader
+                                         request budget-ms attempt)]
+    ;; Transport failures and unrelated responses have no usable reply.
+    (when (and (instance? RpcRequests$ErrorResponse response)
+               (= forwarding/forward-response-code
+                  (.getErrorCode ^RpcRequests$ErrorResponse response)))
+      (let [reply (try
+                    (forwarding/control-payload response)
+                    (catch Exception e
+                      (log/warn e "HA control payload decode failed")
+                      {:ok? false :error :payload-decode-failed}))
+            error (:error reply)]
+        (cond
+          (:ok? reply) reply
+          (or (#{:not-leader :node-unavailable} error)
+              (= timeout-error error)) nil
+          :else
+          (raise "HA control forward response failed"
+                 {:error   :ha/control-forward-failed
                   :attempt attempt
-                  :command (:op cmd)}))
-        (let [{:keys [^Node node ^RpcClient rpc-client]}
-              (raft/running-runtime! authority)]
-          (if (.isLeader node)
-            (let [cmd           (authoritative-command authority cmd)
-                  local-timeout (raft/command-attempt-timeout-ms
-                                  remaining
-                                  rpc-timeout-ms)
-                  local-res     (apply-local-command-once!
-                                  node cmd local-timeout)]
-              (cond
-                (:ok? local-res)
-                (:result local-res)
+                  :payload reply}))))))
 
-                (#{:not-leader :timeout} (:error local-res))
-                (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                    (recur (inc attempt)
-                           (long (control-now-ms))))
-
-                :else
-                (raise "HA control local apply failed"
-                       {:error   :ha/control-apply-failed
-                        :attempt attempt
-                        :command (:op cmd)
-                        :status  (some-> (:status local-res)
-                                         raft/status-data)})))
-            (if-let [^PeerId leader (raft/leader-peer-id node)]
-              (let [request (control-message forward-request-code
-                                             {:tag     forward-request-tag
-                                              :command cmd})
-                    invoke-timeout
-                    (let [rpc-timeout (long
-                                        (or
-                                          rpc-timeout-ms
-                                          raft/max-command-attempt-timeout-ms))
-                          cap         (if (< remaining rpc-timeout)
-                                        remaining
-                                        rpc-timeout)]
-                      (if (> cap 1) cap 1))
-                    response
-                    (invoke-forward-request
-                      rpc-client rpc-timeout-ms leader request
-                      invoke-timeout attempt)]
+(defn- submit-operation!
+  "Resolve leadership anew on each attempt under one operation deadline.
+  Keep the success envelope intact since a command result may be nil."
+  [{:keys [rpc-timeout-ms] :as authority}
+   {:keys [timeout-ms payload forward-timeout-error apply-local!
+           on-timeout on-local-failure]}
+   sleep-retry!]
+  (let [deadline (+ (long (control-now-ms)) (long timeout-ms))]
+    (loop [attempt   0
+           remaining (long timeout-ms)]
+      (when (<= remaining 0)
+        (on-timeout attempt))
+      (let [{:keys [^Node node rpc-client]} (raft/running-runtime! authority)
+            reply
+            (if (.isLeader node)
+              (let [budget (raft/command-attempt-timeout-ms remaining
+                                                            rpc-timeout-ms)
+                    local  (apply-local! node budget)]
                 (cond
-                  (= ::invoke-failed response)
-                  (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                      (recur (inc attempt)
-                             (long (control-now-ms))))
+                  (:ok? local) local
+                  (#{:not-leader :timeout} (:error local)) nil
+                  :else (on-local-failure attempt
+                                          (some-> (:status local)
+                                                  raft/status-data))))
+              (when-let [leader (raft/leader-peer-id node)]
+                (forward-once! rpc-client rpc-timeout-ms leader payload
+                               (rpc-budget-ms remaining rpc-timeout-ms)
+                               attempt forward-timeout-error)))]
+        (if reply
+          reply
+          (let [left (- deadline (long (control-now-ms)))]
+            (when (pos? left)
+              (sleep-retry! attempt left rpc-timeout-ms))
+            (recur (inc attempt) (- deadline (long (control-now-ms))))))))))
 
-                  (not (instance? RpcRequests$ErrorResponse response))
-                  (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                      (recur (inc attempt)
-                             (long (control-now-ms))))
+(defn- submit-command-with!
+  [authority {:keys [op timeout-ms] :as cmd} apply-command! sleep-retry!]
+  (:result
+    (submit-operation!
+      authority
+      {:timeout-ms (command-operation-timeout-ms
+                     (:operation-timeout-ms authority) timeout-ms)
+       :payload {:command cmd}
+       :forward-timeout-error :apply-timeout
+       :apply-local!
+       (fn [node budget]
+         (apply-command! node (authoritative-command authority cmd) budget))
+       :on-timeout
+       (fn [attempt]
+         (raise "HA control command timed out"
+                {:error :ha/control-timeout :attempt attempt :command op}))
+       :on-local-failure
+       (fn [attempt status]
+         (raise "HA control local apply failed"
+                {:error   :ha/control-apply-failed
+                 :attempt attempt
+                 :command op
+                 :status  status}))}
+      sleep-retry!)))
 
-                  :else
-                  (let [^RpcRequests$ErrorResponse response-msg response
-                        payload
-                        (try
-                          (control-payload response-msg)
-                          (catch Exception e
-                            (log/warn e "HA control payload decode failed")
-                            {:ok?   false
-                             :error :payload-decode-failed}))]
-                    (cond
-                      (not= forward-response-code
-                            (.getErrorCode response-msg))
-                      (do
-                        (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                        (recur (inc attempt)
-                               (long (control-now-ms))))
-
-                      (:ok? payload)
-                      (:result payload)
-
-                      (contains? #{:not-leader :apply-timeout :node-unavailable}
-                                 (:error payload))
-                      (do
-                        (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                        (recur (inc attempt)
-                               (long (control-now-ms))))
-
-                      :else
-                      (raise "HA control forward response failed"
-                             {:error   :ha/control-forward-failed
-                              :attempt attempt
-                              :payload payload})))))
-              (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                  (recur (inc attempt)
-                         (long (control-now-ms)))))))))))
+(defn- submit-command!
+  [authority cmd]
+  (submit-command-with! authority cmd apply-local-command-once!
+                        sleep-command-retry!))
 
 (defn- new-jraft-fsm
   [state-atom]
@@ -705,98 +619,34 @@
   (replace-voters! [this voters]
     (raft/ensure-running! running-v)
     (let [peer-ids (raft/validated-peer-ids! voters :ha-control-plane-voters)
-          deadline (+ (long (control-now-ms)) (long operation-timeout-ms))]
-      (loop [attempt 0]
-        (let [remaining (if (zero? attempt)
-                          (long operation-timeout-ms)
-                          (- deadline (long (control-now-ms))))]
-          (when (<= remaining 0)
-            (raise "HA control voter reconfiguration timed out"
-                   {:error    :ha/control-timeout
-                    :where    :replace-voters
-                    :attempt  attempt
-                    :peer-ids peer-ids}))
-          (let [{:keys [^Node node ^RpcClient rpc-client]}
-                (raft/running-runtime! this)]
-            (if (.isLeader node)
-              (let [local-timeout (raft/command-attempt-timeout-ms
-                                    remaining
-                                    rpc-timeout-ms)
-                    local-res     (change-peers-once!
-                                    node peer-ids local-timeout)]
-                (cond
-                  (:ok? local-res)
-                  {:ok?    true
-                   :voters (raft/node-peer-ids node)}
-
-                  (#{:not-leader :timeout} (:error local-res))
-                  (do (Thread/sleep 20)
-                      (recur (inc attempt)))
-
-                  :else
-                  (raise "HA control voter reconfiguration failed"
-                         {:error    :ha/control-change-peers-failed
-                          :attempt  attempt
-                          :peer-ids peer-ids
-                          :status   (some-> (:status local-res)
-                                            raft/status-data)})))
-              (if-let [^PeerId leader (raft/leader-peer-id node)]
-                (let [request        (control-message
-                                       forward-request-code
-                                       {:tag    forward-request-tag
-                                        :op     :change-peers
-                                        :voters voters})
-                      invoke-timeout (long (max 1 (min remaining
-                                                       (long rpc-timeout-ms))))
-                      response       (invoke-forward-request
-                                       rpc-client
-                                       rpc-timeout-ms
-                                       leader
-                                       request
-                                       invoke-timeout
-                                       attempt)]
-                  (cond
-                    (= ::invoke-failed response)
-                    (do (Thread/sleep 20)
-                        (recur (inc attempt)))
-
-                    (not (instance? RpcRequests$ErrorResponse response))
-                    (do (Thread/sleep 20)
-                        (recur (inc attempt)))
-
-                    :else
-                    (let [^RpcRequests$ErrorResponse response-msg
-                          response
-                          payload
-                          (try
-                            (control-payload response-msg)
-                            (catch Exception e
-                              (log/warn e "HA control payload decode failed")
-                              {:ok?   false
-                               :error :payload-decode-failed}))]
-                      (cond
-                        (not= forward-response-code
-                              (.getErrorCode response-msg))
-                        (do (Thread/sleep 20)
-                            (recur (inc attempt)))
-
-                        (:ok? payload)
-                        {:ok?    true
-                         :voters (:voters payload)}
-
-                        (contains? #{:not-leader :change-peers-timeout
-                                     :node-unavailable}
-                                   (:error payload))
-                        (do (Thread/sleep 20)
-                            (recur (inc attempt)))
-
-                        :else
-                        (raise "HA control forward response failed"
-                               {:error   :ha/control-forward-failed
-                                :attempt attempt
-                                :payload payload})))))
-                (do (Thread/sleep 20)
-                    (recur (inc attempt)))))))))))
+          reply
+          (submit-operation!
+            this
+            {:timeout-ms operation-timeout-ms
+             :payload {:op :change-peers :voters voters}
+             :forward-timeout-error :change-peers-timeout
+             :apply-local!
+             (fn [node budget]
+               (let [res (change-peers-once! node peer-ids budget)]
+                 (if (:ok? res)
+                   (assoc res :voters (raft/node-peer-ids node))
+                   res)))
+             :on-timeout
+             (fn [attempt]
+               (raise "HA control voter reconfiguration timed out"
+                      {:error    :ha/control-timeout
+                       :where    :replace-voters
+                       :attempt  attempt
+                       :peer-ids peer-ids}))
+             :on-local-failure
+             (fn [attempt status]
+               (raise "HA control voter reconfiguration failed"
+                      {:error    :ha/control-change-peers-failed
+                       :attempt  attempt
+                       :peer-ids peer-ids
+                       :status   status}))}
+            sleep-command-retry!)]
+      {:ok? true :voters (:voters reply)})))
 
 (defn align-leadership!
   "Best-effort control leadership alignment with the committed data lease.
@@ -805,7 +655,7 @@
   asynchronously; failed attempts are rate-limited using monotonic time."
   [authority]
   (when (instance? SofaJraftLeaseAuthority authority)
-    (raft/align-leadership! authority #(control-now-ms))))
+    (raft/align-leadership! authority (lease-clock authority))))
 
 (defn node-role-status
   "Read the local Raft role for a watermark response."
@@ -848,13 +698,12 @@
      (let [{:keys [group-id running-v]} authority]
        (raft/ensure-running! running-v)
        (lease/validate-lease-key! group-id db-identity)
-       (let [snapshot                (await-read-state-barrier-compat!
-                                      authority
-                                      timeout-ms)
+       (let [snapshot                (await-read-state-barrier!
+                                       authority timeout-ms)
              {:keys [lease version]} (state/lease-entry snapshot db-identity)]
          {:lease lease
           :version version
-          :authority-now-ms (long (control-now-ms))
+          :authority-now-ms (long ((lease-clock authority)))
           :membership-hash (:membership-hash snapshot)
           :voters (:voters snapshot)}))
 

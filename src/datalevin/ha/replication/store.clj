@@ -25,14 +25,6 @@
    [datalevin.interface IStore ILMDB]
    [datalevin.storage Store]))
 
-(def ^:private long-max2 hu/long-max2)
-(def ^:private long-max3 hu/long-max3)
-(def ^:private long-min2 hu/long-min2)
-(def ^:private nonnegative-long-diff hu/nonnegative-long-diff)
-(def ^:private bootstrap-empty-lease? lease/bootstrap-empty-lease?)
-(def effective-ha-runtime-local-opts hu/effective-ha-runtime-local-opts)
-(def merge-ha-runtime-local-opts hu/merge-ha-runtime-local-opts)
-
 (defn- closed-kv-message-race?
   [t]
   (and t
@@ -172,9 +164,9 @@
 
 (defn- ha-follower-persist-every-batches
   [m]
-  (long-max2 1
-             (long (or (:ha-follower-persist-every-batches m)
-                       c/*ha-follower-persist-every-batches*))))
+  (hu/long-max2 1
+                (long (or (:ha-follower-persist-every-batches m)
+                          c/*ha-follower-persist-every-batches*))))
 
 (defn- ha-follower-persist-interval-ms
   [m]
@@ -226,7 +218,8 @@
         last-persisted-ms
         (long (or (:ha-local-last-persisted-applied-ms tracked-m)
                   now-ms))
-        elapsed-ms            (nonnegative-long-diff now-ms last-persisted-ms)
+        elapsed-ms
+        (hu/nonnegative-long-diff now-ms last-persisted-ms)
         persist-every-batches (ha-follower-persist-every-batches tracked-m)
         interval-elapsed?
         (and (pos? (long persist-interval-ms))
@@ -286,7 +279,7 @@
 (defn- ha-local-materialized-data-lsn
   [role watermark-lsn snapshot-lsn payload-lsn]
   (long (if (= :leader role)
-          (long-max3 watermark-lsn snapshot-lsn payload-lsn)
+          (hu/long-max3 watermark-lsn snapshot-lsn payload-lsn)
           (ha-follower-data-lsn-ceiling watermark-lsn
                                         snapshot-lsn
                                         payload-lsn))))
@@ -300,7 +293,7 @@
                                 0))]
     (if (and (= :follower (:ha-role m))
              (pos? authority-lsn))
-      (long-min2 lsn authority-lsn)
+      (hu/long-min2 lsn authority-lsn)
       lsn)))
 
 (defn- ha-clamped-follower-floor-lsn
@@ -308,7 +301,7 @@
   (let [tracked-lsn (long persisted-lsn)]
     (if (and (pos? tracked-lsn)
              (pos? (long ceiling-lsn)))
-      (long-min2 ceiling-lsn tracked-lsn)
+      (hu/long-min2 ceiling-lsn tracked-lsn)
       tracked-lsn)))
 
 (defn- read-ha-local-watermark-lsn*
@@ -348,14 +341,13 @@
                      (dec (long tracked-follower-next-lsn)))))
         replayed-follower-lsn
         (if (integer? tracked-follower-applied-lsn)
-          (long-max2 follower-floor-lsn
-                     tracked-follower-applied-lsn)
+          (hu/long-max2 follower-floor-lsn tracked-follower-applied-lsn)
           follower-floor-lsn)
         local-last-applied-lsn
         (long (if (= :leader role)
                 ceiling-lsn
                 (if (pos? (long ceiling-lsn))
-                  (long-min2 ceiling-lsn replayed-follower-lsn)
+                  (hu/long-min2 ceiling-lsn replayed-follower-lsn)
                   state-lsn)))]
     {:role                         role
      :kv-store                     kv-store
@@ -426,9 +418,9 @@
                (fresh-ha-local-watermark-snapshot m kv-store)
                persisted-lsn (long persisted-lsn)
                state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
-               target-lsn    (long-max2 persisted-lsn state-lsn)
+               target-lsn    (hu/long-max2 persisted-lsn state-lsn)
                applied-lsn   (long (if (pos? (long ceiling-lsn))
-                                     (long-min2 ceiling-lsn target-lsn)
+                                     (hu/long-min2 ceiling-lsn target-lsn)
                                      target-lsn))]
            (when (> applied-lsn persisted-lsn)
              (persist-ha-local-applied-lsn! m applied-lsn))
@@ -472,9 +464,9 @@
            (if (= :leader (:ha-role m))
              (:ceiling-lsn (fresh-ha-local-watermark-snapshot m kv-store))
              (read-kv-info-lsn kv-store c/wal-local-payload-lsn))
-           (if (and (bootstrap-empty-lease? observed-lease)
+           (if (and (lease/bootstrap-empty-lease? observed-lease)
                     (zero? state-lsn))
-             (long-max2 state-lsn (read-ha-local-watermark-lsn m))
+             (hu/long-max2 state-lsn (read-ha-local-watermark-lsn m))
              state-lsn))
          (catch Throwable e
            (when-not (closed-kv-race? e (local-kv-store m))
@@ -495,20 +487,15 @@
    (let [leader-last-applied-lsn
          (long (or (:leader-last-applied-lsn observed-lease) 0))
          local-last-applied-lsn (long (or local-last-applied-lsn 0))
-         lag-lsn                (nonnegative-long-diff leader-last-applied-lsn
-                                                       local-last-applied-lsn)
+         lag-lsn
+         (hu/nonnegative-long-diff leader-last-applied-lsn
+                                   local-last-applied-lsn)
          max-lag-lsn            (long (or (:ha-max-promotion-lag-lsn m) 0))]
      {:ok?                     (<= lag-lsn max-lag-lsn)
       :leader-last-applied-lsn leader-last-applied-lsn
       :local-last-applied-lsn  local-last-applied-lsn
       :lag-lsn                 lag-lsn
       :max-lag-lsn             max-lag-lsn})))
-
-(def ^:private close-ha-local-store! snap/close-ha-local-store!)
-(def ^:private refresh-ha-local-dt-db snap/refresh-ha-local-dt-db)
-(def ^:private open-ha-store-dbis! snap/open-ha-store-dbis!)
-(def recover-ha-local-store-dir-if-needed!
-  snap/recover-ha-local-store-dir-if-needed!)
 
 (def ha-local-store-reopen-info-key
   ::ha-local-store-reopen-info)
@@ -518,12 +505,12 @@
   (let [store-opts   (if (instance? IStore store)
                        (or (i/opts store) {})
                        {})
-        runtime-opts (effective-ha-runtime-local-opts m)
+        runtime-opts (hu/effective-ha-runtime-local-opts m)
         db-name      (or (:db-name store-opts)
                          (some-> store i/db-name))
         db-identity  (or (:ha-db-identity m)
                          (:db-identity store-opts))
-        open-opts    (merge-ha-runtime-local-opts store-opts runtime-opts)]
+        open-opts    (hu/merge-ha-runtime-local-opts store-opts runtime-opts)]
     (cond-> open-opts
       db-name (assoc :db-name db-name)
       db-identity (assoc :db-identity db-identity))))
@@ -535,7 +522,7 @@
    (if-not (instance? IStore store)
      store
      (let [env-dir (i/dir store)]
-       (if-not (recover-ha-local-store-dir-if-needed! env-dir)
+       (if-not (snap/recover-ha-local-store-dir-if-needed! env-dir)
          store
          (let [schema (i/schema store)
                opts   (merge (or (i/opts store) {})
@@ -543,7 +530,7 @@
            (when-not (i/closed? store)
              (i/close store))
            (-> (st/open env-dir schema opts)
-               open-ha-store-dbis!)))))))
+               snap/open-ha-store-dbis!)))))))
 
 (declare ha-local-store-reopen-info)
 (declare reopen-ha-local-store-from-info)
@@ -560,7 +547,7 @@
                               (assoc :store recovered-store
                                      :dt-db nil)
                               (dissoc ha-local-store-reopen-info-key)
-                              refresh-ha-local-dt-db))]
+                              snap/refresh-ha-local-dt-db))]
     (if (local-kv-store m)
       m
       (if-let [reopen-info (ha-local-store-reopen-info m)]
@@ -603,11 +590,11 @@
              (map? store-opts))
     (-> m
         ((fn [state]
-           (close-ha-local-store! state)
+           (snap/close-ha-local-store! state)
            state))
         clear-ha-local-store-transient-state
         (assoc :store (-> (st/open env-dir nil store-opts)
-                          open-ha-store-dbis!)
+                          snap/open-ha-store-dbis!)
                :dt-db nil)
         (dissoc ha-local-store-reopen-info-key)
-        refresh-ha-local-dt-db)))
+        snap/refresh-ha-local-dt-db)))

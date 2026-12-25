@@ -23,6 +23,9 @@
    [datalevin.db.tx.add :as txadd]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
+   [datalevin.db.tx.compile.blind :as blind]
+   [datalevin.db.tx.compile.scalar :as scalar]
+   [datalevin.db.tx.compile.shared :as shared]
    [datalevin.db.tx.plan :as txplan]
    [datalevin.db.tx.execute :as txexec]
    [datalevin.db.tx.bind :as txbind]
@@ -1099,14 +1102,6 @@
 
 (defn component? ^Boolean [db attr] (txcommon/component? db attr))
 
-(defn tuple-attr? ^Boolean [db attr] (txcommon/tuple-attr? db attr))
-
-(defn tuple-type? ^Boolean [db attr] (txcommon/tuple-type? db attr))
-
-(defn tuple-types? ^Boolean [db attr] (txcommon/tuple-types? db attr))
-
-(defn tuple-source? ^Boolean [db attr] (txcommon/tuple-source? db attr))
-
 (defn entid [db eid]
   (if (integer? eid)
     (txcommon/entid db eid)
@@ -1382,7 +1377,7 @@
 
 (defn- blind-keys-distinct?
   [prepared]
-  (txcompile/blind-unique-avs-distinct?
+  (blind/blind-unique-avs-distinct?
     (:unique-avs prepared) (::txcompile/unique-av-proof prepared)))
 
 (defn ^:no-doc blind-local-tx-valid?
@@ -1493,7 +1488,7 @@
            :entity-reads
            (when (and (> (count entries) 1)
                       (not (:single-attribute? prepared)))
-             (txcompile/scalar-update-entity-reads store-schema entries)))))
+             (scalar/scalar-update-entity-reads store-schema entries)))))
 
 (def ^:dynamic *specialize-scalar-stamping?*
   "Internal comparison switch for resolved scalar stamping."
@@ -1536,7 +1531,7 @@
                       (assoc (txplan/->TxPlan
                                ctx :scalar entries
                                (when-not deferred?
-                                 (txcompile/scalar-update-entity-reads
+                                 (scalar/scalar-update-entity-reads
                                    (:schema ctx) entries)))
                              ::bound-operands? true)
                     deferred? (assoc :deferred-entity-resolution? true))))))]
@@ -1547,7 +1542,7 @@
     :blind
     (when (txbind/blind-entity-kinds forms entity-kinds)
       (let [ctx (binding-context db)]
-        (when-let [template (txcompile/compile-blind-template
+        (when-let [template (blind/compile-blind-template
                               ctx forms
                               {:caller-bound?       true
                                :allow-small-unique? allow-small-unique?})]
@@ -1663,7 +1658,7 @@
              (standalone-local-kv db)
              ;; Reject before collection if validation may require correction.
              (not (:validate-data? (opts (:store db)))))
-    (when-let [shape (txcompile/literal-scalar-shape forms)]
+    (when-let [shape (scalar/literal-scalar-shape forms)]
       (let [ctx (prepare/make-prepare-ctx db)]
         ;; Recheck against the options snapshot used by the compiler.
         (when-let [outcome (when-not (:validate-data? (:opts ctx))
@@ -1685,7 +1680,7 @@
   (let [standalone? (identical? :standalone checkpoint)]
     (when (if standalone? (standalone-local-kv db)
             (instance? Store (:store db)))
-      (let [forms (txcompile/snapshot-request original)
+      (let [forms (shared/snapshot-request original)
             shape (or request-shape (txcompile/literal-request-shape forms))]
         (when (and shape
                    (not (txcompile/dynamic-request-shape? shape))

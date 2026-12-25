@@ -15,7 +15,7 @@
    [datalevin.lmdb :as l]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.secondary-index :as si]
-   [datalevin.util :as u :refer [raise]]
+   [datalevin.util :as u :refer [nonneg-long raise]]
    [datalevin.spill :as sp]
    [datalevin.constants :as c]
    [datalevin.async :as a]
@@ -306,10 +306,6 @@
 (defn- maybe-long
   [x]
   (when (some? x) (long x)))
-
-(defn- nonneg-long
-  [x]
-  (long (max 0 (long (or x 0)))))
 
 (defn- current-snapshot-lsn
   [meta]

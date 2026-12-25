@@ -33,7 +33,7 @@
   ha-sync-read-open-options
   (into-array StandardOpenOption [StandardOpenOption/READ]))
 
-(defn ^:redef fsync-ha-snapshot-path!
+(defn fsync-ha-snapshot-path!
   [path]
   (with-open [^FileChannel ch (FileChannel/open
                                (Paths/get path (into-array String []))
@@ -61,7 +61,7 @@
       (fsync-ha-snapshot-path! (.getPath f))))
   (fsync-ha-snapshot-path! dir))
 
-(defn ^:redef sync-ha-snapshot-install-target!
+(defn sync-ha-snapshot-install-target!
   [^String env-dir]
   (when (u/file-exists env-dir)
     (sync-ha-snapshot-dir-tree! env-dir)
@@ -71,7 +71,7 @@
   [src-dir dest-dir]
   (snapshot/copy-dir-contents! src-dir dest-dir payload-files))
 
-(defn ^:redef atomic-move-replace-existing-paths!
+(defn atomic-move-replace-existing-paths!
   [src-path dst-path]
   (Files/move src-path dst-path
               (into-array java.nio.file.CopyOption

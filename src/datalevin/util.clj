@@ -615,6 +615,11 @@
 (defn long-inc ^long [^long x] (unchecked-inc x))
 (defn long-dec ^long [^long x] (unchecked-dec x))
 
+(defn nonneg-long
+  "Coerce a value to a long, treating nil and negative values as zero."
+  ^long [x]
+  (max 0 (long (or x 0))))
+
 (defn saturating-add
   "Add two nonnegative longs, capping the sum at Long/MAX_VALUE."
   ^long [^long x ^long y]

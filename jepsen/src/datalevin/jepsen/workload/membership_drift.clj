@@ -201,10 +201,11 @@
 (defn- restart-node-with-retry!
   [test logical-node timeout-ms]
   (let [cluster-id (:datalevin/cluster-id test)
+        restart!   (get test ::restart! local/restart-node!)
         deadline   (+ (System/currentTimeMillis) (long timeout-ms))]
     (loop []
       (let [result (try
-                     (local/restart-node! cluster-id logical-node)
+                     (restart! cluster-id logical-node)
                      {:ok? true}
                      (catch Throwable e
                        {:ok? false

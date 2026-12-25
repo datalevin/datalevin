@@ -1,7 +1,6 @@
 (ns datalevin.jepsen.workload.degraded-rejoin
   (:require
    [datalevin.core :as d]
-   [datalevin.ha :as dha]
    [datalevin.jepsen.init-cache :as init-cache]
    [datalevin.jepsen.local :as local]
    [datalevin.jepsen.workload.util :as workload.util]
@@ -24,16 +23,6 @@
 (def ^:private wal-gap-segment-max-ms 100)
 (def ^:private wal-gap-replica-floor-ttl-ms 500)
 (def ^:private sample-limit 10)
-(def ^:private snapshot-unavailable-error-code
-  :ha/follower-snapshot-unavailable)
-(def ^:private snapshot-db-identity-mismatch-error-code
-  :ha/follower-snapshot-db-identity-mismatch)
-(def ^:private snapshot-missing-last-applied-lsn-error-code
-  :ha/follower-snapshot-missing-last-applied-lsn)
-(def ^:private snapshot-install-failed-error-code
-  :ha/follower-snapshot-install-failed)
-(def ^:private snapshot-checksum-mismatch-message
-  "Copy checksum mismatch")
 (defonce ^:private initialized-clusters (init-cache/cluster-cache))
 (defonce ^:private scenario-runs (atom {}))
 (def ^:private cluster-opts
@@ -201,58 +190,6 @@
   (= (vec (sort source-nodes))
      (realized-wal-gap-sources follower-next-lsn gc-results)))
 
-(defn- first-failure?
-  [triggered?]
-  (compare-and-set! triggered? false true))
-
-(defn- snapshot-copy-failure-redefs
-  [failure-mode orig-fetch orig-copy]
-  (let [triggered? (atom false)]
-    (case failure-mode
-      :snapshot-unavailable
-      {#'dha/fetch-ha-endpoint-snapshot-copy!
-       (fn [db-name m endpoint dest-dir]
-         (if (first-failure? triggered?)
-           (throw (ex-info "forced snapshot source failure"
-                           {:error snapshot-unavailable-error-code
-                            :endpoint endpoint}))
-           (orig-fetch db-name m endpoint dest-dir)))}
-
-      :db-identity-mismatch
-      {#'dha/fetch-ha-endpoint-snapshot-copy!
-       (fn [db-name m endpoint dest-dir]
-         (if (first-failure? triggered?)
-           {:copy-meta {:db-name db-name
-                        :db-identity "db-mismatch"}}
-           (orig-fetch db-name m endpoint dest-dir)))}
-
-      :manifest-corruption
-      {#'dha/fetch-ha-endpoint-snapshot-copy!
-       (fn [db-name m endpoint dest-dir]
-         (if (first-failure? triggered?)
-           {:copy-meta {:db-name db-name
-                        :db-identity (:ha-db-identity m)}}
-           (orig-fetch db-name m endpoint dest-dir)))}
-
-      :checksum-mismatch
-      {#'dha/copy-ha-remote-store!
-       (fn [remote-store dest-dir compact?]
-         (if (first-failure? triggered?)
-           (throw (ex-info snapshot-checksum-mismatch-message
-                           {:expected-checksum "forced-invalid-checksum"
-                            :actual-checksum "forced-copy-checksum"}))
-           (orig-copy remote-store dest-dir compact?)))}
-
-      :copy-corruption
-      {#'dha/fetch-ha-endpoint-snapshot-copy!
-       (fn [db-name m endpoint dest-dir]
-         (let [result (orig-fetch db-name m endpoint dest-dir)]
-           (when (first-failure? triggered?)
-             (spit (str dest-dir "/data.mdb") "not-an-lmdb-file"))
-           result))}
-
-      {})))
-
 (defn- wait-for-real-wal-gap!
   [test key-count source-nodes follower-next-lsn start-value]
   (let [cluster-id (:datalevin/cluster-id test)
@@ -354,69 +291,25 @@
                            converge-timeout-ms)
         _                (local/create-snapshots-on-nodes!
                            cluster-id source-nodes)
-        orig-fetch
-        dha/fetch-ha-endpoint-snapshot-copy!
-        orig-copy
-        dha/copy-ha-remote-store!
-        remote?          (:remote? (local/cluster-state cluster-id))
         wal-gap          (wait-for-real-wal-gap! test
                                                  key-count
                                                  source-nodes
                                                  follower-next-lsn
                                                  4000)
-        _                (if remote?
-                           (do
-                             (local/set-node-snapshot-failpoint! cluster-id
-                                                                 degraded-node
-                                                                 failure-mode)
-                             (try
-                               (local/restart-node! cluster-id degraded-node)
-                               (let [_
-                                     (workload.util/with-retrying-leader-conn
-                                       :bootstrap
-                                       test
-                                       schema
-                                       converge-timeout-ms
-                                       (fn [conn]
-                                         (write-register! conn 0 9000)))
-                                     expected-live
-                                     (leader-register-values
-                                       test
-                                       key-count)]
-                                 (wait-for-register-values-on-nodes!
-                                   test
-                                   source-nodes
-                                   expected-live
-                                   converge-timeout-ms
-                                   key-count))
-                               (finally
-                                 (local/clear-node-snapshot-failpoint!
-                                  cluster-id
-                                  degraded-node))))
-                           (with-redefs-fn
-                             (snapshot-copy-failure-redefs failure-mode
-                                                           orig-fetch
-                                                           orig-copy)
-                             (fn []
-                               (local/restart-node! cluster-id degraded-node)
-                               (let [_
-                                     (workload.util/with-retrying-leader-conn
-                                       :bootstrap
-                                       test
-                                       schema
-                                       converge-timeout-ms
-                                       (fn [conn]
-                                         (write-register! conn 0 9000)))
-                                     expected-live
-                                     (leader-register-values
-                                       test
-                                       key-count)]
-                                 (wait-for-register-values-on-nodes!
-                                   test
-                                   source-nodes
-                                   expected-live
-                                   converge-timeout-ms
-                                   key-count)))))
+        _                (local/set-node-snapshot-failpoint!
+                           cluster-id degraded-node failure-mode)
+        _                (try
+                           (local/restart-node! cluster-id degraded-node)
+                           (workload.util/with-retrying-leader-conn
+                             :bootstrap test schema converge-timeout-ms
+                             (fn [conn] (write-register! conn 0 9000)))
+                           (wait-for-register-values-on-nodes!
+                             test source-nodes
+                             (leader-register-values test key-count)
+                             converge-timeout-ms key-count)
+                           (finally
+                             (local/clear-node-snapshot-failpoint!
+                               cluster-id degraded-node)))
         _                (workload.util/with-retrying-leader-conn
                            :bootstrap
                            test

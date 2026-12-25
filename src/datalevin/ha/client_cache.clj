@@ -27,7 +27,7 @@
 
 (def ^:private nonnegative-long-diff hu/nonnegative-long-diff)
 
-(defn ^:redef close-ha-client!
+(defn close-ha-client!
   [client]
   (when client
     (try
@@ -170,7 +170,7 @@
                cache-key entry))))
    entry))
 
-(defn- ^:redef live-ha-client?
+(defn- live-ha-client?
   [client]
   (and client
        (try
@@ -268,7 +268,7 @@
                (close-ha-client-cache-entry! entry))))
          (recur remaining))))))
 
-(defn ^:redef prune-ha-client-cache!
+(defn prune-ha-client-cache!
   ([now-ms protected-entry]
    (prune-ha-client-cache! nil now-ms protected-entry))
   ([m-or-state now-ms protected-entry]
@@ -340,7 +340,7 @@
 
 (defn- ha-kv-open-opts [] {:wal? true :ha-peer-open? true})
 
-(defn ^:redef open-ha-client
+(defn open-ha-client
   [uri db-name client-opts]
   (let [client (cl/new-client uri client-opts)]
     (try
@@ -350,11 +350,11 @@
         (close-ha-client! client)
         (throw t)))))
 
-(defn ^:redef ha-client-request
+(defn ha-client-request
   [client type args writing?]
   (cl/normal-request client type args writing?))
 
-(defn ^:redef await-ha-client-cache-entry-client!
+(defn await-ha-client-cache-entry-client!
   [entry]
   (let [^CompletableFuture future (:future entry)]
     (try

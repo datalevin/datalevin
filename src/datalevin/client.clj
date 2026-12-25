@@ -201,7 +201,7 @@
   (^SocketChannel [host port timeout-ms factories]
    (transport/connect-socket host port timeout-ms *resolve-address* factories)))
 
-(defn- ^:redef new-connection
+(defn- new-connection
   ([host port time-out]
    (new-connection host port time-out time-out))
   ([host port connect-time-out receive-time-out]
@@ -228,24 +228,13 @@
     (set-conn-wire-opts!
       conn (p/negotiate-wire-opts wire-capabilities wire-options))))
 
-(defn- new-registered-connection
-  "Own a new connection until registration succeeds and a pool can adopt it."
-  [host port client-id time-out wire-options]
-  (let [conn (new-connection host port time-out)]
-    (try
-      (set-client-id conn client-id wire-options)
-      conn
-      (catch Throwable t
-        (cr/cleanup-after-failure! t #(close conn))
-        (throw t)))))
-
 (defprotocol ^:no-doc IConnectionPool
   (get-connection [this] "Get a connection from the pool")
   (release-connection [this connection] "Return the connection back to pool")
   (close-pool [this])
   (closed-pool? [this]))
 
-(defn- ^:redef connection-ready?
+(defn- connection-ready?
   "Probe an exclusively borrowed, idle socket without sending a request.
   isOpen only describes the local channel; a peer's FIN can already be waiting.
   An idle connection has no outstanding response, so unexpected bytes also
@@ -263,7 +252,7 @@
 (declare borrow-connection)
 
 (deftype ^:no-doc ConnectionPool [host port client-id pool-size time-out
-                                  wire-options
+                                  wire-options ops
                                   ^objects slots
                                   ^ConcurrentHashMap owners
                                   ^ThreadLocal preferred
@@ -321,18 +310,29 @@
     (.set reference conn))
   conn)
 
+(defn- new-registered-connection
+  "Own a new connection until registration succeeds and a pool can adopt it."
+  [^ConnectionPool pool]
+  (let [connect (:connect (.-ops pool))
+        conn    (connect (.-host pool) (.-port pool) (.-time-out pool))]
+    (try
+      (set-client-id conn (.-client-id pool) (.-wire-options pool))
+      conn
+      (catch Throwable t
+        (cr/cleanup-after-failure! t #(close conn))
+        (throw t)))))
+
 (defn- replace-pool-connection
   [^ConnectionPool pool ^ConnectionSlot slot conn]
   (pool/replace-connection!
-    pool conn #'close
-    #(new-registered-connection (.-host pool) (.-port pool) (.-client-id pool)
-                                (.-time-out pool) (.-wire-options pool))
+    pool conn #'close #(new-registered-connection pool)
     (fn [replacement]
       (check-pool-open! pool)
       (install-pool-connection! pool slot replacement))))
 
 (def ^:private pool-ops
-  {:check-open! check-pool-open!
+  {:connect new-connection
+   :check-open! check-pool-open!
    :claim-slot! claim-connection-slot
    :await-slot! await-connection-slot
    :slot-connection (fn [^ConnectionSlot slot]
@@ -347,15 +347,18 @@
                       (when (pos? (.get waiters))
                         (locking waiters (.notify waiters)))))})
 
-(defn- borrow-connection [pool probe?]
-  (pool/borrow! pool probe? pool-ops))
+(defn- borrow-connection [^ConnectionPool pool probe?]
+  (pool/borrow! pool probe? (.-ops pool)))
 
 (defn- connection-pool
   ([host port client-id pool-size time-out]
    (connection-pool host port client-id pool-size time-out
                     (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
-   (->ConnectionPool host port client-id pool-size time-out wire-options
+   (connection-pool host port client-id pool-size time-out wire-options
+                    pool-ops))
+  ([host port client-id pool-size time-out wire-options ops]
+   (->ConnectionPool host port client-id pool-size time-out wire-options ops
                      (into-array ConnectionSlot
                                  (repeatedly pool-size
                                              #(ConnectionSlot.
@@ -369,13 +372,16 @@
    (new-connectionpool host port client-id pool-size time-out
                        (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
+   (new-connectionpool host port client-id pool-size time-out wire-options
+                       pool-ops))
+  ([host port client-id pool-size time-out wire-options ops]
    (assert (> ^long pool-size 0)
            "Number of connections must be greater than zero")
    (let [^ConnectionPool pool (connection-pool host port client-id pool-size
-                                               time-out wire-options)]
+                                               time-out wire-options ops)]
      (pool/populate!
        pool (.-slots pool)
-       #(new-registered-connection host port client-id time-out wire-options)
+       #(new-registered-connection pool)
        install-pool-connection! #'close-pool))))
 
 (deftype ^:no-doc ClientState [^AtomicReference readers
@@ -462,15 +468,6 @@
 (defmacro ^:private with-cache-invalidation
   [client req & body]
   `(call-with-cache-invalidation ~client ~req (fn [] ~@body)))
-
-(def ^:private ^java.util.Map ha-retry-clients
-  routing/ha-retry-clients)
-
-(def ^:private ^java.util.Map ha-known-db-endpoints
-  routing/ha-known-db-endpoints)
-
-(def ^:private ^java.util.Map ha-retry-open-targets
-  routing/ha-retry-open-targets)
 
 (defonce ^:private ^java.util.Map ha-retry-disabled-clients
   (Collections/synchronizedMap (WeakHashMap.)))
@@ -586,10 +583,6 @@
       (when (nv/decoding-error? e) (throw e))
       (raise "Unable to copy in:" e
                {:req req :count (count data)}))))
-
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private reject-unsafe-transport-replay!
-  ha/reject-unsafe-transport-replay!)
 
 (declare exchange-ops)
 
@@ -785,7 +778,7 @@
                                 {:error              :client/closed
                                  :termination-reason :client-disconnected})))
             (.notifyAll ^Object client)
-            [(get-pool client) (.remove ha-retry-clients client)
+            [(get-pool client) (.remove routing/ha-retry-clients client)
              (vec (mapcat #(get-in % [:transport-owner :resources])
                           attempts))]))]
     (cr/with-local-budget budget
@@ -803,7 +796,7 @@
                       (disconnect child)))
                  (when owned (.values ^ConcurrentHashMap owned)))
             [(fn []
-               (.remove ha-retry-open-targets client)
+               (.remove routing/ha-retry-open-targets client)
                (.remove ha-write-retry-settings client)
                (.set ^AtomicReference (.-readers state) nil)
                ;; Derived clients share this map with other live clients.
@@ -813,14 +806,11 @@
                (.remove ha-retry-disabled-clients client)
                (.set ^AtomicReference (.-endpoint state) nil)
                (.clear ^ConcurrentHashMap (.-read-endpoints state))
-               (.remove ha-known-db-endpoints client))]))))))
-
-(def ^:private normalize-ha-write-retry-settings
-  ha/normalize-ha-write-retry-settings)
+               (.remove routing/ha-known-db-endpoints client))]))))))
 
 (defn- set-client-ha-write-retry-settings!
   [client time-out opts]
-  (let [settings (normalize-ha-write-retry-settings time-out opts)]
+  (let [settings (ha/normalize-ha-write-retry-settings time-out opts)]
     (.put ha-write-retry-settings client settings)
     (.set ^AtomicReference (.-retry-settings (client-state client)) settings))
   client)
@@ -829,7 +819,7 @@
   [client]
   (if (instance? Client client)
     (or (.get ^AtomicReference (.-retry-settings (client-state client)))
-        (normalize-ha-write-retry-settings (.-time-out ^Client client) nil))
+        (ha/normalize-ha-write-retry-settings (.-time-out ^Client client) nil))
     (.get ha-write-retry-settings client)))
 
 (defn ^:no-doc request-budget
@@ -874,7 +864,6 @@
    :admin-support-for-pool? #'admin-support-for-pool?
    :ensure-admin-support! #'ensure-admin-support!})
 
-
 (def ^:dynamic *ha-read-min-tx*
   "Minimum datalog tx a remote HA read must observe."
   nil)
@@ -882,7 +871,6 @@
 (declare read-preferred-ha-endpoint
          set-preferred-ha-endpoint!
          clear-preferred-ha-endpoint!
-         cached-retry-client
          retry-client-disconnected?
          evict-retry-client!)
 
@@ -915,15 +903,9 @@
     (and client
          (.get ha-retry-disabled-clients client))))
 
-(def ^:private raise-normal-request-error response/raise-request-error)
-
 (defn- preferred-ha-read-endpoint-cache
   ^ConcurrentHashMap [client]
   (.-read-endpoints (client-state client)))
-
-(def ^:private known-ha-db-endpoints routing/known-ha-db-endpoints)
-(def ^:private cache-known-ha-db-endpoints!
-  routing/cache-known-ha-db-endpoints!)
 
 (defn- read-preferred-ha-read-endpoint
   [client db-name]
@@ -957,11 +939,6 @@
   (or (read-preferred-ha-read-endpoint client db-name)
       (read-preferred-ha-endpoint client)))
 
-;; The sibling client tests exercise this policy directly.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private next-ha-write-retry-round-delay-ms
-  ha/next-ha-write-retry-round-delay-ms)
-
 (defn ^:no-doc sync-ha-routing!
   "Internal routing API: copy the preferred write endpoint from source-client
   to target-client, clearing stale routing when source has none. Returns
@@ -980,7 +957,7 @@
   session."
   [client]
   (if-let [endpoint (read-preferred-ha-endpoint client)]
-    (if-let [retry-client (cached-retry-client client endpoint)]
+    (if-let [retry-client (routing/cached-retry-client client endpoint)]
       (if (retry-client-disconnected? retry-client)
         (do
           (evict-retry-client! client endpoint disconnect)
@@ -1003,7 +980,7 @@
        :wire-options (pool-wire-options (get-pool client))}
       (client-ha-write-retry-settings client))))
 
-(defn- ^:redef client-retry-context
+(defn- client-retry-context
   [client]
   (when-not (ha-write-retry-disabled? client)
     (client-routing-context client)))
@@ -1052,9 +1029,6 @@
         (inherit-index-options! (:client retry-context))
         (set-client-ha-write-retry-settings! time-out retry-context))))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private request-db-type ha/request-db-type)
-
 (defn- check-retry-parent-open!
   [client]
   (when (and (instance? Client client)
@@ -1069,8 +1043,6 @@
 (defn- retry-client-cache
   ^ConcurrentHashMap [client]
   (routing/retry-client-cache client check-retry-parent-open!))
-
-(def ^:private cached-retry-client routing/cached-retry-client)
 
 (defn- retry-client-timeout-mismatch?
   [retry-client retry-context]
@@ -1154,14 +1126,14 @@
                                     request-fn disconnect-fn new-client-fn))
      on-success-endpoint!)))
 
-(defn- ^:redef try-preferred-ha-write-request*
+(defn- try-preferred-ha-write-request*
   [client req retry-context request-fn disconnect-fn new-client-fn retry-fn]
   (routing/try-preferred-write
     client req retry-context request-fn disconnect-fn new-client-fn retry-fn
     preferred-ha-endpoint attempt-ha-endpoint-request
     set-preferred-ha-endpoint! clear-preferred-ha-endpoint!))
 
-(defn ^:no-doc ^:redef retry-ha-write-request
+(defn ^:no-doc retry-ha-write-request
   "Internal retry API: handle a failed write using the client's HA settings.
   Returns the successful result and remembers its endpoint. Raises a normal
   request error if the rejection is not retryable, retries are disabled, or the
@@ -1179,11 +1151,7 @@
       req message err-data retry-context request-fn disconnect
       #'new-client-for-endpoint
       #(#'set-preferred-ha-endpoint! client %))
-     (raise-normal-request-error req message err-data nil))))
-
-(defn- other-endpoints [{:keys [host port]} endpoints]
-  (let [self (ha/endpoint-key host port)]
-    (filterv #(not= self %) endpoints)))
+     (response/raise-request-error req message err-data nil))))
 
 (defn ^:no-doc retry-ha-transport-failure
   "Internal retry API for replay-safe remote writes after a transport failure.
@@ -1196,22 +1164,12 @@
   (when (or (nv/decoding-error? throwable) (ha/write-indeterminate? throwable))
     (throw throwable))
   (when-let [retry-context (client-retry-context client)]
-    (let [retry-endpoints (other-endpoints retry-context known-endpoints)]
-      (when (seq retry-endpoints)
-        (let [retry-result
-              (#'retry-ha-write-request*
-                req
-                (or (ex-message throwable)
-                    "HA write target became unavailable")
-                {:error              :ha/write-rejected
-                 :reason             :endpoint-unreachable
-                 :retryable?         true
-                 :ha-retry-endpoints retry-endpoints}
-                retry-context request-fn disconnect #'new-client-for-endpoint
-                #(#'set-preferred-ha-endpoint! client %))]
-          (cond-> {:type :command-complete :result retry-result}
-            (map? retry-result)
-            (merge (select-keys retry-result [:db-info :new-attributes]))))))))
+    (routing/retry-transport-failure
+      retry-context known-endpoints throwable
+      (fn [message err-data]
+        (retry-ha-write-request*
+          req message err-data retry-context request-fn disconnect
+          new-client-for-endpoint #(set-preferred-ha-endpoint! client %))))))
 
 (declare routing-ops)
 
@@ -1235,8 +1193,9 @@
    request-fn disconnect-fn new-client-fn]
   (when-let [db-name (ha/request-db-name req)]
     (let [endpoints       (or known-endpoints
-                              (known-ha-db-endpoints client db-name))
-          retry-endpoints (other-endpoints routing-context endpoints)]
+                              (routing/known-ha-db-endpoints client db-name))
+          retry-endpoints
+          (routing/other-endpoints routing-context endpoints)]
       (when (seq retry-endpoints)
         (retry-ha-write-request*
           req
@@ -1276,17 +1235,17 @@
   {:request #'request
    :disconnect #'disconnect
    :client-routing-context client-routing-context
-   :client-retry-context #'client-retry-context
+   :client-retry-context client-retry-context
    :preferred-ha-read-endpoint preferred-ha-read-endpoint
    :read-preferred-ha-endpoint read-preferred-ha-endpoint
    :clear-preferred-ha-endpoint! clear-preferred-ha-endpoint!
    :try-preferred-ha-read-request* try-preferred-ha-read-request*
-   :try-preferred-ha-write-request* #'try-preferred-ha-write-request*
+   :try-preferred-ha-write-request* try-preferred-ha-write-request*
    :new-client-for-endpoint #'new-client-for-endpoint
    :attempt-ha-endpoint-request attempt-ha-endpoint-request
-   :cache-known-ha-db-endpoints! cache-known-ha-db-endpoints!
-   :known-ha-db-endpoints known-ha-db-endpoints
-   :retry-ha-write-request #'retry-ha-write-request
+   :cache-known-ha-db-endpoints! routing/cache-known-ha-db-endpoints!
+   :known-ha-db-endpoints routing/known-ha-db-endpoints
+   :retry-ha-write-request retry-ha-write-request
    :retry-ha-read-reject retry-ha-read-reject
    :retry-ha-read-request retry-ha-read-request})
 
@@ -1445,8 +1404,8 @@
       (.clear ^ConcurrentHashMap (.-read-endpoints state))
       (.set ^AtomicReference (.-retry-settings state) nil)
       (.set ^AtomicReference (.-endpoint state) nil)))
-  (doseq [^Map m [fallback-client-states ha-retry-clients
-                  ha-known-db-endpoints ha-retry-open-targets
+  (doseq [^Map m [fallback-client-states routing/ha-retry-clients
+                  routing/ha-known-db-endpoints routing/ha-retry-open-targets
                   ha-retry-disabled-clients ha-write-retry-settings
                   index-open-options]]
     (.clear m))
@@ -1562,7 +1521,7 @@
                                 (if (= db-type "index")
                                   :new-vector-index :new-search-engine)
                                 [db-name opts]))
-     (cache-known-ha-db-endpoints!
+     (routing/cache-known-ha-db-endpoints!
        client db-name
        (concat
          (or (map :endpoint (:ha-members opts)) [])
@@ -1777,7 +1736,7 @@
    (let [session                                (admin-session client)
          {:keys [type message result err-data]} (request client req)]
      (if (= type :error-response)
-       (raise-normal-request-error req message err-data nil)
+       (response/raise-request-error req message err-data nil)
        (do
          (when (= :admin-status (:type req))
            (remember-admin-support! client session result))

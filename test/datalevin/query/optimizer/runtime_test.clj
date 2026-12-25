@@ -41,10 +41,12 @@
    [datalevin.relation :as r]
    [datalevin.test.core :refer [db-fixture]])
   (:import
-   [datalevin.cpp ColumnLookupJoin]
+   [datalevin.cpp ColumnLookupJoin EavProjection$DoubleCell]
    [datalevin.storage Store]
+   [datalevin.utl GroupedAggregate OrderedAggregate]
    [java.io Closeable]
    [java.util.concurrent.atomic AtomicBoolean]
+   [java.util.function Consumer]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
 
 (use-fixtures :each db-fixture)
@@ -604,6 +606,37 @@
                                    (price after b [2 3])))
                                10000 ::timeout))))))))
 
+(deftest ordered-sums-borrow-cells-and-reset-between-groups
+  (let [cell   (EavProjection$DoubleCell.)
+        rows   (volatile! [])
+        reduce-rows
+        (OrderedAggregate.
+          (int-array [0 1 1])
+          (int-array [GroupedAggregate/KEY GroupedAggregate/SUM
+                      GroupedAggregate/AVG])
+          nil nil
+          (reify Consumer
+            (accept [_ row] (vswap! rows conj (vec (aclone ^objects row))))))]
+    (doseq [[k v] [[1 1.5] [1 2.5] [1 2] [2 1] [2 0.5] [3 9.0]]]
+      (set! (.-value cell) (double v))
+      (.add reduce-rows (object-array [k (if (double? v) cell v)])))
+    (.finish reduce-rows)
+    (is (= [[1 6.0 2.0] [2 1.5 0.75] [3 9.0 9.0]] @rows))))
+
+(deftest small-root-defers-only-unfiltered-reference-bridges
+  (let [ref    {:db/valueType :db.type/ref}
+        root   {:bound [{:count scan/root-sample-batch}]
+                :mpath [:bound 0] :links [{:type :ref} {:type :ref}]}
+        bridge {:free [{:attr :a :count 10000} {:attr :b}]
+                :mpath [:free 0]}]
+    (with-open [conn (d/create-conn nil {:a ref :b ref})]
+      (let [defer (fn [a b]
+                    (deferred/deferred-base-sample-entities
+                      @conn {'?a a '?b b} '[?a ?b] #{}))]
+        (is (= '#{?b} (defer root bridge)))
+        (is (empty? (defer (update-in root [:bound 0 :count] inc) bridge)))
+        (is (empty? (defer root (assoc-in bridge [:free 1 :pred] pos?))))))))
+
 (deftest selective-leaf-drives-count-through-two-references
   (let [ref    {:db/valueType :db.type/ref}
         schema {:link/post  ref
@@ -648,7 +681,8 @@
                    nil {} '#{?k}
                    {'?k (base 5) '?a (base rows) '?b (base 7)}
                    {} {['?a '?k] method} shape
-                   {:size size :cost cost :branches [{} {}]}))
+                   {:size size :cost cost :branches [{:access :dense}
+                                                     {:access :dense}]}))
         modes  (fn [plans]
                  (into #{} (map #(get-in % [:branches 0 :access])) plans))]
     ;; The probe needs less work but finishes later than the key scan.
@@ -657,7 +691,9 @@
     ;; With less than a twofold reduction, a keyed branch is required.
     (let [keyed (assoc access :domain 1 :key-scan-cost 20.0)]
       (is (= #{:scan} (modes (plans 4 keyed 10 500))))
-      (is (= #{:key-scan} (modes (plans 4 keyed 8 500)))))
+      (is (= #{:key-scan} (modes (plans 4 keyed 8 500))))
+      (is (= #{:key-scan} (modes (plans 4 keyed 4 500))))
+      (is (empty? (plans 4 keyed 3 500))))
     ;; At 41 rows the cheaper key scan crosses the sparse-build limit.
     (let [keyed (assoc access :domain 1 :key-scan-cost 80.0)]
       (is (= #{:key-scan} (modes (plans 20 (assoc keyed :rows 40) 10 200))))

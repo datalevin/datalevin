@@ -138,12 +138,17 @@
                   push? (and tail
                              (instance? DB (:database options))
                              (opt/push-filter? ops width i (params i)))
+                  param (params i)
+                  param (if (:posting-filter param)
+                          (scan/bind-postings (:database options) (ops i)
+                                              param (:explain options))
+                          param)
                   step  (cond
                           push?
-                          (assoc (push-filter bind (ops i) (params i) tail)
+                          (assoc (push-filter bind (ops i) param tail)
                                  :pushed-filter? true)
-                          tail  (bind (ops i) (params i) tail)
-                          :else (bind (ops i) (params i)))]
+                          tail  (bind (ops i) param tail)
+                          :else (bind (ops i) param))]
               (recur j (conj out step)
                      (cond-> fused
                        (and trace tail) (conj [(+ start i) (+ start j)]))

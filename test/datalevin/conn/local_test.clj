@@ -8,6 +8,7 @@
    [datalevin.db.tx.common :as common]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
+   [datalevin.storage :as s]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.tx-group.batch.embedded :as embedded]
    [datalevin.tx-group.compat :as group]
@@ -50,6 +51,25 @@
               (d/transact! tx [{:db/id 1 :v "written"}])))
           (is (not (d/closed? a)))
           (is (= "written" (:v (d/entity @a 1))))))
+      (finally (u/delete-files dir)))))
+
+(deftest batch-readers-release-their-own-handles
+  (let [dir (u/tmp-dir (str "batch-handles-" (random-uuid)))]
+    (try
+      (with-open [^Closeable direct (d/conn-from-db (d/empty-db dir))]
+        (let [owner (:store @direct)]
+          (with-open [^Closeable conn (d/create-conn dir)]
+            (d/transact! conn [{:db/id 1 :v "committed"}])
+            (let [committed (:store @conn)
+                  reader    (s/batch-reader committed owner)]
+              (is (identical? committed (s/batch-reader committed committed)))
+              (reset! direct (db/transfer @conn reader))))
+          (is (not (i/closed? owner)))
+          (is (= "committed" (:v (d/entity @direct 1))))
+          (d/close direct)
+          (is (i/closed? owner))))
+      (with-open [^Closeable reopened (d/create-conn dir)]
+        (is (= "committed" (:v (d/entity @reopened 1)))))
       (finally (u/delete-files dir)))))
 
 (deftest close-does-not-recreate-a-missing-directory

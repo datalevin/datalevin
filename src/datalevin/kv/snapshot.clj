@@ -8,14 +8,28 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.kv.snapshot
-  "Snapshot file layout, metadata, and scheduler configuration."
+  "Snapshot layout, capture, backup pins and scheduler configuration."
   (:require
    [clojure.edn :as edn]
    [clojure.java.io :as io]
+   [datalevin.constants :as c]
    [datalevin.interface :as i]
+   [datalevin.kv.retention
+    :refer [txlog-pin-backup-floor-state! txlog-snapshot-floor-state
+            txlog-unpin-backup-floor-state!
+            txlog-update-snapshot-floor-state!]]
+   [datalevin.kv.txlog
+    :refer [*wal-copy-backup-pin-enabled?* *wal-copy-backup-pin-failpoint*
+            *wal-copy-backup-pin-observer* *wal-snapshot-copy-failpoint*
+            force-lmdb-sync-now! kv-info-value rdonly-env? txlog-force-sync!
+            txlog-write-path-enabled?
+            with-write-txn-lock-before-runtime-txlog-state with-writer!
+            write-txn-open?]]
+   [datalevin.kv.txlog.watermarks
+    :refer [txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
-   [datalevin.util :as u]))
+   [datalevin.util :as u :refer [raise]]))
 
 (def snapshot-meta-file-name "snapshot.edn")
 (def snapshot-current-slot "current")
@@ -335,3 +349,226 @@
   (when-let [future (some-> future-cell deref)]
     (and (not (.isCancelled ^java.util.concurrent.Future future))
          (not (.isDone ^java.util.concurrent.Future future)))))
+
+(defn- maybe-run-txn-log-snapshot-copy-failpoint!
+  [context]
+  (when (fn? *wal-snapshot-copy-failpoint*)
+    (*wal-snapshot-copy-failpoint* context)))
+
+(defn- maybe-notify-txn-log-copy-backup-pin-observer!
+  [context]
+  (when (fn? *wal-copy-backup-pin-observer*)
+    (*wal-copy-backup-pin-observer* context)))
+
+(defn- maybe-run-txn-log-copy-backup-pin-failpoint!
+  [context]
+  (when (fn? *wal-copy-backup-pin-failpoint*)
+    (*wal-copy-backup-pin-failpoint* context)))
+
+(defn- snapshot-bootstrap-force?
+  [lmdb]
+  (let [opts (or (i/env-opts lmdb) {})]
+    (if (contains? opts :snapshot-bootstrap-force?)
+      (boolean (:snapshot-bootstrap-force? opts))
+      true)))
+
+(defn snapshot-source-ready?
+  [lmdb]
+  (let [dir (i/env-dir lmdb)]
+    (and (u/file-exists (str dir u/+separator+ c/data-file-name))
+         (u/file-exists (str dir u/+separator+ c/version-file-name)))))
+
+(defn- write-snapshot!
+  [lmdb]
+  (let [state          (txlog/enabled-state lmdb)
+        _              (txlog-force-sync! state)
+        _              (force-lmdb-sync-now! lmdb)
+        watermarks     (txlog-watermarks-map lmdb state)
+        applied-lsn    (long (or (:last-applied-lsn watermarks) 0))
+        root-dir       (snapshot-root-dir lmdb)
+        compact?       (snapshot-compact? lmdb)
+        current-path   (snapshot-slot-path root-dir snapshot-current-slot)
+        previous-path  (snapshot-slot-path root-dir snapshot-previous-slot)
+        snapshot-id    (str (System/currentTimeMillis) "-"
+                            (java.util.UUID/randomUUID))
+        started-ms     (System/currentTimeMillis)
+        tmp-path       (snapshot-slot-path root-dir (str ".tmp-" snapshot-id))
+
+        snapshot-pin-floor-state
+        (txlog-snapshot-floor-state lmdb (or (i/env-opts lmdb) {}) applied-lsn)
+
+        pin-floor-lsn  (long (:floor-lsn snapshot-pin-floor-state))
+        pin-id         (str "snapshot-build/" snapshot-id)
+        pin-ttl-ms     (long (max 60000 (long (snapshot-max-age-ms lmdb))))
+        pin-expires-ms (long (+ (long started-ms) pin-ttl-ms))]
+    (u/create-dirs root-dir)
+    (when (u/file-exists tmp-path)
+      (u/delete-files tmp-path))
+    (txlog-pin-backup-floor-state! lmdb pin-id pin-floor-lsn pin-expires-ms)
+    (try
+      (maybe-run-txn-log-snapshot-copy-failpoint!
+        {:lmdb           lmdb
+         :snapshot-id    snapshot-id
+         :pin-id         pin-id
+         :pin-floor-lsn  pin-floor-lsn
+         :pin-expires-ms pin-expires-ms
+         :applied-lsn    applied-lsn})
+      (binding [*wal-copy-backup-pin-enabled?* false]
+        (i/copy lmdb tmp-path compact?))
+      (let [completed-ms (System/currentTimeMillis)
+            meta
+            {:snapshot-id        snapshot-id
+             :slot               :current
+             :created-ms         completed-ms
+             :started-ms         started-ms
+             :completed-ms       completed-ms
+             :source-dir         (i/env-dir lmdb)
+             :applied-lsn        applied-lsn
+             :last-durable-lsn   (long (or (:last-durable-lsn
+                                            watermarks)
+                                           0))
+             :last-committed-lsn (long (or (:last-committed-lsn
+                                            watermarks)
+                                           0))
+             :snapshot-compact?  compact?}]
+        (write-snapshot-meta! tmp-path meta)
+        (when (u/file-exists previous-path)
+          (u/delete-files previous-path))
+        (when (u/file-exists current-path)
+          (move-dir! current-path previous-path)
+          (update-snapshot-slot-meta! previous-path :previous))
+        (move-dir! tmp-path current-path)
+        (let [snapshot-floor (txlog-update-snapshot-floor-state!
+                               lmdb applied-lsn nil)
+              snapshots      (list-snapshot-entries lmdb)]
+          {:ok?            true
+           :snapshot-dir   root-dir
+           :snapshot       (first snapshots)
+           :snapshots      snapshots
+           :snapshot-floor snapshot-floor
+           :backup-pin     {:pin-id     pin-id
+                            :floor-lsn  pin-floor-lsn
+                            :expires-ms pin-expires-ms}
+           :compact?       compact?
+           :watermarks     watermarks}))
+      (catch Exception e
+        (when (u/file-exists tmp-path)
+          (u/delete-files tmp-path))
+        (throw e))
+      (finally
+        (try
+          (txlog-unpin-backup-floor-state! lmdb pin-id)
+          (catch Exception e
+            (when-let [info-v (i/kv-info lmdb)]
+              (vswap! info-v assoc :snapshot-last-backup-unpin-error
+                      (.getMessage e)))))))))
+
+(defn create-snapshot-now! [lmdb]
+  (locking (l/write-txn lmdb)
+    (with-writer! lmdb #(write-snapshot! lmdb))))
+
+(defn prepare-copy-backup-pin!
+  "Acquire an ordinary copy pin under the caller's writer admission. Standalone
+  capture disables pins; its fixed LMDB reader never needs source WAL."
+  [lmdb raw-lmdb dest compact?]
+  (when (and *wal-copy-backup-pin-enabled?*
+             (txlog-write-path-enabled? raw-lmdb))
+    (with-write-txn-lock-before-runtime-txlog-state
+      raw-lmdb
+      (fn []
+        (when (write-txn-open? raw-lmdb)
+          (raise "Cannot copy LMDB while write transaction is open"
+                 {:type     :txlog/copy-write-transaction-open
+                  :dest     dest
+                  :compact? compact?}))
+        (let [state          (txlog/enabled-state raw-lmdb)
+              _              (txlog-force-sync! state)
+              _              (force-lmdb-sync-now! raw-lmdb)
+              watermarks     (txlog-watermarks-map raw-lmdb state)
+              applied-lsn    (long (or (:last-applied-lsn watermarks) 0))
+              snapshot-pin-floor-state
+              (txlog-snapshot-floor-state
+                raw-lmdb (or (i/env-opts raw-lmdb) {}) applied-lsn)
+
+              pin-floor-lsn  (long (:floor-lsn
+                                    snapshot-pin-floor-state))
+              started-ms     (System/currentTimeMillis)
+              pin-id         (str "backup-copy/" started-ms "-"
+                                  (java.util.UUID/randomUUID))
+              pin-ttl-ms     (long (max 60000
+                                        (long (snapshot-max-age-ms
+                                                raw-lmdb))))
+              pin-expires-ms (long (+ (long started-ms) pin-ttl-ms))]
+          (txlog-pin-backup-floor-state!
+            raw-lmdb pin-id pin-floor-lsn pin-expires-ms)
+          {:lmdb           lmdb
+           :dest           dest
+           :compact?       compact?
+           :pin-id         pin-id
+           :pin-floor-lsn  pin-floor-lsn
+           :pin-expires-ms pin-expires-ms
+           :applied-lsn    applied-lsn
+           :started-ms     started-ms})))))
+
+(defn notify-copy-backup-pin!
+  "Run ordinary copy pin observers after ownership has been recorded by caller."
+  [context]
+  (when context
+    (maybe-notify-txn-log-copy-backup-pin-observer! context)
+    (maybe-run-txn-log-copy-backup-pin-failpoint! context)))
+
+(defn txlog-copy-with-backup-pin!
+  [lmdb raw-lmdb dest compact?]
+  (if-let [context (prepare-copy-backup-pin!
+                     lmdb raw-lmdb dest (boolean compact?))]
+    (let [compact? (boolean compact?)]
+      (try
+        (notify-copy-backup-pin! context)
+        (i/copy raw-lmdb dest compact?)
+        (let [completed-ms (System/currentTimeMillis)]
+          {:started-ms   (:started-ms context)
+           :completed-ms completed-ms
+           :duration-ms  (max 0
+                              (- completed-ms (long (:started-ms context))))
+           :compact?     compact?
+           :backup-pin   {:pin-id     (:pin-id context)
+                          :floor-lsn  (:pin-floor-lsn context)
+                          :expires-ms (:pin-expires-ms context)}})
+        (finally
+          (try
+            (txlog-unpin-backup-floor-state! raw-lmdb (:pin-id context))
+            (catch Exception e
+              (when-let [info-v (i/kv-info raw-lmdb)]
+                (vswap! info-v assoc :copy-last-backup-unpin-error
+                        (.getMessage e))))))))
+    (i/copy raw-lmdb dest compact?)))
+
+(defn ensure-snapshot-bootstrap!
+  [lmdb state]
+  ;; VERSION is published before creating a new environment. Defer bootstrap
+  ;; until a subsequent open, as when VERSION was published after startup.
+  (when (and (not (:defer-snapshot-bootstrap? (l/read-env-opts lmdb)))
+             (snapshot-bootstrap-force? lmdb)
+             (not (rdonly-env? lmdb))
+             (snapshot-source-ready? lmdb))
+    (let [snapshots             (list-snapshot-entries lmdb)
+          persisted-current-lsn (some-> (kv-info-value
+                                          lmdb c/wal-snapshot-current-lsn)
+                                        long)
+          applied-lsn           (long (or (:last-applied-lsn
+                                           (txlog-watermarks-map lmdb state))
+                                          0))
+          restored-snapshot?    (and (some? persisted-current-lsn)
+                                     (or (empty? snapshots)
+                                         (> (long persisted-current-lsn)
+                                            applied-lsn)))]
+      ;; Restored HA snapshot copies persist the snapshot floor in kv-info but
+      ;; can reopen without a matching txlog history. Treat an already-persisted
+      ;; floor that is ahead of the recovered local LSN as bootstrapped rather
+      ;; than synthesizing a new snapshot at a lower applied LSN during open.
+      (when (and (not restored-snapshot?)
+                 (< (count snapshots) 1))
+        (create-snapshot-now! lmdb))
+      (when (and (not restored-snapshot?)
+                 (< (count (list-snapshot-entries lmdb)) 2))
+        (create-snapshot-now! lmdb)))))

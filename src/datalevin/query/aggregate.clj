@@ -623,27 +623,36 @@
             :else
             (recur (rest elems) (inc idx))))))))
 
+(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
+
+(defn- having-column [^long idx]
+  ;; Ordered aggregation lends its array directly to HAVING.
+  (fn [row]
+    (if (instance? object-array-class row)
+      (aget ^objects row idx)
+      (nth row idx))))
+
 (defn- compile-having-arg
   "Resolve an aggregate column once, before visiting the result groups."
   [arg find-elements]
   (cond
     (dp/aggregate? arg)
     (if-some [idx (find-aggregate-idx arg find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (constantly nil))
 
     (dp/find-expr? arg)
     (if-some [idx (u/index-of #(and (dp/find-expr? %)
                                    (= (:fn %) (:fn arg)))
                              find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (constantly nil))
 
     (instance? Variable arg)
     (if-some [idx (u/index-of #(and (instance? Variable %)
                                    (= (:symbol %) (:symbol arg)))
                              find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (u/raise "Having variable " (:symbol arg) " is not a :find variable"
                {:error :query/having :variable (:symbol arg)}))
 

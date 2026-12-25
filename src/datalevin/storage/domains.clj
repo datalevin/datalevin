@@ -23,10 +23,9 @@
 
 (defn- text-domains
   [listed auto]
-  ;; Preserve write order. Auto precedes explicit domains but follows the
-  ;; implicit default.
-  (if-let [domains (seq listed)]
-    (vec (distinct (if auto (cons auto domains) domains)))
+  ;; Append the auto domain unless it already has an explicit position.
+  (if (seq listed)
+    (into [] (distinct) (cond-> (vec listed) auto (conj auto)))
     (cond-> [c/default-domain]
       (and auto
            (not= auto c/default-domain)) (conj auto))))

@@ -16,6 +16,7 @@
    [datalevin.constants :as c]
    [datalevin.kv.encoding :as encoding]
    [datalevin.lmdb :as l]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.txlog.codec :as tcodec]
    [datalevin.util :refer [raise]]
    [datalevin.validate :as vld])
@@ -879,8 +880,9 @@
         (transact-kv-rows* txs dbis txn validate?)))
     (transact-datom-rows-scalar* txs dbis txn validate?))))
 
-(defn ^:redef transact*
+(defn transact*
   [txs ^HashMap dbis txn]
+  (phase/phase! :before-native-write txs)
   (let [storage? (instance? StorageRows txs)
         txs      (if storage? (.-rows ^StorageRows txs) txs)]
    (cond

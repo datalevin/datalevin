@@ -248,6 +248,48 @@
           (is (= :extend-prefix (get-in program [:sink :op])))
           (is (#{:index-join :hash-join} (:kernel (ir/analyze program)))))))))
 
+(deftest posting-membership-uses-the-current-reader
+  (let [schema {:owner {:db/valueType :db.type/ref}
+                :tag   {:db/valueType :db.type/string}
+                :area  {:db/valueType :db.type/string}}
+        form   '[:find ?item
+                 :where [?p :area "a"] [?item :owner ?p] [?item :tag ?v]
+                 [(in ?v ["x" "y"])]]
+        rows   (for [i (range 50)]
+                 {:db/id (+ i 10) :owner (if (< i 10) 1 2)
+                  :tag (nth ["x" "y" "z"] (mod i 3))})
+        before #{[10] [11] [13] [14] [16] [17] [19]}]
+    (with-open [^Closeable conn (d/create-conn nil schema
+                                               {:cache-limit 0 :wal? false})]
+      (d/transact! conn (into [{:db/id 1 :area "a"} {:db/id 2 :area "b"}]
+                              rows))
+      (binding [q/*cache?*     false
+                q/*plan-cache* (LRUCache. 8)]
+        (let [info (d/explain {:run? true} form @conn)
+              join (get-in info [:plan '$ 0 1 :join-ir])]
+          (is (= :posting-membership (:kernel (ir/analyze join))))
+          (is (= [:tag] (:posting-memberships info)))
+          (is (= before (set (:result info)))))
+        (d/with-read-transaction [db conn]
+          (let [writer (future
+                         (d/transact! conn [{:db/id 10 :tag "z"}
+                                            {:db/id 12 :tag "y"}
+                                            {:db/id 54 :tag "x"}])
+                         :done)]
+            (is (= :done (deref writer 10000 :timeout)))
+            (is (= before (set (d/q form db))))))
+        (let [after (conj (disj before [10]) [12])]
+          (is (= after (set (d/q form @conn))))
+          ;; The cached estimate fits, but the postings grew from 34 to 35.
+          (binding [c/posting-membership-limit 34]
+            (let [info (d/explain {:run? true} form @conn)]
+              (is (empty? (:posting-memberships info)))
+              (is (= after (set (:result info))))))
+          (let [project (assoc form 1 '?v)
+                info    (d/explain {:run? true} project @conn)]
+            (is (empty? (:posting-memberships info)))
+            (is (= #{["x"] ["y"]} (set (:result info))))))))))
+
 (deftest contiguous-groups-and-order-are-different-properties
   (let [grouped '{:grouping #{?a ?b}}
         ordered '{:ordering [?b :desc ?a :asc ?c :asc]}]

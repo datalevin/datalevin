@@ -182,25 +182,14 @@
 (def ^:private idoc-index-schema-keys
   [:db.idoc/indexedPaths :db.idoc/excludedPaths])
 
-(defn- validate-embedding-schema-change
-  [store attr old-props new-props]
+(defn- validate-index-schema-change
+  [store attr old-props new-props schema-keys message]
   (when-let [k (some (fn [k]
                        (when (not= (get old-props k) (get new-props k))
                          k))
-                     embedding-schema-keys)]
+                     schema-keys)]
     (when (populated-attribute? store attr)
-      (raise "Embedding schema changes require an explicit rebuild"
-               {:attribute attr :key k}))))
-
-(defn- validate-idoc-index-schema-change
-  [store attr old-props new-props]
-  (when-let [k (some (fn [k]
-                       (when (not= (get old-props k) (get new-props k))
-                         k))
-                     idoc-index-schema-keys)]
-    (when (populated-attribute? store attr)
-      (raise "Idoc path indexing schema changes require an explicit rebuild"
-               {:attribute attr :key k}))))
+      (throw (ex-info message {:attribute attr :key k})))))
 
 (defn validate-schema-mutation
   "Validate schema attribute changes (cardinality, value type, uniqueness)."
@@ -220,8 +209,12 @@
       :db/valueType   (validate-value-type-change store attr v' v)
       :db/unique      (validate-uniqueness-change store lmdb attr v' v)
       :pass-through))
-  (validate-embedding-schema-change store attr old-props new-props)
-  (validate-idoc-index-schema-change store attr old-props new-props))
+  (validate-index-schema-change
+    store attr old-props new-props embedding-schema-keys
+    "Embedding schema changes require an explicit rebuild")
+  (validate-index-schema-change
+    store attr old-props new-props idoc-index-schema-keys
+    "Idoc path indexing schema changes require an explicit rebuild"))
 
 (def ^:private boolean-opts
   #{:validate-data? :auto-entity-time? :closed-schema? :background-sampling?

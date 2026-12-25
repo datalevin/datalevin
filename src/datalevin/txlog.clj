@@ -1558,7 +1558,7 @@
                                                    record))))
         (catch Exception _ false))))))
 
-(defn ^:redef prepare-append-body
+(defn prepare-append-body
   "Serialize canonical rows without assigning their ordered LSN or timestamp.
   Returns independently owned bytes, safe to hand to another thread after the
   encoder's thread-local scratch is reused. Input validation belongs to the
@@ -2177,6 +2177,7 @@
            commit-wait-count-by-reason
            healthy?
            failure]}]
+  (phase/phase! :sync-manager-snapshot nil)
   (let [last-durable-lsn*         (long @last-durable-lsn)
         last-appended-lsn*        (long @last-appended-lsn)
         totals

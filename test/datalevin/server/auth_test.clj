@@ -40,7 +40,7 @@
   (testing "the handlers predicate agrees with the single source"
     (let [privileged?
           (requiring-resolve
-            'datalevin.server.handlers/privileged-server-option-key?)]
+            'datalevin.server.handlers.common/privileged-server-option-key?)]
       (doseq [k auth/privileged-server-option-keys]
         (is (true? (privileged? k)) (str "expected privileged: " k)))
       (is (false? (privileged? :not-a-privileged-option))))))

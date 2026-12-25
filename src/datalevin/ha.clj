@@ -22,6 +22,7 @@
    [datalevin.ha.promotion :as promo]
    [datalevin.ha.publisher :as publisher]
    [datalevin.ha.replication :as repl]
+   [datalevin.ha.replication.remote :as remote]
    [datalevin.ha.snapshot :as snap]
    [datalevin.ha.util :as hu]
    [datalevin.interface :as i]
@@ -51,57 +52,16 @@
     (:endpoint (first (filter #(= node-id (:node-id %))
                               (:ha-members ha-opts))))))
 
-(def ^:private ordered-ha-members hu/ordered-ha-members)
-
-(def ^:private ha-write-admission-lease-margin-ms
-  lease/ha-write-admission-lease-margin-ms)
-
-(def ^:private ha-lease-expired-for-promotion?
-  lease/ha-lease-expired-for-promotion?)
-
-(def ^:private ha-renew-timeout-ms
-  lease/ha-renew-timeout-ms)
-
-(def ^:private long-max2 hu/long-max2)
-
-(def ^:redef sync-ha-snapshot-install-target!
-  snap/sync-ha-snapshot-install-target!)
 (def ha-snapshot-install-marker-path
   snap/ha-snapshot-install-marker-path)
 (def recover-ha-local-store-dir-if-needed!
   snap/recover-ha-local-store-dir-if-needed!)
 (def recover-ha-local-store-if-needed
   #'repl/recover-ha-local-store-if-needed)
-(def ^:redef persist-ha-local-applied-lsn! #'repl/persist-ha-local-applied-lsn!)
-(def ^:redef fresh-ha-local-watermark-snapshot
+(def fresh-ha-local-watermark-snapshot
   #'repl/fresh-ha-local-watermark-snapshot)
-(def ^:redef read-ha-snapshot-payload-lsn #'repl/read-ha-snapshot-payload-lsn)
-(def ^:redef read-ha-local-last-applied-lsn
-  #'repl/read-ha-local-last-applied-lsn)
 (def persist-ha-runtime-local-applied-lsn!
   #'repl/persist-ha-runtime-local-applied-lsn!)
-(def ^:private ha-local-last-applied-lsn #'repl/ha-local-last-applied-lsn)
-(def ^:redef reopen-ha-local-store-from-info
-  #'repl/reopen-ha-local-store-from-info)
-(def ^:private bootstrap-empty-lease? lease/bootstrap-empty-lease?)
-(def ^:redef fetch-ha-endpoint-watermark-lsn
-  #'repl/fetch-ha-endpoint-watermark-lsn)
-(def ^:redef fetch-leader-watermark-lsn #'repl/fetch-leader-watermark-lsn)
-(def ^:redef open-ha-snapshot-remote-store!
-  #'repl/open-ha-snapshot-remote-store!)
-(def ^:redef copy-ha-remote-store!
-  #'repl/copy-ha-remote-store!)
-(def ^:redef unpin-ha-remote-store-backup-floor!
-  #'repl/unpin-ha-remote-store-backup-floor!)
-(def ^:redef close-ha-snapshot-remote-store!
-  #'repl/close-ha-snapshot-remote-store!)
-(def ^:redef fetch-ha-leader-txlog-batch #'repl/fetch-ha-leader-txlog-batch)
-(def ^:redef report-ha-replica-floor! #'repl/report-ha-replica-floor!)
-(def ^:redef clear-ha-replica-floor! #'repl/clear-ha-replica-floor!)
-(def ^:redef fetch-ha-endpoint-snapshot-copy!
-  #'repl/fetch-ha-endpoint-snapshot-copy!)
-(def ^:private normalize-leader-watermark-result
-  #'repl/normalize-leader-watermark-result)
 
 (defn- demote-ha-leader
   [db-name m reason details now-ms]
@@ -175,45 +135,21 @@
     (some? retry-after-ms)
     (assoc :ha-retry-after-ms (long retry-after-ms))))
 
-(defn ^:redef maybe-wait-unreachable-leader-before-pre-cas!
+(defn maybe-wait-unreachable-leader-before-pre-cas!
   ([m lease]
    (maybe-wait-unreachable-leader-before-pre-cas! nil m lease))
   ([deps m lease]
    (promo/maybe-wait-unreachable-leader-before-pre-cas! deps m lease)))
 
-(def ^:private authority-lease-local-deadline-ms
-  auth/authority-lease-local-deadline-ms)
-
-(def ^:private authority-lease-local-deadline-nanos
-  auth/authority-lease-local-deadline-nanos)
-
-(def ^:private control-result-authority-observation?
-  auth/control-result-authority-observation?)
-
-(def ^:private control-result-authority-observation
-  auth/control-result-authority-observation)
-
-(def ^:private apply-authority-observation
-  auth/apply-authority-observation)
-
-(def ^:private apply-authority-read-success
-  auth/apply-authority-read-success)
-
-(def ^:private ha-authority-read-fresh?
-  auth/ha-authority-read-fresh?)
-
-(def ^:private ha-authority-read-failure-details
-  auth/ha-authority-read-failure-details)
-
-(defn ^:redef observe-authority-state
+(defn observe-authority-state
   ([m]
    (auth/observe-authority-state m))
   ([m timeout-ms]
    (auth/observe-authority-state m timeout-ms)))
 
-(defn ^:redef run-ha-fencing-hook
+(defn run-ha-fencing-hook
   [db-name m observed-lease]
-  (if (bootstrap-empty-lease? observed-lease)
+  (if (lease/bootstrap-empty-lease? observed-lease)
     {:ok?      true
      :skipped? true
      :reason   :bootstrap-empty-lease}
@@ -318,7 +254,7 @@
                                                :lease-release lease-release}
                 (hu/ha-now-ms)))))))))
 
-(defn ^:redef run-ha-clock-skew-hook
+(defn run-ha-clock-skew-hook
   [db-name m]
   (clock/run-ha-clock-skew-hook db-name m))
 
@@ -326,13 +262,7 @@
   (fn [f]
     (f)))
 
-(def ^:private ha-clock-skew-promotion-block-reason
-  clock/ha-clock-skew-promotion-block-reason)
-
-(def ^:private ha-clock-skew-promotion-failure-details
-  clock/ha-clock-skew-promotion-failure-details)
-
-(defn ^:redef ha-follower-sync-step
+(defn ha-follower-sync-step
   [db-name m]
   (if (and (= :follower (:ha-role m))
            (:ha-authority m))
@@ -355,21 +285,22 @@
 
 (defn- promotion-deps
   []
-  {:ordered-ha-members-fn                ordered-ha-members
+  {:ordered-ha-members-fn                hu/ordered-ha-members
    :ha-now-ms-fn                         hu/ha-now-ms
    :ha-demotion-draining?-fn             ha-demotion-draining?
    :maybe-wait-unreachable-leader-before-pre-cas-fn
    maybe-wait-unreachable-leader-before-pre-cas!
    :maybe-complete-ha-leader-fencing-fn  maybe-complete-ha-leader-fencing
-   :fetch-leader-watermark-lsn-fn        fetch-leader-watermark-lsn
+   :fetch-leader-watermark-lsn-fn        repl/fetch-leader-watermark-lsn
    :fresh-ha-promotion-local-last-applied-lsn-fn
    repl/fresh-ha-promotion-local-last-applied-lsn
    :ha-member-watermarks-fn              repl/ha-member-watermarks
    :highest-reachable-ha-member-watermark-fn
    repl/highest-reachable-ha-member-watermark
-   :normalize-leader-watermark-result-fn normalize-leader-watermark-result
+   :normalize-leader-watermark-result-fn
+   remote/normalize-leader-watermark-result
    :ha-promotion-lag-guard-fn            repl/ha-promotion-lag-guard
-   :ha-local-last-applied-lsn-fn         ha-local-last-applied-lsn
+   :ha-local-last-applied-lsn-fn         repl/ha-local-last-applied-lsn
    :observe-authority-state-fn           observe-authority-state})
 
 (defn- refresh-ha-clock-skew-state
@@ -388,16 +319,16 @@
 
 (defn- finish-ha-leader-renew
   [db-name m result local-start-ms local-start-nanos]
-  (if (control-result-authority-observation? result)
+  (if (auth/control-result-authority-observation? result)
     (let [observation
-          (control-result-authority-observation
+          (auth/control-result-authority-observation
             m local-start-ms local-start-nanos result)
           {:keys [lease authority-membership-hash
                   db-identity-mismatch? membership-mismatch?]}
           observation
           observed-m (-> m
-                         (apply-authority-observation observation)
-                         apply-authority-read-success)]
+                         (auth/apply-authority-observation observation)
+                         auth/apply-authority-read-success)]
       (cond
         db-identity-mismatch?
         (demote-ha-leader db-name observed-m
@@ -428,16 +359,16 @@
             observed-at-ms
             (or (:observed-at-ms result) (hu/ha-now-ms))]
         (-> m
-            apply-authority-read-success
+            auth/apply-authority-read-success
             (assoc :ha-authority-lease lease
                    :ha-authority-version version
                    :ha-authority-now-ms authority-now-ms
                    :ha-leader-term (:term lease)
                    :ha-lease-local-deadline-ms
-                   (authority-lease-local-deadline-ms
+                   (auth/authority-lease-local-deadline-ms
                      lease authority-now-ms local-start-ms)
                    :ha-lease-local-deadline-nanos
-                   (authority-lease-local-deadline-nanos
+                   (auth/authority-lease-local-deadline-nanos
                      lease authority-now-ms local-start-nanos)
                    :ha-authority-owner-node-id (:leader-node-id lease)
                    :ha-authority-term (:term lease)
@@ -467,7 +398,7 @@
                   now-ms (when-not (integer? (:ha-lease-local-deadline-nanos m))
                            (hu/ha-now-ms))
                   renew-timeout-ms
-                  (ha-renew-timeout-ms m now-ms caller-start-nanos)
+                  (lease/ha-renew-timeout-ms m now-ms caller-start-nanos)
                   {:keys [result local-start-ms local-start-nanos]}
                   (publisher/renew!
                     m (long (or (:ha-leader-last-applied-lsn m) 0))
@@ -661,7 +592,7 @@
               :ha-retry-endpoints
               (into []
                     (comp (remove nil?) (remove s/blank?) (distinct))
-                    (into endpoints (map :endpoint) (ordered-ha-members m)))
+                    (into endpoints (map :endpoint) (hu/ordered-ha-members m)))
               :ha-authoritative-leader-endpoint owner-endpoint
               :ha-authoritative-leader-node-id  owner-node-id
               :retryable?                       true}
@@ -675,15 +606,15 @@
      :ha-clock-skew-last-result      (:ha-clock-skew-last-result m)
      :ha-clock-skew-last-check-ms    (:ha-clock-skew-last-check-ms m)
      :ha-clock-skew-last-observed-ms (:ha-clock-skew-last-observed-ms m)}
-    (let [skew-reason (ha-clock-skew-promotion-block-reason m now-ms)]
+    (let [skew-reason (clock/ha-clock-skew-promotion-block-reason m now-ms)]
       (cond
         skew-reason
         {:reason skew-reason
-         :ha-clock-skew-error (ha-clock-skew-promotion-failure-details
+         :ha-clock-skew-error (clock/ha-clock-skew-promotion-failure-details
                                 m now-ms)}
 
-        (not (ha-authority-read-fresh? m now-ms))
-        (let [failure (ha-authority-read-failure-details m now-ms)]
+        (not (auth/ha-authority-read-fresh? m now-ms))
+        (let [failure (auth/ha-authority-read-failure-details m now-ms)]
           (assoc failure :reason (:reason failure)
                          :ha-authority-read-error failure
                          :retryable? true))
@@ -723,7 +654,7 @@
   [m now-ms]
   (let [deadline-nanos (:ha-lease-local-deadline-nanos m)
         deadline-ms    (:ha-lease-local-deadline-ms m)
-        margin-ms      (ha-write-admission-lease-margin-ms m)
+        margin-ms      (lease/ha-write-admission-lease-margin-ms m)
         now-nanos      (when (integer? deadline-nanos) (hu/ha-now-nanos))
         leader-term    (:ha-leader-term m)
         authority-term (:ha-authority-term m)]
@@ -799,8 +730,8 @@
                :message (ex-message e)
                :data (ex-data e)}})))
 
-(defn start-ha-authority
-  [db-name ha-opts]
+(defn ^:no-doc start-ha-authority-with!
+  [start! db-name ha-opts]
   (let [validation-opts
         (cond-> ha-opts
           (nil? (get-in ha-opts [:ha-control-plane :rpc-timeout-ms]))
@@ -842,9 +773,9 @@
         (long (or (:ha-follower-target-batch-bytes ha-opts)
                   c/*ha-follower-target-batch-bytes*))
         follower-persist-every-batches
-        (long-max2 1
-                   (long (or (:ha-follower-persist-every-batches ha-opts)
-                             c/*ha-follower-persist-every-batches*)))
+        (hu/long-max2 1
+                      (long (or (:ha-follower-persist-every-batches ha-opts)
+                                c/*ha-follower-persist-every-batches*)))
         follower-persist-interval-ms
         (max 0
              (long (or (:ha-follower-persist-interval-ms ha-opts)
@@ -858,7 +789,7 @@
         probe-executor     (repl/new-ha-probe-executor db-name)
         authority          (ctrl/new-authority cp)]
     (try
-      (ctrl/start-authority! authority)
+      (start! authority)
       (when (or (nil? db-identity) (s/blank? db-identity))
         (raise "HA db identity is missing for consensus mode"
                {:error   :ha/missing-db-identity
@@ -891,16 +822,16 @@
                       :authority-lease   lease}))
 
             lease-local-deadline-ms
-            (authority-lease-local-deadline-ms
+            (auth/authority-lease-local-deadline-ms
               lease authority-now-ms local-start-ms)
             lease-local-deadline-nanos
-            (authority-lease-local-deadline-nanos
+            (auth/authority-lease-local-deadline-nanos
               lease authority-now-ms local-start-nanos)
             local-authority-owner?
             (and init-ok?
                  lease
                  (= node-id (:leader-node-id lease))
-                 (not (ha-lease-expired-for-promotion?
+                 (not (lease/ha-lease-expired-for-promotion?
                         {:ha-clock-skew-budget-ms
                          clock-skew-budget-ms}
                         lease
@@ -910,7 +841,7 @@
             (and lease
                  (integer? (:leader-node-id lease))
                  (not= node-id (:leader-node-id lease))
-                 (not (ha-lease-expired-for-promotion?
+                 (not (lease/ha-lease-expired-for-promotion?
                         {:ha-clock-skew-budget-ms clock-skew-budget-ms}
                         lease
                         observed-at-ms))
@@ -1014,6 +945,10 @@
         (cache/stop-ha-client-cache-state! db-name client-cache-state)
         (repl/stop-ha-probe-executor! db-name probe-executor)
         (throw e)))))
+
+(defn start-ha-authority
+  [db-name ha-opts]
+  (start-ha-authority-with! ctrl/start-authority! db-name ha-opts))
 
 (defn stop-ha-authority
   [db-name m]

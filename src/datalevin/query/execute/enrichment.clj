@@ -17,6 +17,7 @@
    [datalevin.inline
     :refer [assoc]]
    [datalevin.parser :as dp]
+   [datalevin.query.access :refer [finite-limit?]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -288,8 +289,7 @@
         limit     (:qlimit parsed-q)]
     (if (and (adaptive-limit-query? parsed-q)
              (seq (:qorder parsed-q))
-             (some? limit)
-             (not= -1 limit)
+             (finite-limit? limit)
              (pos? (long limit))
              (= (count find-vars) (count (distinct find-vars))))
       (let [projected     (set find-vars)

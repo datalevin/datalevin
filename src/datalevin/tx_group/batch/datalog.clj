@@ -174,11 +174,15 @@
             (s/transfer store raw))
           committed    (db/transfer current committed-store)]
       (doseq [entry (.entrySet connections)]
-        (let [conn  (.getKey ^java.util.Map$Entry entry)
+        (let [conn   (.getKey ^java.util.Map$Entry entry)
               {:keys [before publications]}
               (.getValue ^java.util.Map$Entry
                          entry)
-              after (db/carry-runtime-opts committed before)]
+              reader (s/batch-reader committed-store (:store before))
+              view   (if (identical? reader committed-store)
+                       committed
+                       (db/transfer committed reader))
+              after  (db/carry-runtime-opts view before)]
           (reset! conn after)
           (doseq [publication publications] (vreset! publication after))))
       (db/adopt-current-db! committed)

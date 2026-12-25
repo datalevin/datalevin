@@ -567,6 +567,33 @@
   [^String prefix]
   [(prefix-lower-bound prefix) [:open (prefix-successor prefix)]])
 
+(defn- contains-literal [v arm]
+  (when (and (seq? arm)
+             (= 3 (count arm))
+             (= 'like (first arm))
+             (= v (second arm))
+             (string? (nth arm 2)))
+    (when-let [[_ ^String s] (re-matches #"%([^!_%]{3,})%" (nth arm 2))]
+      (when (every? #(<= 32 (int %) 126) s)
+        (.getBytes s StandardCharsets/US_ASCII)))))
+
+(defn- like-union-filter
+  "Each arm must contain its literal. Never bypass an earlier residual
+  that could raise an error or call user code."
+  [{:keys [pred]} arms v]
+  (when (and (<= 2 (count arms) 4)
+             (or (nil? pred)
+                 (when-let [forms (::residuals (meta pred))]
+                   (every? #(and (seq? %)
+                                 (= 3 (count %))
+                                 (= 'not= (first %))
+                                 (= v (second %))
+                                 (string? (nth % 2)))
+                           forms))))
+    (let [literals (mapv #(contains-literal v %) arms)]
+      (when (every? some? literals)
+        (into-array (class (first literals)) literals)))))
+
 (defn- like-union-ranges
   "An OR can restrict a string scan only if every arm supplies a bound."
   [helpers source m arms v]
@@ -615,11 +642,14 @@
       (or (when (= f 'or)
             (when-let [values (equality-union-values pred v)]
               (point-ranges helpers source m values false)))
-          (let [m (push-residual m pred (nested-pred helpers f args v))]
-            (if-let [ranges (when (= f 'or)
-                              (like-union-ranges helpers source m args v))]
-              (apply add-range m ranges)
-              m)))
+          (let [scan (push-residual m pred (nested-pred helpers f args v))]
+            (if (= f 'or)
+              (if-let [ranges (like-union-ranges helpers source m args v)]
+                (apply add-range scan ranges)
+                (if-let [literals (like-union-filter m args v)]
+                  (update scan :pred vary-meta assoc ::qpred/literals literals)
+                  scan))
+              scan)))
       (case f
         (< <= > >=)
         (let [vt (when (exact-inequality-shape? v args)

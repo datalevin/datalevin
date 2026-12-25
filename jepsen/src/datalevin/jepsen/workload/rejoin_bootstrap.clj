@@ -91,15 +91,16 @@
 (defn- local-leader-register-values
   [test key-count timeout-ms]
   (let [cluster-id (:datalevin/cluster-id test)
+        wait!      (get test ::wait-for-leader! local/wait-for-single-leader!)
+        query      (get test ::query local/local-query)
+        diagnose   (get test ::diagnose node-diagnostics)
         deadline   (+ (System/currentTimeMillis) (long timeout-ms))]
     (loop [last-unavailable nil]
       (let [remaining-ms     (long (max 1 (- deadline
                                              (System/currentTimeMillis))))
-            {:keys [leader]} (local/wait-for-single-leader! cluster-id
-                                                            remaining-ms)
-            rows             (local/local-query cluster-id
-                                                leader
-                                                register-rows-query)]
+            {:keys [leader]} (wait! cluster-id remaining-ms)
+            rows             (query cluster-id leader
+                                    register-rows-query)]
         (if (= ::local/unavailable rows)
           (if (< (System/currentTimeMillis) deadline)
             (do
@@ -109,8 +110,7 @@
                                 (- deadline
                                    (System/currentTimeMillis))))))
               (recur {:leader leader
-                      :node-diagnostics (node-diagnostics cluster-id
-                                                          leader)}))
+                      :node-diagnostics (diagnose cluster-id leader)}))
             (throw
               (ex-info "Unable to read register values from local Jepsen leader"
                        (merge {:cluster-id cluster-id
@@ -215,8 +215,8 @@
                            :previous-failures last-errors})))))))
 
 (defn- register-state-reader
-  [cluster-id restarted-set logical-node]
-  (if (and (true? (:remote? (local/cluster-state cluster-id)))
+  [remote? restarted-set logical-node]
+  (if (and (true? remote?)
            (contains? restarted-set logical-node))
     remote-node-register-state
     in-process-node-register-state))
@@ -327,8 +327,9 @@
   ([test key-count]
    (leader-register-values test key-count converge-timeout-ms))
   ([test key-count timeout-ms]
-   (let [cluster-id (:datalevin/cluster-id test)]
-     (if (true? (:remote? (local/cluster-state cluster-id)))
+   (let [cluster-id (:datalevin/cluster-id test)
+         state      (get test ::cluster-state local/cluster-state)]
+     (if (true? (:remote? (state cluster-id)))
        (workload.util/with-retrying-leader-conn
          :bootstrap
          test
@@ -819,17 +820,19 @@
    (retrying-force-snapshot-bootstrap!
     test
     key-count
+    converge-timeout-ms
     (fn [test key-count _timeout-ms]
       (force-snapshot-bootstrap! test key-count))))
-  ([test key-count bootstrap-fn]
+  ([test key-count timeout-ms bootstrap-fn]
    (with-retrying-bootstrap-gap!
-     converge-timeout-ms
+     timeout-ms
      (fn [remaining-ms]
        (bootstrap-fn test key-count remaining-ms)))))
 
 (defn- post-bootstrap-convergence-result
   [test key-count bootstrap-result timeout-ms]
   (let [cluster-id       (:datalevin/cluster-id test)
+        remote?          (:remote? (local/cluster-state cluster-id))
         restarted-nodes  (:restarted-nodes bootstrap-result)
         restarted-set    (set restarted-nodes)
         {:keys [leader]} (local/wait-for-single-leader! cluster-id
@@ -853,7 +856,7 @@
                            expected-values
                            timeout-ms
                            (fn [test logical-node key-count]
-                             ((register-state-reader cluster-id
+                             ((register-state-reader remote?
                                                      restarted-set
                                                      logical-node)
                               test
@@ -871,10 +874,11 @@
      test
      key-count
      bootstrap-result
-     post-bootstrap-convergence-result))
-  ([test key-count bootstrap-result post-converge-fn]
-   (with-retrying-bootstrap-gap!
      converge-timeout-ms
+     post-bootstrap-convergence-result))
+  ([test key-count bootstrap-result timeout-ms post-converge-fn]
+   (with-retrying-bootstrap-gap!
+     timeout-ms
      (fn [remaining-ms]
        (post-converge-fn test
                          key-count

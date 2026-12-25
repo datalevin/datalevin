@@ -31,7 +31,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util List Comparator Collection Map Arrays Iterator]
-   [datalevin.utl QueryKey QueryKey$KeyMap TupleSort]
+   [datalevin.utl BufOps QueryKey QueryKey$KeyMap TupleSort]
    [java.util.concurrent ExecutionException ForkJoinPool ForkJoinWorkerThread]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
@@ -288,12 +288,33 @@
       (visit-ave-interval lmdb vt interval (ave-key-range aid vt interval)
                           sample-indices work))))
 
+(defn- possible-string-match?
+  "Only reject inline strings. A giant key may omit the matching suffix."
+  [^ByteBuffer key ^objects literals]
+  (let [end (- (.limit key) 2)]
+    (or (not= c/normal (b/avg->giant-id key))
+        (not= c/type-string (.get key 4))
+        (loop [i 0]
+          (and (< i (alength literals))
+               (or (BufOps/contains key 5 end (aget literals i))
+                   (recur (inc i))))))))
+
 (defn ave-tuple-visitor
   "Return a visitor that adds one tuple per AVE entry to out. Read the entity
   first: decoding a giant value or running a predicate can reuse cursor
   buffers."
   [lmdb ^Collection out vpred get-v?]
   (cond
+    (::qpred/literals (meta vpred))
+    (let [literals (::qpred/literals (meta vpred))]
+      (fn [kv]
+        (let [key (lmdb/k kv)]
+          (when (possible-string-match? key literals)
+            (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
+                  v (idx/avg-buffer->v lmdb key)]
+              (when (vpred v)
+                (.add out (object-array (if get-v? [e v] [e])))))))))
+
     (and vpred
          get-v?)
     (fn [kv]

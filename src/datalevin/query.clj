@@ -277,12 +277,21 @@
               (binding [qresolve/*resolver-mode* mode]
                 (enc/write-value! out (execute inputs false))))))))))
 
+(defn- run-prepared-point
+  "Reuse matching cache bindings. Every invocation still pins its read view."
+  [parsed-q inputs execute]
+  (if (and (identical? qcache/*query-cache* *query-cache*)
+           (identical? qo/*plan-cache* *plan-cache*)
+           (or *cache?* (not qcache/*cache?*)))
+    (qcache/run-query parsed-q inputs execute)
+    (run-native-query parsed-q inputs execute)))
+
 (defn- result-reader
   [parsed-q]
-  (let [execute       (qcache/prepare-result-reader parsed-q run-native-query)
-        encoded-point (point/prepared-executor
-                        parsed-q (point/point-lookup-projection-shape parsed-q)
-                        true)
+  (let [shape         (point/point-lookup-projection-shape parsed-q)
+        execute       (qcache/prepare-result-reader
+                        parsed-q (if shape run-prepared-point run-native-query))
+        encoded-point (point/prepared-executor parsed-q shape true)
         encoded-range (ordered-range/prepared-encoded-executor parsed-q)
         expected      (count (:qin parsed-q))]
     (fn [db inputs encoded?]
@@ -344,7 +353,11 @@
       (prepared/prepared-read
         (fn [inputs]
           (check-query-input-count! inputs expected)
-          (reader db (into [db] inputs) false))))))
+          (reader db (case expected
+                       0 [db]
+                       1 [db (nth inputs 0)]
+                       (into [db] inputs))
+                  false))))))
 
 (defn ^:no-doc q-nested
   "Execute a query invoked by the query-language `q` function without sharing

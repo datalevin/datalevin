@@ -208,22 +208,13 @@
                                      (when add? (peek (nth op 1)))))))))
         batches))))
 
-(defn- add-fulltext-batches!
-  [engine ^FastList entries]
+(defn- apply-fulltext-batches!
+  [write! engine ^FastList entries]
   (let [n (long (.size entries))]
     (loop [start (long 0)]
       (when (< start n)
         (let [end (long (min n (+ start max-fulltext-batch-size)))]
-          (s/add-docs engine (.subList entries (int start) (int end)))
-          (recur end))))))
-
-(defn- transact-fulltext-batches!
-  [engine ^FastList entries]
-  (let [n (long (.size entries))]
-    (loop [start (long 0)]
-      (when (< start n)
-        (let [end (long (min n (+ start max-fulltext-batch-size)))]
-          (s/transact-docs engine (.subList entries (int start) (int end)))
+          (write! engine (.subList entries (int start) (int end)))
           (recur end))))))
 
 (defn fulltext-index
@@ -239,10 +230,9 @@
                               (not add-only?))
                        (coalesced-fulltext-batches search-engines ft-ds)
                        (fulltext-batches search-engines ft-ds add-only?))
-           apply!    (if add-only? add-fulltext-batches!
-                       transact-fulltext-batches!)]
+           write!    (if add-only? s/add-docs s/transact-docs)]
        (doseq [[engine entries] batches]
-         (apply! engine entries))))))
+         (apply-fulltext-batches! write! engine entries))))))
 
 (defn- apply-vector-op!
   [vector-indices res]

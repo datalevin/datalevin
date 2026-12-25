@@ -1271,9 +1271,13 @@
         (.put pending-terms term pending)
         pending)))
 
+(defn- current-max-weight
+  [^PendingTerm pending]
+  (aget ^doubles (.-max-weight pending) 0))
+
 (defn- pending-max-weight
   [^PendingTerm pending ^IntShortHashMap norms
-  ^IntShortHashMap added-norms]
+   ^IntShortHashMap added-norms]
   (if (aget ^booleans (.-recompute pending) 0)
     (let [^SparseIntArrayList postings (.-postings pending)
           indices
@@ -1292,16 +1296,34 @@
             (recur (if (< max-weight weight) weight max-weight)
                    (unchecked-inc-int item-idx)))
           max-weight)))
-    (aget ^doubles (.-max-weight pending) 0)))
+    (current-max-weight pending)))
+
+(defn- flush-pending-terms!
+  "Write terms with the document batch, then publish new term IDs."
+  [^SearchEngine engine ^HashMap pending-terms ^FastList txs max-weight]
+  (let [terms-dbi  (.-terms-dbi engine)
+        terms      ^SpillableMap (.-terms engine)
+        dictionary ^TermDictionary (.-dictionary engine)]
+    (doseq [^Map$Entry kv (.entrySet pending-terms)]
+      (let [^PendingTerm pending (.getValue kv)
+            info                 [(.-id pending) (max-weight pending)
+                                  (.-postings pending)]]
+        (.add txs (l/kv-tx :put terms-dbi (.getKey kv) info
+                           :string :term-info))))
+    (when-not (.isEmpty txs)
+      (transact-kv (.-lmdb engine) txs)
+      (doseq [^Map$Entry kv (.entrySet pending-terms)]
+        (let [^PendingTerm pending (.getValue kv)]
+          (when (.-fresh pending)
+            (.put terms (.-id pending) (.getKey kv))
+            (.put dictionary (.getKey kv) (.-id pending))))))))
 
 (defn ^:no-doc add-docs
   "Add a batch of unchecked `[doc-ref doc-text]` object arrays in one LMDB
   transaction. Intended for synchronous secondary indexing."
   [^SearchEngine engine ^List docs]
   (with-document-write-lock (.-lmdb engine) (.-docs engine) engine
-    (let [terms-dbi       (.-terms-dbi engine)
-          positions-dbi   (.-positions-dbi engine)
-          terms           ^SpillableMap (.-terms engine)
+    (let [positions-dbi   (.-positions-dbi engine)
           docs-map        ^SpillableMap (.-docs engine)
           norms           ^IntShortHashMap (.-norms engine)
           index-position? (.-index-position? engine)
@@ -1346,25 +1368,10 @@
                   (.add txs (l/kv-tx :put (.-docs-dbi engine) doc-ref doc-info
                                      :data :doc-info))
                   (.add new-docs [doc-id doc-ref unique]))))))
-        (doseq [^Map$Entry kv (.entrySet pending-terms)]
-          (let [term                 (.getKey kv)
-                ^PendingTerm pending (.getValue kv)]
-            (.add txs (l/kv-tx :put terms-dbi term
-                               [(.-id pending)
-                                (aget ^doubles (.-max-weight pending) 0)
-                                (.-postings pending)]
-                               :string :term-info))))
-        (when-not (.isEmpty txs)
-          (transact-kv (.-lmdb engine) txs)
-          (doseq [^Map$Entry kv (.entrySet pending-terms)]
-            (let [^PendingTerm pending (.getValue kv)]
-              (when (.-fresh pending)
-                (.put terms (.-id pending) (.getKey kv))
-                (.put ^TermDictionary (.-dictionary engine) (.getKey kv)
-                      (.-id pending)))))
-          (doseq [[doc-id doc-ref unique] new-docs]
-            (.put docs-map doc-id doc-ref)
-            (.put norms doc-id unique)))
+        (flush-pending-terms! engine pending-terms txs current-max-weight)
+        (doseq [[doc-id doc-ref unique] new-docs]
+          (.put docs-map doc-id doc-ref)
+          (.put norms doc-id unique))
         :docs-added
         (finally
           (invalidate-cache! engine))))))
@@ -1374,8 +1381,7 @@
   transaction. Intended for synchronous secondary indexing."
   [^SearchEngine engine ^List ops]
   (with-document-write-lock (.-lmdb engine) (.-docs engine) engine
-    (let [terms-dbi         (.-terms-dbi engine)
-          positions-dbi     (.-positions-dbi engine)
+    (let [positions-dbi     (.-positions-dbi engine)
           rawtext-dbi       (.-rawtext-dbi engine)
           terms             ^SpillableMap (.-terms engine)
           docs-map          ^SpillableMap (.-docs engine)
@@ -1470,30 +1476,16 @@
                   (.add deleted-refs doc-ref)
                   (.add deleted-refs stored-ref)
                   (.add state-actions [:delete doc-id]))))))
-        (doseq [^Map$Entry kv (.entrySet pending-terms)]
-          (let [term                 (.getKey kv)
-                ^PendingTerm pending (.getValue kv)]
-            (.add txs (l/kv-tx :put terms-dbi term
-                               [(.-id pending)
-                                (pending-max-weight pending norms added-norms)
-                                (.-postings pending)]
-                               :string :term-info))))
-        (when-not (.isEmpty txs)
-          (transact-kv (.-lmdb engine) txs)
-          (doseq [^Map$Entry kv (.entrySet pending-terms)]
-            (let [^PendingTerm pending (.getValue kv)]
-              (when (.-fresh pending)
-                (.put terms (.-id pending) (.getKey kv))
-                (.put ^TermDictionary (.-dictionary engine) (.getKey kv)
-                      (.-id pending)))))
-          (doseq [action state-actions]
-            (let [kind   (nth action 0)
-                  doc-id (nth action 1)]
-              (if (identical? kind :add)
-                (do (.put docs-map doc-id (nth action 2))
-                    (.put norms doc-id (nth action 3)))
-                (do (.remove docs-map doc-id)
-                    (.remove norms doc-id))))))
+        (flush-pending-terms! engine pending-terms txs
+                              #(pending-max-weight % norms added-norms))
+        (doseq [action state-actions]
+          (let [kind   (nth action 0)
+                doc-id (nth action 1)]
+            (if (identical? kind :add)
+              (do (.put docs-map doc-id (nth action 2))
+                  (.put norms doc-id (nth action 3)))
+              (do (.remove docs-map doc-id)
+                  (.remove norms doc-id)))))
         :docs-transacted
         (finally
           (invalidate-cache! engine))))))

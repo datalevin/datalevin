@@ -12,6 +12,7 @@
   (:require
    [clojure.java.io :as io]
    [datalevin.buffer :as bf]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.txlog.codec :as codec]
    [datalevin.txlog.segment :as seg]
    [datalevin.util :as u])
@@ -71,6 +72,7 @@
 (defn read-meta-file
   [^String path]
   (when path
+    (phase/phase! :before-meta-read path)
     (let [f (io/file path)]
       (when (.exists f)
         (with-open [^FileChannel ch (FileChannel/open

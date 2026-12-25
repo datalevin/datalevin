@@ -12,6 +12,7 @@
    [datalevin.kv.snapshot :as snapshot]
    [datalevin.kv.scheduler :as scheduler]
    [datalevin.kv.txlog :as kvtx]
+   [datalevin.kv.txlog.watermarks :as wm]
    [datalevin.lmdb :as l]
    [datalevin.tx-group.batch :as batch]
    [datalevin.tx-group.batch.charge :as charge]
@@ -576,16 +577,16 @@
                                         {:operation :clear-dbi
                                          :txlog-lsn (append/last-lsn token)}))))
                                 %)
-                 :watermarks #(kvtx/txlog-watermarks raw)
-                 :last-applied-lsn #(kvtx/local-applied-lsn raw)
+                 :watermarks #(wm/txlog-watermarks raw)
+                 :last-applied-lsn #(wm/local-applied-lsn raw)
                  :force! #(kvtx/with-write-txn-lock-before-runtime-txlog-state
                             raw (fn [] (assoc (kvtx/txlog-force-sync! state)
                                               :watermarks
-                                              (kvtx/txlog-watermarks-map
+                                              (wm/txlog-watermarks-map
                                                 raw state))))
                  :snapshot!
                    #(kvtx/with-write-txn-lock-before-runtime-txlog-state
-                      raw (fn [] (kvtx/create-snapshot-now! raw)))
+                      raw (fn [] (snapshot/create-snapshot-now! raw)))
                  :snapshots #(snapshot/list-snapshot-entries raw)
                  :scheduler-state #(scheduler/snapshot-scheduler-state-map raw)
                  :unsupported! (fn [op]

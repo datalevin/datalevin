@@ -27,28 +27,12 @@
    [java.nio.channels ClosedByInterruptException]
    [java.util UUID]))
 
-(def ^:private long-max2 hu/long-max2)
-(def ^:private long-max4 hu/long-max4)
-(def ^:private long-min2 hu/long-min2)
-
 (defn- interrupted-message?
   [message]
   (and (string? message)
        (or (s/includes? message "java.lang.InterruptedException")
            (s/includes? message
                         "java.nio.channels.ClosedByInterruptException"))))
-
-(def ^:private sync-ha-snapshot-install-target!
-  snap/sync-ha-snapshot-install-target!)
-(def ^:private copy-dir-contents! snap/copy-dir-contents!)
-(def ^:private write-ha-snapshot-install-marker!
-  snap/write-ha-snapshot-install-marker!)
-(def ^:private delete-ha-snapshot-install-marker!
-  snap/delete-ha-snapshot-install-marker!)
-(def ^:private recover-ha-local-snapshot-install!
-  snap/recover-ha-local-snapshot-install!)
-(def ^:private close-ha-local-store! snap/close-ha-local-store!)
-(def ^:private open-ha-store-dbis! snap/open-ha-store-dbis!)
 
 (defn- interrupted-error?
   [e]
@@ -121,7 +105,7 @@
   (let [lsn           (long (max 0 (long (or lsn 0))))
         authority-lsn (authority-confirmed-lsn lease)]
     (if (pos? (long authority-lsn))
-      (long-min2 lsn authority-lsn)
+      (hu/long-min2 lsn authority-lsn)
       lsn)))
 
 (defn- ha-local-contiguous-txlog-tail
@@ -161,16 +145,16 @@
             persisted-floor-lsn :persisted-lsn}
            (store/fresh-ha-local-watermark-snapshot m kv-store)
            materialized-floor-lsn
-           (long-max2 materialized-lsn payload-lsn)
+           (hu/long-max2 materialized-lsn payload-lsn)
            candidate-floor-lsn-raw
-           (long-max4 materialized-floor-lsn
-                      persisted-floor-lsn
-                      watermark-lsn
-                      payload-lsn)
+           (hu/long-max4 materialized-floor-lsn
+                         persisted-floor-lsn
+                         watermark-lsn
+                         payload-lsn)
            candidate-floor-lsn
            (long (if (integer? trusted-max-lsn)
-                   (long-min2 candidate-floor-lsn-raw
-                              (long trusted-max-lsn))
+                   (hu/long-min2 candidate-floor-lsn-raw
+                                 (long trusted-max-lsn))
                    candidate-floor-lsn-raw))
            records
            (ha-local-contiguous-txlog-tail
@@ -183,13 +167,13 @@
            tail-complete?
            (>= tail-last-lsn candidate-floor-lsn)
            verified-materialized-lsn
-           (long-max4 materialized-floor-lsn
-                      tail-last-lsn
-                      payload-lsn
-                      0)
+           (hu/long-max4 materialized-floor-lsn
+                         tail-last-lsn
+                         payload-lsn
+                         0)
            verified-floor-lsn
-           (long (long-min2 candidate-floor-lsn
-                            verified-materialized-lsn))]
+           (long (hu/long-min2 candidate-floor-lsn
+                               verified-materialized-lsn))]
        {:verified-floor-lsn      verified-floor-lsn
         :materialized-floor-lsn  materialized-floor-lsn
         :persisted-floor-lsn     persisted-floor-lsn
@@ -276,7 +260,7 @@
                               reopen-info)
                        (store/with-ha-local-store-swap
                          #(do
-                            (close-ha-local-store! m)
+                            (snap/close-ha-local-store! m)
                             (store/reopen-ha-local-store-from-info
                               m reopen-info)))
                        m)]
@@ -343,8 +327,8 @@
           ;; The snapshot LSN is a retention marker, not proof that all
           ;; datalog payload through that LSN is already materialized.
           materialized-last-lsn (long (or payload-last-lsn 0))
-          install-last-lsn      (long-max2 materialized-last-lsn
-                                           (or txlog-last-lsn 0))]
+          install-last-lsn      (hu/long-max2 materialized-last-lsn
+                                              (or txlog-last-lsn 0))]
       (when (< install-last-lsn (long required-lsn))
         (raise
           "HA snapshot copy payload is older than the required follower floor"
@@ -391,31 +375,31 @@
         (store/with-ha-local-store-swap
           (fn []
             (try
-              (close-ha-local-store! m)
+              (snap/close-ha-local-store! m)
               (st/retire-shared-local-store! env-dir)
               (when (u/file-exists backup-dir)
                 (u/delete-files backup-dir))
               (when (u/file-exists stage-dir)
                 (u/delete-files stage-dir))
-              (write-ha-snapshot-install-marker!
+              (snap/write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :backup-moving))
               (snap/move-payload! env-dir backup-dir)
-              (write-ha-snapshot-install-marker!
+              (snap/write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :backup-moved))
-              (copy-dir-contents! snapshot-dir stage-dir)
-              (sync-ha-snapshot-install-target! stage-dir)
-              (write-ha-snapshot-install-marker!
+              (snap/copy-dir-contents! snapshot-dir stage-dir)
+              (snap/sync-ha-snapshot-install-target! stage-dir)
+              (snap/write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :snapshot-staged))
               (snap/move-payload! stage-dir env-dir)
               (u/delete-files stage-dir)
-              (sync-ha-snapshot-install-target! env-dir)
-              (let [new-store (open-ha-store-dbis!
+              (snap/sync-ha-snapshot-install-target! env-dir)
+              (let [new-store (snap/open-ha-store-dbis!
                                 (st/open env-dir nil open-opts))
                     new-db    (db/new-db new-store)]
-                (delete-ha-snapshot-install-marker! env-dir)
+                (snap/delete-ha-snapshot-install-marker! env-dir)
                 (when (u/file-exists backup-dir)
                   (u/delete-files backup-dir))
                 {:ok?   true
@@ -446,13 +430,13 @@
                           :message (ex-message e)
                           :data    (ex-data e)}})
                     (try
-                      (recover-ha-local-snapshot-install! env-dir)
+                      (snap/recover-ha-local-snapshot-install! env-dir)
                       (log/warn
                         e (clojure.core/str
                             "HA follower snapshot install failed; restored l"
                             "ocal store")
                         log-context)
-                      (let [restored-store (open-ha-store-dbis!
+                      (let [restored-store (snap/open-ha-store-dbis!
                                              (st/open env-dir nil open-opts))
                             restored-db    (db/new-db restored-store)]
                         {:ok?   false
@@ -655,11 +639,11 @@
                        ;; below rows already materialized in the copied
                        ;; payload, or bootstrap will try to replay records
                        ;; that are already queryable in the snapshot.
-                       (long-max2
+                       (hu/long-max2
                          materialized-floor-lsn
                          (cap-lsn-to-authority
                            lease
-                           (long-max2
+                           (hu/long-max2
                              materialized-floor-lsn
                              manifest-txlog-lsn)))
 

@@ -18,6 +18,8 @@
    [datalevin.query.access :as access]
    [datalevin.query.access.ave :as ave]
    [datalevin.query.access.function :as function]
+   [datalevin.query.aggregate :as aggregate]
+   [datalevin.query.cache :as cache]
    [datalevin.query.execute :as execute]
    [datalevin.query.execute.column-top-k :as column]
    [datalevin.query.execute.fused-aggregate :as fused]
@@ -175,6 +177,38 @@
           program (verify-program plan :point-lookup-projection)]
       (is (= #{[1]} (:result plan)))
       (is (nil? (ir/analyze (assoc-in program [:input :entity] '?other)))))))
+
+(deftest prepared-tuple-reads-current-input-and-cache-settings
+  (with-open [^Closeable conn
+              (d/create-conn nil {:id {:db/unique :db.unique/identity}
+                                  :x  {:db/valueType :db.type/long}
+                                  :b  {:db/valueType :db.type/boolean}})]
+    (d/transact! conn [{:id "a" :x 1 :b false} {:id "b" :x 2 :b true}])
+    (let [read-pair (d/prepare-q
+                      @conn '[:find [?b ?x] :in $ ?id
+                              :where [?e :id ?id] [?e :x ?x] [?e :b ?b]])]
+      (doseq [[outer inner] [[true true] [false true] [false false]]]
+        (binding [query/*cache?* outer
+                  cache/*cache?* inner]
+          (is (= [false 1] (read-pair ["a"])))
+          (is (= [true 2] (read-pair ["b"])))
+          (is (nil? (read-pair ["missing"])))
+          (is (thrown? Exception (read-pair [])))
+          (is (= inner cache/*cache?*)))))))
+
+(deftest having-reads-the-current-group
+  (let [parsed (dp/parse-query
+                 '[:find ?g (sum ?x) :with ?e
+                   :having [(> (sum ?x) 10)] [(< ?g 3)]
+                   :where [?e :group ?g] [?e :value ?x]])
+        accept (aggregate/compile-having
+                 (:qhaving parsed) (dp/find-elements (:qfind parsed)))
+        row    (object-array 2)]
+    (doseq [values [[1 11] [2 10] [3 12] [1 nil] [2 15]]]
+      (aset row 0 (first values))
+      (aset row 1 (second values))
+      (is (= (boolean (accept values)) (boolean (accept row))
+             (contains? #{[1 11] [2 15]} values))))))
 
 (deftest bound-programs-retain-input-correlations
   (let [schema {:k {:db/valueType :db.type/long

@@ -11,7 +11,7 @@
   "Portable prepared definitions. Only source data and parameter paths cross
   the wire; compiled metadata and execution operands stay on their owner."
   (:require
-   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.prepared :as rows]
    [datalevin.db.tx.plan :as plan]
    [datalevin.client-op :as cop]
    [datalevin.db.tx.template :as template]
@@ -142,7 +142,7 @@
           (when-not (and
                       (container? value)
                       (if (map? value)
-                        (and (compile/prepared-literal? k)
+                        (and (rows/prepared-literal? k)
                              (contains? value k))
                         (and (integer? k)
                              (not (neg? (long (compare k 0))))

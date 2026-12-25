@@ -31,18 +31,15 @@
    [datalevin.interface IStore]
    [java.util.concurrent Callable]))
 
-(def effective-ha-runtime-local-opts hu/effective-ha-runtime-local-opts)
-(def merge-ha-runtime-local-opts hu/merge-ha-runtime-local-opts)
-
 (def ^:dynamic *ha-current-state-fn*
   (fn []
     nil))
 
 (declare with-store-runtime-bindings)
 
-(def ^:redef ha-local-watermark-snapshot-key
+(def ha-local-watermark-snapshot-key
   store/ha-local-watermark-snapshot-key)
-(def ^:redef fresh-ha-local-watermark-snapshot
+(def fresh-ha-local-watermark-snapshot
   store/fresh-ha-local-watermark-snapshot)
 
 (defn- raw-local-kv-store
@@ -53,7 +50,7 @@
   [m]
   (store/explicit-raw-local-kv-store m))
 
-(defn- ^:redef persist-ha-local-applied-lsn!
+(defn- persist-ha-local-applied-lsn!
   [m applied-lsn]
   (with-store-runtime-bindings
     #(store/persist-ha-local-applied-lsn! m applied-lsn)))
@@ -71,12 +68,12 @@
       persist-ha-local-applied-lsn!
       m applied-lsn now-ms)))
 
-(defn ^:redef read-ha-snapshot-payload-lsn
+(defn read-ha-snapshot-payload-lsn
   [m]
   (with-store-runtime-bindings
     #(store/read-ha-snapshot-payload-lsn m)))
 
-(defn ^:redef read-ha-local-last-applied-lsn
+(defn read-ha-local-last-applied-lsn
   [m]
   (with-store-runtime-bindings
     #(store/read-ha-local-last-applied-lsn m)))
@@ -86,17 +83,17 @@
   (with-store-runtime-bindings
     #(store/persist-ha-runtime-local-applied-lsn! m)))
 
-(defn- ha-local-last-applied-lsn
+(defn ha-local-last-applied-lsn
   [m]
   (with-store-runtime-bindings
     #(store/ha-local-last-applied-lsn m)))
 
-(defn ^:redef refresh-ha-local-watermarks
+(defn refresh-ha-local-watermarks
   [m]
   (with-store-runtime-bindings
     #(store/refresh-ha-local-watermarks m)))
 
-(defn ^:redef ha-promotion-lag-guard
+(defn ha-promotion-lag-guard
   ([m observed-lease]
    (with-store-runtime-bindings
      #(store/ha-promotion-lag-guard m observed-lease)))
@@ -105,18 +102,12 @@
      #(store/ha-promotion-lag-guard
        m observed-lease local-last-applied-lsn))))
 
-(defn ^:redef fresh-ha-promotion-local-last-applied-lsn
+(defn fresh-ha-promotion-local-last-applied-lsn
   [m observed-lease]
   (with-store-runtime-bindings
     #(store/fresh-ha-promotion-local-last-applied-lsn
       m observed-lease)))
 
-(def ^:redef sync-ha-snapshot-install-target!
-  snap/sync-ha-snapshot-install-target!)
-(def ha-snapshot-install-marker-path
-  snap/ha-snapshot-install-marker-path)
-(def recover-ha-local-store-dir-if-needed!
-  snap/recover-ha-local-store-dir-if-needed!)
 (def ^:private refresh-ha-local-dt-db snap/refresh-ha-local-dt-db)
 
 (def ^:dynamic *ha-with-local-store-swap-fn*
@@ -150,7 +141,7 @@
   (with-store-runtime-bindings
     #(store/ha-local-store-reopen-info m)))
 
-(defn- ^:redef reopen-ha-local-store-from-info
+(defn- reopen-ha-local-store-from-info
   [m reopen-info]
   (store/reopen-ha-local-store-from-info m reopen-info))
 
@@ -172,21 +163,21 @@
      #(boot/reconcile-ha-installed-snapshot-state
        m snapshot-lsn trusted-max-lsn apply-record-fn))))
 
-(defn ^:redef fetch-ha-endpoint-watermark-lsn
+(defn fetch-ha-endpoint-watermark-lsn
   [db-name m endpoint]
   (remote/fetch-ha-endpoint-watermark-lsn
     db-name m endpoint ha-local-last-applied-lsn))
 
-(def ^:redef open-ha-snapshot-remote-store!
+(def open-ha-snapshot-remote-store!
   r/open-kv)
 
-(def ^:redef copy-ha-remote-store!
+(def copy-ha-remote-store!
   i/copy)
 
-(def ^:redef unpin-ha-remote-store-backup-floor!
+(def unpin-ha-remote-store-backup-floor!
   i/txlog-unpin-backup-floor!)
 
-(def ^:redef close-ha-snapshot-remote-store!
+(def close-ha-snapshot-remote-store!
   i/close-kv)
 
 (defn- ha-snapshot-remote-open-opts
@@ -206,15 +197,15 @@
        :endpoint endpoint
        :message (ex-message e)})))
 
-(defn ^:redef stop-ha-probe-executor!
+(defn stop-ha-probe-executor!
   [db-name executor]
   (remote/stop-ha-probe-executor! db-name executor))
 
-(defn ^:redef new-ha-probe-executor
+(defn new-ha-probe-executor
   [db-name]
   (remote/new-ha-probe-executor db-name))
 
-(defn ^:redef ha-probe-round-timeout-ms
+(defn ha-probe-round-timeout-ms
   [m]
   (remote/ha-probe-round-timeout-ms m))
 
@@ -243,17 +234,14 @@
     (fn [idx item f values errors]
       (HaParallelProbeTask. (int idx) item f values errors))))
 
-(def ^:private normalize-leader-watermark-result
-  remote/normalize-leader-watermark-result)
-
-(defn ^:redef fetch-leader-watermark-lsn
+(defn fetch-leader-watermark-lsn
   [db-name m lease]
   (let [leader-endpoint (:leader-endpoint lease)
         result          (safe-fetch-ha-endpoint-watermark-lsn
                          db-name m leader-endpoint)]
-    (normalize-leader-watermark-result lease result)))
+    (remote/normalize-leader-watermark-result lease result)))
 
-(defn ^:redef ha-member-watermarks
+(defn ha-member-watermarks
   ([db-name m]
    (ha-member-watermarks db-name m nil {}))
   ([db-name m extra-endpoints]
@@ -263,7 +251,7 @@
      ha-parallel-mapv safe-fetch-ha-endpoint-watermark-lsn
      db-name m extra-endpoints prefetched-watermarks)))
 
-(defn ^:redef highest-reachable-ha-member-watermark
+(defn highest-reachable-ha-member-watermark
   ([db-name m]
    (highest-reachable-ha-member-watermark db-name m {}))
   ([db-name m prefetched-watermarks]
@@ -323,7 +311,7 @@
       ha-parallel-mapv safe-fetch-ha-endpoint-watermark-lsn
       db-name m lease next-lsn (fetch-leader-watermark-lsn db-name m lease))))
 
-(defn ^:redef fetch-ha-leader-txlog-batch
+(defn fetch-ha-leader-txlog-batch
   [db-name m leader-endpoint from-lsn upto-lsn]
   (remote/fetch-ha-leader-txlog-batch db-name m leader-endpoint from-lsn
                                       upto-lsn))
@@ -331,15 +319,23 @@
 (def ^:private source-operations
   {:parallel-mapv           ha-parallel-mapv
    :fetch-watermark         safe-fetch-ha-endpoint-watermark-lsn
-   :fetch-leader-watermark  #'fetch-leader-watermark-lsn
-   :fetch-txlog-batch        #'fetch-ha-leader-txlog-batch})
+   :fetch-leader-watermark  fetch-leader-watermark-lsn
+   :fetch-txlog-batch        fetch-ha-leader-txlog-batch})
 
-(defn- ^:redef fetch-ha-follower-records-with-gap-fallback
+(defn- transport
+  "Transport callbacks are local to an open database and never persisted."
+  [m]
+  (::transport (:runtime-opts m)))
+
+(defn- fetch-ha-follower-records-with-gap-fallback
   [db-name m lease next-lsn upto-lsn]
-  (source/fetch-ha-follower-records-with-gap-fallback
-    source-operations db-name m lease next-lsn upto-lsn))
+  (let [ops (if-let [fetch (:fetch-txlog-batch (transport m))]
+              (assoc source-operations :fetch-txlog-batch fetch)
+              source-operations)]
+    (source/fetch-ha-follower-records-with-gap-fallback
+      ops db-name m lease next-lsn upto-lsn)))
 
-(defn ^:redef apply-ha-follower-txlog-record!
+(defn apply-ha-follower-txlog-record!
   ([m record]
    (apply-ha-follower-txlog-record!
      m record *ha-current-state-fn* *ha-with-local-store-swap-fn*))
@@ -347,12 +343,12 @@
    (replay/apply-ha-follower-txlog-record!
      m record #'reopen-ha-local-store-from-info current-state with-store-swap)))
 
-(defn ^:redef apply-ha-follower-txlog-records!
+(defn apply-ha-follower-txlog-records!
   "Replay consecutive data records together, refreshing schema between groups."
   [m records]
   (with-store-runtime-bindings
     #(replay/apply-ha-follower-txlog-records!
-       m records #'apply-ha-follower-txlog-record!)))
+       m records apply-ha-follower-txlog-record!)))
 
 (def ^:dynamic *ha-follower-apply-record-fn* nil)
 
@@ -362,11 +358,11 @@
      (or (:error (ex-data e))
          (:type (ex-data e)))))
 
-(defn ^:redef report-ha-replica-floor!
+(defn report-ha-replica-floor!
   [db-name m leader-endpoint applied-lsn]
   (floor/report-ha-replica-floor! db-name m leader-endpoint applied-lsn))
 
-(defn ^:redef clear-ha-replica-floor!
+(defn clear-ha-replica-floor!
   [db-name m leader-endpoint]
   (floor/clear-ha-replica-floor! db-name m leader-endpoint))
 
@@ -377,9 +373,10 @@
   [db-name m leader-endpoint leader-term applied-lsn]
   (maybe-report-ha-replica-floor*
     db-name m leader-endpoint leader-term applied-lsn (hu/ha-now-nanos)
-    report-ha-replica-floor! clear-ha-replica-floor!))
+    (or (:report-replica-floor! (transport m)) report-ha-replica-floor!)
+    clear-ha-replica-floor!))
 
-(defn ^:redef fetch-ha-endpoint-snapshot-copy!
+(defn fetch-ha-endpoint-snapshot-copy!
   [db-name m endpoint dest-dir]
   (if-let [uri (remote/ha-endpoint-uri db-name endpoint m)]
     (let [timeout-ms   (long (max 1000
@@ -422,7 +419,7 @@
   (boot/validate-ha-snapshot-copy!
    db-name m source-endpoint snapshot-dir copy-meta required-lsn))
 
-(defn ^:redef install-ha-local-snapshot!
+(defn install-ha-local-snapshot!
   [m snapshot-dir]
   (with-store-runtime-bindings
     #(boot/install-ha-local-snapshot! m snapshot-dir)))
@@ -565,7 +562,7 @@
     fetch-ha-follower-records-with-gap-fallback
     maybe-report-ha-replica-floor))
 
-(defn- ^:redef bootstrap-ha-follower-from-snapshot
+(defn- bootstrap-ha-follower-from-snapshot
   [db-name m lease source-order next-lsn now-ms]
   (with-store-runtime-bindings
     #(boot/bootstrap-ha-follower-from-snapshot*
@@ -574,7 +571,7 @@
         :ha-local-store-reopen-info
         ha-local-store-reopen-info
         :fetch-ha-endpoint-snapshot-copy!
-        fetch-ha-endpoint-snapshot-copy!
+        (or (:fetch-snapshot! (transport m)) fetch-ha-endpoint-snapshot-copy!)
         :validate-ha-snapshot-copy!
         validate-ha-snapshot-copy!
         :install-ha-local-snapshot!
@@ -639,7 +636,7 @@
                  (not= owner (:ha-node-id m)))
         lease))))
 
-(defn ^:redef sync-ha-follower-state
+(defn sync-ha-follower-state
   "Sync from the remote leader. With nil now-ms, sample time once a source
   exists."
   [db-name m now-ms]

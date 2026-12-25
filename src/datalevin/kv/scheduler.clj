@@ -14,7 +14,7 @@
    [datalevin.interface :as i]
    [datalevin.kv.retention :refer [txlog-retention-state-map]]
    [datalevin.kv.snapshot
-    :refer [ensure-snapshot-scheduler-runtime!
+    :refer [create-snapshot-now! ensure-snapshot-scheduler-runtime!
             in-offpeak-window? list-snapshot-entries
             snapshot-contention-thresholds snapshot-defer-backoff-max-ms
             snapshot-defer-backoff-min-ms snapshot-defer-on-contention?
@@ -22,10 +22,11 @@
             snapshot-max-log-bytes-delta snapshot-max-lsn-delta
             snapshot-offpeak-windows snapshot-root-dir
             snapshot-scheduler-contention-state snapshot-scheduler-enabled?
-            snapshot-scheduler-poll-ms snapshot-scheduler-running?]]
-   [datalevin.kv.txlog :as kvtx
-    :refer [create-snapshot-now! rdonly-env? snapshot-source-ready?
-            txlog-record-lsn txlog-watermarks-map]]
+            snapshot-scheduler-poll-ms snapshot-scheduler-running?
+            snapshot-source-ready?]]
+   [datalevin.kv.txlog :refer [rdonly-env?]]
+   [datalevin.kv.txlog.records :refer [txlog-record-lsn]]
+   [datalevin.kv.txlog.watermarks :refer [txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
    [datalevin.txlog.meta :as tmeta]

@@ -11,16 +11,13 @@
   "Compatibility facade over datalevin.query.optimizer.*"
   (:require
    [datalevin.constants :as c]
-   [datalevin.db :as db]
    [datalevin.query.optimizer.access-plan :as qaccess]
    [datalevin.query.optimizer.bound-patterns :as qbound]
    [datalevin.query.optimizer.plan-build :as qpb]
    [datalevin.query.optimizer.plan-cost :as qcost]
    [datalevin.query.optimizer.properties :as qprops]
-   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.optimizer.rewrite :as qrewrite]
-   [datalevin.query.optimizer.selective :as qselective]
-   [datalevin.query.plan :as plan])
+   [datalevin.query.optimizer.selective :as qselective])
   (:import
    [datalevin.utl LRUCache]))
 
@@ -47,13 +44,3 @@
 (def rewrite-unused-vars qrewrite/rewrite-unused-vars)
 (def schedule-correlated-access qaccess/schedule-correlated-access)
 (def selected-alternative qprops/selected-alternative)
-
-;; Retained for external callers. Internal code uses the owning namespaces.
-(def combine-ranges ranges/combine-ranges)
-(def estimated-plan-cost qcost/estimated-plan-cost)
-(def find-index plan/find-index)
-(def flip-ranges ranges/flip-ranges)
-(def intersect-ranges ranges/intersect-ranges)
-(def properties-satisfy? qprops/properties-satisfy?)
-(def unused-var-replacements qrewrite/unused-var-replacements)
-(def writing? db/writing?)

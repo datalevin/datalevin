@@ -12,6 +12,7 @@
    [datalevin.query.source.expression :as expression]
    [datalevin.query.source.grouped :as grouped]
    [datalevin.query.source.lowering :as lowering]
+   [datalevin.query.source.native-rules :refer [source-symbol]]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
   (:import
@@ -37,11 +38,6 @@
                 (sequential? x) (doseq [v x] (visit v (inc (long depth))))))]
       (visit node 0)
       @result)))
-
-(defn- source-symbol [node inherited]
-  (let [source (:source node)]
-    (if (or (nil? source) (instance? DefaultSrc source)) inherited
-      (:symbol source))))
 
 (defn- term [x]
   (cond (instance? Variable x) [:var (with-meta (:symbol x) nil)]

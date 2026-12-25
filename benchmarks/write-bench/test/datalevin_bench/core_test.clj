@@ -521,36 +521,39 @@
                          {:builder-fn rs/as-unqualified-lower-maps})))))))))))
 
 (deftest datalog-verification-uses-exact-queries
+  (let [rows [[1 :person/id 1]
+              [1 :person/first-name "Ada"]
+              [1 :person/last-name "Lovelace"]
+              [1 :person/age 25]]
+        verify #(invoke-private 'verify-datalog-counts! % 1 :fixture)]
+    (is (nil? (verify rows)))
+    (is (= {:store [:fixture :person/age] :expected 1 :actual 2}
+           (ex-data (thrown-info #(verify (conj rows [2 :person/age 30])))))))
   (with-temp-root
     "write-bench-exact-datalog-count-"
     (fn [root]
-      (with-redefs [d/count-datoms
-                    (fn [& _]
-                      (throw
-                        (ex-info "range counting must not verify a benchmark"
-                                 {})))]
-        (let [initial (run-pass (str (io/file root "pure")) 'dl-sync
-                                {:batch 4 :total 8})]
-          (is (= 8 (:writes initial)))
-          (is (nil?
-                (:result
-                  (capture-output
-                    #(bench/mixed
-                       {:dir (:target initial)
-                        :f 'dl-sync
-                        :total 4
-                        :initial-total 8
-                        :report 0
-                        :completion-timeout-ms 5000
-                        :seed 17})))))
-          (is (str/includes?
-                (:out
-                  (capture-output
-                    #(bench/dl-init
-                       {:dir (str (io/file root "bulk"))
-                        :total 8
-                        :seed 17})))
-                "Loaded 8 entities")))))))
+      (let [initial (run-pass (str (io/file root "pure")) 'dl-sync
+                              {:batch 4 :total 8})]
+        (is (= 8 (:writes initial)))
+        (is (nil?
+              (:result
+                (capture-output
+                  #(bench/mixed
+                     {:dir (:target initial)
+                      :f 'dl-sync
+                      :total 4
+                      :initial-total 8
+                      :report 0
+                      :completion-timeout-ms 5000
+                      :seed 17})))))
+        (is (str/includes?
+              (:out
+                (capture-output
+                  #(bench/dl-init
+                     {:dir (str (io/file root "bulk"))
+                      :total 8
+                      :seed 17})))
+              "Loaded 8 entities"))))))
 
 (deftest strict-wal-storage-adapters-complete-and-verify
   (with-temp-root

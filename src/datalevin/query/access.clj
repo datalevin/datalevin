@@ -97,6 +97,12 @@
   (-close-cursor [cursor]
     "Release resources held by the cursor."))
 
+(defn finite-limit?
+  "A missing limit or -1 requests all remaining rows."
+  [limit]
+  (and (some? limit)
+       (not= -1 limit)))
+
 (defn window-end
   "Saturate the work target for a nonnegative window. Preserve the
   original offset and limit separately for result processing."

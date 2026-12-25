@@ -44,6 +44,11 @@
 
  :linters
  {:datalog-syntax {:level :warning}
+  :discouraged-var
+  {clojure.core/with-redefs
+   {:level :error :message "Use real behavior or explicit dependencies."}
+   clojure.core/with-redefs-fn
+   {:level :error :message "Use real behavior or explicit dependencies."}}
   :unresolved-var
   {:exclude [taoensso.nippy/*freeze-serializable-allowlist*
              taoensso.nippy/*thaw-serializable-allowlist*

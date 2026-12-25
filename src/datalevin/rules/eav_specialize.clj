@@ -497,34 +497,25 @@
          (<= (long peak-rows)
              (quot full-linear-max-bitmap-bytes row-bytes)))))
 
-(defn- terminal-linear-bitset-rows
-  [^LongObjectHashMap adjacency ^HashMap ordinals ^long domain-size]
-  (let [rows        (LongObjectHashMap. (.size adjacency))
-        ^longs keys (.toArray (.keySet adjacency))]
-    (dotimes [i (alength keys)]
-      (let [key       (aget keys i)
-            neighbors ^LongArrayList (.get adjacency key)
-            row       (BitSet. (int domain-size))]
-        (dotimes [j (.size neighbors)]
-          (let [^Number ordinal
-                (.get ordinals (Long/valueOf (.get neighbors j)))]
-            (.set row (.intValue ordinal))))
-        (when-not (.isEmpty row)
-          (.put rows key row))))
-    rows))
-
-(defn- prepend-linear-bitset-rows
+(defn- linear-bitset-rows
+  "Seed terminal rows with endpoint ordinals, then propagate reachable
+  endpoints backwards through each preceding link."
   [^LongObjectHashMap adjacency ^LongObjectHashMap suffix
-   ^long domain-size]
+   ^HashMap ordinals ^long domain-size]
   (let [rows        (LongObjectHashMap. (.size adjacency))
         ^longs keys (.toArray (.keySet adjacency))]
     (dotimes [i (alength keys)]
       (let [key       (aget keys i)
             neighbors ^LongArrayList (.get adjacency key)
             row       (BitSet. (int domain-size))]
-        (dotimes [j (.size neighbors)]
-          (when-let [reachable ^BitSet (.get suffix (.get neighbors j))]
-            (.or row reachable)))
+        (if suffix
+          (dotimes [j (.size neighbors)]
+            (when-let [reachable ^BitSet (.get suffix (.get neighbors j))]
+              (.or row reachable)))
+          (dotimes [j (.size neighbors)]
+            (let [^Number ordinal
+                  (.get ordinals (Long/valueOf (.get neighbors j)))]
+              (.set row (.intValue ordinal)))))
         (when-not (.isEmpty row)
           (.put rows key row))))
     rows))
@@ -570,16 +561,14 @@
           head-vars args)
 
         (dense-full-linear-domain? domain-size adjacencies)
-        (let [terminal-rows
-              (terminal-linear-bitset-rows terminal ordinals domain-size)
-              rows
-              (loop [idx    (- (count adjacencies) 2)
-                     suffix terminal-rows]
+        (let [rows
+              (loop [idx    (dec (count adjacencies))
+                     suffix nil]
                 (if (neg? idx)
                   suffix
                   (recur (dec idx)
-                         (prepend-linear-bitset-rows
-                           (nth adjacencies idx) suffix domain-size))))]
+                         (linear-bitset-rows (nth adjacencies idx) suffix
+                                             ordinals domain-size))))]
           (map-rule-result
             (emit-full-linear-relation rows endpoints head-vars)
             head-vars args))

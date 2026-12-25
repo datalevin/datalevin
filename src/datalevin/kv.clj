@@ -19,29 +19,31 @@
    [datalevin.prepared :as prepared]
    [datalevin.read-encode :as enc]
    [datalevin.scan :as scan]
-   [datalevin.kv.snapshot :refer [list-snapshot-entries]]
+   [datalevin.kv.recovery :as recovery
+    :refer [recover-from-snapshot-open! txlog-runtime-state
+            verify-commit-marker-state]]
    [datalevin.kv.retention :as retention
     :refer [gc-txlog-segments-local! txlog-log-dbi-drop!
             txlog-log-dbi-registration! txlog-retention-state-local
-            txlog-retention-state-map]]
+            txlog-retention-state-map txlog-clear-replica-floor-state!
+            txlog-clear-snapshot-floor-state! txlog-pin-backup-floor-state!
+            txlog-unpin-backup-floor-state! txlog-update-replica-floor-state!
+            txlog-update-snapshot-floor-state!]]
    [datalevin.kv.scheduler :as scheduler]
+   [datalevin.kv.snapshot :as snap
+    :refer [create-snapshot-now! list-snapshot-entries]]
    [datalevin.kv.txlog :as kvtx
     :refer [close-failed-open! close-txlog-state! close-with-txlog!
-            read-commit-marker-state refresh-runtime-marker-revision!
-            transact-with-txlog! txlog-reset-pending! txlog-runtime-state
-            verify-commit-marker-state create-snapshot-now!
-            force-lmdb-sync-now! recover-from-snapshot-open!
-            txlog-clear-replica-floor-state!
-            txlog-clear-snapshot-floor-state!
-            txlog-config-enabled? txlog-force-sync!
-            txlog-pin-backup-floor-state! txlog-rollout-mode
-            txlog-rollout-watermarks committed-txlog-records
-            txlog-unpin-backup-floor-state!
-            txlog-update-replica-floor-state!
-            txlog-update-snapshot-floor-state!
-            txlog-watermarks-map txlog-write-path-enabled?
+            force-lmdb-sync-now! read-commit-marker-state
+            refresh-runtime-marker-revision! transact-with-txlog!
+            txlog-config-enabled? txlog-force-sync! txlog-reset-pending!
+            txlog-rollout-mode txlog-write-path-enabled?
             with-runtime-txlog-state-guard
             with-write-txn-lock-before-runtime-txlog-state]]
+   [datalevin.kv.txlog.records :as records
+    :refer [committed-txlog-records]]
+   [datalevin.kv.txlog.watermarks :as wm
+    :refer [txlog-rollout-watermarks txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
    [datalevin.txlog.recovery :as trec]
@@ -128,7 +130,7 @@
                    (write-batch-delay-nanos db))
       (l/with-transaction-kv [tx db] (op tx)))))
 
-(def ensure-txlog-ready! kvtx/ensure-txlog-ready!)
+(def ensure-txlog-ready! recovery/ensure-txlog-ready!)
 
 (defn transact-kv-without-txlog!
   "Apply local rows directly, without entering the public WAL collector."
@@ -143,21 +145,21 @@
    (mirror-replayed-txlog-record! db record preapply-rows nil))
   ([db record preapply-rows opts]
    (i/check-ready db)
-   (kvtx/mirror-replayed-txlog-record!
+   (recovery/mirror-replayed-txlog-record!
      (raw-lmdb db) record preapply-rows opts)))
 
 (defn mirror-replayed-txlog-records!
   [db records preapply-fn]
   (i/check-ready db)
-  (kvtx/mirror-replayed-txlog-records! (raw-lmdb db) records preapply-fn))
+  (recovery/mirror-replayed-txlog-records! (raw-lmdb db) records preapply-fn))
 
-(def batchable-replay-record? kvtx/batchable-replay-record?)
+(def batchable-replay-record? recovery/batchable-replay-record?)
 
 (defn replay-txlog-rows!
   "Materialize existing WAL rows directly without appending a new record."
   [db rows lsn]
   (i/check-ready db)
-  (kvtx/replay-txlog-rows! (raw-lmdb db) rows lsn))
+  (recovery/replay-txlog-rows! (raw-lmdb db) rows lsn))
 
 (defn open-tx-log
   ([db from-lsn]
@@ -169,7 +171,7 @@
   ([db from-lsn]
    (open-tx-log-rows db from-lsn nil))
   ([db from-lsn upto-lsn]
-   (if-let [state (kvtx/txlog-read-state db)]
+   (if-let [state (recovery/txlog-read-state db)]
      (trec/select-open-record-rows
       (committed-txlog-records state from-lsn upto-lsn)
       from-lsn
@@ -184,11 +186,11 @@
 (defn ^:no-doc open-tx-log-batch
   "Serve encoded records for internal replication without materializing rows."
   [db from-lsn upto-lsn]
-  (if-let [state (kvtx/txlog-read-state db)]
-    (kvtx/txlog-record-batch state from-lsn upto-lsn)
+  (if-let [state (recovery/txlog-read-state db)]
+    (records/txlog-record-batch state from-lsn upto-lsn)
     (if (txlog-config-enabled? db)
       (transfer/encode-batch [])
-      (kvtx/txlog-record-batch (txlog/enabled-state db) from-lsn upto-lsn))))
+      (records/txlog-record-batch (txlog/enabled-state db) from-lsn upto-lsn))))
 
 (defn force-txlog-sync!
   [db]
@@ -198,7 +200,7 @@
   [db]
   (if-let [control (independent-control db)]
     ((:watermarks control))
-    (kvtx/txlog-watermarks db)))
+    (wm/txlog-watermarks db)))
 
 (defn ^:no-doc txlog-last-applied-lsn
   "Read the applied LSN without collecting local WAL diagnostics."
@@ -210,7 +212,7 @@
     (let [raw (raw-lmdb db)]
       (if (inl/implements-protocol? i/ITxLog raw)
         (:last-applied-lsn (i/txlog-watermarks raw))
-        (kvtx/local-applied-lsn raw)))))
+        (wm/local-applied-lsn raw)))))
 
 (defn force-lmdb-sync!
   [db]
@@ -378,14 +380,14 @@
     [_]
     (if-let [control (independent-control db)]
       ((:watermarks control))
-      (kvtx/local-txlog-watermarks db)))
+      (wm/local-txlog-watermarks db)))
 
   (open-tx-log
     [this from-lsn]
     (.open-tx-log this from-lsn nil))
   (open-tx-log
     [_ from-lsn upto-lsn]
-    (if-let [state (kvtx/txlog-read-state db)]
+    (if-let [state (recovery/txlog-read-state db)]
       (trec/select-open-records
         (committed-txlog-records state from-lsn upto-lsn)
         from-lsn
@@ -534,7 +536,7 @@
       (when-let [check! (:check! control)] (check!))
       (when-not (:embedded? control)
         ((:unsupported! control) :manual-transaction)))
-    (->KVLMDB (kvtx/open-transact-with-txlog! db) nil))
+    (->KVLMDB (recovery/open-transact-with-txlog! db) nil))
   (abort-transact-kv
     [_]
     (l/assert-writable! db)
@@ -591,7 +593,7 @@
       (with-write-txn-lock-before-runtime-txlog-state
         db
         (fn []
-          (if-let [state (kvtx/txlog-runtime-state db)]
+          (if-let [state (txlog-runtime-state db)]
             (close-with-txlog! db state)
             (i/close-transact-kv db))))
       (finally (kvtx/release-manual-writer! db))))
@@ -602,7 +604,7 @@
   (copy
     [this dest compact?]
     (cpp/assert-copyable! db)
-    (kvtx/txlog-copy-with-backup-pin! this db dest compact?))
+    (snap/txlog-copy-with-backup-pin! this db dest compact?))
 
   (dbi-opts [_ dbi-name] (i/dbi-opts db dbi-name))
   (drop-dbi

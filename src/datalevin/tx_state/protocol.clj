@@ -6,6 +6,7 @@
   (:require
    [clojure.edn :as edn]
    [clojure.java.io :as io]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.tx-state.lifetime :as lifetime])
   (:import
    [java.nio ByteBuffer]
@@ -36,19 +37,14 @@
   "Bound only by the independent runtime while opening recovery/native files."
   false)
 
-(defn ^:redef phase!
-  "Open/marker fault seam; disabled production calls allocate no event payload."
-  [_event _context]
-  nil)
-
 (defn- read-wal-writer-marker [version]
   (when-not (= 1 version)
     (throw (ex-info "Unsupported WAL writer protocol" {:version version})))
   wal-writer-marker)
 
-(defn ^:redef read-write-protocol-marker [dir]
+(defn read-write-protocol-marker [dir]
   (let [file (io/file dir write-protocol-file-name)]
-    (phase! :before-marker-read file)
+    (phase/phase! :before-marker-read file)
     (when (.exists file)
       (let [marker (edn/read-string
                      {:readers {'datalevin/wal-writer read-wal-writer-marker}
@@ -56,10 +52,10 @@
                                  (throw (ex-info "Unknown protocol marker tag"
                                                  {:tag tag})))}
                      (slurp file))]
-        (phase! :after-marker-read marker)
+        (phase/phase! :after-marker-read marker)
         marker))))
 
-(defn ^:redef publish-write-protocol-marker!
+(defn publish-write-protocol-marker!
   "Publish only under exclusive ownership, before installing the protocol."
   [dir marker]
   (let [parent (.toPath (io/file dir))
@@ -68,7 +64,7 @@
                                        java.nio.file.attribute.FileAttribute 0))
         target (.toPath (io/file dir write-protocol-file-name))]
     (try
-      (phase! :before-marker-publish target)
+      (phase/phase! :before-marker-publish target)
       (with-open [ch (FileChannel/open tmp open-options)]
         (let [buffer (ByteBuffer/wrap (.getBytes (pr-str marker)
                                                  StandardCharsets/UTF_8))]
@@ -78,7 +74,7 @@
                   (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
                                           StandardCopyOption/REPLACE_EXISTING]))
       (with-open [ch (FileChannel/open parent read-options)] (.force ch true))
-      (phase! :after-marker-publish target)
+      (phase/phase! :after-marker-publish target)
       marker
       (finally (Files/deleteIfExists tmp)))))
 
@@ -112,7 +108,7 @@
   (throw (ex-info "Environment write protocol is already in use"
                   {:error :txlog/write-protocol-in-use :dir dir})))
 
-(defn ^:redef acquire-write-protocol-lease!
+(defn acquire-write-protocol-lease!
   "Acquire an exclusive independent-mode or shared compatibility-mode lease.
   Same-JVM handles share a canonical-path holder; mode/identity must match."
   ([dir mode identity] (acquire-write-protocol-lease! dir mode identity nil))
@@ -123,7 +119,7 @@
       (ex-info "Write protocol requires a supported mode and database identity"
                {:mode mode :db-identity identity})))
   (let [dir (.getCanonicalPath (io/file dir))]
-    (phase! :before-protocol-lease dir)
+    (phase/phase! :before-protocol-lease dir)
     (locking holders
       (when (.containsKey compat-holders dir) (in-use! dir))
       (let [holder

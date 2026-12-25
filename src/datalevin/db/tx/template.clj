@@ -10,7 +10,12 @@
 (ns ^:no-doc datalevin.db.tx.template
   "Immutable parameterized write programs and pure, execution-local binding."
   (:require
-   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.mixed :as mixed]
+   [datalevin.db.tx.compile.ordered :as ordered]
+   [datalevin.db.tx.compile.prepared :as rows]
+   [datalevin.db.tx.compile.scalar :as scalar]
+   [datalevin.db.tx.compile.shared :as shared]
+   [datalevin.db.tx.compile.upsert :as upsert]
    [datalevin.db.tx.plan :as plan]
    [datalevin.prepare :as coreprep]
    [datalevin.prepared :as prepared])
@@ -60,7 +65,7 @@
         (identical? clojure.lang.PersistentHashSet (class value)))
     (and (metadata-literal? (meta value))
          (every? metadata-literal? value))
-    (compile/prepared-literal? value)
+    (rows/prepared-literal? value)
     (or (not (identical? clojure.lang.Symbol (class value)))
         (metadata-literal? (meta value)))
     :else        false))
@@ -85,7 +90,7 @@
     (do
       (when-not (every?
                   (fn [key]
-                    (when (compile/prepared-literal? key)
+                    (when (rows/prepared-literal? key)
                       (validate-definition-metadata! (meta key))
                       true)) (keys value))
         (throw
@@ -159,7 +164,7 @@
   [ctx infos fields strategy]
   (reduce-kv
     (fn [out i [a value info]]
-      (let [proof (compile/prepared-write-attribute ctx infos a strategy)]
+      (let [proof (rows/prepared-write-attribute ctx infos a strategy)]
         (if (identical? info proof)
           out
           (assoc out i [a value proof]))))
@@ -198,9 +203,9 @@
         (cond
           map?     (if (or (not (contains? source :db/id))
                            (instance? TxParam (:db/id source))
-                           (compile/literal-tempid-key (:db/id source)))
+                           (shared/literal-tempid-key (:db/id source)))
                      :blind
-                     (if (or (compile/positive-literal-id? (:db/id source))
+                     (if (or (shared/positive-literal-id? (:db/id source))
                              (vector? (:db/id source))) :scalar :dynamic))
           add?     :scalar
           ordered? :scalar-program
@@ -210,14 +215,14 @@
           map?     (mapv
                      (fn [[attr _]]
                        [attr (:run (get children attr))
-                        (compile/prepared-write-attribute ctx infos attr kind)])
+                        (rows/prepared-write-attribute ctx infos attr kind)])
                      (remove #(identical? :db/id (key %)) source))
           add?     [[(nth source 2) (:run (nth children 3))
-                     (compile/prepared-write-attribute
+                     (rows/prepared-write-attribute
                        ctx infos (nth source 2) kind)]]
           ordered? [[(nth source 2)
                      (if cas? (:run (nth children 4)) (constantly nil))
-                     (let [^AttrInfo info (compile/prepared-write-attribute
+                     (let [^AttrInfo info (rows/prepared-write-attribute
                                             ctx infos (nth source 2)
                                             :scalar-program)]
                        (when (and info
@@ -244,7 +249,7 @@
         program?
         (and (or map? add? ordered?)
              (seq program-fields)
-             (compile/prepared-write-metadata? (meta source))
+             (shared/prepared-write-metadata? (meta source))
              ;; Reference-add preprocessing can discard stamps and
              ;; annotations. Keep that checkpoint on the raw route.
              (or (not references?) (not add?)
@@ -256,7 +261,7 @@
         ordered-definition
         (when (and
                 (vector? source)
-                (compile/prepared-write-metadata? (meta source))
+                (shared/prepared-write-metadata? (meta source))
                 (case (nth source 0 nil)
                   :db/add                 (<= 4 (count source) 5)
                   :db/retract             (<= 3 (count source) 4)
@@ -265,7 +270,7 @@
 
                   (:db/retractEntity :db.fn/retractEntity) (= 2 (count source))
                   false))
-          (when-let [definition (compile/prepared-ordered-operation
+          (when-let [definition (ordered/prepared-ordered-operation
                                   ctx infos (nth source 0) (nth source 2 nil))]
             (let [^AttrInfo info (:info definition)]
               (when (or (not add?)
@@ -282,11 +287,11 @@
                        :extra (or (:run (nth children 4 nil))
                                   (constantly nil)))))))
         ordered-map-definition
-        (when map? (compile/prepared-ordered-map ctx infos source))
+        (when map? (ordered/prepared-ordered-map ctx infos source))
         kind
         (if (and (not= :dynamic kind)
                  (every? #(some? (nth % 2)) fields)
-                 (compile/prepared-write-metadata? (meta source))) kind
+                 (shared/prepared-write-metadata? (meta source))) kind
           :dynamic)
         attribute-infos (when capture-infos? (into {} infos))]
     (plan/->WriteOp
@@ -377,7 +382,7 @@
              (every?
                (fn [op]
                  (let [source (:source op)]
-                   (compile/positive-literal-id?
+                   (shared/positive-literal-id?
                      (if (map? source)
                        (:db/id source)
                        (nth source 1 nil)))))
@@ -395,7 +400,7 @@
       {:sequence-layout sequence
        :dependent?      (< (.-slot-count ^ScalarSequence sequence)
                            (count entries))
-       :entity-reads    (compile/scalar-update-entity-reads
+       :entity-reads    (scalar/scalar-update-entity-reads
                           #(.-props ^AttrInfo (get infos %)) entries)})))
 
 (defn prepare-template
@@ -449,7 +454,7 @@
                      (and (map? source)
                           (or (not (contains? source :db/id))
                               (instance? TxParam (:db/id source))
-                              (compile/literal-tempid-key (:db/id source)))))
+                              (shared/literal-tempid-key (:db/id source)))))
                    operations)
                  (some
                    (fn [op]
@@ -505,7 +510,7 @@
                    (vals infos)))
         blind-layouts
         (when (= :blind strategy)
-          (mapv #(compile/canonical-blind-layout ctx (:fields %))
+          (mapv #(rows/canonical-blind-layout ctx (:fields %))
                 operations))]
     (cond-> (plan/->WriteTemplate
               ctx operations (vec parameters) (boolean batch?) strategy
@@ -594,8 +599,8 @@
   [template rows]
   (if-let [layout (::direct-blind-layout template)]
     (if (= 1 (count (:operations template)))
-      (compile/bind-flat-blind-rows template rows layout nil)
-      (compile/bind-prepared-blind-rows template rows layout))
+      (rows/bind-flat-blind-rows template rows layout nil)
+      (rows/bind-prepared-blind-rows template rows layout))
     (let [ctx     (:ctx template)
           sources (FastList.)
           seen    (HashSet.)
@@ -607,11 +612,11 @@
                       explicit? (contains? (:source op) :db/id)
                       attrs     (FastList.)]
                   (and (or (not explicit?)
-                           (when-let [key (compile/literal-tempid-key e)]
+                           (when-let [key (shared/literal-tempid-key e)]
                              (.add seen key)))
                        (reduce
                          (fn [_ [a value ^AttrInfo info]]
-                           (if (compile/append-prepared-blind!
+                           (if (rows/append-prepared-blind!
                                  ctx attrs info a (value row))
                              true
                              (reduced false)))
@@ -621,7 +626,7 @@
                                                        {:db/id e}
                                                        {}) attrs))
                          true)))))
-        (compile/finish-prepared-blind
+        (rows/finish-prepared-blind
           ctx sources infos (:identity? template) (:fuse? template))))))
 
 (defn- bind-mixed
@@ -641,12 +646,12 @@
                  (fn [op row]
                    (let [e      ((:entity op) row)
                          fields (:mixed-fields op)]
-                     (if (compile/positive-literal-id? e)
+                     (if (shared/positive-literal-id? e)
                        (let [e (long e)]
                          (when (reduce
                                  (fn [_ [a value _]]
                                    (if-let [^AttrInfo info
-                                            (compile/append-mixed-update!
+                                            (mixed/append-mixed-update!
                                               ctx infos updates entries
                                               e a (value row) corrections?)]
                                      (do
@@ -661,7 +666,7 @@
                                (map? (:source op))
                                (or
                                  (not (contains? (:source op) :db/id))
-                                 (when-let [key (compile/literal-tempid-key e)]
+                                 (when-let [key (shared/literal-tempid-key e)]
                                    (.add tempids key))))
                          (let [attrs (object-array (* 3 (count fields)))]
                            (dotimes [i (count fields)]
@@ -670,11 +675,11 @@
                                (aset attrs offset a)
                                (aset attrs (inc offset) (value row))
                                (aset attrs (+ offset 2) info)))
-                           (when (compile/mixed-insert-values-ready?
+                           (when (mixed/mixed-insert-values-ready?
                                    ctx attrs tempids corrections?)
                              (.add entries (MixedInsert. e attrs))
                              (vreset! inserts? true) true))))))))
-      (compile/finish-mixed-plan
+      (mixed/finish-mixed-plan
         ctx infos updates entries corrections? @inserts? (aget required-eid 0)
         @typed?))))
 
@@ -694,7 +699,7 @@
               template rows
               (fn [op row]
                 (let [raw-e     ((:entity op) row)
-                      e         (compile/prepared-program-entity ctx raw-e)
+                      e         (rows/prepared-program-entity ctx raw-e)
                       opcode    (:opcode op)
                       raw-match (when-let [f (:match op)] (f row))
                       tx        (when-let [f (:tx op)] (f row))]
@@ -706,7 +711,7 @@
                   (and e
                        (not (and (map? (:source op))
                                  (keyword? raw-e)))
-                       (or (nil? tx) (compile/positive-literal-id? tx))
+                       (or (nil? tx) (shared/positive-literal-id? tx))
                        (reduce
                          (fn [_ [attr value info]]
                            (let [offset    (.size candidates)
@@ -718,24 +723,24 @@
                                  match
                                  (if reference?
                                    (when (some? raw-match)
-                                     (compile/prepared-program-reference
+                                     (rows/prepared-program-reference
                                        ctx raw-match))
                                    raw-match)
                                  new-value
                                  (when reference?
-                                   (compile/prepared-program-reference
+                                   (rows/prepared-program-reference
                                      ctx raw-value))]
                              (if (and
                                    (if reference?
                                      (if (= :cas opcode)
                                        (some? match)
                                        (or (nil? raw-match) (some? match)))
-                                     (compile/prepared-scalar-match?
+                                     (rows/prepared-scalar-match?
                                        ctx info match (= :cas opcode)))
                                    (or (#{:retract :clear} opcode)
                                        (if reference?
                                          new-value
-                                         (compile/append-prepared-scalar!
+                                         (rows/append-prepared-scalar!
                                            ctx info candidates nil e attr
                                            raw-value))))
                                (do
@@ -753,7 +758,7 @@
                                  true)
                                (reduced false))))
                          true (:program-fields op))))))
-            (compile/correct-prepared-scalars! ctx candidates))
+            (rows/correct-prepared-scalars! ctx candidates))
       (let [reference-attrs (:reference-attrs template)
             entries
             (mapv
@@ -788,18 +793,18 @@
         entries (volatile! (transient []))
         layout  (:ordered-layout template)
         upserts (when-let [late-upserts (:late-upserts layout)]
-                  (compile/late-upsert-analysis (:extended? late-upserts)))]
+                  (upsert/late-upsert-analysis (:extended? late-upserts)))]
     (when (bindings
             template rows
             (fn [operation row]
               (if-let [definition (:ordered-map-definition operation)]
                 (let [entity ((:expression operation) row)]
-                  (when (compile/prepared-ordered-map-operands?
+                  (when (ordered/prepared-ordered-map-operands?
                           ctx infos entity definition upserts)
                     (vswap! entries conj!
                             (BoundMap.
                               entity
-                              (some? (compile/ordinary-addition-flags
+                              (some? (shared/ordinary-addition-flags
                                        ctx infos entity true false))
                               nil false)) true))
                 (let [{:keys [opcode attr info arity annotations entity value
@@ -809,14 +814,14 @@
                       e     (entity row)
                       value (value row)
                       extra (extra row)]
-                  (when (compile/prepared-ordered-operands?
+                  (when (ordered/prepared-ordered-operands?
                           ctx infos definition e value extra upserts)
                     (vswap! entries conj!
                             (BoundOperation.
                               opcode e attr
                               value extra info arity annotations))
                     true)))))
-      (let [candidates (compile/finish-late-upserts upserts)]
+      (let [candidates (upsert/finish-late-upserts upserts)]
         (cond-> (assoc (plan/->TxPlan ctx :ordered-program
                                       (persistent! @entries) nil)
                        :ordered-layout layout)
@@ -828,7 +833,7 @@
   retained for the ordinary admission/retry path."
   [template rows]
   (case (:strategy template)
-    :scalar          (compile/bind-prepared-scalar-rows template rows)
+    :scalar          (rows/bind-prepared-scalar-rows template rows)
     :blind           (or (bind-blind template rows)
                          (when (:ordered-blind-fallback? template)
                            (bind-ordered-program template rows)))
@@ -932,11 +937,11 @@
   [ctx names]
   (let [columns (mapv (fn [attr]
                         (when-not (identical? :db/id attr)
-                          [attr attr (compile/prepared-write-attribute
+                          [attr attr (rows/prepared-write-attribute
                                       ctx nil attr :scalar)]))
                       names)
         fields  (filterv some? columns)]
-    (when (compile/canonical-binding-fields? fields)
+    (when (rows/canonical-binding-fields? fields)
       (let [attributes (mapv first fields)
             validate?  (:validate-data? (:opts ctx))
             canonical-step
@@ -954,7 +959,7 @@
           ctx :scalar-map fields :db/id (count fields) (object-array attributes)
           canonical-step
           (automatic-map-key-matcher names)
-          (compile/scalar-map-layout (:schema ctx) attributes))))))
+          (rows/scalar-map-layout (:schema ctx) attributes))))))
 
 (defn- bind-scalar-map-row
   [^ScalarMapTemplate template ^long width row]
@@ -967,10 +972,10 @@
       (when ((.-same-keys? template) row)
         (reduce (fn [out [attr value-of info]]
                   (let [raw   (value-of row)
-                        value (compile/prepared-scalar-value (.-ctx template)
-                                                             info raw)]
+                        value (rows/prepared-scalar-value (.-ctx template)
+                                                          info raw)]
                     (cond
-                      (identical? compile/operand-decline value) (reduced nil)
+                      (identical? shared/operand-decline value) (reduced nil)
                       (identical? raw value) out
                       :else (assoc out attr value))))
                 row (.-fields template))))))
@@ -1001,7 +1006,7 @@
         (when (and (= kind (:strategy template))
                    (if (= :blind kind)
                      (::direct-blind-layout template)
-                     (compile/canonical-binding-fields?
+                     (rows/canonical-binding-fields?
                        (:fields (first (:operations template))))))
           (assoc template ::row-matches? (automatic-row-matcher key)))))))
 
@@ -1020,7 +1025,7 @@
 
 (defn- bind-automatic-scalar-map
   [^ScalarMapTemplate template forms]
-  (let [rows      (compile/snapshot-request forms)
+  (let [rows      (shared/snapshot-request forms)
         size      (count rows)
         eids      (long-array size)
         positions (when (> size 1) (LongIntHashMap. (int size)))
@@ -1076,11 +1081,11 @@
   [template forms]
   (case (:strategy template)
     :blind
-    (compile/bind-flat-blind-rows template forms
-                                  (::direct-blind-layout template)
-                                  (::row-matches? template))
+    (rows/bind-flat-blind-rows template forms
+                               (::direct-blind-layout template)
+                               (::row-matches? template))
     :scalar
-    (compile/bind-scalar-operations
+    (rows/bind-scalar-operations
       (:ctx template) forms
       (nth (first (:fields (first (:operations template)))) 2)
       (::row-matches? template))

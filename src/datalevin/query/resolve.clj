@@ -61,17 +61,11 @@
 
 ;; Retain the existing entry points for query callers.
 (def ^Relation empty-rel binding/empty-rel)
-(def substitute-constant pattern/substitute-constant)
-(def substitute-constants pattern/substitute-constants)
 (def resolve-pattern-lookup-refs pattern/resolve-pattern-lookup-refs)
-(def lookup-pattern-db pattern/lookup-pattern-db)
-(def matches-pattern? pattern/matches-pattern?)
-(def lookup-pattern-coll pattern/lookup-pattern-coll)
 (def lookup-pattern pattern/lookup-pattern)
 (def collapse-rels context/collapse-rels)
 (def context-resolve-val context/context-resolve-val)
 (def dynamic-lookup-attrs pattern/dynamic-lookup-attrs)
-(def limit-rel context/limit-rel)
 (def limit-context context/limit-context)
 (def bound-vars context/bound-vars)
 (def check-bound context/check-bound)

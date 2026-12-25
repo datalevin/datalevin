@@ -21,7 +21,7 @@
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-round final-plan-size]]
    [datalevin.query.optimizer.plan-build.scan
-    :refer [aid exact-root-count recount-node]]
+    :refer [aid exact-root-count recount-node root-sample-batch]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost fast-clause-count final-plan-cost]]
    [datalevin.query.optimizer.reference-filters :as reference-filters]
@@ -137,6 +137,23 @@
   (and (seq (:bound node))
        (= 1 (exact-root-count node))))
 
+(defn- small-reference-root?
+  "One batch can supply the actual link keys from a selective root."
+  [{:keys [bound links] :as node}]
+  (and (seq bound)
+       (<= 1 (long (or (exact-root-count node) 0)) (long root-sample-batch))
+       (next (filter #(= :ref (:type %)) links))))
+
+(defn- reference-bridge? [db free]
+  (and (next free)
+       (every? (fn [{:keys [attr pred range]}]
+                 (let [props (get (db/-schema db) attr)]
+                   (and (nil? pred)
+                        (nil? range)
+                        (= :db.type/ref (:db/valueType props))
+                        (not= :db.cardinality/many (:db/cardinality props)))))
+               free)))
+
 (defn- projection-only-clause?
   [db projected-vars connection-vars {:keys [attr var val range pred]}]
   (and (shape/binding-var? var)
@@ -178,14 +195,17 @@
                         (recur var (disj remaining var)))))))))))
 
 (defn deferred-base-sample-entities
-  "Defer global samples for broad projections behind an exact singleton
-  or broad scans on a short anchored path. Join enumeration still compares
-  the scan prices. The acquisition policy can request the samples."
+  "Defer global samples for broad projections behind an exact singleton,
+  unfiltered reference bridges with a small root, or broad scans on a
+  short anchored path. All scans still compete in join enumeration."
   [db nodes component projected-vars]
-  (let [path? (small-anchored-path? nodes component)]
+  (let [path?   (small-anchored-path? nodes component)
+        bridge? (some #(small-reference-root? (get nodes %)) component)
+        anchor? (some #(selective-anchor-node? (get nodes %)) component)]
     (if (or path?
-            (some #(selective-anchor-node? (get nodes %)) component))
-      (let [connection-vars (when-not path?
+            bridge?
+            anchor?)
+      (let [connection-vars (when anchor?
                               (component-connection-vars nodes component))]
         (into #{}
               (filter
@@ -196,9 +216,13 @@
                             (long (or (exact-root-count node) 0)))
                          (seq free)
                          (or path?
-                             (every? #(projection-only-clause?
-                                        db projected-vars connection-vars %)
-                                     free))
+                             (and bridge?
+                                  (reference-bridge? db free))
+                             (and anchor?
+                                  (every?
+                                    #(projection-only-clause?
+                                       db projected-vars connection-vars %)
+                                    free)))
                          (or (nil? (acq/policy db))
                              (= :defer
                                 (acq/decide

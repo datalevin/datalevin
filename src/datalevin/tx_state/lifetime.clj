@@ -22,7 +22,7 @@
                    ^NativeUsers users
                    ^Volatile state])
 
-(defn ^:redef nano-time ^long [] (System/nanoTime))
+(defn nano-time ^long [] (System/nanoTime))
 
 (defn teardown-owner? [^Lifetime lifetime]
   (let [^Volatile tt (.-teardown-thread lifetime)]

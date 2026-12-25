@@ -31,19 +31,6 @@
   [attrs1 attrs2]
   (u/intersection (set (keys attrs1)) (set (keys attrs2))))
 
-;; Raw form helpers also remain available here to existing callers.
-(def source? shape/source?)
-(def free-var? shape/free-var?)
-(def placeholder? shape/placeholder?)
-(def binding-var? shape/binding-var?)
-(def lookup-ref? shape/lookup-ref?)
-(def clause-head shape/clause-head)
-(def clause-args shape/clause-args)
-(def quoted-form? shape/quoted-form?)
-(def collect-vars shape/collect-vars)
-(def collect-fn-arg-vars shape/collect-fn-arg-vars)
-(def call-vars shape/call-vars)
-
 (defn placeholder-sym
   [sym]
   (let [raw  (str sym)

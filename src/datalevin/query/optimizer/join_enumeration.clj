@@ -186,16 +186,17 @@
 
 (defn- membership? [previous link base]
   (when-let [access (::scan/posting-filter base)]
-    (and (= :_ref (:type link))
-         (= (:attr link) (:ref access))
-         (not (contains? (join/plan-bindings previous) (:tgt link)))
-         (not (contains? (join/plan-bindings previous)
-                         (second (:vars (first (:steps base)))))))))
+    (let [bound (join/plan-bindings previous)
+          value (second (:vars (first (:steps base))))]
+      (and (= :_ref (:type link))
+           (= (:attr link) (:ref access))
+           (not (contains? bound (:tgt link)))
+           (not (contains? bound value))))))
 
 (defn- generate [demand ^Extension facts]
   (let [choices (candidates demand facts)
         choices (if (membership? (.-previous facts) (.-link facts)
-                                 (.-base facts))
+                                (.-base facts))
                   (conj choices (assoc (first choices)
                                        :kind :posting-membership))
                   choices)]
@@ -227,10 +228,12 @@
   probe per expanded row. The reverse lookup is common to both plans."
   [previous base ^long visits]
   (let [{:keys [values entries]} (::scan/posting-filter base)
-        build (estimate-link-cost (count values) entries)
-        work  (estimate-round
-                (+ (* (long entries) (double c/magic-cost-init-scan-e))
-                   (* visits (double c/magic-cost-link-probe))))]
+        build
+        (estimate-link-cost (count values) entries)
+        work
+        (estimate-round
+          (+ (* (long entries) (double c/magic-cost-init-scan-e))
+             (* visits (double c/magic-cost-link-probe))))]
     (add-plan-cost (:cost previous)
                    (estimate-link-cost (:size previous) visits)
                    (add-plan-cost build work))))

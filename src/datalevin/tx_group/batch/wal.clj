@@ -47,7 +47,7 @@
   IBodyPlan
   (encodeBody [_] (encode-parts parts encode-body)))
 
-(defn ^:redef prepare-body
+(defn prepare-body
   "Freeze ordered row regions and existing payloads for the WAL owner's encoder.
    Neither the parts nor their rows may be changed after dispatch."
   ([parts encode-body] (BodyPlan. parts encode-body))

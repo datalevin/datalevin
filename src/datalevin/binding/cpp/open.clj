@@ -22,6 +22,7 @@
             transact-kv]]
    [datalevin.lmdb :as l]
    [datalevin.migrate :as m]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.tx-group.batch.charge :as charge]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.txlog.writer-lock :as writer]
@@ -194,7 +195,8 @@
                                  :flags         c/default-env-flags
                                  :wal?          false
                                  :spill?        true
-                                 :raw-existing? true})
+                                 :raw-existing? true
+                                 :local-handle-key dir-key})
                      (volatile! nil))]
           (vreset! opened lmdb)
           (i/open-dbi lmdb c/kv-info)
@@ -481,11 +483,12 @@
                                                 :temp? temp?})
                              key-compress (assoc :key-compress key-compress)
                              val-compress (assoc :val-compress val-compress))
-            info-ref       (volatile! info)
+            runtime        {:compat-open-lease compat-open-lease
+                            :local-handle-key local-handle-key}
+            info-ref       (volatile! (merge info runtime))
             scheduled-sync (volatile! nil)
             lmdb           (new-lmdb env info-ref scheduled-sync)]
         (vreset! opened lmdb)
-        (vswap! info-ref assoc :compat-open-lease compat-open-lease)
         ;; Spill collections may outlive the application database until GC.
         ;; Their synchronous temporary stores must not keep global executors
         ;; alive after the last application database closes.
@@ -527,13 +530,9 @@
                 merged-info (retain-wal-options!
                               lmdb stored-info merged-info)]
             (if (empty? loaded-info)
-              (vreset! info-ref
-                       (assoc (init-info lmdb merged-info)
-                              :compat-open-lease compat-open-lease))
+              (vreset! info-ref (merge (init-info lmdb merged-info) runtime))
               (do
-                (vreset!
-                  info-ref
-                  (assoc merged-info :compat-open-lease compat-open-lease))
+                (vreset! info-ref (merge merged-info runtime))
                 (when (and ha?
                            (not disabled?)
                            (not= :consensus-lease (:ha-mode stored-info)))
@@ -589,6 +588,7 @@
   "Validate and open a native environment using the supplied handle
   constructor."
   [new-lmdb dir opts]
+  (phase/phase! :open-env dir)
   (let [migration-kv-types
         (:migration-kv-types opts)
 

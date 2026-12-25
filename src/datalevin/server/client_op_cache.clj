@@ -15,17 +15,20 @@
 
 (def ^:private retain-nanos 60000000000)
 
-(defn- ^:redef now-nanos ^long [] (System/nanoTime))
-
-(defn create []
-  {:pending (ConcurrentHashMap.) :completed (ArrayDeque.)})
+(defn create
+  ([] (create #(System/nanoTime)))
+  ([now-nanos]
+   {:pending   (ConcurrentHashMap.)
+    :completed (ArrayDeque.)
+    :now-nanos now-nanos}))
 
 (defn prune!
   "Remove expired completions without traversing live or in-flight requests.
   Each completed entry is visited once when it expires."
-  [{:keys [^ConcurrentHashMap pending ^ArrayDeque completed] :as cache}]
+  [{:keys [^ConcurrentHashMap pending ^ArrayDeque completed now-nanos]
+    :as cache}]
   (locking completed
-    (let [now (now-nanos)]
+    (let [now (long (now-nanos))]
       (loop []
         (when-let [entry (.peekFirst completed)]
           (let [finished (long (:completed-at-nanos @(:result-promise entry)))]
@@ -38,7 +41,7 @@
 (defn complete!
   "Publish a result and queue its expiration. In-flight entries are never
   queued. Taking the timestamp under the queue lock preserves completion order."
-  [{:keys [^ArrayDeque completed]} entry result]
+  [{:keys [^ArrayDeque completed now-nanos]} entry result]
   (locking completed
     (deliver (:result-promise entry)
              (assoc result :completed-at-nanos (now-nanos)))

@@ -317,7 +317,7 @@
   "Stop filtering a sampled root once this many rows survive; nil reads all."
   256)
 
-(def ^:private root-sample-batch 64)
+(def root-sample-batch 64)
 
 (defn- stratified-ranks
   "One random posting rank per interval. Rotate the intervals so every rank
@@ -850,7 +850,7 @@
                (nil? (:val init))
                (vector? range)
                (<= 2 (count range) (long c/hash-join-max-probe-keys))
-               (<= 1 (long mcount) (long c/posting-membership-limit))
+               (<= 1 (long (or mcount 0)) (long c/posting-membership-limit))
                (= 1 (count (:attrs-v lookup)))
                (instance? Store (:store db))
                (evidence/revision db))

@@ -3,6 +3,7 @@
 package datalevin.utl;
 
 import clojure.lang.Numbers;
+import datalevin.cpp.EavProjection.DoubleCell;
 import java.util.function.Consumer;
 
 /**
@@ -24,6 +25,7 @@ public final class OrderedAggregate {
     private final Long upper;
     private final Consumer<Object[]> consume;
     private final Object[] values;
+    private final double[] sums;
     private long key;
     private long count;
     private long inputCount;
@@ -39,6 +41,7 @@ public final class OrderedAggregate {
         this.upper = upper;
         this.consume = consume;
         values = new Object[columns.length];
+        sums = new double[columns.length];
         int keyIndex = -1;
         for (int i = 0; i < operations.length; i++) {
             if (operations[i] == GroupedAggregate.KEY) {
@@ -72,13 +75,27 @@ public final class OrderedAggregate {
         inputCount++;
         for (int i = 0; i < operations.length; i++) {
             if (operations[i] == GroupedAggregate.SUM || operations[i] == GroupedAggregate.AVG) {
-                values[i] = Numbers.add(values[i], tuple[columns[i]]);
+                Object value = tuple[columns[i]];
+                // A null sum slot holds its running total in sums. Never
+                // retain the borrowed cell beyond the current row.
+                if (value instanceof DoubleCell cell) {
+                    if (values[i] == null) {
+                        sums[i] += cell.value;
+                    } else {
+                        sums[i] = Numbers.add(values[i], cell.value);
+                        values[i] = null;
+                    }
+                } else {
+                    if (values[i] == null) values[i] = sums[i];
+                    values[i] = Numbers.add(values[i], value);
+                }
             }
         }
     }
 
     private void emit() {
         for (int i = 0; i < operations.length; i++) {
+            if (values[i] == null) values[i] = sums[i];
             if (operations[i] == GroupedAggregate.COUNT) values[i] = Math.toIntExact(count);
             else if (operations[i] == GroupedAggregate.AVG) {
                 values[i] = ((Number) Numbers.divide(values[i],

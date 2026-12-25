@@ -261,9 +261,16 @@
         row-limit  (if original (* 8.0 (double size)) Double/MAX_VALUE)
         initial    {:work anchor-cost :elapsed anchor-cost :branches []
                     :needs-key? needs-key?}]
+    ;; A dense suffix already scans every target. Allow the anchor to
+    ;; overlap those scans within the existing 20% switching margin.
+    ;; Indexed branches can avoid that work on sparse inputs.
     (when (or (not needs-key?)
               (and (< 1 (count (:branches original)))
-                   (<= (double size) (double (:size original)))))
+                   (or (<= (double size) (double (:size original)))
+                       (and (<= (* 0.8 (double size))
+                                (double (:size original)))
+                            (every? #(= :dense (:access %))
+                                    (:branches original))))))
       (reduce
         (fn [frontier choices]
           (reduce (partial memo/retain dominates?) []

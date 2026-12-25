@@ -1,6 +1,6 @@
 (ns datalevin.native-value-test
   (:require
-   [clojure.test :refer [deftest is testing use-fixtures]]
+   [clojure.test :refer [deftest is testing]]
    [datalevin.binding.cpp]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
@@ -13,19 +13,6 @@
    [datalevin NativeValue]
    [java.nio ByteBuffer]
    [java.util.function BiPredicate]))
-
-(defn- without-memory-updater [f]
-  (let [installed? (seq @sp/listeners)]
-    (sp/uninstall-memory-updater)
-    (try
-      ;; Constructors must not register a GC listener while the test controls
-      ;; memory pressure. Restore the updater's previous state afterward.
-      (with-redefs [sp/memory-updater (constantly nil)]
-        (f))
-      (finally
-        (when installed? (sp/install-memory-updater))))))
-
-(use-fixtures :once without-memory-updater)
 
 (defn- logical [^NativeValue value]
   (first (b/deserialize (.payload value))))
@@ -178,22 +165,20 @@
       (is (= {:keep :metadata} (meta restored))))))
 
 (deftest native-wire-decoding-can-spill
-  (let [old-pressure @sp/memory-pressure
-        source       (sp/new-spillable-vector [(value :a 1) (value :b 2)])
-        pending      (volatile! nil)
-        decoded      (volatile! nil)]
+  (let [source  (sp/new-spillable-vector [(value :a 1) (value :b 2)])
+        pending (volatile! nil)
+        decoded (volatile! nil)]
     (try
-      (vreset! sp/memory-pressure 99)
       (let [bytes (binding [nv/*wire-native-value* true]
                     (b/serialize {:type :q :args ["tasks" source]}))]
-        (vreset! pending (p/read-request c/message-format-nippy bytes nil))
-        (vreset! decoded (binding [nv/*wire-reader* receiver]
-                          (p/resolve-native-request @pending)))
+        (binding [sp/*thaw-spill-opts* {:spill-threshold -1}]
+          (vreset! pending (p/read-request c/message-format-nippy bytes nil))
+          (vreset! decoded (binding [nv/*wire-reader* receiver]
+                             (p/resolve-native-request @pending))))
         (let [rows (second (:args @decoded))]
           (is (= 2 (sp/disk-count rows)))
           (is (= [:a :b] (mapv logical rows)))))
       (finally
-        (vreset! sp/memory-pressure old-pressure)
         (doseq [v [source (second (:args @pending)) (second (:args @decoded))]]
           (when v (empty v)))))))
 

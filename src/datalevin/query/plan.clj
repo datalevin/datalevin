@@ -797,6 +797,7 @@
 (defn- prepare-pipeline [db steps sink target]
   (let [trace    (when *explain* (volatile! []))
         options  {:database db :trace trace :bind bind-instruction
+                  :explain *explain*
                   :fuse? (not (and *explain* *intermediate-counts?*))
                   :bind-sink!
                   (when (and target

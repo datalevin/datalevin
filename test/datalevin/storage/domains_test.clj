@@ -21,6 +21,14 @@
            (attr-index-domains :doc/text text :fulltext)))
     (is (= [c/default-domain "doc_text"]
            (attr-index-domains :doc/text text :embedding)))
+    (is (= ["a" "doc/text"]
+           (attr-index-domains :doc/text
+                               (assoc text :db.fulltext/domains ["a"])
+                               :fulltext)))
+    (is (= ["a" "doc_text"]
+           (attr-index-domains :doc/text
+                               (assoc text :db.embedding/domains ["a"])
+                               :embedding)))
     (is (= ["other" "doc_vec"] (attr-index-domains :doc/vec vecs :vector)))
     (is (= ["doc/data"] (attr-index-domains :doc/data doc :idoc)))
     (is (= ["shared"] (attr-index-domains

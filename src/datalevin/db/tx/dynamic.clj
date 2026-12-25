@@ -15,6 +15,8 @@
    [datalevin.constants :refer [tx0 txmax]]
    [datalevin.datom :as d :refer [datom datom-added]]
    [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.shared :as shared]
+   [datalevin.db.tx.compile.upsert :as upsert]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.execute :as runtime]
    [datalevin.db.tx.plan :as plan]
@@ -1439,7 +1441,7 @@
   (let [t      (class entity)
         plain? (plan/plain-map? entity)]
     (if (or plain? (identical? t clojure.lang.PersistentVector))
-      (compile/ordinary-addition-flags
+      (shared/ordinary-addition-flags
         ctx infos entity implicit-ids?
         (and plain?
              (txprep/auto-tempid? (:db/id entity))))
@@ -1484,7 +1486,7 @@
   pure compiler eligibility. Only the runtime traverses prepared/lazy input."
   [entities collapse? ctx implicit-ids?]
   (when (and (seq entities)
-             (compile/ordinary-analysis-enabled? ctx))
+             (shared/ordinary-analysis-enabled? ctx))
     (let [entity (first entities)
           infos  (HashMap.)]
       (when-some [initial-flags (ordinary-form-flags ctx infos entity
@@ -1509,7 +1511,7 @@
                                 [entity]
                                 entities)
                   has-unique? (bit-test flags 0)]
-              (compile/ordinary-addition-proof
+              (shared/ordinary-addition-proof
                 entities flags
                 ;; Batch indexes describe preceding requests too. Current
                 ;; allocation/aliasing and batch state remain runtime facts.
@@ -1606,7 +1608,7 @@
               (if eligible?
                 (reduce
                   (fn [proof entity]
-                    (let [flags (compile/flat-upsert-map-proof
+                    (let [flags (upsert/flat-upsert-map-proof
                                   ctx entity
                                   (and (plan/plain-map? entity)
                                        (txprep/auto-tempid? (:db/id entity))))]

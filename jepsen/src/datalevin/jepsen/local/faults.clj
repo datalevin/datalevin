@@ -55,7 +55,7 @@
   :ha/follower-snapshot-unavailable)
 (def ^:private snapshot-checksum-mismatch-message
   "Copy checksum mismatch")
-(def ^:private remote-snapshot-failpoints-triggered
+(def ^:private snapshot-failpoints-triggered
   (atom #{}))
 
 (def ^:private disruption-write-failure-markers
@@ -160,10 +160,10 @@
           safe-read-edn-file
           :mode))
 
-(defn- first-remote-snapshot-failpoint?
+(defn- first-snapshot-failpoint?
   [{:keys [ha-db-identity ha-node-id]} mode]
   (let [k       [ha-db-identity ha-node-id mode]
-        [old _] (swap-vals! remote-snapshot-failpoints-triggered conj k)]
+        [old _] (swap-vals! snapshot-failpoints-triggered conj k)]
     (not (contains? old k))))
 
 (defn- logical-node-for-ha-state
@@ -328,41 +328,38 @@
 
 (defn partition-aware-fetch-ha-endpoint-snapshot-copy!
   [deps db-name m endpoint dest-dir]
-  (let [fault     (endpoint-link-fault deps m endpoint)
-        fail-mode (remote-runtime-snapshot-failpoint deps m)
+  (maybe-apply-link-fault! (endpoint-link-fault deps m endpoint) endpoint)
+  (let [{:keys [cluster-id logical-node]} (logical-node-for-ha-state deps m)
+        local     (when-let [clusters (:clusters deps)]
+                    (get-in @clusters
+                            [cluster-id :snapshot-failpoints logical-node]))
+        fail-mode (if local
+                    (first (reset-vals! local nil))
+                    (when-let [mode (remote-runtime-snapshot-failpoint deps m)]
+                      (when (first-snapshot-failpoint? m mode) mode)))
         fetch!    (:base-fetch-ha-endpoint-snapshot-copy! deps)]
-    (maybe-apply-link-fault! fault endpoint)
     (case fail-mode
       :snapshot-unavailable
-      (if (first-remote-snapshot-failpoint? m fail-mode)
-        (throw (ex-info "forced snapshot source failure"
-                        {:error snapshot-unavailable-error-code
-                         :endpoint endpoint}))
-        (fetch! db-name m endpoint dest-dir))
+      (throw (ex-info "forced snapshot source failure"
+                      {:error snapshot-unavailable-error-code
+                       :endpoint endpoint}))
 
       :db-identity-mismatch
-      (if (first-remote-snapshot-failpoint? m fail-mode)
-        {:copy-meta {:db-name db-name
-                     :db-identity "db-mismatch"}}
-        (fetch! db-name m endpoint dest-dir))
+      {:copy-meta {:db-name db-name
+                   :db-identity "db-mismatch"}}
 
       :manifest-corruption
-      (if (first-remote-snapshot-failpoint? m fail-mode)
-        {:copy-meta {:db-name db-name
-                     :db-identity (:ha-db-identity m)}}
-        (fetch! db-name m endpoint dest-dir))
+      {:copy-meta {:db-name db-name
+                   :db-identity (:ha-db-identity m)}}
 
       :checksum-mismatch
-      (if (first-remote-snapshot-failpoint? m fail-mode)
-        (throw (ex-info snapshot-checksum-mismatch-message
-                        {:expected-checksum "forced-invalid-checksum"
-                         :actual-checksum "forced-copy-checksum"}))
-        (fetch! db-name m endpoint dest-dir))
+      (throw (ex-info snapshot-checksum-mismatch-message
+                      {:expected-checksum "forced-invalid-checksum"
+                       :actual-checksum "forced-copy-checksum"}))
 
       :copy-corruption
       (let [result (fetch! db-name m endpoint dest-dir)]
-        (when (first-remote-snapshot-failpoint? m fail-mode)
-          (spit (str dest-dir u/+separator+ "data.mdb") "not-an-lmdb-file"))
+        (spit (str dest-dir u/+separator+ "data.mdb") "not-an-lmdb-file")
         result)
 
       (fetch! db-name m endpoint dest-dir))))
@@ -811,22 +808,26 @@
 (defn set-node-snapshot-failpoint!
   [{:keys [clusters write-remote-content!]} cluster-id logical-node mode]
   (when-let [{:keys [remote? ssh node-by-name]} (get @clusters cluster-id)]
-    (when remote?
+    (if remote?
       (when-let [node (get node-by-name logical-node)]
-        (write-remote-content! ssh
-                               node
-                               (remote/snapshot-failpoint-file node)
+        (write-remote-content! ssh node (remote/snapshot-failpoint-file node)
                                (pr-str {:mode mode}))
+        true)
+      (do
+        (swap! clusters assoc-in [cluster-id :snapshot-failpoints logical-node]
+               (atom mode))
         true))))
 
 (defn clear-node-snapshot-failpoint!
   [{:keys [clusters delete-remote-path!]} cluster-id logical-node]
   (when-let [{:keys [remote? ssh node-by-name]} (get @clusters cluster-id)]
-    (when remote?
+    (if remote?
       (when-let [node (get node-by-name logical-node)]
-        (delete-remote-path! ssh
-                             node
-                             (remote/snapshot-failpoint-file node))
+        (delete-remote-path! ssh node (remote/snapshot-failpoint-file node))
+        true)
+      (do
+        (swap! clusters update-in [cluster-id :snapshot-failpoints]
+               dissoc logical-node)
         true))))
 
 (defn set-fencing-hook-mode!

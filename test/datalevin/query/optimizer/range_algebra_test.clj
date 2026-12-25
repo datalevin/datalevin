@@ -95,6 +95,23 @@
                  (:result (d/explain {:run? true} q db)))
               (pr-str pred)))))))
 
+(deftest substring-disjunction-retains-giants-and-unicode
+  (let [texts ["red" "白blue" "💡red💡" "" "RED" "neither"
+               (str (.repeat "x" 900) "blue") "r_d"]
+        rows  (mapv #(vector %1 :s %2) (range 1 9) texts)
+        query '[:find ?e ?s :where [?e :s ?s] [(not= ?s "")]]
+        arms  '[(or (like ?s "%red%") (like ?s "%blue%"))
+                (or (like ?s "%red%") (like ?s "%r!_d%"))
+                (or (like ?s "%red%") (like ?s "%白%"))]]
+    (with-open [^Closeable conn
+                (d/create-conn nil {:s {:db/valueType :db.type/string}}
+                               {:cache-limit 0})]
+      (d/transact! conn (mapv #(into [:db/add] %) rows))
+      (doseq [arm arms]
+        (let [form (conj query [arm])
+              run  (d/prepare-q @conn form)]
+          (is (= (d/q form rows) (d/q form @conn) (run []) (run []))))))))
+
 (deftest prefix-membership-respects-the-set-comparator
   (let [choices (sorted-set-by String/CASE_INSENSITIVE_ORDER "a")
         query   {:find '[?e]

@@ -186,11 +186,6 @@
              (bind-start schema attr start-value)
              (assoc-in [:options :db] db)))))
 
-(defn- finite-limit?
-  [limit]
-  (and (some? limit)
-       (not= -1 limit)))
-
 (defn- ordered-projection?
   [find-elements order input-values]
   ;; Pull may be deferred until after selection only when ordering reads
@@ -368,7 +363,7 @@
   [{:keys [parsed-q] :as planning-context}]
   (let [limit (:qlimit parsed-q)]
     (if (and (instance? FindRel (:qfind parsed-q))
-             (finite-limit? limit)
+             (access/finite-limit? limit)
              (pos? (long limit))
              (nil? (:qwith parsed-q))
              (empty? (:qhaving parsed-q))

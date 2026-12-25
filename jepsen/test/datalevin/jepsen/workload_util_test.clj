@@ -1,7 +1,6 @@
 (ns datalevin.jepsen.workload-util-test
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
-   [datalevin.conn :as conn]
    [datalevin.core :as d]
    [datalevin.jepsen.workload.bank :as bank]
    [datalevin.jepsen.workload.grant :as grant]
@@ -129,62 +128,60 @@
     (is (= [1 (str opaque)] (get-in detail [:nested :values])))))
 
 (deftest retryable-leader-conn-error-classifies-ha-disruption-test
-  (with-redefs [local/transport-failure? (constantly false)]
-    (is (true?
-          (workload.util/retryable-leader-conn-error?
-            (ex-info (clojure.core/str
-                       "Request to Datalevin server failed: \"HA write "
-                       "admission rejected\"")
-                     {:error :ha/write-rejected
-                      :retryable? true}))))
-    (is (true?
-          (workload.util/retryable-leader-conn-error?
-            (ex-info (clojure.core/str
-                       "Request to Datalevin server failed: \"HA read "
-                       "admission rejected\"")
-                     {}))))
-    (is (true?
-          (workload.util/retryable-leader-conn-error?
-            (ex-info (clojure.core/str
-                       "Request to Datalevin server failed: \"Timed out "
-                       "waiting for durable LSN\"")
-                     {:err-data {:type :txlog/commit-timeout
-                                 :lsn 22
-                                 :timeout-ms 5000}}))))
-    (is (true?
-          (workload.util/retryable-leader-conn-error?
-            (ex-info (clojure.core/str
-                       "Request to Datalevin server failed: \"Active "
-                       "transaction belongs to another client\"")
-                     {:err-data {:error :ha/write-indeterminate
-                                 :indeterminate? true
-                                 :reason :transaction-owner-mismatch}}))))
-    (is (false?
-          (workload.util/retryable-leader-conn-error?
-            (ex-info "definite setup failure" {:error :bad-setup}))))))
+  (is (true?
+        (workload.util/retryable-leader-conn-error?
+          (ex-info (clojure.core/str
+                     "Request to Datalevin server failed: \"HA write "
+                     "admission rejected\"")
+                   {:error :ha/write-rejected
+                    :retryable? true}))))
+  (is (true?
+        (workload.util/retryable-leader-conn-error?
+          (ex-info (clojure.core/str
+                     "Request to Datalevin server failed: \"HA read "
+                     "admission rejected\"")
+                   {}))))
+  (is (true?
+        (workload.util/retryable-leader-conn-error?
+          (ex-info (clojure.core/str
+                     "Request to Datalevin server failed: \"Timed out "
+                     "waiting for durable LSN\"")
+                   {:err-data {:type :txlog/commit-timeout
+                               :lsn 22
+                               :timeout-ms 5000}}))))
+  (is (true?
+        (workload.util/retryable-leader-conn-error?
+          (ex-info (clojure.core/str
+                     "Request to Datalevin server failed: \"Active "
+                     "transaction belongs to another client\"")
+                   {:err-data {:error :ha/write-indeterminate
+                               :indeterminate? true
+                               :reason :transaction-owner-mismatch}}))))
+  (is (false?
+        (workload.util/retryable-leader-conn-error?
+          (ex-info "definite setup failure" {:error :bad-setup})))))
 
 (deftest with-retrying-leader-conn-retries-transient-ha-error-test
   (let [attempts (atom 0)]
-    (with-redefs [local/transport-failure? (constantly false)]
-      (binding [workload.util/*with-leader-conn*
-                (fn [_test _schema f]
-                  (if (= 1 (swap! attempts inc))
-                    (throw (ex-info
-                             (clojure.core/str
-                               "Request to Datalevin server failed: \"Timed "
-                               "out waiting for durable LSN\"")
-                             {:err-data {:type :txlog/commit-timeout}}))
-                    (f ::conn)))]
-        (is (= [:ok ::conn]
-               (workload.util/with-retrying-leader-conn
-                 :setup
-                 {:db-name "retry-test"}
-                 {}
-                 1000
-                 0
-                 (fn [conn]
-                   [:ok conn]))))
-        (is (= 2 @attempts))))))
+    (binding [workload.util/*with-leader-conn*
+              (fn [_test _schema f]
+                (if (= 1 (swap! attempts inc))
+                  (throw (ex-info
+                           (clojure.core/str
+                             "Request to Datalevin server failed: \"Timed "
+                             "out waiting for durable LSN\"")
+                           {:err-data {:type :txlog/commit-timeout}}))
+                  (f ::conn)))]
+      (is (= [:ok ::conn]
+             (workload.util/with-retrying-leader-conn
+               :setup
+               {:db-name "retry-test"}
+               {}
+               1000
+               0
+               (fn [conn]
+                 [:ok conn]))))
+      (is (= 2 @attempts)))))
 
 (deftest with-retrying-leader-conn-rejects-op-path-purpose-test
   (is (thrown-with-msg?
@@ -224,91 +221,88 @@
   (let [opens  (atom 0)
         bodies (atom 0)
         client (workload.util/attach-cached-leader-conn {})]
-    (with-redefs [local/transport-failure? (constantly false)]
-      (binding [workload.util/*open-leader-conn*
-                (fn [_test _schema]
-                  [:conn (swap! opens inc)])]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo
-             #"HA write admission rejected"
+    (binding [workload.util/*open-leader-conn*
+              (fn [_test _schema]
+                [:conn (swap! opens inc)])]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"HA write admission rejected"
+           (workload.util/with-cached-leader-conn
+             client
+             {:db-name "cached-leader"}
+             {}
+             (fn [_conn]
+               (swap! bodies inc)
+               (throw (ex-info
+                       (clojure.core/str
+                         "Request to Datalevin server failed: \"HA write a"
+                         "dmission rejected\"")
+                       {:err-data {:error :ha/write-rejected
+                                   :retryable? true}}))))))
+      (is (= 1 @opens))
+      (is (= 1 @bodies))
+      (is (= [:ok [:conn 2]]
              (workload.util/with-cached-leader-conn
                client
                {:db-name "cached-leader"}
                {}
-               (fn [_conn]
-                 (swap! bodies inc)
-                 (throw (ex-info
-                         (clojure.core/str
-                           "Request to Datalevin server failed: \"HA write a"
-                           "dmission rejected\"")
-                         {:err-data {:error :ha/write-rejected
-                                     :retryable? true}}))))))
-        (is (= 1 @opens))
-        (is (= 1 @bodies))
-        (is (= [:ok [:conn 2]]
-               (workload.util/with-cached-leader-conn
-                 client
-                 {:db-name "cached-leader"}
-                 {}
-                 (fn [conn]
-                   [:ok conn]))))
-        (is (= 2 @opens))
-        (is (= 1 @bodies))))))
+               (fn [conn]
+                 [:ok conn]))))
+      (is (= 2 @opens))
+      (is (= 1 @bodies)))))
 
 (deftest with-cached-leader-conn-clears-ha-read-rejection-test
   (let [opens  (atom 0)
         client (workload.util/attach-cached-leader-conn {})]
-    (with-redefs [local/transport-failure? (constantly false)]
-      (binding [workload.util/*open-leader-conn*
-                (fn [_test _schema]
-                  [:conn (swap! opens inc)])]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo
-             #"HA read admission rejected"
+    (binding [workload.util/*open-leader-conn*
+              (fn [_test _schema]
+                [:conn (swap! opens inc)])]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"HA read admission rejected"
+           (workload.util/with-cached-leader-conn
+             client
+             {:db-name "cached-leader"}
+             {}
+             (fn [_conn]
+               (throw (ex-info
+                       (clojure.core/str
+                         "Request to Datalevin server failed: \"HA read "
+                         "admission rejected\"")
+                       {:err-data {:error :ha/read-rejected
+                                   :retryable? true}}))))))
+      (is (= [:ok [:conn 2]]
              (workload.util/with-cached-leader-conn
                client
                {:db-name "cached-leader"}
                {}
-               (fn [_conn]
-                 (throw (ex-info
-                         (clojure.core/str
-                           "Request to Datalevin server failed: \"HA read "
-                           "admission rejected\"")
-                         {:err-data {:error :ha/read-rejected
-                                     :retryable? true}}))))))
-        (is (= [:ok [:conn 2]]
-               (workload.util/with-cached-leader-conn
-                 client
-                 {:db-name "cached-leader"}
-                 {}
-                 (fn [conn]
-                   [:ok conn]))))
-        (is (= 2 @opens))))))
+               (fn [conn]
+                 [:ok conn]))))
+      (is (= 2 @opens)))))
 
 (deftest with-cached-leader-conn-clears-closed-client-conn-test
   (let [opens  (atom 0)
         client (workload.util/attach-cached-leader-conn {})]
-    (with-redefs [local/transport-failure? (constantly false)]
-      (binding [workload.util/*open-leader-conn*
-                (fn [_test _schema]
-                  [:conn (swap! opens inc)])]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo
-             #"This client is closed"
+    (binding [workload.util/*open-leader-conn*
+              (fn [_test _schema]
+                [:conn (swap! opens inc)])]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"This client is closed"
+           (workload.util/with-cached-leader-conn
+             client
+             {:db-name "cached-leader"}
+             {}
+             (fn [_conn]
+               (throw (ex-info "This client is closed" {}))))))
+      (is (= [:ok [:conn 2]]
              (workload.util/with-cached-leader-conn
                client
                {:db-name "cached-leader"}
                {}
-               (fn [_conn]
-                 (throw (ex-info "This client is closed" {}))))))
-        (is (= [:ok [:conn 2]]
-               (workload.util/with-cached-leader-conn
-                 client
-                 {:db-name "cached-leader"}
-                 {}
-                 (fn [conn]
-                   [:ok conn]))))
-        (is (= 2 @opens))))))
+               (fn [conn]
+                 [:ok conn]))))
+      (is (= 2 @opens)))))
 
 (deftest rejoin-bootstrap-retry-preserves-terminal-errors-test
   (doseq [[label timeout-ms error-type]
@@ -331,53 +325,50 @@
 
 (deftest rejoin-bootstrap-retries-transient-gap-during-bootstrap-wait-test
   (let [attempts (atom 0)]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0]
-      (let [result (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
-                    1000
-                    (fn [timeout-ms]
-                      (if (= 1 (swap! attempts inc))
-                        (throw (ex-info
-                                "Txn-log is not enabled for this LMDB"
-                                {:type :txlog/not-enabled}))
-                        {:timeout-ms timeout-ms})))]
-        (is (<= 1 (long (:timeout-ms result)) 1000)))
-      (is (= 2 @attempts)))))
+    (let [result (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
+                  1000
+                  (fn [timeout-ms]
+                    (if (= 1 (swap! attempts inc))
+                      (throw (ex-info
+                              "Txn-log is not enabled for this LMDB"
+                              {:type :txlog/not-enabled}))
+                      {:timeout-ms timeout-ms})))]
+      (is (<= 1 (long (:timeout-ms result)) 1000)))
+    (is (= 2 @attempts))))
 
 (deftest rejoin-bootstrap-retries-transient-gap-under-remote-error-data-test
   (let [attempts (atom 0)]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0]
-      (let [result (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
-                    1000
-                    (fn [timeout-ms]
-                      (if (= 1 (swap! attempts inc))
-                        (throw (ex-info
-                                "Request to Datalevin server failed"
-                                {:err-data {:type :txlog/not-enabled}}))
-                        {:timeout-ms timeout-ms})))]
-        (is (<= 1 (long (:timeout-ms result)) 1000)))
-      (is (= 2 @attempts)))))
+    (let [result (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
+                  1000
+                  (fn [timeout-ms]
+                    (if (= 1 (swap! attempts inc))
+                      (throw (ex-info
+                              "Request to Datalevin server failed"
+                              {:err-data {:type :txlog/not-enabled}}))
+                      {:timeout-ms timeout-ms})))]
+      (is (<= 1 (long (:timeout-ms result)) 1000)))
+    (is (= 2 @attempts))))
 
 (deftest rejoin-bootstrap-retries-transient-gap-during-forced-bootstrap-test
   (let [attempts (atom 0)
         test     {:datalevin/cluster-id ::force-bootstrap-retry
                   :db-name "force-bootstrap-retry"}
         result   {:restarted-nodes ["n2"]}]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0
-                  rejoin-bootstrap/converge-timeout-ms 1000]
-      (is (= result
-             (#'rejoin-bootstrap/retrying-force-snapshot-bootstrap!
-              test
-              2
-              (fn [actual-test actual-key-count timeout-ms]
-                (is (= test actual-test))
-                (is (= 2 actual-key-count))
-                (is (<= 1 (long timeout-ms) 1000))
-                (if (= 1 (swap! attempts inc))
-                  (throw (ex-info
-                          "Txn-log is not enabled for this LMDB"
-                          {:type :txlog/not-enabled}))
-                  result)))))
-      (is (= 2 @attempts)))))
+    (is (= result
+           (#'rejoin-bootstrap/retrying-force-snapshot-bootstrap!
+            test
+            2
+            1000
+            (fn [actual-test actual-key-count timeout-ms]
+              (is (= test actual-test))
+              (is (= 2 actual-key-count))
+              (is (<= 1 (long timeout-ms) 1000))
+              (if (= 1 (swap! attempts inc))
+                (throw (ex-info
+                        "Txn-log is not enabled for this LMDB"
+                        {:type :txlog/not-enabled}))
+                result)))))
+    (is (= 2 @attempts))))
 
 (deftest
   rejoin-bootstrap-retries-transient-gap-during-post-bootstrap-converge-test
@@ -388,24 +379,23 @@
         result           {:leader "n1"
                           :caught-up? true
                           :restarted-nodes ["n2"]}]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0
-                  rejoin-bootstrap/converge-timeout-ms 1000]
-      (is (= result
-             (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
-              test
-              2
-              bootstrap-result
-              (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
-                (is (= test actual-test))
-                (is (= 2 actual-key-count))
-                (is (= bootstrap-result actual-bootstrap))
-                (is (<= 1 (long timeout-ms) 1000))
-                (if (= 1 (swap! attempts inc))
-                  (throw (ex-info
-                          "Txn-log is not enabled for this LMDB"
-                          {:type :txlog/not-enabled}))
-                  result)))))
-      (is (= 2 @attempts)))))
+    (is (= result
+           (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
+            test
+            2
+            bootstrap-result
+            1000
+            (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
+              (is (= test actual-test))
+              (is (= 2 actual-key-count))
+              (is (= bootstrap-result actual-bootstrap))
+              (is (<= 1 (long timeout-ms) 1000))
+              (if (= 1 (swap! attempts inc))
+                (throw (ex-info
+                        "Txn-log is not enabled for this LMDB"
+                        {:type :txlog/not-enabled}))
+                result)))))
+    (is (= 2 @attempts))))
 
 (deftest
   rejoin-bootstrap-retries-ha-read-rejection-during-post-bootstrap-converge-test
@@ -417,30 +407,29 @@
         result           {:leader "n3"
                           :caught-up? true
                           :restarted-nodes ["n2"]}]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0
-                  rejoin-bootstrap/converge-timeout-ms 1000]
-      (is (= result
-             (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
-              test
-              2
-              bootstrap-result
-              (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
-                (is (= test actual-test))
-                (is (= 2 actual-key-count))
-                (is (= bootstrap-result actual-bootstrap))
-                (is (<= 1 (long timeout-ms) 1000))
-                (if (= 1 (swap! attempts inc))
-                  (throw (ex-info
-                          (clojure.core/str
-                            "Request to Datalevin server failed: \"HA read a"
-                            "dmission rejected\"")
-                          {:type :start-sampling
-                           :writing? false
-                           :err-data {:error :ha/read-rejected
-                                      :reason :not-leader
-                                      :retryable? true}}))
-                  result)))))
-      (is (= 2 @attempts)))))
+    (is (= result
+           (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
+            test
+            2
+            bootstrap-result
+            1000
+            (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
+              (is (= test actual-test))
+              (is (= 2 actual-key-count))
+              (is (= bootstrap-result actual-bootstrap))
+              (is (<= 1 (long timeout-ms) 1000))
+              (if (= 1 (swap! attempts inc))
+                (throw (ex-info
+                        (clojure.core/str
+                          "Request to Datalevin server failed: \"HA read a"
+                          "dmission rejected\"")
+                        {:type :start-sampling
+                         :writing? false
+                         :err-data {:error :ha/read-rejected
+                                    :reason :not-leader
+                                    :retryable? true}}))
+                result)))))
+    (is (= 2 @attempts))))
 
 (deftest
   rejoin-bootstrap-retries-closed-lmdb-during-post-bootstrap-converge-test
@@ -452,43 +441,41 @@
         result           {:leader "n1"
                           :caught-up? true
                           :restarted-nodes ["n2"]}]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0
-                  rejoin-bootstrap/converge-timeout-ms 1000]
-      (is (= result
-             (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
-              test
-              2
-              bootstrap-result
-              (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
-                (is (= test actual-test))
-                (is (= 2 actual-key-count))
-                (is (= bootstrap-result actual-bootstrap))
-                (is (<= 1 (long timeout-ms) 1000))
-                (case (int (swap! attempts inc))
-                  1 (throw (ex-info "LMDB env is closed."
-                                    {:type :lmdb/closed}))
-                  2 (throw (ex-info "Request to Datalevin server failed"
-                                    {:err-data
-                                     {:message "LMDB env is closed."}}))
-                  result)))))
-      (is (= 3 @attempts)))))
+    (is (= result
+           (#'rejoin-bootstrap/retrying-post-bootstrap-convergence-result
+            test
+            2
+            bootstrap-result
+            1000
+            (fn [actual-test actual-key-count actual-bootstrap timeout-ms]
+              (is (= test actual-test))
+              (is (= 2 actual-key-count))
+              (is (= bootstrap-result actual-bootstrap))
+              (is (<= 1 (long timeout-ms) 1000))
+              (case (int (swap! attempts inc))
+                1 (throw (ex-info "LMDB env is closed."
+                                  {:type :lmdb/closed}))
+                2 (throw (ex-info "Request to Datalevin server failed"
+                                  {:err-data
+                                   {:message "LMDB env is closed."}}))
+                result)))))
+    (is (= 3 @attempts))))
 
 (deftest rejoin-bootstrap-retries-kv-info-reopen-gap-test
   (let [attempts (atom 0)]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0]
-      (is (= :recovered
-             (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
-              1000
-              (fn [_timeout-ms]
-                (case (int (swap! attempts inc))
-                  1 (throw (ex-info "DBI datalevin/kv-info is not open" {}))
-                  2 (throw (ex-info
-                             "Request to Datalevin server failed"
-                             {:err-data
-                              {:message
-                               "DBI datalevin/kv-info is not open"}}))
-                  :recovered)))))
-      (is (= 3 @attempts)))))
+    (is (= :recovered
+           (#'rejoin-bootstrap/with-retrying-bootstrap-gap!
+            1000
+            (fn [_timeout-ms]
+              (case (int (swap! attempts inc))
+                1 (throw (ex-info "DBI datalevin/kv-info is not open" {}))
+                2 (throw (ex-info
+                           "Request to Datalevin server failed"
+                           {:err-data
+                            {:message
+                             "DBI datalevin/kv-info is not open"}}))
+                :recovered)))))
+    (is (= 3 @attempts))))
 
 (deftest
   rejoin-bootstrap-checker-classifies-disrupted-converge-read-rejection-test
@@ -544,119 +531,99 @@
 
 (deftest rejoin-bootstrap-local-leader-values-avoid-remote-read-test
   (let [cluster-id ::local-leader-values
-        test       {:datalevin/cluster-id cluster-id
-                    :db-name "local-leader-values"}]
-    (with-redefs [local/cluster-state
-                  (fn [actual-cluster-id]
-                    (is (= cluster-id actual-cluster-id))
-                    {:remote? false})
-                  local/wait-for-single-leader!
-                  (fn [actual-cluster-id timeout-ms]
-                    (is (= cluster-id actual-cluster-id))
-                    (is (= 1000 timeout-ms))
-                    {:leader "n1"})
-                  local/local-query
-                  (fn [actual-cluster-id logical-node query]
-                    (is (= cluster-id actual-cluster-id))
-                    (is (= "n1" logical-node))
-                    (is (= @#'rejoin-bootstrap/register-rows-query query))
-                    [[0 7] [1 8]])]
-      (binding [workload.util/*with-leader-conn*
-                (fn [& _]
-                  (throw (ex-info "remote leader read should not be used" {})))]
-        (is (= [7 8]
-               (#'rejoin-bootstrap/leader-register-values
-                test
-                2
-                1000)))))))
+        test
+        {:datalevin/cluster-id cluster-id
+         :db-name "local-leader-values"
+         ::rejoin-bootstrap/cluster-state
+         (fn [actual-cluster-id]
+           (is (= cluster-id actual-cluster-id))
+           {:remote? false})
+         ::rejoin-bootstrap/wait-for-leader!
+         (fn [actual-cluster-id timeout-ms]
+           (is (= cluster-id actual-cluster-id))
+           (is (<= 1 timeout-ms 1000))
+           {:leader "n1"})
+         ::rejoin-bootstrap/query
+         (fn [actual-cluster-id logical-node query]
+           (is (= cluster-id actual-cluster-id))
+           (is (= "n1" logical-node))
+           (is (= @#'rejoin-bootstrap/register-rows-query query))
+           [[0 7] [1 8]])}]
+    (binding [workload.util/*with-leader-conn*
+              (fn [& _]
+                (throw (ex-info "remote leader read should not be used" {})))]
+      (is (= [7 8]
+             (#'rejoin-bootstrap/leader-register-values
+              test
+              2
+              1000))))))
 
 (deftest rejoin-bootstrap-local-leader-values-retry-unavailable-read-test
   (let [cluster-id ::local-leader-values-retry
         attempts   (atom 0)
-        test       {:datalevin/cluster-id cluster-id
-                    :db-name "local-leader-values-retry"}]
-    (with-redefs [rejoin-bootstrap/wal-gap-retry-sleep-ms 0
-                  local/cluster-state (fn [_cluster-id]
-                                        {:remote? false})
-                  local/wait-for-single-leader!
-                  (fn [actual-cluster-id _timeout-ms]
-                    (is (= cluster-id actual-cluster-id))
-                    {:leader "n1"})
-                  local/node-diagnostics
-                  (fn [actual-cluster-id logical-node]
-                    (is (= cluster-id actual-cluster-id))
-                    (is (= "n1" logical-node))
-                    {:ha-role :leader})
-                  local/local-query
-                  (fn [actual-cluster-id logical-node query]
-                    (is (= cluster-id actual-cluster-id))
-                    (is (= "n1" logical-node))
-                    (is (= @#'rejoin-bootstrap/register-rows-query query))
-                    (if (= 1 (swap! attempts inc))
-                      ::local/unavailable
-                      [[0 11] [1 12]]))]
-      (is (= [11 12]
-             (#'rejoin-bootstrap/leader-register-values
-              test
-              2
-              1000)))
-      (is (= 2 @attempts)))))
+        test
+        {:datalevin/cluster-id cluster-id
+         :db-name "local-leader-values-retry"
+         ::rejoin-bootstrap/cluster-state
+         (fn [_cluster-id]
+           {:remote? false})
+         ::rejoin-bootstrap/wait-for-leader!
+         (fn [actual-cluster-id _timeout-ms]
+           (is (= cluster-id actual-cluster-id))
+           {:leader "n1"})
+         ::rejoin-bootstrap/diagnose
+         (fn [actual-cluster-id logical-node]
+           (is (= cluster-id actual-cluster-id))
+           (is (= "n1" logical-node))
+           {:ha-role :leader})
+         ::rejoin-bootstrap/query
+         (fn [actual-cluster-id logical-node query]
+           (is (= cluster-id actual-cluster-id))
+           (is (= "n1" logical-node))
+           (is (= @#'rejoin-bootstrap/register-rows-query query))
+           (if (= 1 (swap! attempts inc))
+             ::local/unavailable
+             [[0 11] [1 12]]))}]
+    (is (= [11 12]
+           (#'rejoin-bootstrap/leader-register-values
+            test
+            2
+            1000)))
+    (is (= 2 @attempts))))
 
 (deftest rejoin-bootstrap-register-state-reader-selection-test
-  (let [cluster-id    ::register-state-reader-selection
-        live-reader   @#'rejoin-bootstrap/in-process-node-register-state
-        remote-reader @#'rejoin-bootstrap/remote-node-register-state]
-    (with-redefs [local/cluster-state
-                  (fn [actual-cluster-id]
-                    (is (= cluster-id actual-cluster-id))
-                    {:remote? false})]
-      (is (identical? live-reader
-                      (#'rejoin-bootstrap/register-state-reader
-                       cluster-id #{"n2"} "n1")))
-      (is (identical? live-reader
-                      (#'rejoin-bootstrap/register-state-reader
-                       cluster-id #{"n2"} "n2"))))
-    (with-redefs [local/cluster-state
-                  (fn [actual-cluster-id]
-                    (is (= cluster-id actual-cluster-id))
-                    {:remote? true})]
-      (is (identical? live-reader
-                      (#'rejoin-bootstrap/register-state-reader
-                       cluster-id #{"n2"} "n1")))
-      (is (identical? remote-reader
-                      (#'rejoin-bootstrap/register-state-reader
-                       cluster-id #{"n2"} "n2"))))))
+  (let [live-reader   @#'rejoin-bootstrap/in-process-node-register-state
+        remote-reader @#'rejoin-bootstrap/remote-node-register-state
+        reader        #'rejoin-bootstrap/register-state-reader]
+    (doseq [remote? [false true]]
+      (is (identical? live-reader (reader remote? #{"n2"} "n1"))))
+    (is (identical? live-reader (reader false #{"n2"} "n2")))
+    (is (identical? remote-reader (reader true #{"n2"} "n2")))))
 
 (deftest register-initialization-retries-transient-ha-error-test
   (let [attempts             (atom 0)
         initialized-clusters @#'register/initialized-clusters]
     (reset! initialized-clusters #{})
     (try
-      (with-redefs [local/transport-failure? (constantly false)
-                    local/workload-setup-timeout-ms (fn
-                                                      ([_cluster-id]
-                                                       1000)
-                                                      ([_cluster-id
-                                                        _default-timeout-ms]
-                                                       1000))
-                    local/cluster-state (fn [_cluster-id]
-                                          {:live-nodes ["n1"]})
-                    local/local-query (fn [_cluster-id _logical-node _query]
-                                        [[0 0]])]
-        (binding [workload.util/*with-leader-conn*
-                  (fn [_test _schema _f]
-                    (if (= 1 (swap! attempts inc))
-                      (throw (ex-info
-                               (clojure.core/str
-                                 "Request to Datalevin server failed: \"HA w"
-                                 "rite admission rejected\"")
-                               {:error :ha/write-rejected
-                                :retryable? true}))
-                      :seeded))]
-          (#'register/ensure-registers-initialized!
-           {:datalevin/cluster-id ::register-retry
-            :db-name "register-retry"}
-           1)))
+      (binding [workload.util/*with-leader-conn*
+                (fn [_test _schema _f]
+                  (if (= 1 (swap! attempts inc))
+                    (throw (ex-info
+                             (clojure.core/str
+                               "Request to Datalevin server failed: \"HA w"
+                               "rite admission rejected\"")
+                             {:error :ha/write-rejected
+                              :retryable? true}))
+                    :seeded))]
+        (#'register/ensure-registers-initialized!
+         {:datalevin/cluster-id ::register-retry
+          :db-name "register-retry"
+          ::register/wait-for-seed!
+          (fn [cluster-id key-count]
+            (is (= ::register-retry cluster-id))
+            (is (= 1 key-count))
+            (is (= 2 @attempts)))}
+         1))
       (is (= 2 @attempts))
       (is (contains? @initialized-clusters ::register-retry))
       (finally
@@ -670,42 +637,41 @@
                   (d/empty-db nil membership-drift/schema)
                   [{:register/key 0 :register/value 7}
                    {:register/key 1 :register/value 8}])]
-    (with-redefs [local/transport-failure? (constantly false)]
-      (binding [workload.util/*with-leader-conn*
-                (fn [_test _schema f]
-                  (if (= 1 (swap! attempts inc))
-                    (throw (ex-info
-                            (clojure.core/str
-                              "Request to Datalevin server failed: \"HA "
-                              "read admission rejected\"")
-                            {:type :start-sampling
-                             :writing? false
-                             :err-data {:error :ha/read-rejected
-                                        :reason :not-leader
-                                        :retryable? true}}))
-                    (f (delay db))))]
-        (is (= [7 8]
-               (#'membership-drift/leader-register-values test 2)))
-        (is (= 2 @attempts))))))
+    (binding [workload.util/*with-leader-conn*
+              (fn [_test _schema f]
+                (if (= 1 (swap! attempts inc))
+                  (throw (ex-info
+                          (clojure.core/str
+                            "Request to Datalevin server failed: \"HA "
+                            "read admission rejected\"")
+                          {:type :start-sampling
+                           :writing? false
+                           :err-data {:error :ha/read-rejected
+                                      :reason :not-leader
+                                      :retryable? true}}))
+                  (f (delay db))))]
+      (is (= [7 8]
+             (#'membership-drift/leader-register-values test 2)))
+      (is (= 2 @attempts)))))
 
 (deftest membership-drift-restart-retries-transient-open-timeout-test
   (let [attempts (atom 0)
-        test     {:datalevin/cluster-id ::membership-drift-restart-retry
-                  :db-name "membership-drift-restart-retry"}]
-    (with-redefs [local/transport-failure? (constantly false)
-                  local/restart-node!
-                  (fn [_cluster-id _logical-node]
-                    (if (= 1 (swap! attempts inc))
-                      (throw (ex-info "Timeout in making request"
-                                      {:phase :open-conn
-                                       :timeout-ms 250}))
-                      true))]
-      (is (true?
-           (#'membership-drift/restart-node-with-retry!
-            test
-            "n1"
-            1000)))
-      (is (= 2 @attempts)))))
+        test
+        {:datalevin/cluster-id ::membership-drift-restart-retry
+         :db-name "membership-drift-restart-retry"
+         ::membership-drift/restart!
+         (fn [_cluster-id _logical-node]
+           (if (= 1 (swap! attempts inc))
+             (throw (ex-info "Timeout in making request"
+                             {:phase :open-conn
+                              :timeout-ms 250}))
+             true))}]
+    (is (true?
+         (#'membership-drift/restart-node-with-retry!
+          test
+          "n1"
+          1000)))
+    (is (= 2 @attempts))))
 
 (deftest history-safe-bounds-unbounded-collections-test
   (let [result (workload.util/history-safe {:values (range)})
@@ -1190,23 +1156,19 @@
         (workload.util/attach-cached-leader-conn
           (index-consistency/->Client "n1"))
         result
-        (with-redefs-fn
-          {#'datalevin.jepsen.workload.index-consistency/final-probe-timeout-ms
-           50}
-          (fn []
-            (binding [workload.util/*open-leader-conn* (fn [_test _schema]
-                                                         blocking-conn)]
-              (let [started-ms (System/currentTimeMillis)
-                    op         (client/invoke!
-                                 client
-                                 {}
-                                 {:type :invoke
-                                  :f    :probe})
-                    elapsed-ms (-
-                                 (System/currentTimeMillis)
-                                 started-ms)]
-                {:op         op
-                 :elapsed-ms elapsed-ms}))))]
+        (binding [workload.util/*open-leader-conn* (fn [_test _schema]
+                                                     blocking-conn)]
+          (let [started-ms (System/currentTimeMillis)
+                op         (client/invoke!
+                             client
+                             {::index-consistency/probe-timeout-ms 50}
+                             {:type :invoke
+                              :f    :probe})
+                elapsed-ms (-
+                             (System/currentTimeMillis)
+                             started-ms)]
+            {:op         op
+             :elapsed-ms elapsed-ms}))]
     (is (deref started? 500 false))
     (is (= {:type :info
             :f :probe
@@ -1233,22 +1195,20 @@
         client     (bank/->Client "n1" 4 100)
         result     (try
                      (swap! initialized-clusters conj cluster-id)
-                     (with-redefs-fn
-                      {#'workload.util/*open-leader-conn*
-                       (fn [_test _schema]
-                         blocking-conn)}
-                      (fn []
-                        (binding [bank/*close-conn!*     (fn [_conn] nil)
-                                  bank/*read-timeout-ms* 50]
-                          (let [started-ms (System/currentTimeMillis)
-                                op         (client/invoke!
-                                            client
-                                            {:datalevin/cluster-id cluster-id}
-                                            read-op)
-                                elapsed-ms (- (System/currentTimeMillis)
-                                              started-ms)]
-                            {:op op
-                             :elapsed-ms elapsed-ms}))))
+                     (binding [workload.util/*open-leader-conn*
+                               (fn [_test _schema]
+                                 blocking-conn)
+                               bank/*close-conn!*     (fn [_conn] nil)
+                               bank/*read-timeout-ms* 50]
+                       (let [started-ms (System/currentTimeMillis)
+                             op         (client/invoke!
+                                         client
+                                         {:datalevin/cluster-id cluster-id}
+                                         read-op)
+                             elapsed-ms (- (System/currentTimeMillis)
+                                           started-ms)]
+                         {:op op
+                          :elapsed-ms elapsed-ms}))
                      (finally
                        (reset! initialized-clusters
                                original-initialized-clusters)))]
@@ -1271,19 +1231,17 @@
             (Thread/sleep 10000)
             nil))
         client   (grant/->Client "n1")
-        result   (with-redefs-fn
-                   {#'workload.util/*open-leader-conn*
-                    (fn [_test _schema]
-                      blocking-conn)}
-                   (fn []
-                     (binding [grant/*close-conn!*     (fn [_conn] nil)
-                               grant/*read-timeout-ms* 50]
-                       (let [started-ms (System/currentTimeMillis)
-                             op         (client/invoke! client {} read-op)
-                             elapsed-ms (- (System/currentTimeMillis)
-                                           started-ms)]
-                         {:op op
-                          :elapsed-ms elapsed-ms}))))]
+        result   (binding [workload.util/*open-leader-conn*
+                           (fn [_test _schema]
+                             blocking-conn)
+                           grant/*close-conn!*     (fn [_conn] nil)
+                           grant/*read-timeout-ms* 50]
+                   (let [started-ms (System/currentTimeMillis)
+                         op         (client/invoke! client {} read-op)
+                         elapsed-ms (- (System/currentTimeMillis)
+                                       started-ms)]
+                     {:op op
+                      :elapsed-ms elapsed-ms}))]
     (is (deref started? 500 false))
     (is (= (assoc read-op
                   :type :info
@@ -1308,15 +1266,13 @@
         client     (bank/->Client "n1" 4 100)
         result     (try
                      (swap! initialized-clusters conj cluster-id)
-                     (with-redefs-fn
-                      {#'workload.util/*open-leader-conn*
-                       (fn [_test _schema]
-                         (throw rejection))}
-                      (fn []
-                        (client/invoke!
+                     (binding [workload.util/*open-leader-conn*
+                               (fn [_test _schema]
+                                 (throw rejection))]
+                       (client/invoke!
                          client
                          {:datalevin/cluster-id cluster-id}
-                         read-op)))
+                         read-op))
                      (finally
                        (reset! initialized-clusters
                                original-initialized-clusters)))]
@@ -1345,23 +1301,21 @@
                     (tx-fn-register/->Client "n1" 1 128))
         result     (try
                      (swap! initialized-clusters conj cluster-id)
-                     (with-redefs-fn
-                      {#'workload.util/*open-leader-conn*
-                       (fn [_test _schema]
-                         blocking-conn)}
-                      (fn []
-                        (binding [tx-fn-register/*close-conn!* (fn [_conn] nil)
-                                  tx-fn-register/*read-timeout-ms*
-                                  50]
-                          (let [started-ms (System/currentTimeMillis)
-                                op         (client/invoke!
-                                            client
-                                            {:datalevin/cluster-id cluster-id}
-                                            read-op)
-                                elapsed-ms (- (System/currentTimeMillis)
-                                              started-ms)]
-                            {:op op
-                             :elapsed-ms elapsed-ms}))))
+                     (binding [workload.util/*open-leader-conn*
+                               (fn [_test _schema]
+                                 blocking-conn)
+                               tx-fn-register/*close-conn!* (fn [_conn] nil)
+                               tx-fn-register/*read-timeout-ms*
+                               50]
+                       (let [started-ms (System/currentTimeMillis)
+                             op         (client/invoke!
+                                         client
+                                         {:datalevin/cluster-id cluster-id}
+                                         read-op)
+                             elapsed-ms (- (System/currentTimeMillis)
+                                           started-ms)]
+                         {:op op
+                          :elapsed-ms elapsed-ms}))
                      (finally
                        (reset! initialized-clusters
                                original-initialized-clusters)))]
@@ -1385,41 +1339,32 @@
         (var-get #'tx-fn-register/initialized-clusters)
         original-initialized-clusters @initialized-clusters
         client                        (tx-fn-register/->Client "n1" 1 128)
-        transact                      (fn
-                                        ([_conn _tx]
-                                         (deliver started? true)
-                                         (Thread/sleep 10000)
-                                         {:tx-data []})
-                                        ([_conn _tx _tx-meta]
-                                         (deliver started? true)
-                                         (Thread/sleep 10000)
-                                         {:tx-data []}))
+        transact
+        (fn [_conn _tx]
+          (deliver started? true)
+          (Thread/sleep 10000)
+          {:tx-data []})
         result
         (try
           (swap! initialized-clusters conj cluster-id)
-          (with-redefs-fn
-           {#'workload.util/*open-leader-conn*
-            (fn [_test _schema]
-              blocking-conn)
-            #'d/transact!
-            transact
-            #'conn/transact!
-            transact}
-           (fn []
-             (binding [tx-fn-register/*close-conn!*
-                       (fn [conn]
-                         (when (= blocking-conn conn)
-                           (deliver closed? true)))
-                       tx-fn-register/*op-timeout-ms* 50]
-               (let [started-ms (System/currentTimeMillis)
-                     op         (client/invoke!
-                                 client
-                                 {:datalevin/cluster-id cluster-id}
-                                 write-op)
-                     elapsed-ms (- (System/currentTimeMillis)
-                                   started-ms)]
-                 {:op op
-                  :elapsed-ms elapsed-ms}))))
+          (binding [workload.util/*open-leader-conn*
+                    (fn [_test _schema]
+                      blocking-conn)
+                    tx-fn-register/*close-conn!*
+                    (fn [conn]
+                      (when (= blocking-conn conn)
+                        (deliver closed? true)))
+                    tx-fn-register/*op-timeout-ms* 50]
+            (let [started-ms (System/currentTimeMillis)
+                  op         (client/invoke!
+                              client
+                              {:datalevin/cluster-id cluster-id
+                               ::tx-fn-register/transact! transact}
+                              write-op)
+                  elapsed-ms (- (System/currentTimeMillis)
+                                started-ms)]
+              {:op op
+               :elapsed-ms elapsed-ms}))
           (finally
             (reset! initialized-clusters
                     original-initialized-clusters)))]
@@ -1433,42 +1378,30 @@
     (is (< (:elapsed-ms result) 1000))))
 
 (deftest tx-fn-register-write-reports-requested-value-test
-  (let [txs (atom [])]
-    (with-redefs [conn/transact! (fn
-                                    ([_conn tx]
-                                     (swap! txs conj tx)
-                                     {:tx-data []})
-                                    ([_conn tx _tx-meta]
-                                     (swap! txs conj tx)
-                                     {:tx-data []}))]
-      (let [result (#'tx-fn-register/write-via-tx-fn!
-                    (atom ::stale-db)
-                    128
-                    1
-                    29)]
-        (is (= 29 (:version result)))
-        (is (true? (:payload-valid? result)))
-        (is (= 128 (:payload-bytes result)))
-        (is (= 1 (count @txs)))))))
+  (let [txs    (atom [])
+        result (#'tx-fn-register/write-via-tx-fn!
+                  (fn [_ tx] (swap! txs conj tx))
+                  (atom ::stale-db)
+                  128
+                  1
+                  29)]
+    (is (= 29 (:version result)))
+    (is (true? (:payload-valid? result)))
+    (is (= 128 (:payload-bytes result)))
+    (is (= 1 (count @txs)))))
 
 (deftest tx-fn-register-cas-reports-requested-new-value-test
-  (let [txs (atom [])]
-    (with-redefs [conn/transact! (fn
-                                    ([_conn tx]
-                                     (swap! txs conj tx)
-                                     {:tx-data []})
-                                    ([_conn tx _tx-meta]
-                                     (swap! txs conj tx)
-                                     {:tx-data []}))]
-      (let [result (#'tx-fn-register/cas-via-tx-fn!
-                    (atom ::stale-db)
-                    128
-                    1
-                    [13 29])]
-        (is (= 29 (:version result)))
-        (is (true? (:payload-valid? result)))
-        (is (= 128 (:payload-bytes result)))
-        (is (= 1 (count @txs)))))))
+  (let [txs    (atom [])
+        result (#'tx-fn-register/cas-via-tx-fn!
+                  (fn [_ tx] (swap! txs conj tx))
+                  (atom ::stale-db)
+                  128
+                  1
+                  [13 29])]
+    (is (= 29 (:version result)))
+    (is (true? (:payload-valid? result)))
+    (is (= 128 (:payload-bytes result)))
+    (is (= 1 (count @txs)))))
 
 (deftest tx-fn-register-leader-snapshot-checks-only-leader-test
   (let [checked-nodes (atom [])]

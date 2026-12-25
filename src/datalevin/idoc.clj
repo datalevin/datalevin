@@ -505,6 +505,38 @@
         (.get pending-paths path))
       (get-path-id index path)))
 
+(defn- group-doc-id!
+  [^HashMap idx->ids idx doc-id]
+  (let [^List ids (or (.get idx->ids idx)
+                      (let [ids (FastList.)]
+                        (.put idx->ids idx ids)
+                        ids))]
+    (.add ids doc-id)))
+
+(defn- plan-new-doc!
+  "Stage a new document. Batches collect IDs by index key for put-list."
+  [^IdocIndex index ^FastList txs ^FastList state-actions
+   ^HashMap pending-paths ^HashMap pending-doc-ids doc-ref doc
+   ^HashMap idx->ids]
+  (let [doc-id      (.incrementAndGet ^AtomicInteger (.-max-doc index))
+        index-dbi   (.-doc-index-dbi index)
+        doc-ref-dbi (.-doc-ref-dbi index)]
+    ;; TODO: if doc-ref ever exceeds LMDB key size, fall back to a :g ref.
+    (.add txs (l/kv-tx :put doc-ref-dbi doc-ref doc-id :data :int))
+    (when pending-doc-ids
+      (.put pending-doc-ids doc-ref doc-id))
+    (add-state-action! state-actions [index :add-doc doc-id doc-ref])
+    (doseq [[path values] (path/doc->path-values-mutable
+                            doc [] (.-path-filter index))
+            :let [pid (ensure-path-id index path txs state-actions
+                                       pending-paths)]
+            v values
+            :let [idx (indexable-key pid v)]]
+      (if idx->ids
+        (group-doc-id! idx->ids idx doc-id)
+        (.add txs (l/kv-tx :put index-dbi idx doc-id :avg :int))))
+    :doc-added))
+
 (defn add-doc-plan!
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     doc-ref doc check-exist?]
@@ -520,23 +552,8 @@
    (if (and check-exist?
             (planned-doc-id index doc-ref pending-doc-ids))
      :doc-exists
-     (let [doc-id      (.incrementAndGet ^AtomicInteger (.-max-doc index))
-           index-dbi   (.-doc-index-dbi index)
-           doc-ref-dbi (.-doc-ref-dbi index)]
-       ;; TODO: if doc-ref ever exceeds LMDB key size, fall back to a :g ref.
-       (.add txs (l/kv-tx :put doc-ref-dbi doc-ref doc-id :data :int))
-       (when pending-doc-ids
-         (.put pending-doc-ids doc-ref doc-id))
-       (add-state-action! state-actions [index :add-doc doc-id doc-ref])
-       (doseq [[path values] (path/doc->path-values-mutable doc []
-                                                       (.-path-filter index))
-               :let          [pid (ensure-path-id index path txs
-                                                  state-actions
-                                                  pending-paths)]]
-         (doseq [v    values
-                 :let [idx (indexable-key pid v)]]
-           (.add txs (l/kv-tx :put index-dbi idx doc-id :avg :int))))
-       :doc-added))))
+     (plan-new-doc! index txs state-actions pending-paths pending-doc-ids
+                    doc-ref doc nil))))
 
 (defn add-doc
   ([index doc-ref doc] (add-doc index doc-ref doc true))
@@ -586,23 +603,8 @@
                             (if doc-ref-entries
                               (get doc-ref-entries doc-ref)
                               (stored-doc-entry index doc-ref))))
-           (let [doc-id (.incrementAndGet ^AtomicInteger (.-max-doc index))]
-             (.add txs (l/kv-tx :put doc-ref-dbi doc-ref doc-id :data :int))
-             (when pending-doc-ids
-               (.put pending-doc-ids doc-ref doc-id))
-             (add-state-action! state-actions [index :add-doc doc-id doc-ref])
-             (doseq [[path values] (path/doc->path-values-mutable
-                                     doc [] (.-path-filter index))
-                     :let          [pid (ensure-path-id index path txs
-                                                        state-actions
-                                                        pending-paths)]]
-               (doseq [v    values
-                       :let [idx       (indexable-key pid v)
-                             ^List ids (or (.get idx->ids idx)
-                                           (let [ids (FastList.)]
-                                             (.put idx->ids idx ids)
-                                             ids))]]
-                 (.add ids doc-id))))))
+           (plan-new-doc! index txs state-actions pending-paths pending-doc-ids
+                          doc-ref doc idx->ids)))
        (doseq [[idx ids] idx->ids]
          (.add txs (l/kv-tx :put-list index-dbi idx ids :avg :int)))
        :docs-added))))
@@ -669,13 +671,8 @@
                    :let          [pid (planned-path-id index path
                                                        pending-paths)]]
              (when pid
-               (doseq [v    values
-                       :let [idx       (indexable-key pid v)
-                             ^List ids (or (.get idx->ids idx)
-                                           (let [ids (FastList.)]
-                                             (.put idx->ids idx ids)
-                                             ids))]]
-                 (.add ids doc-id))))
+               (doseq [v values]
+                 (group-doc-id! idx->ids (indexable-key pid v) doc-id))))
            (.add txs (l/kv-tx :del doc-ref-dbi stored-ref :data))
            (when pending-doc-ids
              (.remove pending-doc-ids doc-ref)

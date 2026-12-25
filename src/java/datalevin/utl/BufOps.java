@@ -11,6 +11,19 @@ import java.nio.charset.StandardCharsets;
 
 public class BufOps {
 
+    /** Test a nonempty literal without copying or consuming the buffer. */
+    public static boolean contains(ByteBuffer src, int from, int end,
+                                   byte[] literal) {
+        int last = end - literal.length;
+        for (int i = from; i <= last; i++) {
+            if (src.get(i) != literal[0]) continue;
+            int j = 1;
+            while (j < literal.length && src.get(i + j) == literal[j]) j++;
+            if (j == literal.length) return true;
+        }
+        return false;
+    }
+
     /** Byte count for String.getBytes(UTF_8), including '?' for lone surrogates. */
     public static long utf8Length(String value) {
         long bytes = 0;

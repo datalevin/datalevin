@@ -2,6 +2,7 @@
   (:require
    [clojure.edn :as edn]
    [clojure.java.io :as io]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.client :as cl]
    [datalevin.core :as d]
@@ -12,7 +13,6 @@
    [datalevin.jepsen.test-support :as test-support]
    [datalevin.jepsen.workload.rejoin-bootstrap :as rejoin-bootstrap]
    [datalevin.kv :as kv]
-   [datalevin.remote :as r]
    [datalevin.server :as srv]
    [datalevin.util :as u])
   (:import
@@ -34,11 +34,11 @@
 
 (defn- last-nonblank-line
   [s]
-  (some->> (clojure.string/split-lines (or s ""))
+  (some->> (str/split-lines (or s ""))
            reverse
            (some (fn [line]
-                   (let [trimmed (clojure.string/trim line)]
-                     (when-not (clojure.string/blank? trimmed)
+                   (let [trimmed (str/trim line)]
+                     (when-not (str/blank? trimmed)
                        trimmed))))))
 
 (def ^:private wal-child-process-timeout-ms 30000)
@@ -182,43 +182,46 @@
 
 (deftest connection-open-uses-requested-timeout-test
   (let [calls  (atom [])
-        schema {:value {:db/valueType :db.type/long}}]
-    (with-redefs [d/create-conn
-                  (fn [uri schema opts]
-                    (swap! calls conj [uri schema opts])
-                    ::conn)]
-      (doseq [timeout-ms [1000 45000]]
-        (is (= ::conn
-               (lcluster/create-conn-with-timeout!
-                 "dtlv://localhost/db" schema {:wal? true} timeout-ms)))
-        (is (= ["dtlv://localhost/db" schema
-                {:wal? true :client-opts {:pool-size 1 :time-out timeout-ms}}]
-               (last @calls))))
+        schema {:value {:db/valueType :db.type/long}}
+        open!
+        (fn [uri schema opts]
+          (swap! calls conj [uri schema opts])
+          ::conn)]
+    (doseq [timeout-ms [1000 45000]]
       (is (= ::conn
-             (lcluster/create-conn-with-timeout! "dtlv://localhost/db" schema)))
-      (is (= 10000 (get-in (last @calls) [2 :client-opts :time-out]))))))
+             (lcluster/create-conn-with-timeout-using!
+               open! "dtlv://localhost/db" schema {:wal? true}
+               timeout-ms)))
+      (is (= ["dtlv://localhost/db" schema
+              {:wal? true :client-opts {:pool-size 1 :time-out timeout-ms}}]
+             (last @calls))))
+    (is (= ::conn
+           (lcluster/create-conn-with-timeout-using!
+             open! "dtlv://localhost/db" schema)))
+    (is (= 10000 (get-in (last @calls) [2 :client-opts :time-out])))))
 
 (deftest open-ha-conn-retries-transient-ha-gap-open-failure-test
-  (let [attempts (atom [])]
-    (with-redefs [d/create-conn
-                  (fn [_uri _schema opts]
-                    (if (= 1 (count (swap! attempts conj opts)))
-                      (throw (ex-info "Txn-log is not enabled for this LMDB"
-                                      {:type :txlog/not-enabled}))
-                      ::conn))]
-      (is (= ::conn
-             (#'lcluster/open-ha-conn!
-              {:transport-failure? (constantly false)}
-              {:endpoint "127.0.0.1:19000"}
-              "db"
-              nil
-              {:wal? true}
-              1000)))
-      (is (= 2 (count @attempts)))
-      (let [[first-ms second-ms] (map #(get-in % [:client-opts :time-out])
-                                      @attempts)]
-        (is (< 0 second-ms first-ms))
-        (is (<= first-ms 1000))))))
+  (let [attempts (atom [])
+        open!
+        (fn [_uri _schema opts]
+          (if (= 1 (count (swap! attempts conj opts)))
+            (throw (ex-info "Txn-log is not enabled for this LMDB"
+                            {:type :txlog/not-enabled}))
+            ::conn))]
+    (is (= ::conn
+           (#'lcluster/open-ha-conn!
+            {:create-conn open!
+             :transport-failure? (constantly false)}
+            {:endpoint "127.0.0.1:19000"}
+            "db"
+            nil
+            {:wal? true}
+            1000)))
+    (is (= 2 (count @attempts)))
+    (let [[first-ms second-ms] (map #(get-in % [:client-opts :time-out])
+                                    @attempts)]
+      (is (< 0 second-ms first-ms))
+      (is (<= first-ms 1000)))))
 
 (defn- restart-node-test-cluster
   [node]
@@ -281,15 +284,16 @@
         clusters (atom {::cluster (restart-node-test-cluster node)})
         attempts (atom 0)]
     (try
-      (with-redefs [d/create-conn
-                    (fn [& _]
-                      (swap! attempts inc)
-                      (throw (ex-info "Timeout in making request"
-                                      {:phase :open-conn
-                                       :timeout-ms 50})))]
+      (let [open!
+            (fn [& _]
+              (swap! attempts inc)
+              (throw (ex-info "Timeout in making request"
+                              {:phase :open-conn
+                               :timeout-ms 50})))]
         (is (true?
              (lcluster/restart-node!
               {:clusters clusters
+               :create-conn open!
                :transport-failure? (constantly true)}
               ::cluster
               "n1")))
@@ -321,15 +325,16 @@
                   :root (str dir u/+separator+ "n1")}
         clusters (atom {::cluster (restart-node-test-cluster node)})]
     (try
-      (with-redefs [d/create-conn
-                    (fn [& _]
-                      (throw (ex-info "nonretryable admin open"
-                                      {:error :bad-config})))]
+      (let [open!
+            (fn [& _]
+              (throw (ex-info "nonretryable admin open"
+                              {:error :bad-config})))]
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"nonretryable admin open"
              (lcluster/restart-node!
               {:clusters clusters
+               :create-conn open!
                :transport-failure? (constantly false)}
               ::cluster
               "n1")))
@@ -353,16 +358,12 @@
         kv-store (d/open-kv dir {:wal? true})
         server   (ha-test-server {db-name {:store kv-store}})]
     (try
-      (with-redefs [r/open-kv
-                    (fn [& _]
-                      (throw (ex-info "remote open-kv should not be used"
-                                      {})))]
-        (is (identical? kv-store
-                        (lops/with-node-kv-store
-                         (local-ops-test-deps db-name server)
-                         :test-cluster
-                         "n1"
-                         identity))))
+      (is (identical? kv-store
+                      (lops/with-node-kv-store
+                       (local-ops-test-deps db-name server)
+                       :test-cluster
+                       "n1"
+                       identity)))
       (finally
         (d/close-kv kv-store)
         (u/delete-files dir)))))
@@ -459,7 +460,10 @@
 
 (deftest local-snapshot-creation-waits-for-runtime-store-swap-test
   (let [db-name      "snapshot-store-swap"
-        server       (ha-test-server {db-name {:store ::store}})
+        store        (reify i/ITxLog
+                       (create-snapshot! [_]
+                         {:ok? true :snapshot {:applied-lsn 1}}))
+        server       (ha-test-server {db-name {:store store}})
         deps         (local-ops-test-deps db-name server)
         swap-started (CountDownLatch. 1)
         release-swap (CountDownLatch. 1)
@@ -472,54 +476,51 @@
                           (.await release-swap 5 TimeUnit/SECONDS))))]
     (is (.await swap-started 5 TimeUnit/SECONDS))
     (try
-      (with-redefs [i/create-snapshot! (fn [_]
-                                         {:ok? true
-                                          :snapshot {:applied-lsn 1}})]
-        (let [snapshot-future
-              (future
-                (lops/create-snapshot-on-node!
-                 deps
-                 :test-cluster
-                 "n1"))]
-          (is (= ::blocked (deref snapshot-future 100 ::blocked)))
-          (.countDown release-swap)
-          (is (= {:ok? true :snapshot {:applied-lsn 1}}
-                 (deref snapshot-future 5000 ::timed-out)))))
+      (let [snapshot-future
+            (future
+              (lops/create-snapshot-on-node!
+               deps
+               :test-cluster
+               "n1"))]
+        (is (= ::blocked (deref snapshot-future 100 ::blocked)))
+        (.countDown release-swap)
+        (is (= {:ok? true :snapshot {:applied-lsn 1}}
+               (deref snapshot-future 5000 ::timed-out))))
       (finally
         (.countDown release-swap)
         (deref swap-future 5000 ::timed-out)))))
 
 (deftest gc-txlog-segments-on-node-allows-expected-skip-test
   (let [db-name "gc-skip-test"
-        server  (ha-test-server {db-name {:store ::store}})
         result  {:ok? false
                  :skipped? true
                  :reason :rollback
-                 :watermarks {:wal? true}}]
-    (with-redefs [i/gc-txlog-segments! (fn
-                                          ([_] result)
-                                          ([_ _] result))]
-      (is (= result
-             (lops/gc-txlog-segments-on-node!
-              (local-ops-test-deps db-name server)
-              :test-cluster
-              "n1"))))))
-
-(deftest gc-txlog-segments-on-node-rejects-real-failure-test
-  (let [db-name "gc-failure-test"
-        server  (ha-test-server {db-name {:store ::store}})
-        result  {:ok? false
-                 :reason :delete-failed}]
-    (with-redefs [i/gc-txlog-segments! (fn
-                                          ([_] result)
-                                          ([_ _] result))]
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo
-           #"Jepsen WAL GC failed"
+                 :watermarks {:wal? true}}
+        store   (reify i/ITxLog
+                  (gc-txlog-segments! [_] result)
+                  (gc-txlog-segments! [_ _] result))
+        server  (ha-test-server {db-name {:store store}})]
+    (is (= result
            (lops/gc-txlog-segments-on-node!
             (local-ops-test-deps db-name server)
             :test-cluster
-            "n1"))))))
+            "n1")))))
+
+(deftest gc-txlog-segments-on-node-rejects-real-failure-test
+  (let [db-name "gc-failure-test"
+        result  {:ok? false
+                 :reason :delete-failed}
+        store   (reify i/ITxLog
+                  (gc-txlog-segments! [_] result)
+                  (gc-txlog-segments! [_ _] result))
+        server  (ha-test-server {db-name {:store store}})]
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo
+         #"Jepsen WAL GC failed"
+         (lops/gc-txlog-segments-on-node!
+          (local-ops-test-deps db-name server)
+          :test-cluster
+          "n1")))))
 
 (defn- start-clojure-child!
   [form]

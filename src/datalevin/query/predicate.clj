@@ -33,7 +33,9 @@
   [pred]
   (if-let [factory (and pred
                         (get (meta pred) fork-factory-key))]
-    (factory)
+    (if-let [literals (::literals (meta pred))]
+      (vary-meta (factory) assoc ::literals literals)
+      (factory))
     pred))
 
 (defn fork-for-query
@@ -41,7 +43,7 @@
   for its parallel scan workers."
   [pred]
   (if-let [factory (get (meta pred) fork-factory-key)]
-    (cond-> (forkable-predicate (factory) factory)
+    (cond-> (forkable-predicate (fork-predicate pred) factory)
       (::value-scan (meta pred)) (vary-meta assoc ::value-scan true))
     pred))
 

@@ -5,6 +5,8 @@
    [jepsen.cli :as cli]
    [jepsen.control :as control]
    [jepsen.core :as jepsen-core]
+   [jepsen.random :as rand]
+   [jepsen.store :as store]
    [taoensso.timbre :as log]))
 
 (def ^:private supported-nemesis-labels
@@ -124,14 +126,44 @@
     "clj-ssh" control/clj-ssh
     control/ssh))
 
+(defn- run-single!
+  [{:keys [options]}]
+  (log/info "Test options" options)
+  (dotimes [_ (:test-count options)]
+    (case (get-in (core/run! (core/datalevin-test options)) [:results :valid?])
+      false    (System/exit 1)
+      :unknown (System/exit 2)
+      nil)))
+
+(defn- run-suite!
+  [{:keys [options]}]
+  (log/info "CLI options" options)
+  (rand/with-seed (or (:seed options) (System/currentTimeMillis))
+    (->> (all-tests options)
+         (reduce
+           (fn [results test]
+             (let [test   (jepsen-core/prepare-test
+                            (assoc test :seed (rand/long)))
+                   status (try
+                            (get-in (core/run! test) [:results :valid?])
+                            (catch Exception e
+                              (log/warn e "Test crashed")
+                              :crashed))]
+               (update results status (fnil conj [])
+                       (.getPath (store/path test)))))
+           {})
+         cli/test-all-print-summary!
+         cli/test-all-exit!)))
+
 (defn -main
   [& args]
   (apply-env-log-level!)
-  (with-redefs [jepsen-core/run! core/run!]
-    (control/with-remote (control-remote-backend)
-      (cli/run! (merge (cli/single-test-cmd {:test-fn  core/datalevin-test
-                                             :opt-spec cli-opts})
-                       (cli/test-all-cmd {:tests-fn all-tests
-                                          :opt-spec cli-opts})
-                       (cli/serve-cmd))
+  (control/with-remote (control-remote-backend)
+    (let [single (cli/single-test-cmd {:test-fn  core/datalevin-test
+                                       :opt-spec cli-opts})
+          suite  (cli/test-all-cmd {:tests-fn all-tests
+                                    :opt-spec cli-opts})]
+      (cli/run! (-> (merge single suite (cli/serve-cmd))
+                    (assoc-in ["test" :run] run-single!)
+                    (assoc-in ["test-all" :run] run-suite!))
                 args))))

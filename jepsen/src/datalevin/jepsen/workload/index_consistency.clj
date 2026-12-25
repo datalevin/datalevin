@@ -707,9 +707,11 @@
         test
         schema
         (fn [conn]
-          (let [result (if (= :probe (:f op))
+          (let [timeout-ms (get test ::probe-timeout-ms
+                                final-probe-timeout-ms)
+                result (if (= :probe (:f op))
                          (call-with-timeout-ms
-                          final-probe-timeout-ms
+                          timeout-ms
                           #(execute-op! conn op))
                          {:status :completed
                           :value (execute-op! conn op)})]
@@ -717,7 +719,7 @@
               (assoc op
                      :type :info
                      :error :probe-timeout
-                     :value {:timeout-ms final-probe-timeout-ms})
+                     :value {:timeout-ms timeout-ms})
               (let [value (:value result)]
                 (if (and (vector? value)
                          (= :unsupported-client-op (first value)))

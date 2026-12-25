@@ -12,6 +12,7 @@
   (:require
    [clojure.java.io :as io]
    [datalevin.buffer :as bf]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.txlog.codec :as codec]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -52,12 +53,6 @@
                StandardOpenOption/WRITE]))
 
 (def ^:private sync-mode-values #{:fsync :fdatasync :extra :none})
-
-(defn ^:redef phase!
-  "Fault seam for record I/O. Existing buffers/channels are passed through so
-  the disabled observer creates no per-write event payload."
-  [_event _context]
-  nil)
 
 (def ^:private ^ThreadLocal tl-record-header-buffer
   (ThreadLocal/withInitial
@@ -193,7 +188,7 @@
         (raise "Unable to progress while writing txn-log data"
                {:remaining (.remaining bf)}))
       (when (.hasRemaining bf)
-        (phase! :record-bytes-partly-written bf)))))
+        (phase/phase! :record-bytes-partly-written bf)))))
 
 (defn- buffers-remaining?
   [^"[Ljava.nio.ByteBuffer;" bufs]
@@ -219,7 +214,7 @@
         (raise "Unable to progress while writing txn-log data"
                {:remaining (total-buffers-remaining bufs)}))
       (when (buffers-remaining? bufs)
-        (phase! :record-bytes-partly-written bufs)))))
+        (phase/phase! :record-bytes-partly-written bufs)))))
 
 (defn- write-fully-record!
   [^FileChannel ch ^ByteBuffer header-bf body]
@@ -575,7 +570,7 @@
      (if (pos? (long body-len))
        (write-fully-record! ch hdr body)
        (write-fully! ch hdr))
-     (phase! :record-bytes-completely-written ch)
+     (phase/phase! :record-bytes-completely-written ch)
      {:offset offset :size total-size :checksum checksum})))
 
 (defn append-record!
@@ -594,9 +589,9 @@
           (raise "Unable to progress while writing txn-log data"
                  {:offset position :remaining (.remaining buffer)}))
         (when (.hasRemaining buffer)
-          (phase! :record-bytes-partly-written buffer))
+          (phase/phase! :record-bytes-partly-written buffer))
         (recur (+ position n)))))
-  (phase! :record-bytes-completely-written ch))
+  (phase/phase! :record-bytes-completely-written ch))
 
 (defn write-record-at!
   "Write a record using the WAL's tracked offset. The caller serializes appends
@@ -680,7 +675,7 @@
                                     checksum))
            (.position ch offset)
            (write-fully-buffers! ch buffers)
-           (phase! :record-bytes-completely-written ch)
+           (phase/phase! :record-bytes-completely-written ch)
            {:offset offset :size total-size :checksum checksum}))))))
 
 (defn- write-records-gathered-at!
@@ -711,7 +706,7 @@
     (when (seq results)
       (.position ch offset)
       (write-fully-buffers! ch buffers)
-      (phase! :record-bytes-completely-written ch))
+      (phase/phase! :record-bytes-completely-written ch))
     results))
 
 (defn write-records-at!
@@ -747,23 +742,14 @@
                                                  (long body-len))
                        :checksum checksum})) bodies)]
         (.flip buffer)
-        (loop [position offset]
-          (when (.hasRemaining buffer)
-            (let [n (.write ch buffer position)]
-              (when-not (pos? n)
-                (raise "Unable to progress while writing txn-log data"
-                       {:offset position :remaining (.remaining buffer)}))
-              (when (.hasRemaining buffer)
-                (phase! :record-bytes-partly-written buffer))
-              (recur (+ position n)))))
-        (phase! :record-bytes-completely-written ch)
+        (write-buffer-at! ch offset buffer)
         results))))
 
 (defn force-segment!
   [_state ^FileChannel ch sync-mode]
-  (phase! :force-started ch)
+  (phase/phase! :force-started ch)
   (force-channel! ch sync-mode)
-  (phase! :force-completed ch))
+  (phase/phase! :force-completed ch))
 
 (defn prepare-segment!
   "Create and preallocate a segment at `tmp-path`."

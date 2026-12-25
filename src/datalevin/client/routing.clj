@@ -297,6 +297,25 @@
       {:kind      :exception
        :exception e})))
 
+(defn other-endpoints [{:keys [host port]} endpoints]
+  (let [self (ha/endpoint-key host port)]
+    (filterv #(not= self %) endpoints)))
+
+(defn retry-transport-failure
+  "Retry on other known endpoints and preserve transaction reply metadata."
+  [context endpoints throwable retry!]
+  (let [targets (other-endpoints context endpoints)]
+    (when (seq targets)
+      (let [result (retry! (or (ex-message throwable)
+                               "HA write target became unavailable")
+                           {:error              :ha/write-rejected
+                            :reason             :endpoint-unreachable
+                            :retryable?         true
+                            :ha-retry-endpoints targets})]
+        (cond-> {:type :command-complete :result result}
+          (map? result)
+          (merge (select-keys result [:db-info :new-attributes])))))))
+
 (defn try-preferred-write
   [client req retry-context request-fn disconnect-fn new-client-fn retry-fn
    preferred-ha-endpoint attempt-ha-endpoint-request

@@ -1,11 +1,8 @@
 ;; Copyright (c) Huahai Yang. All rights reserved.
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-group.phase
-  "Shared deterministic fault/trace seam for the new write protocol.
-
-  A disabled seam allocates no event payload: the default body is one root
-  volatile dereference, and the
-  observer is only invoked when a trace is installed.")
+  "Shared observer for transaction, WAL I/O and protocol lease events.
+  When disabled, a volatile read skips evaluation of the event payload.")
 
 (defonce ^:private observer (volatile! nil))
 
@@ -19,16 +16,22 @@
 (defn observe!
   "Install a trace/fault observer and return a zero-argument uninstaller.
 
-  Observers see the phase events the new collector emits: caller preparation,
-  ready publication, batch sealing, ordered work, schedule selection, branch
-  dispatch/completion, join and next activation. They must be cheap and must
-  not retain the context passed to them."
+  Observers run on the emitting thread, including background workers.
+  They must be cheap and must not retain the context passed to them."
   [f]
   (let [previous @observer]
     (vreset! observer f)
     (fn []
       (vreset! observer previous)
       nil)))
+
+(defmacro with-observer
+  "Install a process-wide observer for the body, restoring it on exit."
+  [observer & body]
+  `(let [uninstall# (observe! ~observer)]
+     (try
+       ~@body
+       (finally (uninstall#)))))
 
 (defn observed?
   "Whether a trace observer is installed. Diagnostics only."

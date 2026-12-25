@@ -9,6 +9,8 @@
    [datalevin.interface :as i]
    [datalevin.jepsen.local.remote :as lremote]
    [datalevin.server :as srv]
+   [datalevin.server.ha :as sha]
+   [datalevin.server.session :as session]
    [datalevin.util :as u])
   (:import
    [datalevin.jepsen PartitionFaults]
@@ -288,11 +290,13 @@
               default-cluster-setup-timeout-ms)))))
 
 (defn- start-server!
-  [{:keys [port root]} verbose?]
+  [{:keys [server-runtime-opts-fn]} {:keys [port root]}
+   verbose? create-server]
   (u/create-dirs root)
-  (let [server (binding [c/*db-background-sampling?* false]
-                 (srv/create (cond-> {:port port :root root}
-                               verbose? (assoc :verbose true))))]
+  (let [provider (or server-runtime-opts-fn srv/*server-runtime-opts-fn*)
+        server   (binding [srv/*server-runtime-opts-fn* provider]
+                   (create-server (cond-> {:port port :root root}
+                                    verbose? (assoc :verbose true))))]
     (binding [c/*db-background-sampling?* false]
       (srv/start server))
     server))
@@ -467,12 +471,11 @@
                 :data-nodes data-logical-nodes
                 :control-nodes control-logical-nodes}))))
 
-(defn create-conn-with-timeout!
-  ([uri schema]
-   (create-conn-with-timeout! uri schema {} cluster-timeout-ms))
-  ([uri schema timeout-ms]
-   (create-conn-with-timeout! uri schema {} timeout-ms))
-  ([uri schema opts timeout-ms]
+(defn create-conn-with-timeout-using!
+  ([create-conn uri schema]
+   (create-conn-with-timeout-using!
+     create-conn uri schema {} cluster-timeout-ms))
+  ([create-conn uri schema opts timeout-ms]
    (let [timeout-ms  (long timeout-ms)
          ;; Startup may need an election and membership commit. Give socket
          ;; I/O the caller's budget as well as bounding the whole open below.
@@ -480,12 +483,8 @@
          timed-out?  (atom false)
          result-f    (future
                        (try
-                         (let [create-conn
-                               (var-get #'d/create-conn)
-                               conn (create-conn uri
-                                                 schema
-                                                 (assoc opts :client-opts
-                                                             client-opts))]
+                         (let [opts (assoc opts :client-opts client-opts)
+                               conn (create-conn uri schema opts)]
                            (if @timed-out?
                              (do
                                (safe-close-conn! conn)
@@ -516,8 +515,18 @@
        :else
        (:conn result)))))
 
+(defn create-conn-with-timeout!
+  ([uri schema]
+   (create-conn-with-timeout-using! d/create-conn uri schema))
+  ([uri schema timeout-ms]
+   (create-conn-with-timeout! uri schema {} timeout-ms))
+  ([uri schema opts timeout-ms]
+   (create-conn-with-timeout-using! d/create-conn uri schema opts timeout-ms)))
+
 (defn- open-ha-conn!
-  [{:keys [transport-failure?]} node db-name schema opts timeout-ms]
+  [{:keys [transport-failure? create-conn]
+    :or   {create-conn d/create-conn}}
+   node db-name schema opts timeout-ms]
   (let [uri        (db-uri (:endpoint node) db-name)
         timeout-ms (long timeout-ms)
         deadline   (+ (now-ms) timeout-ms)]
@@ -525,11 +534,10 @@
       (let [remaining-ms       (- deadline (now-ms))
             attempt-timeout-ms (long (max 1 (min timeout-ms remaining-ms)))
             outcome            (try
-                                 {:conn (create-conn-with-timeout!
-                                          uri
-                                          schema
-                                          opts
-                                          attempt-timeout-ms)}
+                                 {:conn
+                                  (create-conn-with-timeout-using!
+                                    create-conn uri schema opts
+                                    attempt-timeout-ms)}
                                  (catch Throwable e
                                    {:error e}))]
         (if-let [conn (:conn outcome)]
@@ -543,25 +551,27 @@
                 (recur))
               (throw e))))))))
 
-(defn- with-control-backend
+(defn with-local-peer-id
+  [peer-id f]
+  (PartitionFaults/setCurrentLocalPeerId peer-id)
+  (try
+    (f)
+    (finally
+      (PartitionFaults/clearCurrentLocalPeerId))))
+
+(defn with-control-backend
   [control-backend f]
-  (with-redefs [srv/*start-ha-authority-fn*
-                (fn [db-name' ha-opts]
-                  (let [ha-opts'         (assoc-in ha-opts
-                                                   [:ha-control-plane :backend]
-                                                   control-backend)
-                        local-peer-id    (get-in ha-opts'
-                                                 [:ha-control-plane
-                                                  :local-peer-id])]
-                    ;; Each RPC client captures its source peer during construction.
-                    (PartitionFaults/setCurrentLocalPeerId local-peer-id)
-                    (try
-                      (dha/start-ha-authority db-name' ha-opts')
-                      (finally
-                        (PartitionFaults/clearCurrentLocalPeerId)))))
-                srv/*stop-ha-authority-fn*
-                dha/stop-ha-authority]
-    (f)))
+  (letfn [(start! [db-name opts]
+            (let [peer (get-in opts [:ha-control-plane :local-peer-id])
+                  path [:ha-control-plane :backend]]
+              ;; Only RPC construction needs the source peer. Forwarded
+              ;; membership requests must run outside that context.
+              (dha/start-ha-authority-with!
+                (fn [authority]
+                  (with-local-peer-id peer #(ctrl/start-authority! authority)))
+                db-name (assoc-in opts path control-backend))))]
+    (binding [srv/*start-ha-authority-fn* start!]
+      (f))))
 
 (defn- control-authority-opts
   [work-dir base-opts node]
@@ -609,7 +619,10 @@
   ;; deliberately idempotent for that lifecycle, so resume its loop directly.
   (.set ^java.util.concurrent.atomic.AtomicBoolean (.-running server) true)
   (.submit ^ExecutorService (.-dispatcher server)
-           ^Callable (fn [] (#'srv/run-event-loop! server))))
+           ^Callable (fn []
+                       (#'srv/run-event-loop! server
+                                             #'srv/event-loop-backoff-ms
+                                             #'srv/wait-event-loop-retry!))))
 
 (defn- disconnect-server-client-channels!
   [^Server server]
@@ -617,7 +630,7 @@
         selector   ^java.nio.channels.Selector (.-selector server)]
     (doseq [client-id client-ids]
       (try
-        (#'srv/disconnect-client* server client-id)
+        (session/disconnect-client* @#'srv/session-deps server client-id)
         (catch Throwable _ nil)))
     (when (.isOpen selector)
       (doseq [^java.nio.channels.SelectionKey skey (.keys selector)
@@ -628,25 +641,22 @@
           (catch Throwable _ nil))))))
 
 (defn- rebuild-node-ha-runtime!
-  [control-backend ^Server server db-name]
+  [^Server server db-name]
   (when-not server
     (u/raise "Cannot rebuild HA runtime for missing Jepsen server"
              {:db-name db-name}))
   (when-not (db-state server db-name)
     (u/raise "Cannot rebuild HA runtime for missing Jepsen db state"
              {:db-name db-name}))
-  (with-control-backend
-    control-backend
-    #(do
-       (#'srv/update-db
-        server
-        db-name
-        (fn [m]
-          (if-let [store (:store m)]
-            (#'srv/ensure-ha-runtime (.-root server) db-name m store)
-            m)))
-       (#'srv/ensure-ha-renew-loop server db-name)
-       (#'srv/ensure-ha-follower-sync-loop server db-name))))
+  (let [deps (:ha-deps (.-execution server))]
+    (#'srv/update-db
+      server db-name
+      (fn [m]
+        (if-let [store (:store m)]
+          (sha/ensure-ha-runtime deps (.-root server) db-name m store)
+          m)))
+    (sha/ensure-ha-renew-loop deps server db-name)
+    (sha/ensure-ha-follower-sync-loop deps server db-name)))
 
 (defn- resolve-work-dir
   [cluster-id test]
@@ -663,10 +673,11 @@
 
 (defn init-cluster!
   [{:keys [clusters next-port-block default-nodes remote-deps fault-deps
-           wait-for-single-leader! node-diagnostics effective-local-lsn
-           transport-failure?] :as deps}
+           wait-for-single-leader! node-diagnostics effective-local-lsn]
+    :as deps}
    cluster-id test]
-  (let [data-logical-nodes
+  (let [create-server (get test :datalevin/server-factory srv/create)
+        data-logical-nodes
         (vec (or (seq (:nodes test)) default-nodes))
         control-logical-nodes
         (vec (or (seq (:datalevin/control-nodes test))
@@ -738,14 +749,14 @@
           (doseq [node data-nodes]
             (swap! servers-atom assoc
                    (:logical-node node)
-                   (start-server! node verbose?)))
+                   (start-server! deps node verbose? create-server)))
           (doseq [[logical-node conn]
                   (->> data-nodes
                        (mapv (fn [node]
                                (future
                                  [(:logical-node node)
                                   (open-ha-conn!
-                                    {:transport-failure? transport-failure?}
+                                    deps
                                     node
                                     db-name
                                     schema
@@ -755,6 +766,7 @@
             (swap! conns-atom assoc logical-node conn))))
       (let [cluster {:cluster-id      cluster-id
                      :work-dir        work-dir
+                     :create-server   create-server
                      :keep-work-dir?  (boolean (:keep-work-dir test))
                      :db-name         db-name
                      :schema          schema
@@ -900,7 +912,8 @@
   (locking clusters
     (let [{:keys [db-name base-opts node-by-name verbose?
                   control-backend node-ha-opt-overrides remote?
-                  ssh remote-config-path setup-timeout-ms]
+                  ssh remote-config-path setup-timeout-ms create-server]
+           :or {create-server srv/create}
            :as cluster}
           (get @clusters cluster-id)]
       (cond
@@ -940,17 +953,18 @@
                                                      logical-node
                                                      (or setup-timeout-ms
                                                          cluster-timeout-ms))
-              server   (start-server! node verbose?)]
-          (try
-            (let [conn (with-control-backend
+              server   (with-control-backend
                          control-backend
-                         #(open-ha-conn!
-                           {:transport-failure? transport-failure?}
-                           node
-                           db-name
-                           nil
-                           (node-ha-opts base-opts node override)
-                           (or setup-timeout-ms cluster-timeout-ms)))]
+                         #(start-server! deps node verbose?
+                                         create-server))]
+          (try
+            (let [conn (open-ha-conn!
+                         deps
+                         node
+                         db-name
+                         nil
+                         (node-ha-opts base-opts node override)
+                         (or setup-timeout-ms cluster-timeout-ms))]
               (swap! clusters
                      (fn [clusters*]
                        (-> clusters*
@@ -1039,7 +1053,7 @@
                                                        logical-node)})]
             (safe-close-conn! conn)
             (when-let [authority (:ha-authority db-state)]
-              (#'srv/stop-ha-renew-loop db-state)
+              (sha/stop-ha-renew-loop db-state)
               (ctrl/stop-authority! authority))
             (when server
               (disconnect-server-client-channels! server)
@@ -1074,8 +1088,7 @@
                                   logical-node)
                        (update-in [cluster-id :paused-nodes] disj
                                   logical-node)))))
-        (let [{:keys [db-name node-by-name control-backend]}
-              cluster
+        (let [{:keys [db-name node-by-name]} cluster
               server (get-in cluster [:servers logical-node])
               node   (get node-by-name logical-node)
               _      (when-not server
@@ -1087,7 +1100,7 @@
                                 {:cluster-id cluster-id
                                  :logical-node logical-node}))]
           (resume-server-loop! server)
-          (rebuild-node-ha-runtime! control-backend server db-name)
+          (rebuild-node-ha-runtime! server db-name)
           (swap! clusters
                  (fn [clusters*]
                    (-> clusters*

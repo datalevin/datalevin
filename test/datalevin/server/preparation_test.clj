@@ -3,7 +3,7 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
    [datalevin.db :as db]
-   [datalevin.server.handlers :as handlers]
+   [datalevin.server.handlers.datalog :as handlers]
    [datalevin.test.core :refer [db-fixture]]
    [taoensso.timbre :as log]))
 

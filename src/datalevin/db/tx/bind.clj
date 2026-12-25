@@ -14,6 +14,9 @@
   (:require
    [datalevin.datom :refer [datom?]]
    [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.blind :as blind]
+   [datalevin.db.tx.compile.scalar :as scalar]
+   [datalevin.db.tx.compile.shared :as shared]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.plan :as plan]
    [datalevin.db.tx.prepare :as txprep]
@@ -166,7 +169,7 @@
                 (and (<= (long (.get candidates i)) floor)
                      (recur (+ i 4)))))
       (let [scratch (FastList. ^java.util.Collection candidates)]
-        (compile/correct-scalar-candidates!
+        (scalar/correct-scalar-candidates!
           scratch #(coreprep/correct-scalar-value
                      (:validate-data? (:opts ctx)) %1 %2))
         (plan/scalar-candidate-entries scratch)))))
@@ -181,12 +184,12 @@
           resolve-entities? (volatile! false)
           max-eid           (long (:max-eid db))
           candidates
-          (compile/collect-scalar-candidates
+          (scalar/collect-scalar-candidates
             forms map?
             #(when (plan/resolved-positive-ref? %) %)
             #(<= (long %) max-eid)
             (fn [candidates seen e attr value _]
-              (when-let [^AttrInfo info (compile/scalar-attribute-info
+              (when-let [^AttrInfo info (shared/scalar-attribute-info
                                           (:schema ctx)
                                           (:db/attrTuples (:rschema ctx))
                                           attr value false infos)]
@@ -196,14 +199,14 @@
                                  e
                                  (scalar-update-entity-id db e))]
                   (when-not (integer? eid) (vreset! resolve-entities? true))
-                  (compile/append-scalar-candidate!
+                  (scalar/append-scalar-candidate!
                     candidates seen eid attr value
                     (or (.-value-type info) :data))))))]
       (when (and candidates
                  (or defer-entity-resolution?
                      (not @resolve-entities?)
                      (resolve-scalar-update-candidates! db candidates)))
-        (compile/correct-scalar-candidates!
+        (scalar/correct-scalar-candidates!
           candidates
           #(coreprep/correct-scalar-value
              (:validate-data? (:opts ctx)) %1 %2))
@@ -234,7 +237,7 @@
   layout, deduplication and uniqueness proofs belong to shared lowering."
   [^BlindTemplate template check-unique-avs?]
   (let [ctx (.-ctx template)]
-    (compile/bind-blind-template
+    (blind/bind-blind-template
       template check-unique-avs?
       (fn [source]
         (let [e (:db/id source)]
@@ -246,7 +249,7 @@
                 (datom? value)
                 (and (coll? value)
                      (not (bytes? value))))
-          compile/operand-decline
+          shared/operand-decline
           (if (coreprep/canonical-scalar-value?
                 (:validate-data? (:opts ctx)) (.-value-type info) value)
             value

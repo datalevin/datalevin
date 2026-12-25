@@ -661,19 +661,25 @@
     :as plan}
    {:keys [entity-range lower upper]} keep-group?]
   (let [rows    (FastList.)
+        row     (object-array (count columns))
         accumulator
         (OrderedAggregate.
           aggregate-columns aggregate-operations lower upper
           (reify Consumer
             (accept [_ row]
               (when (or (nil? keep-group?) (keep-group? row))
-                          (.add rows (vec (aclone ^objects row)))))))
+                (.add rows (vec (aclone ^objects row)))))))
         consume (if (seq operations)
                   (let [program (object-array operations)]
                     (fn [row]
                       (when (project-row! program row) (.add accumulator row))))
                   #(.add accumulator %))]
-    (when (fold-range plan entity-range (object-array (count columns)) consume)
+    ;; Row expressions require boxed arguments. A direct reduction can
+    ;; borrow the same non-key cells during projection and column replay.
+    (when (empty? operations)
+      (doseq [col (double-inputs plan)]
+        (aset row (int col) (EavProjection$DoubleCell.))))
+    (when (fold-range plan entity-range row consume)
       (.finish accumulator)
       {:rows        rows :input-tuples (.inputCount accumulator)
        :group-count (.groupCount accumulator)})))

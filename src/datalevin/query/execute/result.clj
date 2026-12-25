@@ -16,7 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.pull-api :as dpa]
    [datalevin.query-optimizer :as qo]
-   [datalevin.query.access :as qaccess]
+   [datalevin.query.access :as qaccess :refer [finite-limit?]]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan :as qplan]
@@ -395,14 +395,9 @@
                    res))
                0))))))))
 
-(defn- finite-limit?
-  [limit]
-  (and (some? limit)
-       (not= -1 limit)))
-
 (defn result-window
   [result limit offset]
-  (let [offset (long (or offset 0))
+  (let [offset   (long (or offset 0))
         limited? (finite-limit? limit)]
     (if (or (pos? offset) limited?)
       (into []

@@ -210,7 +210,7 @@
      :updated-ms now-ms
      :pin-count (count m1)}))
 
-(defn ^:redef backup-pin-floor-clear-plan
+(defn backup-pin-floor-clear-plan
   [pin-id entries entries-k]
   (let [pin-id   (ensure-floor-provider-id pin-id :backup-pin)
         m0       (parse-floor-provider-map entries entries-k)

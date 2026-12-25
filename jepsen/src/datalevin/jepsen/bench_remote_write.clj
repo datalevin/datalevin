@@ -5,7 +5,7 @@
    [datalevin.jepsen.core :as core]
    [datalevin.jepsen.local :as local]
    [datalevin.jepsen.workload.register :as register]
-   [datalevin.server.ha :as server-ha]
+   [datalevin.server :as srv]
    [jepsen.db :as jdb]
    [taoensso.timbre :as log])
   (:import
@@ -90,20 +90,30 @@
     [:disabled :enabled]
     [:enabled :disabled]))
 
+(defn- no-publish-server
+  [opts]
+  (#'srv/create-with-deps
+    {:dispatch (assoc @#'srv/dispatch-deps
+                      :ha-write-commit-publish-fn-fn (constantly nil))}
+    opts))
+
 (defn- make-test-map
   [mode round]
-  (core/datalevin-test
-   {:workload        :register
-    :control-backend :sofa-jraft
-    :db-name         (str "bench-remote-write-"
-                          (name mode)
-                          "-"
-                          round
-                          "-"
-                          (uuid-suffix))
-    :rate            1
-    :time-limit      1
-    :nemesis         []}))
+  (cond->
+    (core/datalevin-test
+     {:workload        :register
+      :control-backend :sofa-jraft
+      :db-name         (str "bench-remote-write-"
+                            (name mode)
+                            "-"
+                            round
+                            "-"
+                            (uuid-suffix))
+      :rate            1
+      :time-limit      1
+      :nemesis         []})
+    (= mode :disabled)
+    (assoc :datalevin/server-factory no-publish-server)))
 
 (defn- start-cluster!
   [test-map]
@@ -160,7 +170,7 @@
     {:elapsed-ms   (/ (double (- (System/nanoTime) started)) 1000000.0)
      :latencies-ms (when capture-latencies? (persistent! latencies))}))
 
-(defn- run-round*
+(defn- run-round!
   [mode round {:keys [entity-count warmup-txs measured-txs
                       leader-timeout-ms replication-timeout-ms]}]
   (let [test-map   (make-test-map mode round)
@@ -191,15 +201,6 @@
             (d/close conn))))
       (finally
         (stop-cluster! test-map)))))
-
-(defn- run-round!
-  [mode round config]
-  (if (= mode :disabled)
-    (with-redefs [server-ha/ha-write-commit-publish-fn
-                  (fn [_deps _server _message]
-                    nil)]
-      (run-round* mode round config))
-    (run-round* mode round config)))
 
 (defn- benchmark!
   [config]

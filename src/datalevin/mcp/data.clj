@@ -147,16 +147,12 @@
                       (arg/require-string (get arguments "index") "index"))
         handle      (resources/database-handle state database-id)
         components  (if index ["c1" "c2" "c3"] ["e" "a" "v"])
-        args        (reduce (fn [args k]
-                              (if (contains? arguments k)
-                                (assoc args k (arg/decode-datavalue
-                                                (get arguments k)))
-                                args))
-                            (cond-> {"conn" handle} index (assoc "index" index))
-                            components)
-        args        (if (= op "count-datoms")
-                      args
-                      (merge args (select-keys arguments ["limit" "offset"])))
+        decoded     (update-vals (select-keys arguments components)
+                                 arg/decode-datavalue)
+        args        (cond-> (assoc decoded "conn" handle)
+                      index (assoc "index" index)
+                      (not= op "count-datoms")
+                      (merge (select-keys arguments ["limit" "offset"])))
         response    (shared/exec-request (:session-state @state)
                                          {"op" op "args" args})]
     {"database" database-id

@@ -5,7 +5,8 @@
    [datalevin.conn :as conn]
    [datalevin.core :as d]
    [datalevin.db :as db]
-   [datalevin.db.tx.compile :as compile])
+   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.shared :as shared])
   (:import
    [datalevin.conn AsyncDLTx]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -27,7 +28,7 @@
       (.clear second)
       (is (identical? first-op (combine [first-op])))
       (is (= [{:db/id "new" :n 7} [:db/add 1 :n 1] [:db/add 1 :n 2]] forms))
-      (is (identical? forms (compile/snapshot-request forms)))
+      (is (identical? forms (shared/snapshot-request forms)))
       (is (= :mixed shape))
       (is (compile/family-decline? decision))
       (is (identical? forms (:input decision)))

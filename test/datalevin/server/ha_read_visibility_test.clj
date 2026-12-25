@@ -16,6 +16,9 @@
    [datalevin.server.connection :as connection]
    [datalevin.server.dispatch :as dispatch]
    [datalevin.server.handlers :as handlers]
+   [datalevin.server.handlers.maintenance :as maint]
+   [datalevin.server.handlers.read :as reads]
+   [datalevin.server.handlers.transaction :as txn]
    [datalevin.util :as u])
   (:import
    [java.net InetSocketAddress]
@@ -95,13 +98,13 @@
                       (enc/write-value! out (reset! seen
                                                 (:v (d/pull @conn [:v] 1))))))
             check #(try
-                     (#'handlers/check-ha-read-publication!
+                     (reads/check-ha-read-publication!
                        deps nil "db" admitted store)
                      (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))
             send!
             (fn [result]
               (try
-                (#'handlers/with-ha-read-floor
+                (reads/with-ha-read-floor
                   deps nil "db" false {:type :q} store
                   (fn []
                     (p/write-message-owned
@@ -136,7 +139,7 @@
                            :write-message
                            (fn [_ _] (connection/*before-response-send*)))
               ack!  (binding [connection/*serve-read* (constantly true)]
-                      (#'handlers/serve-read-transaction!
+                      (#'txn/serve-read-transaction!
                         deps nil key "db" {:type :open-read-transaction}))]
           (is (= :not-leader
                  (try (ack!)
@@ -166,7 +169,7 @@
         deps   {:dbs (fn [_] {"db" @live})}
         check! (fn [floor]
                  (try
-                   (#'handlers/check-publication! deps nil "db" state 10 floor)
+                   (#'reads/check-publication! deps nil "db" state 10 floor)
                    :ok
                    (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))]
     (is (= :not-leader (check! nil)))
@@ -219,7 +222,7 @@
                                :db-state (fn [_ _] state)
                                :write-message (fn [_ reply] reply)}]
                     (try
-                      (handlers/ha-watermark deps nil nil
+                      (maint/ha-watermark deps nil nil
                                              {:args ["db" :replication]})
                       (catch clojure.lang.ExceptionInfo e
                         (:error (ex-data e))))))]

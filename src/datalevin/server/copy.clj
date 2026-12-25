@@ -32,7 +32,7 @@
   [tf]
   (u/delete-files tf))
 
-(def ^:redef cleanup-copy-tmp-dir-fn*
+(def cleanup-copy-tmp-dir-fn*
   (atom cleanup-copy-tmp-dir*))
 
 (defn cleanup-copy-tmp-dir!

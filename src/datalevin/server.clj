@@ -73,12 +73,6 @@
 
 ;; Public authentication exports. Internal calls go to server.auth.
 
-(def server-schema auth/server-schema)
-
-(def permission-actions auth/permission-actions)
-
-(def permission-objects auth/permission-objects)
-
 (def salt auth/salt)
 
 (def password-hashing auth/password-hashing)
@@ -224,7 +218,7 @@
          (connection/write-message ~'skey ~'write-bf
                                    {:type :reconnect} ~'wire-opts)))))
 
-(declare run-event-loop! run-session-maintenance! run-connection-maintenance!
+(declare start-server!
          remove-store with-db-runtime-store-swap
          abort-run cleanup-connection-transactions!
          cleanup-abandoned-transaction!
@@ -321,32 +315,7 @@
                  execution]
   IServer
   (start [server]
-    (letfn [(init []
-              (log/info "Datalevin server started on port" port)
-              (run-event-loop! server))]
-      (locking lifecycle
-        (when (= :stopped @lifecycle)
-          (raise "Cannot start a stopped server; create a new server instance"
-                 {:error :server/stopped :port port :root root}))
-        (when (= :created @lifecycle)
-          (.set running true)
-          (reset! lifecycle :running)
-          (try
-            (kv-lifecycle/register-shutdown-root! root server #(stop server))
-            (doseq [db-name (keys dbs)]
-              (sha/ensure-ha-renew-loop ha-deps server db-name)
-              (sha/ensure-ha-follower-sync-loop ha-deps server db-name))
-            (.submit ^ExecutorService (:session-maintenance execution)
-                     ^Runnable #(run-session-maintenance! server))
-            (.submit ^ExecutorService (:connection-maintenance execution)
-                     ^Runnable #(run-connection-maintenance! server))
-            (.submit dispatcher ^Callable init)
-            (catch Throwable t
-              (.set running false)
-              (.countDown ^CountDownLatch (:event-loop-stop execution))
-              (reset! lifecycle :stopped)
-              (resources/close-suppressing! t #(shutdown-server! server))
-              (throw t)))))))
+    (start-server! server {}))
 
   (stop [server]
     (locking lifecycle
@@ -563,10 +532,14 @@
       (some-> (:wdt-db m) db/runtime-opts)
       {}))
 
+(defn- runtime-opts-provider [^Server server]
+  ;; Session restore runs before the Server has been constructed.
+  (or (some-> server .-execution :runtime-opts-fn) *server-runtime-opts-fn*))
+
 (defn- resolved-runtime-opts
   [server db-name store m]
   (let [current  (current-runtime-opts m)
-        resolved (*server-runtime-opts-fn* server db-name store m)
+        resolved ((runtime-opts-provider server) server db-name store m)
         opts     (cond
                    (and (map? current)
                         (map? resolved)) (merge current resolved)
@@ -987,7 +960,8 @@
    (add-store server db-name store activate-runtime? nil))
   ([^Server server db-name store activate-runtime? explicit-ha-runtime-opts]
    (letfn [(add-store* [store]
-             (let [published-store-v (volatile! store)
+             (let [ha               (or (:ha-deps (.-execution server)) ha-deps)
+                   published-store-v (volatile! store)
                    close-unpublished-store!
                    (fn []
                      (let [published-store @published-store-v]
@@ -1024,7 +998,7 @@
                             published-store)
                            ha-runtime-opts
                            (sha/resolved-ha-runtime-opts
-                            ha-deps (.-root server)
+                            ha (.-root server)
                             db-name
                             published-store
                             m
@@ -1082,7 +1056,7 @@
                                                    runtime-opts)))]
                        (if activate-runtime?
                          (sha/ensure-ha-runtime
-                           ha-deps (.-root server)
+                           ha (.-root server)
                            db-name
                            next-m
                            published-store
@@ -1157,14 +1131,18 @@
 
 (declare new-connection-context)
 
-(defn- ^:redef handle-accept
+(defn- server-dispatch [^Server server]
+  (get (.-execution server) :dispatch-deps dispatch-deps))
+
+(defn- handle-accept
   [^Server server ^SelectionKey skey]
   (let [{:keys [connections connection-keys connection-threads
                 connection-limits]}
-        (.-execution server)]
+        (.-execution server)
+        dispatch (server-dispatch server)]
     (connection/accept! skey connections connection-keys connection-threads
                         connection-limits
-                        #(sdisp/handle-read dispatch-deps server %)
+                        #(sdisp/handle-read dispatch server %)
                         #(new-connection-context server %))))
 
 (defn- copy-options
@@ -1616,7 +1594,7 @@
                        (not ha-peer-open?)
                        (empty? schema)
                        (empty? (dissoc opts :db-name))
-                       (identical? *server-runtime-opts-fn*
+                       (identical? (runtime-opts-provider server)
                                    default-runtime-opts))
               (fn [store activate?]
                 (attach-client-store! server client-id db-name store activate?)
@@ -1793,7 +1771,7 @@
 
 (def ^:private default-bind-host "127.0.0.1")
 
-(defn- ^:redef default-password-env-set?
+(defn- default-password-env-set?
   []
   (some? (u/env default-password-env-var)))
 
@@ -2053,7 +2031,7 @@
       (raise "Transaction must execute on its owning connection" {}))
     (try
       (sdisp/dispatch-message-with-ha-write-admission
-        dispatch-deps server request-key message)
+        (server-dispatch server) server request-key message)
       (catch Exception e
         (cleanup-abandoned-transaction! server (first (:args message)) this)
         (halt-run this)
@@ -2196,8 +2174,9 @@
         (reader payload)))))
 
 (defn- new-connection-context
-  [server skey]
-  (context/create server skey handler-deps #'store-from-state #'db-from-state
+  [^Server server skey]
+  (context/create server skey (get (.-execution server) :handlers handler-deps)
+                  #'store-from-state #'db-from-state
                   (fn [store]
                     (if (instance? Store store) (.-lmdb ^Store store) store))))
 
@@ -2431,13 +2410,13 @@
      :clients #'server-clients}
     {:strict? true}))
 
-(def ^:private ^:redef handle-read
-  (partial #'sdisp/handle-read dispatch-deps))
+(defn- handle-read [server key]
+  (sdisp/handle-read (server-dispatch server) server key))
 
-(def ^:private ^:redef remove-idle-sessions
+(def ^:private remove-idle-sessions
   (partial #'sess/remove-idle-sessions session-deps))
 
-(defn- ^:redef event-loop-backoff-ms
+(defn- event-loop-backoff-ms
   ^long [failures]
   (min 5000 (bit-shift-left 100 (min 6 (dec (long failures))))))
 
@@ -2452,17 +2431,17 @@
       (log/warn e "Server operation failure" {:phase phase})))
   (log/debug e "Server event loop failure" {:phase phase}))
 
-(defn- ^:redef wait-event-loop-retry!
+(defn- wait-event-loop-retry!
   [^Server server delay-ms]
   ;; stop wakes this wait immediately, including at the maximum backoff.
   (.await ^CountDownLatch (:event-loop-stop (.-execution server))
           (long delay-ms) TimeUnit/MILLISECONDS))
 
 (defn- sweep-idle-sessions!
-  [server sweep-state]
+  [server sweep-state sweep!]
   (when (>= (System/nanoTime) (long (:next-ns @sweep-state)))
     (let [failure  (try
-                     (remove-idle-sessions server)
+                     (sweep! server)
                      nil
                      (catch InterruptedException e (throw e))
                      (catch Exception e e))
@@ -2474,7 +2453,7 @@
         (log-event-loop-error! :idle-sessions failure failures delay-ms)))))
 
 (defn- handle-selected-keys
-  [^Server server]
+  [^Server server accept! read!]
   (let [^Selector selector (.-selector server)
         ^Iterator iter     (.iterator (.selectedKeys selector))
         accept-error       (volatile! nil)]
@@ -2486,10 +2465,10 @@
         (try
           (when (and (.isValid skey)
                      (.isAcceptable skey))
-            (handle-accept server skey))
+            (accept! server skey))
           (when (and (.isValid skey)
                      (.isReadable skey))
-            (handle-read server skey))
+            (read! server skey))
           (catch ClosedSelectorException e (throw e))
           (catch InterruptedException e (throw e))
           (catch Exception e
@@ -2505,7 +2484,7 @@
     (when-let [e @accept-error] (throw e))))
 
 (defn- event-loop
-  [^Server server]
+  [^Server server backoff-ms wait!]
   (let [^Selector selector     (.-selector server)
         ^AtomicBoolean running (.-running server)]
     (loop [failures 0]
@@ -2522,7 +2501,8 @@
                          {:error :server/listener-closed}))
                 ;; Periodically detect listener closure even without traffic.
                 (.select selector 1000)
-                (when (.get running) (handle-selected-keys server))
+                (when (.get running)
+                  (handle-selected-keys server handle-accept handle-read))
                 nil
                 (catch Exception e
                   (if (or (instance? ClosedSelectorException e)
@@ -2534,10 +2514,10 @@
                     e)))]
           (if failure
             (let [failures (inc failures)
-                  delay-ms (event-loop-backoff-ms failures)]
+                  delay-ms (long (backoff-ms failures))]
               (when (.get running)
                 (log-event-loop-error! :network failure failures delay-ms)
-                (wait-event-loop-retry! server delay-ms))
+                (wait! server delay-ms))
               (recur failures))
             (recur 0)))))))
 
@@ -2557,7 +2537,7 @@
               (str "datalevin-server-shutdown-" (.-port server))))))
 
 (defn- run-session-maintenance!
-  [^Server server]
+  [^Server server sweep!]
   ;; Session persistence and per-client locks can block. They must never own
   ;; the listener thread, even when a large batch expires after a quiet period.
   (let [state (volatile! {:failures 0 :next-ns (System/nanoTime)})]
@@ -2566,7 +2546,7 @@
         (when (.isInterrupted (Thread/currentThread))
           (throw (InterruptedException.
                    "Server session maintenance interrupted")))
-        (sweep-idle-sessions! server state)
+        (sweep-idle-sessions! server state sweep!)
         (.await ^CountDownLatch (:event-loop-stop (.-execution server))
                 (long (max 1 (inc (quot (- (long (:next-ns @state))
                                           (System/nanoTime))
@@ -2598,12 +2578,51 @@
             server t "Server connection maintenance failed; shutting down"))))))
 
 (defn- run-event-loop!
-  [^Server server]
+  [^Server server backoff-ms wait!]
   (try
-    (event-loop server)
+    (event-loop server backoff-ms wait!)
     (catch Throwable t
       (fail-server! server t
                     "Server event loop cannot continue; shutting down"))))
+
+(defn- start-server!
+  "Capture the server's loop dependencies before dispatching worker threads."
+  [^Server server {:keys [ha sweep! backoff-ms wait!]
+                   :or   {ha         ha-deps
+                          sweep!     remove-idle-sessions
+                          backoff-ms event-loop-backoff-ms
+                          wait!      wait-event-loop-retry!}}]
+  (let [lifecycle              (.-lifecycle server)
+        ^AtomicBoolean running (.-running server)
+        port                   (.-port server)
+        root                   (.-root server)
+        execution              (.-execution server)]
+    (letfn [(init []
+              (log/info "Datalevin server started on port" port)
+              (run-event-loop! server backoff-ms wait!))]
+      (locking lifecycle
+        (when (= :stopped @lifecycle)
+          (raise "Cannot start a stopped server; create a new server instance"
+                 {:error :server/stopped :port port :root root}))
+        (when (= :created @lifecycle)
+          (.set running true)
+          (reset! lifecycle :running)
+          (try
+            (kv-lifecycle/register-shutdown-root! root server #(stop server))
+            (doseq [db-name (keys (.-dbs server))]
+              (sha/ensure-ha-renew-loop ha server db-name)
+              (sha/ensure-ha-follower-sync-loop ha server db-name))
+            (.submit ^ExecutorService (:session-maintenance execution)
+                     ^Runnable #(run-session-maintenance! server sweep!))
+            (.submit ^ExecutorService (:connection-maintenance execution)
+                     ^Runnable #(run-connection-maintenance! server))
+            (.submit ^ExecutorService (.-dispatcher server) ^Callable init)
+            (catch Throwable t
+              (.set running false)
+              (.countDown ^CountDownLatch (:event-loop-stop execution))
+              (reset! lifecycle :stopped)
+              (resources/close-suppressing! t #(shutdown-server! server))
+              (throw t))))))))
 
 (defn- close-reopened-dbs!
   [^ConcurrentHashMap dbs]
@@ -2617,12 +2636,13 @@
               dbs))
     (finally (.clear dbs))))
 
-(defn create
-  "Create a Datalevin server and allocate its resources. Failed construction
-  releases acquired resources. Call `start` to begin serving requests and HA
-  loops, and `stop` to release resources even if it was never started. After
-  stop or a failed start, create a new instance with the same root to restart."
-  [{:keys [host port root idle-timeout verbose
+(defn- create-with-deps
+  "Supply per-server collaborators separately from public configuration."
+  [{:keys [session dispatch handlers]
+    :or   {session  session-deps
+           dispatch dispatch-deps
+           handlers handler-deps}}
+   {:keys [host port root idle-timeout verbose
            worker-threads worker-queue-size transaction-threads
            background-threads migration-threads transaction-lock-timeout-ms]
     :as   opts
@@ -2679,12 +2699,20 @@
               (own! (init-sys-db root (get-default-password)) d/close)
               clients     (sess/load-sessions sys-conn)
               dbs         (own! (ConcurrentHashMap.) close-reopened-dbs!)]
-          (sess/reopen-dbs session-deps root clients dbs migration-threads)
+          (sess/reopen-dbs session root clients dbs migration-threads)
           (.register server-socket selector SelectionKey/OP_ACCEPT)
           (->Server (AtomicBoolean. false) port root idle-timeout
                     server-socket selector (ConcurrentLinkedQueue.)
                     dispatcher background sys-conn clients dbs
                     {:background background
+                     :dispatch-deps dispatch
+                     :handlers handlers
+                     :runtime-opts-fn *server-runtime-opts-fn*
+                     :ha-deps (assoc ha-deps
+                                     :start-ha-authority-fn
+                                     *start-ha-authority-fn*
+                                     :stop-ha-authority-fn
+                                     *stop-ha-authority-fn*)
                      :copy-options (select-keys opts [:copy-phase-observer
                                                       :copy-timeout-ms])
                      ::tx-compiler-observer (::tx-compiler-observer opts)
@@ -2696,3 +2724,11 @@
     (catch Exception e
       (throw (ex-info (str "Error creating server: " (ex-message e))
                       (ex-data e) e)))))
+
+(defn create
+  "Create a Datalevin server and allocate its resources. Failed construction
+  releases acquired resources. Call `start` to begin serving requests and HA
+  loops, and `stop` to release resources even if it was never started. After
+  stop or a failed start, create a new instance with the same root to restart."
+  [opts]
+  (create-with-deps {} opts))
