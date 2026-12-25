@@ -144,12 +144,19 @@
                    ;; projection through emptiness. Nonempty ones may be
                    ;; ignored without changing the public result.
                    (every? r/rel-not-empty rels))
-          (let [result-set (indexed-unique-result-set tuples)]
-            ;; The rule engine already proved both physical projection and
-            ;; distinctness. Convert its tuples directly to the public query
-            ;; representation and build its lookup index without rechecking
-            ;; duplicate keys.
-            result-set))))))
+          (indexed-unique-result-set tuples))))))
+
+(defn- projection-set [rels]
+  ;; A product often pairs a large relation with singleton bindings. Use
+  ;; its largest counted input as a bounded hint, since projection can
+  ;; collapse many rows and lazy inputs must stay lazy.
+  (let [capacity (reduce (fn [n {:keys [tuples]}]
+                           (if (or (counted? tuples)
+                                   (instance? java.util.RandomAccess tuples))
+                             (max (long n) (min 1024 (count tuples)))
+                             n))
+                         16 rels)]
+    (sp/new-spillable-set nil {:initial-capacity capacity})))
 
 (defn collect
   [{:keys [result-set rels] :as context} symbols]
@@ -158,7 +165,7 @@
     context
     (assoc context :result-set
            (or (collect-exact-unique-relation rels symbols)
-               (into (sp/new-spillable-set) (map tuple->persistent-vector)
+               (into (projection-set rels) (map tuple->persistent-vector)
                      (-collect context symbols))))))
 
 (defn- typed-aget [a i]

@@ -9,6 +9,31 @@
 
 (use-fixtures :each db-fixture)
 
+(deftest cross-relation-filters-see-only-joined-pairs
+  ;; #406. Counting predicate calls detects a Cartesian product even when
+  ;; the final answers are right. Keep the failing case small and bounded.
+  (let [schema (zipmap [:t :p :t2 :q] (repeat {:db/valueType :db.type/long}))
+        left   (for [^long i (range 80)] {:db/id (inc i) :t i :p (mod i 7)})
+        right  (for [^long i (range 90)] {:db/id (+ 101 i) :t2 i :q (mod i 5)})
+        pairs  (for [x left y right
+                     :when (= (inc (long (:t x))) (:t2 y))]
+                 [(:db/id x) (:db/id y) (:p x) (:q y)])
+        expect (set (for [[x y p q] pairs :when (not= p q)] [x y]))]
+    (with-open [^Closeable conn
+                (d/create-conn nil schema {:wal? false :cache-limit 0})]
+      (d/transact! conn (concat left right))
+      (doseq [link '[[[(+ ?a 1) ?b]]
+                     [[(inc ?a) ?tmp] [(identity ?tmp) ?b]]]]
+        (let [body  (concat '[[?x :t ?a] [?x :p ?p]] link
+                            '[[?y :t2 ?b] [?y :q ?q]])
+              plain (into '[:find ?x ?y :where] body)
+              query (into '[:find ?x ?y :in $ ?keep :where] body)
+              calls (atom 0)
+              keep? (fn [p q] (swap! calls inc) (not= p q))]
+          (is (= expect (d/q (conj plain '[(not= ?p ?q)]) @conn)))
+          (is (= expect (d/q (conj query '[(?keep ?p ?q)]) @conn keep?)))
+          (is (<= 1 (long @calls) (count pairs)) (pr-str link)))))))
+
 (deftest negation-waits-for-outer-bindings
   (let [bind-x   '[(str "Ann") ?x]
         other    '[(str "Bob") ?y]

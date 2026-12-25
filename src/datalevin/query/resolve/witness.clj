@@ -19,6 +19,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve.context :refer [limit-context]]
@@ -47,31 +48,39 @@
        (not (db/pending-tx-cache? database))
        (nil? (:delta-bound-values context))))
 
-(defn- literal-posting
-  "Subtract a fixed AVE posting directly. A key outside the outer relation
-  has no effect. Keep lookup refs and oversized postings on the resolver."
-  [database outer key-var [entity attr value] props]
-  (when (and (= key-var entity)
-             (:db/aid props)
-             (not (:db/noindex props))
-             (not= c/v0 value)
-             (not= c/vmax value)
-             (bound/exact-key? props value))
-    (let [idx          (get (:attrs outer) key-var)
-          ^List tuples (:tuples outer)]
-      (when (and idx
-                 (<= (long (i/av-size (:store database) attr value))
-                     (* 2 (count tuples)))
-                 (loop [i 0]
-                   (or (= i (.size tuples))
-                       (and (int? (aget ^objects (.get tuples i) (int idx)))
-                            (recur (inc i))))))
-        (let [rows (db/-search-tuples database [nil attr value])]
-          (when *explain*
-            (vswap! *explain* update :existence-witness-plans (fnil conj [])
-                    {:strategy :posting :attribute attr
-                     :correlation-vars [key-var] :posting-size (count rows)}))
-          (r/relation! {key-var 0} rows))))))
+(def ^:private objects-class (class (object-array 0)))
+
+(defn- entity-id? [v]
+  (and (int? v)
+       (not (neg? (long v)))))
+
+(defn- literal-access
+  [database outer key-var attr value props]
+  (let [idx          (get (:attrs outer) key-var)
+        ^List tuples (:tuples outer)]
+    ;; A complete posting can include keys outside the outer domain.
+    ;; Subtraction is safe only when the input needs no ID resolution.
+    (when (and (not (:db/noindex props))
+               (not= c/v0 value)
+               (not= c/vmax value)
+               (bound/exact-key? props value)
+               (int? idx)
+               (pos? (.size tuples))
+               (loop [i 0]
+                 (or (= i (.size tuples))
+                     (let [row (.get tuples i)]
+                       (and (instance? objects-class row)
+                            (entity-id? (aget ^objects row (int idx)))
+                            (recur (inc i)))))))
+      (lookup/literal-witness database attr value (.size tuples)))))
+
+(defn- posting-witness [database key-var attr value]
+  (let [rows (db/-search-tuples database [nil attr value])]
+    (when *explain*
+      (vswap! *explain* update :existence-witness-plans (fnil conj [])
+              {:strategy :posting :attribute attr
+               :correlation-vars [key-var] :posting-size (count rows)}))
+    (r/relation! {key-var 0} rows)))
 
 (defn resolve-single-pattern
   "Find exclusion keys by reading a fixed posting or probing once per
@@ -104,14 +113,19 @@
                               (local? entity)
                               (not (:db/noindex props))
                               (#{:db.type/long :db.type/ref :db.type/string}
-                                (:db/valueType props)))          :ave))]
-          (if-not index
-            (literal-posting database outer key-var pattern props)
+                                (:db/valueType props))) :ave
+                         (= entity key-var)
+                         (literal-access database outer key-var attr value
+                                         props)))]
+          (case index
+            nil nil
+            :posting (posting-witness database key-var attr value)
             (let [keys         (r/project-distinct outer vars)
                   ^List tuples (:tuples keys)
                   key-idx      (int ((:attrs keys) key-var))
-                  valid?       (if (= :eav index)
-                                 #(and (int? %) (not (neg? (long %))))
+                  valid?       (case index
+                                 :probe (constantly true)
+                                 :eav entity-id?
                                  (if (= :db.type/string (:db/valueType props))
                                    string?
                                    int?))]
@@ -122,9 +136,11 @@
                   (doseq [^objects tuple tuples]
                     (timeout/assert-time-left)
                     (let [key (aget tuple key-idx)]
-                      (when (if (= :eav index)
-                              (db/-ea-populated? database key attr)
-                              (some? (i/av-first-e store attr key)))
+                      (when (case index
+                              :eav (db/-ea-populated? database key attr)
+                              :ave (some? (i/av-first-e store attr key))
+                              :probe (db/-populated? database :eav key attr
+                                                     value))
                         (.add matches tuple))))
                   (when *explain*
                     (vswap! *explain* update

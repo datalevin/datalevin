@@ -234,7 +234,7 @@
                  :where [?w :seed true] [?w :key ?key]
                         [?e :key ?key] [?e :label ?label]]
         ids    (range 1 501)]
-    (with-open [conn (d/create-conn nil schema {:wal? false})]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
       (d/transact! conn
         (mapv (fn [id]
                 {:db/id id :label (str id) :key (mod id 5) :seed (even? id)})

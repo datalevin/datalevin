@@ -14,6 +14,7 @@
    [datalevin.db :as db]
    [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u]))
 
@@ -68,11 +69,26 @@
 
 (defn scan-size
   "An optional observation for comparing a scan with bound probes."
-  [database pattern ^long probes]
-  (when (admission/positions? database :bound-lookup
-                              {:attribute (second pattern) :probes probes} 1)
-    (allowance/record! :bound-lookup :scan-count)
-    (long (db/-count database pattern))))
+  ([database pattern probes]
+   (scan-size database :bound-lookup pattern probes))
+  ([database operation pattern probes]
+   (when (admission/positions? database operation
+                               {:attribute (second pattern) :probes probes} 1)
+     (allowance/record! operation :scan-count)
+     (long (db/-count database pattern)))))
+
+(defn literal-witness
+  "A fixed AVE posting supplies at most one witness per entity. Price
+  probes against the outer population without projecting it just to count
+  keys. If the count is declined, probe the distinct input keys."
+  [database attr value ^long rows]
+  (if-some [size (scan-size database :literal-witness [nil attr value] rows)]
+    (let [n (long size)]
+      (:kind (cost/choose :literal-witness
+                          {:kind :probe :cost (probe-cost rows (min n rows))}
+                          {:kind :posting :cost (scan-cost rows n)})))
+    (do (allowance/record! :literal-witness :probe)
+        :probe)))
 
 (defn probe?
   "Only for a single bound side with a legal ordinary scan. Retain indexed

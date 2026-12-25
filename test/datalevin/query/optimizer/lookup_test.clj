@@ -10,9 +10,12 @@
    [datalevin.query.optimizer.join-columns :as joins]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.plan-cost :as cost]
+   [datalevin.query.optimizer.tuple-pipeline :as pipeline]
    [datalevin.query.resolve.pattern :as pattern]
    [datalevin.relation :as r]
-   [datalevin.test.core :refer [db-fixture]]))
+   [datalevin.test.core :refer [db-fixture]])
+  (:import
+   [java.io Closeable]))
 
 (use-fixtures :each db-fixture)
 
@@ -22,7 +25,7 @@
                 :n   {:db/valueType :db.type/long}}
         match  '[:find ?e :where [?e :tag :test/yes]]
         reject '[:find ?e ?n :where [?e :n ?n] (not [?e :tag :test/yes])]]
-    (with-open [conn (d/create-conn nil schema)]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
       (d/transact! conn [{:db/id 1 :n 1 :tag [:test/yes :test/no]}
                          {:db/id 2 :n 2 :tag [:test/no]}
                          {:db/id 3 :n 3}
@@ -39,8 +42,8 @@
   (let [schema {:kind {:db/valueType :db.type/keyword}
                 :name {:db/valueType :db.type/string}}
         attrs  [[:kind {:skip? false}] [:name {:skip? false}]]
-        rows   (mapv #(object-array [(inc (mod % 5000))]) (range 32768))]
-    (with-open [conn (d/create-conn nil schema)]
+        rows   (mapv #(object-array [(inc (quot (long %) 7))]) (range 35000))]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
       (d/transact! conn
         (mapv #(hash-map :db/id % :name (str %) :kind :group/member)
               (range 1 5001)))
@@ -64,6 +67,80 @@
     database :decline
     (fn [request]
       (when (= quantity (:quantity request)) :skip))))
+
+(deftest price-literal-exclusion-on-the-bound-domain
+  (let [schema {:tag {:db/valueType :db.type/keyword}}
+        query  '[:find ?e :in $ [?e ...]
+                 :where (not-join [?e] [?e :tag :hit])]
+        inputs (vec (range 1 43))]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(hash-map :db/id % :tag :hit) (range 1 41)))
+      (doseq [[db keys limit winner]
+              [[@conn inputs 1 :posting]
+               [@conn [1 41 41 42] 1 :probe]
+               [@conn inputs 0 :probe]
+               [(decline @conn :literal-witness) inputs 1 :probe]]]
+        (binding [allowance/*limits* {:positions limit}]
+          (let [info (d/explain {:run? true :evidence? true} query db keys)
+                work (get-in info [:evidence :allowance])]
+            (is (= #{[41] [42]} (set (:result info))))
+            (is (= 1 (get-in work [:decisions :literal-witness winner])))
+            (if (and (identical? db @conn)
+                     (= limit 1))
+              (do (is (= {:positions 1}
+                         (get-in work [:charges :literal-witness])))
+                  (is (= winner
+                         (get-in work [:prices :literal-witness :winner]))))
+              (is (nil? (get-in work [:decisions :literal-witness
+                                      :scan-count]))))))))))
+
+(deftest price-physical-stages-after-fusion
+  (let [lookup {:attrs-v [[:v {}]]}
+        chain  [{} lookup lookup]]
+    (binding [c/query-pipe-batch-size 1000
+              allowance/*account*     (account 0)]
+      (is (= :serial (pipeline/schedule chain 500)))
+      (is (= :pipeline (pipeline/schedule chain nil)))
+      (when (< 1 (.availableProcessors (Runtime/getRuntime)))
+        (is (= :pipeline (pipeline/schedule chain 20000)))
+        (is (= :pipeline (get-in (allowance/report)
+                                 [:prices :tuple-schedule :winner])))
+        ;; If one stage dominates, it cannot hide the handoff cost.
+        (binding [c/magic-cost-link-retrieval 10.0]
+          (is (= :serial (pipeline/schedule chain 20000)))))
+      (is (empty? (:charges (allowance/report)))))))
+
+(deftest dense-lookup-admission-and-reuse
+  (with-open [^Closeable conn (d/create-conn nil
+                                             {:v {:db/valueType :db.type/long}})]
+    (d/transact! conn [{:db/id 1 :v 7} {:db/id 2 :v 8}])
+    (let [db      @conn
+          store   (:store db)
+          pool    (.-column-pool ^datalevin.storage.Store store)
+          rows    (vec (repeat 4096 (object-array [1])))
+          run     (fn [source batch]
+                    (joins/execute
+                      [source]
+                      #(i/eav-scan-v-list store batch 0 [[:v {:skip? false}]])))
+          initial (mapv vec (run db rows))]
+      (doseq [[source limits] [[(decline db :column-build) {}]
+                               [db {:positions 0}]
+                               [db {:trials 0}]]]
+        (binding [allowance/*limits* limits]
+          (binding [allowance/*account* (allowance/account true)]
+            (is (= initial (mapv vec (run source rows))))
+            (is (empty? (:entries @pool)))
+            (is (= 1 (get-in (allowance/report)
+                             [:decisions :column-publication :deferred]))))))
+      (binding [allowance/*account* (account 1)]
+        (is (= initial (mapv vec (run db rows))))
+        (is (= {:positions 1 :trials 1}
+               (get-in (allowance/report) [:charges :column-build])))
+        (is (some :lookup? (:entries @pool)))
+        (is (= initial (mapv vec (run db rows))))
+        (is (= [[1 7]] (mapv vec (run db [(first rows)]))))
+        (is (= {:eav 1 :reuse 1}
+               (get-in (allowance/report) [:decisions :column-lookup])))))))
 
 (deftest incomplete-side-cannot-win
   (with-open [conn (d/create-conn nil {:score {:db/valueType :db.type/long}})]

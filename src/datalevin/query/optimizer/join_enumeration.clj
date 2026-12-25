@@ -244,7 +244,7 @@
   the indexed implementation to check the full tuple."
   [previous link base]
   (when (and (= :val-eq (:type link))
-             base
+             (:size base)
              (<= (long c/hash-join-min-input-size) (long (:size previous))))
     (let [key    (:var link)
           prefix (join/plan-bindings previous)

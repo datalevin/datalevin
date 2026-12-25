@@ -53,10 +53,28 @@
           (not (shape/placeholder? arg))))
       (shape/clause-args clause))))
 
+(defn- connect-vars
+  "A binding joins its input relation with any relation holding its output."
+  [groups vars]
+  (if (seq vars)
+    (let [touches? #(some vars %)]
+      (conj (filterv (complement touches?) groups)
+            (reduce into vars (filter touches? groups))))
+    groups))
+
+(defn- product-call?
+  "Calls multiply their argument relations before evaluation. An already
+  bound output serves as an equijoin key after the call."
+  [groups clause]
+  (and (next groups)
+       (shape/call-clause? clause)
+       (let [args (shape/collect-fn-arg-vars (next (first clause)))]
+         (some? (next (filter #(some args %) groups))))))
+
 (defn- best-ready-late-clause
-  "Prefer filters, bindings and constrained lookups. Within a rule class,
+  "Prefer local filters, bindings and constrained lookups. Within a rule class,
   prefer more bound arguments. Source order breaks any remaining tie."
-  [bound rules todo ready]
+  [bound rules todo ready groups]
   (let [choices
         (mapv (fn [idx]
                 (let [{:keys [clause provides]} (nth todo idx)
@@ -64,6 +82,7 @@
                       rule?                     (late-rule-call? rules clause)
                       n     (if rule? (bound-rule-arg-count bound clause) 0)
                       rank  (cond
+                              (product-call? groups form) 6
                               (every? bound provides)
                               (if (shape/predicate-clause? form) 0 1)
                               rule? (if (pos? n) 3 5)
@@ -85,16 +104,20 @@
   ([initial-bound rules clauses]
    (sort-late-clauses initial-bound rules clauses {}))
   ([initial-bound rules clauses sources]
+   (sort-late-clauses initial-bound rules clauses sources []))
+  ([initial-bound rules clauses sources groups]
    (loop [bound initial-bound
+          groups groups
           todo  (req/clause-entries initial-bound
                                     {:rules rules :sources sources} clauses)
           acc   []]
      (if (empty? todo)
        (mapv :clause acc)
        (if-let [ready (seq (req/ready-clause-indices bound todo))]
-         (let [idx   (best-ready-late-clause bound rules todo ready)
-               entry (nth todo idx)]
-           (recur (into bound (:provides entry))
+         (let [idx (best-ready-late-clause bound rules todo ready groups)
+               {:keys [provides requires] :as entry} (nth todo idx)]
+           (recur (into bound provides)
+                  (connect-vars groups (into (or provides #{}) requires))
                   (u/vec-remove todo idx)
                   (conj acc entry)))
          (mapv :clause (into acc todo)))))))
@@ -103,23 +126,24 @@
   [step]
   (shape/collect-vars (:cols step)))
 
-(defn planned-bound-vars
-  [{:keys [plan] :as context}]
-  (reduce
-    into
-    (qresolve/bound-vars context)
-    (for [[_src components] plan
-          plans components
-          :let [step (some-> plans last :steps last)]
-          :when step]
-      (planned-step-vars step))))
+(defn- planned-relations [{:keys [plan rels]}]
+  (concat (map #(set (keys (:attrs %))) rels)
+          (for [[_src components] plan
+                plans components
+                :let [step (some-> plans last :steps last)]
+                :when step]
+            (planned-step-vars step))))
+
+(defn planned-bound-vars [context]
+  (reduce into #{} (planned-relations context)))
 
 (defn sort-planned-late-clauses
   [{:keys [late-clauses rules] :as context}]
   (if (seq late-clauses)
-    (let [bound    (planned-bound-vars context)
+    (let [groups   (reduce connect-vars [] (planned-relations context))
+          bound    (reduce into #{} groups)
           clauses  (sort-late-clauses
-                     bound rules late-clauses (:sources context))
+                     bound rules late-clauses (:sources context) groups)
           prefixes (:range-proven-prefixes context)]
       (assoc context :late-clauses
              (if (seq prefixes)

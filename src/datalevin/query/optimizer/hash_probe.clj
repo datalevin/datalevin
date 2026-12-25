@@ -81,23 +81,24 @@
             bitmap (if bits
                      (bitmap-cost cost scan rows (long bits))
                      Double/POSITIVE_INFINITY)
-            stop   (cond
-                   ;; Both costs are lower bounds until the final batch.
-                   (and (> direct scan)
-                        (>= bitmap scan)) :dense-domain
-                   (= i n) (if (< bitmap direct) :posting-bitmap :probe)
-                   (and (zero? i)
-                        (acq/policy database)
-                        (= :skip
-                           (acq/decide
-                             database
-                             {:quantity :hash-probe :attr attr :domain-size n
-                              :scan-cost scan :minimum-probe-cost seeks}
-                             :count #{:count :skip})))
-                   :policy
-                   (not (allowance/admit! :positions :hash-probe
-                                          (min 1024 (- n i))))
-                   :budget)]
+            stop
+            (cond
+              ;; Both costs are lower bounds until the final batch.
+              (and (> direct scan)
+                   (>= bitmap scan)) :dense-domain
+              (= i n) (if (< bitmap direct) :posting-bitmap :probe)
+              (and (zero? i)
+                   (acq/policy database)
+                   (= :skip
+                      (acq/decide
+                        database
+                        {:quantity :hash-probe :attr attr :domain-size n
+                         :scan-cost scan :minimum-probe-cost seeks}
+                        :count #{:count :skip})))
+              :policy
+              (not (allowance/admit! :positions :hash-probe
+                                     (min 1024 (- n i))))
+              :budget)]
         (if stop
           (let [method (case stop
                          (:probe :posting-bitmap) stop
@@ -105,7 +106,8 @@
             (allowance/record! :hash-probe method)
             (cond-> {:domain-size n :degree-lookups i :candidate-rows rows
                      :probe-cost cost :scan-cost scan :method method}
-              bits (assoc :bitmap-cost bitmap :bitmap-bits bits)
+              bits (assoc :bitmap-cost bitmap :bitmap-bits bits
+                          :direct-cost direct)
               (= method :scan) (assoc :reason stop)))
           (let [end (min n (+ i 1024))]
             (recur end (+ rows (long (measure i end))))))))))

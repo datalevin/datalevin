@@ -196,6 +196,15 @@
       (long @n))
     (i/key-range-list-count lmdb c/ave bounds :avg)))
 
+(defn- rank-offset
+  "Native list ranks include the start key even for an open lower bound.
+  Skip its entire posting for both sampling and parallel split points."
+  ^long [lmdb [op lo] charge!]
+  (if (#{:open :open-closed} op)
+    (do (when charge! (charge!))
+        (long (i/list-count lmdb c/ave lo :avg)))
+    0))
+
 (defn- visit-ranked-ranges
   "Partition sorted global ranks across the concatenated AVE spans.
   Count with the scan's actual endpoints, including full-value checks.
@@ -223,15 +232,9 @@
                              (recur (inc j))
                              j)))]
           (when (< start stop)
-            ;; The native rank iterator always includes its start key.
-            ;; Skip that entire posting for an exclusive lower bound.
             (let [interval (nth ranges i)
                   bounds   (ave-key-range aid vt interval)
-                  skip     (if (#{:open :open-closed} (first bounds))
-                             (do (when charge! (charge!))
-                                 (long (i/list-count lmdb c/ave
-                                                     (second bounds) :avg)))
-                             0)
+                  skip     (rank-offset lmdb bounds charge!)
                   local    (long-array (- stop start))]
               (dotimes [j (alength local)]
                 (aset-long local j (+ skip (- (aget ranks (+ start j))
@@ -685,15 +688,16 @@
   [lmdb [op lo hi :as k-range] ^long total ^long chunks]
   (let [splits (FastList.)]
     (when (< 1 chunks)
-      (visit-list-sample
-        lmdb c/ave
-        (long-array (map #(quot (* total (long %)) chunks) (range 1 chunks)))
-        (fn [kv]
-          (let [^bytes k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
-            (when-not (and (pos? (.size splits))
-                           (Arrays/equals ^bytes (.getLast splits) k))
-              (.add splits k))))
-        k-range :avg :id true))
+      (let [skip (rank-offset lmdb k-range nil)
+            rank (fn [^long j] (+ skip (quot (* total j) chunks)))]
+        (visit-list-sample
+          lmdb c/ave (long-array (map rank (range 1 chunks)))
+          (fn [kv]
+            (let [^bytes k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
+              (when-not (and (pos? (.size splits))
+                             (Arrays/equals ^bytes (.getLast splits) k))
+                (.add splits k))))
+          k-range :avg :id true)))
     (let [bounds (doto (FastList.)
                    (.add (avg-bytes lo))
                    (.addAll splits)

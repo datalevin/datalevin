@@ -20,22 +20,24 @@
 
 (deftest posting-bitmap-competes-only-on-a-complete-domain
   (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]
-    (d/with-read-transaction [db conn]
-      (let [target {:attr :owner :initial-rows 1244716 :bitmap? true}
-            choose (fn [n]
-                     (probe/decide db target 6706
-                                   (fn [i end] (* n (- end i)))))
-            middle (choose 70)]
-        (is (= :probe (:method (choose 1))))
-        (is (= :posting-bitmap (:method middle)))
-        (is (= 8388608 (:bitmap-bits middle)))
-        (is (= 6706 (:degree-lookups middle)))
-        (is (< (:bitmap-cost middle) (:scan-cost middle)))
-        (is (= :scan (:method (choose 200))))
+    (let [target {:attr :owner :initial-rows 1244716 :bitmap? true}
+          choose (fn [db n]
+                   (probe/decide db target 6706
+                                 (fn [i end] (* n (- end i)))))]
+      (is (= :scan (:method (choose @conn 70))))
+      (d/with-read-transaction [db conn]
+        (is (= :probe (:method (choose db 1))))
+        (let [middle (choose db 70)]
+          (is (= :posting-bitmap (:method middle)))
+          (is (= 8388608 (:bitmap-bits middle)))
+          (is (= 6706 (:degree-lookups middle)))
+          (is (< (:bitmap-cost middle) (:scan-cost middle))))
+        (is (= :scan (:method (choose db 200))))
         (binding [allowance/*limits* {:positions 4096}]
           (binding [allowance/*account* (allowance/account true)]
             (is (= [:scan :budget 4096]
-                   ((juxt :method :reason :degree-lookups) (choose 70)))))))))
+                   ((juxt :method :reason :degree-lookups)
+                    (choose db 70))))))))))
 
 (deftest posting-bitmap-preserves-exact-join-and-multiplicity
   (let [schema {:owner {:db/valueType :db.type/ref}
@@ -64,6 +66,13 @@
               {:db/id (+ 10 2048) :owner 2 :tag "a"}))
       (d/with-read-transaction [db conn]
         (binding [c/hash-join-min-input-size 32]
+          (let [giant (apply str (repeat 600 "x"))
+                large (assoc-in step [:tgt-steps 0 :range]
+                                [[[:closed giant] [:closed giant]]])
+                plan  (predicate-probe/annotate-target
+                        db (assoc large :in-size 3))]
+            (is (get-in plan [:tgt-steps 0 :sip-lookup]))
+            (is (not (get-in plan [:tgt-steps 0 :bitmap?]))))
           (doseq [size [3 256]
                   pipe? [false true]]
             (binding [allowance/*account* (allowance/account true)]

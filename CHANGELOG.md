@@ -15,6 +15,11 @@
 - [Datalog] Preserve the scope of variables in `not` when reordering clauses,
   including inside `or` and `or-join`
   [#403](https://github.com/datalevin/datalevin/issues/403).
+- [Datalog] Exclude rows equal to a strict lower bound when splitting a
+  parallel index scan [#404](https://github.com/datalevin/datalevin/issues/404).
+- [Datalog] Join relations through a ready function binding before evaluating
+  a predicate over their Cartesian product
+  [#406](https://github.com/datalevin/datalevin/issues/406).
 
 ### Changed
 - [Datalog] removed background sampler, collecting during txn instead.

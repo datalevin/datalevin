@@ -50,6 +50,7 @@
           :positions (AtomicLong. (long (:positions limits)))
           :trials (AtomicLong. (long (:trials limits)))
           :declines (AtomicLong.)
+          :prices (when explain? (atom {}))
           :decisions (when explain? (atom {}))
           :charges (when explain? (atom {}))}))))
 
@@ -101,11 +102,22 @@
   (when-let [decisions (:decisions *account*)]
     (swap! decisions update-in [operation reason] (fnil inc 0))))
 
+(defn record-choice!
+  "Keep only the latest pair of prices per operation. Retain no row data."
+  [operation winner incumbent rival]
+  (record! operation winner)
+  (when-let [prices (:prices *account*)]
+    (swap! prices assoc operation
+           {:winner winner
+            :costs {(:kind incumbent) (:cost incumbent)
+                    (:kind rival)     (:cost rival)}})))
+
 (defn report []
   (when-let [{:keys [limits charges] :as a} *account*]
     {:limits limits
      :remaining (update-vals (select-keys a (keys defaults))
                              #(.get ^AtomicLong %))
      :charges (when charges @charges)
+     :prices (some-> (:prices a) deref)
      :decisions (some-> (:decisions a) deref)
      :declines (.get ^AtomicLong (:declines a))}))

@@ -220,7 +220,7 @@
                              (not (lmdb/writing? lmdb)))
                   hit?  (and read?
                              (seq (:entries @pool)))
-                  watch (when read? columns/*observe-lookup*)
+                  watch (when read? (:observe columns/*lookup-policy*))
                   scan-chunk
                   (fn [^List chunk]
                     (or (when hit?

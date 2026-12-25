@@ -902,49 +902,40 @@
                    (get-in schema [(:attr init) :db/valueType]) (:range init)))
         [entity]))))
 
+(defn- execute-serial
+  [context db attrs steps]
+  (let [n     (count steps)
+        sinks (when (and *explain*
+                         *intermediate-counts?*)
+                (object-array (dec n)))]
+    (loop [i 0
+           src nil]
+      (let [out (step-execute (nth steps i) db src)]
+        (if (= (inc i) n)
+          (do (save-intermediates context steps sinks out)
+              (r/relation! attrs out))
+          (do (when sinks (aset ^objects sinks i out))
+              (recur (inc i) out)))))))
+
 (defn execute-steps
   "Execute all steps of a component's plan to obtain a relation."
   [context db steps]
   (binding [*sip-domains* (or *sip-domains* (ConcurrentHashMap.))]
-    (let [steps (executable-steps steps)
-          attrs (cols->attrs (:cols (peek steps)))
-          key   (entity-scan-key db steps)
-          pipe? (< 2 (count steps))
-          batch? (and pipe?
-                      key
-                      (<= 1 (long (or (:mcount (first steps)) 0))
-                          (* 2 (long c/query-pipe-batch-size))))
-          steps (prepare-pipeline db steps {:op :tuples} nil)
+    (let [steps  (executable-steps steps)
+          attrs  (cols->attrs (:cols (peek steps)))
+          key    (entity-scan-key db steps)
+          rows   (when key (:mcount (first steps)))
+          steps  (prepare-pipeline db steps {:op :tuples} nil)
           segment
-          (when pipe? (partition/first-plan-segment context db steps -type))
-          n     (count steps)
-          rel   (cond
-                  segment
-                  (segmented-execution context db attrs steps segment nil)
-                  (= 1 n)
-                  (let [tuples (step-execute (first steps) db nil)]
-                    (save-intermediates context steps nil tuples)
-                    (r/relation! attrs tuples))
-                  batch?
-                  ;; A non-expanding chain fits in a few batches. Avoid
-                  ;; worker handoffs and repeated per-batch sorts.
-                  (let [counts (when (and *explain* *intermediate-counts?*)
-                                 (:intermediates context))
-                        run    (fn [rows step]
-                                 (let [out (step-execute step db rows)]
-                                   (when counts
-                                     (vswap! counts assoc (:out step)
-                                             {:tuples-count (count out)}))
-                                   out))]
-                    (report-pipelines! steps)
-                    (r/relation! attrs (reduce run nil steps)))
-                  pipe? (pipelining context db attrs steps n)
-                  :else
-                  (let [src    (step-execute (first steps) db nil)
-                        tuples (step-execute (peek steps) db src)]
-                    (save-intermediates context steps (object-array [src])
-                                        tuples)
-                    (r/relation! attrs tuples)))]
+          (when (< 2 (count steps))
+            (partition/first-plan-segment context db steps -type))
+          rel    (cond
+                   segment
+                   (segmented-execution context db attrs steps segment nil)
+                   (= :serial (tuple-opt/schedule steps rows))
+                   (execute-serial context db attrs steps)
+                   :else
+                   (pipelining context db attrs steps (count steps)))]
       (if key (r/with-unique-key rel key) rel))))
 
 (defn execute-steps-into

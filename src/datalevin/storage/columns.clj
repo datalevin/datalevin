@@ -21,8 +21,8 @@
    [java.util.concurrent.atomic AtomicLong]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *observe-lookup*
-  "Before a join miss, return the current query's recorder for this pool."
+(def ^:dynamic *lookup-policy*
+  "Query callbacks for pricing a covering group and observing misses."
   nil)
 
 (defn- budget [opts]
@@ -265,8 +265,10 @@
                                    (EavColumns/covers
                                      (:ordered-parts %) low high))
                           %)
-                       entries)]
-        (when hit
+                       entries)
+            reuse? (:reuse? *lookup-policy*)]
+        (when (and hit
+                   (or (nil? reuse?) (reuse? pool attrs n)))
           (lmdb/with-read-txn [rtx lmdb :reader]
             (let [snapshot (parallel/snapshot-id rtx)]
               (when (acquire! pool snapshot nil hit nil)

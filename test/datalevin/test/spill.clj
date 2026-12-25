@@ -64,6 +64,21 @@
            (meta (conj (with-meta s {:source :test}) [2 2]))))
     (is (= s thawed))))
 
+(deftest concurrent-first-membership
+  (let [rows  (mapv #(object-array [%]) (range 2048))
+        s     (UniqueVectorSet/fromUniqueTuples rows)
+        start (promise)
+        tasks (mapv (fn [i]
+                      (future
+                        @start
+                        (and (= [i] (get s [i]))
+                             (contains? s [2047])
+                             (not (contains? s [-1])))))
+                    (range 8))]
+    (deliver start true)
+    (doseq [task tasks]
+      (is (true? (deref task 5000 :timeout))))))
+
 (defn- assert-spill-dir-cleaned!
   [root cleanup-fn]
   (let [paths (child-paths root)]

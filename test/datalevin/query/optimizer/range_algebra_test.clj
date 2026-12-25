@@ -1,14 +1,48 @@
 (ns datalevin.query.optimizer.range-algebra-test
   (:require
    [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
+   [datalevin.lmdb :as l]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.range :as ranges]
+   [datalevin.storage.scan :as scan]
    [datalevin.test.core :refer [db-fixture]])
   (:import
-   [java.io Closeable]))
+   [java.io Closeable]
+   [java.nio ByteBuffer]))
 
 (use-fixtures :each db-fixture)
+
+(deftest rank-splits-preserve-the-ordered-range
+  ;; #404. Force multiple chunks even on a single-core test runner.
+  (with-open [^Closeable conn
+              (d/create-conn nil {:n {:db/valueType :db.type/long}})]
+    (let [values (vec (concat (repeat 20 0) [2 2 3 4 5 5 6 7 8 8]))]
+      (d/transact! conn (mapv (fn [e v] {:db/id e :n v}) (iterate inc 1)
+                              values))
+      (let [kv  (d/datalog-kv conn)
+            aid (get-in (i/schema (:store @conn)) [:n :db/aid])]
+        (doseq [lo [0 1 2]
+                [left lower?] [[:open <] [:closed <=]]
+                [right upper?] [[:open <] [:closed <=]]
+                workers [1 2 4]]
+          (let [span     [[left lo] [right 8]]
+                bounds   (scan/ave-key-range aid :db.type/long span)
+                expected (keep-indexed
+                           (fn [i v]
+                             (when (and (lower? lo v)
+                                        (upper? v 8))
+                               (inc (long i))))
+                           values)
+                chunks   (#'scan/ave-range-chunks kv bounds (count expected)
+                                                  workers)
+                ids      (volatile! [])
+                collect  #(vswap! ids conj (.getLong ^ByteBuffer (l/v %) 0))]
+            (doseq [chunk chunks]
+              (i/visit-list-key-range kv c/ave collect chunk :raw :id true))
+            (is (= expected @ids) (pr-str [span workers]))))))))
 
 (deftest membership-after-checked-offset
   (let [schema {:start {:db/valueType :db.type/long}

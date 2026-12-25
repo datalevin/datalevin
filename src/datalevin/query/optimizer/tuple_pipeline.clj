@@ -8,9 +8,47 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.tuple-pipeline
-  "Slot liveness and producer fusion for validated tuple programs.")
+  "Slot liveness, producer fusion and scheduling for tuple programs."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.parallel :as workers]))
 
 (def ^:dynamic *enabled?* true)
+
+(defn- stage-work
+  "Price the physical stages left after fusion. A filter pays one probe
+  per input. A merge can fetch several fields in one pass."
+  ^double [step]
+  (if-let [fields (seq (:attrs-v step))]
+    (+ (double c/magic-cost-merge-scan-v)
+       (* (dec (count fields)) (double c/magic-cost-link-retrieval)))
+    (double c/magic-cost-link-probe)))
+
+(defn schedule
+  "Only a non-expanding chain can use the initial population throughout.
+  Fill the first batch serially, then charge the bottleneck stage and
+  one tuple transfer per boundary. Retain streaming on unknown fanout."
+  [steps rows]
+  (cond
+    (<= (count steps) 2) :serial
+    (not (pos? (long (or rows 0)))) :pipeline
+    (< (long workers/*max-workers*) 2) :serial
+    :else
+    (let [n        (double rows)
+          work     (into [(double c/magic-cost-init-scan-e)]
+                         (map stage-work) (next steps))
+          total    (double (reduce + work))
+          workers  (min (long workers/*max-workers*)
+                        (.availableProcessors (Runtime/getRuntime)))
+          slowest  (max (double (reduce max work)) (/ total workers))
+          fill     (min n (double c/query-pipe-batch-size))
+          transfer (* n (dec (count steps))
+                      (double c/magic-cost-link-retrieval))
+          pipeline (+ (* fill total) (* (- n fill) slowest) transfer)]
+      (:kind (cost/choose :tuple-schedule
+                          {:kind :serial :cost (* n total)}
+                          {:kind :pipeline :cost pipeline})))))
 
 (defn- reads [inst]
   (case (:op inst)
