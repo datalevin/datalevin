@@ -19,33 +19,29 @@
    [datalevin.prepared :as prepared]
    [datalevin.read-encode :as enc]
    [datalevin.scan :as scan]
+   [datalevin.kv.admin :as admin
+    :refer [check-writable! independent-control]]
    [datalevin.kv.recovery :as recovery
-    :refer [recover-from-snapshot-open! txlog-runtime-state
-            verify-commit-marker-state]]
+    :refer [recover-from-snapshot-open! txlog-runtime-state]]
    [datalevin.kv.retention :as retention
-    :refer [gc-txlog-segments-local! txlog-log-dbi-drop!
-            txlog-log-dbi-registration! txlog-retention-state-local
+    :refer [gc-txlog-segments-local! txlog-retention-state-local
             txlog-retention-state-map txlog-clear-replica-floor-state!
             txlog-clear-snapshot-floor-state! txlog-pin-backup-floor-state!
             txlog-unpin-backup-floor-state! txlog-update-replica-floor-state!
             txlog-update-snapshot-floor-state!]]
    [datalevin.kv.scheduler :as scheduler]
-   [datalevin.kv.snapshot :as snap
-    :refer [create-snapshot-now! list-snapshot-entries]]
+   [datalevin.kv.snapshot :as snap]
    [datalevin.kv.txlog :as kvtx
     :refer [close-failed-open! close-txlog-state! close-with-txlog!
-            force-lmdb-sync-now! read-commit-marker-state
-            refresh-runtime-marker-revision! transact-with-txlog!
-            txlog-config-enabled? txlog-force-sync! txlog-reset-pending!
-            txlog-rollout-mode txlog-write-path-enabled?
-            with-runtime-txlog-state-guard
+            transact-with-txlog! txlog-config-enabled? txlog-reset-pending!
+            txlog-write-path-enabled?
             with-write-txn-lock-before-runtime-txlog-state]]
    [datalevin.kv.txlog.records :as records
     :refer [committed-txlog-records]]
-   [datalevin.kv.txlog.watermarks :as wm
-    :refer [txlog-rollout-watermarks txlog-watermarks-map]]
+   [datalevin.kv.txlog.watermarks :as wm]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.transfer :as transfer]
    [datalevin.tx-group.compat :as group]
@@ -60,20 +56,9 @@
 
 (declare raw-lmdb)
 
-(defn- independent-control
-  [db]
-  (when-let [info (i/kv-info db)]
-    (:independent-control @info)))
-
 (def ^:dynamic ^:no-doc *server-write-slot-held?*
   "Standalone server administration already owns its transaction semaphore."
   false)
-
-(defn- check-writable! [db]
-  (l/assert-writable! db)
-  (when-let [reason (:wal-read-only-reason @(i/kv-info db))]
-    (raise "WAL database is open read-only"
-           {:error reason :dir (i/env-dir db)})))
 
 (defn- write-control
   [db]
@@ -113,7 +98,7 @@
                                (apply [_ _]
                                  (group/create
                                   (or (:write-batch-size info)
-                                      (txlog/group-commit info))))))))))))
+                                      (tcfg/group-commit info))))))))))))
 
 (defn grouped-write!
   "Execute a standalone KV operation in a group under its durability policy."
@@ -167,21 +152,19 @@
   ([db from-lsn upto-lsn]
    (i/open-tx-log db from-lsn upto-lsn)))
 
+(defn- select-log-records [db from-lsn upto-lsn select-records]
+  (if-let [state (or (recovery/txlog-read-state db)
+                     (when-not (txlog-config-enabled? db)
+                       (txlog/enabled-state db)))]
+    (select-records (committed-txlog-records state from-lsn upto-lsn)
+                    from-lsn upto-lsn)
+    []))
+
 (defn open-tx-log-rows
   ([db from-lsn]
    (open-tx-log-rows db from-lsn nil))
   ([db from-lsn upto-lsn]
-   (if-let [state (recovery/txlog-read-state db)]
-     (trec/select-open-record-rows
-      (committed-txlog-records state from-lsn upto-lsn)
-      from-lsn
-      upto-lsn)
-     (if (txlog-config-enabled? db)
-       []
-       (trec/select-open-record-rows
-        (committed-txlog-records (txlog/enabled-state db) from-lsn upto-lsn)
-        from-lsn
-        upto-lsn)))))
+   (select-log-records db from-lsn upto-lsn trec/select-open-record-rows)))
 
 (defn ^:no-doc open-tx-log-batch
   "Serve encoded records for internal replication without materializing rows."
@@ -303,30 +286,99 @@
           (list method (into [store] args)
                 (concat ['custom-kv/read-kv op store lmdb] args)))))
 
-(defn- refresh-dbi-options! [db dbi-name]
-  (when-not (= dbi-name c/kv-info)
-    (let [info   (i/kv-info db)
-          stored (i/get-value db c/kv-info [:dbis dbi-name] [:keyword :string]
-                              :data)]
-      (when-not (= stored (get-in @info [:dbis dbi-name]))
-        (vswap! info
-                (fn [m]
-                  (-> (if stored
-                        (assoc-in m [:dbis dbi-name] stored)
-                        (update m :dbis dissoc dbi-name))
-                      (update :custom-dbis
-                              (if (or (:key-type stored) (:value-type stored))
-                                conj disj)
-                              dbi-name))))))))
+(defn- handle-closed? [handle]
+  (and handle
+       (.get ^AtomicBoolean (:closed? handle))))
 
-(defmacro ^:private with-catalog-writer [db dbi-name & body]
-  `(let [run# (fn [] ~@body)]
-     (if (:wal-writer-lock @(i/kv-info ~db))
-       (locking (l/write-txn ~db)
-         (kvtx/with-writer! ~db (fn []
-                                  (refresh-dbi-options! ~db ~dbi-name)
-                                  (run#))))
-       (locking (l/write-txn ~db) (run#)))))
+(defn- open-transaction!
+  [db]
+  (check-writable! db)
+  (when-let [control (independent-control db)]
+    (when-let [check! (:check! control)] (check!))
+    (when-not (:embedded? control)
+      ((:unsupported! control) :manual-transaction)))
+  (->KVLMDB (recovery/open-transact-with-txlog! db) nil))
+
+(defn- abort-transaction!
+  [db]
+  (l/assert-writable! db)
+  (when (txlog-config-enabled? db)
+    (txlog-reset-pending! (i/kv-info db)))
+  (i/abort-transact-kv db))
+
+(defn- check-handle!
+  [db handle]
+  (when (handle-closed? handle)
+    (raise "LMDB handle is closed." {:type :lmdb/closed}))
+  (i/check-ready db))
+
+(defn- close-handle!
+  [db handle]
+  (l/assert-writable! db)
+  (when-let [control (independent-control db)]
+    (when (l/writing? db)
+      (if (:embedded? control)
+        (throw (ex-info "Close KV outside its transaction" {}))
+        ((:unsupported! control) :close-inside-transaction)))
+    (when (:embedded? control) ((:close! control))))
+  (if handle
+    ((:close! handle))
+    (try
+      (i/close-kv db)
+      (finally
+        ;; A fenced native call can outlive a close deadline. Its WAL channels
+        ;; and runtime must stay registered until native teardown succeeds.
+        (when (i/closed-kv? db) (close-txlog-state! db))))))
+
+(defn- close-transaction!
+  [db]
+  (l/assert-writable! db)
+  (try
+    (with-write-txn-lock-before-runtime-txlog-state
+      db
+      (fn []
+        (if-let [state (txlog-runtime-state db)]
+          (close-with-txlog! db state)
+          (i/close-transact-kv db))))
+    (finally (kvtx/release-manual-writer! db))))
+
+(defn- transact!
+  [this db dbi-name txs k-type v-type]
+  (if-let [control (write-control db)]
+    (do (i/check-ready this)
+        (cond
+          (and (:embedded? control)
+               (custom-kv/custom-txs? db dbi-name txs))
+          (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
+          (l/writing? db)
+          (if (and (:embedded? control)
+                   (not (l/row-capture db)))
+            (transact-with-txlog!
+              db (txlog/state db) dbi-name txs k-type v-type)
+            (i/transact-kv db dbi-name txs k-type v-type))
+          (and (:embedded? control)
+               (Thread/holdsLock (l/write-txn db)))
+          (transact-with-txlog!
+            db (txlog/state db) dbi-name txs k-type v-type)
+          :else ((:transact! control) dbi-name txs k-type v-type)))
+    (do
+      (check-writable! db)
+      (if-let [g (write-group db :kv)]
+        (group/submit! g
+                       (fn [execute]
+                         (l/with-transaction-kv [tx this]
+                           (execute tx)))
+                       #(i/transact-kv % dbi-name txs k-type v-type)
+                       (write-batch-delay-nanos db))
+        (if (custom-kv/custom-txs? db dbi-name txs)
+          (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
+          (with-write-txn-lock-before-runtime-txlog-state
+            db
+            (fn []
+              (if-let [state (when (txlog-write-path-enabled? db)
+                               (txlog-runtime-state db))]
+                (transact-with-txlog! db state dbi-name txs k-type v-type)
+                (i/transact-kv db dbi-name txs k-type v-type)))))))))
 
 (deftype+ KVLMDB [db handle]
   l/IWriterContext
@@ -376,122 +428,27 @@
   (re-index [_ schema opts] (i/re-index db schema opts))
 
   i/ITxLog
-  (txlog-watermarks
-    [_]
-    (if-let [control (independent-control db)]
-      ((:watermarks control))
-      (wm/local-txlog-watermarks db)))
+  (txlog-watermarks [_] (admin/txlog-watermarks db))
 
   (open-tx-log
     [this from-lsn]
     (.open-tx-log this from-lsn nil))
-  (open-tx-log
-    [_ from-lsn upto-lsn]
-    (if-let [state (recovery/txlog-read-state db)]
-      (trec/select-open-records
-        (committed-txlog-records state from-lsn upto-lsn)
-        from-lsn
-        upto-lsn)
-      (if (txlog-config-enabled? db)
-        []
-        (trec/select-open-records
-          (committed-txlog-records (txlog/enabled-state db) from-lsn upto-lsn)
-          from-lsn
-          upto-lsn))))
+  (open-tx-log [_ from-lsn upto-lsn]
+    (select-log-records db from-lsn upto-lsn trec/select-open-records))
 
-  (force-txlog-sync!
-    [_]
-    (if-let [control (independent-control db)]
-      ((:force! control))
-      (with-write-txn-lock-before-runtime-txlog-state
-        db
-        (fn []
-          (cond
-            (not (txlog-config-enabled? db))
-            (txlog/enabled-state db)
+  (force-txlog-sync! [_] (admin/force-txlog-sync! db))
 
-            (not (txlog-write-path-enabled? db))
-            (let [rollout-mode (txlog-rollout-mode db)]
-              {:synced?    false
-               :skipped?   true
-               :reason     :rollback
-               :watermarks (txlog-rollout-watermarks db rollout-mode)})
+  (force-lmdb-sync! [_] (admin/force-lmdb-sync! db))
 
-            :else
-            (let [state (txlog/enabled-state db)]
-              (assoc (txlog-force-sync! state)
-                     :watermarks (txlog-watermarks-map db state))))))))
+  (create-snapshot! [_] (admin/create-snapshot! db))
 
-  (force-lmdb-sync!
-    [_]
-    (if (txlog-config-enabled? db)
-      (do
-        (force-lmdb-sync-now! db)
-        {:synced?    true
-         :watermarks (if-let [state (txlog/state db)]
-                       (txlog-watermarks-map db state)
-                       (txlog-rollout-watermarks db (txlog-rollout-mode db)))})
-      (txlog/enabled-state db)))
+  (list-snapshots [_] (admin/list-snapshots db))
 
-  (create-snapshot!
-    [_]
-    (l/assert-writable! db)
-    ;; Snapshot creation updates backup-pin floor metadata before copying the
-    ;; environment, so it participates in the same write-capable lock ordering
-    ;; as replica-floor bookkeeping and transaction close.
-    (if-let [control (independent-control db)]
-      ((:snapshot! control))
-      (with-write-txn-lock-before-runtime-txlog-state
-        db
-        (fn []
-          (if (txlog-write-path-enabled? db)
-            (create-snapshot-now! db)
-            (if (txlog-config-enabled? db)
-              (let [rollout-mode (txlog-rollout-mode db)]
-                {:ok?        false
-                 :skipped?   true
-                 :reason     :rollback
-                 :watermarks (txlog-rollout-watermarks db rollout-mode)})
-              (txlog/enabled-state db)))))))
+  (snapshot-scheduler-state [_] (admin/snapshot-scheduler-state db))
 
-  (list-snapshots [_]
-                  (if-let [control (independent-control db)]
-                    ((:snapshots control))
-                    (list-snapshot-entries db)))
+  (read-commit-marker [_] (admin/read-commit-marker db))
 
-  (snapshot-scheduler-state
-    [_]
-    (if-let [control (independent-control db)]
-      ((:scheduler-state control))
-      (scheduler/snapshot-scheduler-state-map db)))
-
-  (read-commit-marker
-    [_]
-    (if-let [state (txlog/state db)]
-      (do
-        (refresh-runtime-marker-revision! db state)
-        (assoc (read-commit-marker-state db)
-               :commit-marker? (boolean (:commit-marker? state))
-               :marker-revision (long @(:marker-revision state))))
-      {:commit-marker? false
-       :slot-a         nil
-       :slot-b         nil
-       :current        nil}))
-
-  (verify-commit-marker!
-    [_]
-    (with-runtime-txlog-state-guard
-      db
-      (fn []
-        (if-let [state (txlog/state db)]
-          (verify-commit-marker-state db state)
-          (if (txlog-config-enabled? db)
-            (let [rollout-mode (txlog-rollout-mode db)]
-              {:ok?        false
-               :skipped?   true
-               :reason     :rollback
-               :watermarks (txlog-rollout-watermarks db rollout-mode)})
-            (verify-commit-marker-state db (txlog/enabled-state db)))))))
+  (verify-commit-marker! [_] (admin/verify-commit-marker! db))
 
   (txlog-retention-state [_] (txlog-retention-state-local db))
 
@@ -529,77 +486,14 @@
     (txlog-unpin-backup-floor! db pin-id))
 
   i/ILMDB
-  (open-transact-kv
-    [_]
-    (check-writable! db)
-    (when-let [control (independent-control db)]
-      (when-let [check! (:check! control)] (check!))
-      (when-not (:embedded? control)
-        ((:unsupported! control) :manual-transaction)))
-    (->KVLMDB (recovery/open-transact-with-txlog! db) nil))
-  (abort-transact-kv
-    [_]
-    (l/assert-writable! db)
-    (when (txlog-config-enabled? db)
-      (txlog-reset-pending! (i/kv-info db)))
-    (i/abort-transact-kv db))
-  (check-ready [_]
-               (when (and handle
-                          (.get ^AtomicBoolean (:closed? handle)))
-                 (raise "LMDB handle is closed." {:type :lmdb/closed}))
-               (i/check-ready db))
-  (clear-dbi
-    [this dbi-name]
-    (check-writable! db)
-    (with-catalog-writer db dbi-name
-      (custom-kv/guard-internal! db dbi-name)
-      (if-let [control (independent-control db)]
-        (do (i/check-ready this)
-            (when-let [check! (:check! control)] (check!))
-            (when (and (:embedded? control)
-                       (l/writing? db))
-              ((:unsupported! control) :admin-inside-transaction))
-            (if (and (:embedded? control)
-                     (custom-kv/custom-dbi? db dbi-name))
-              (custom-kv/clear! this db dbi-name)
-              ((:clear-dbi! control) dbi-name)))
-        (if (custom-kv/custom-dbi? db dbi-name)
-          (custom-kv/clear! this db dbi-name)
-          (i/clear-dbi db dbi-name)))))
+  (open-transact-kv [_] (open-transaction! db))
+  (abort-transact-kv [_] (abort-transaction! db))
+  (check-ready [_] (check-handle! db handle))
+  (clear-dbi [this dbi-name] (admin/clear-dbi! this db dbi-name))
 
-  (close-kv
-    [_]
-    (l/assert-writable! db)
-    (when (and (l/writing? db)
-               (independent-control db))
-      (let [control (independent-control db)]
-        (if (:embedded? control)
-          (throw (ex-info "Close KV outside its transaction" {}))
-          ((:unsupported! control) :close-inside-transaction))))
-    (when-let [control (independent-control db)]
-      (when (:embedded? control) ((:close! control))))
-    (if handle
-      ((:close! handle))
-      (try
-        (i/close-kv db)
-        (finally
-          ;; A fenced native call can outlive a close deadline. Its WAL channels
-          ;; and runtime must stay registered until native teardown succeeds.
-          (when (i/closed-kv? db) (close-txlog-state! db))))))
-  (close-transact-kv
-    [_]
-    (l/assert-writable! db)
-    (try
-      (with-write-txn-lock-before-runtime-txlog-state
-        db
-        (fn []
-          (if-let [state (txlog-runtime-state db)]
-            (close-with-txlog! db state)
-            (i/close-transact-kv db))))
-      (finally (kvtx/release-manual-writer! db))))
-  (closed-kv? [_] (or (and handle
-                           (.get ^AtomicBoolean (:closed? handle)))
-                      (i/closed-kv? db)))
+  (close-kv [_] (close-handle! db handle))
+  (close-transact-kv [_] (close-transaction! db))
+  (closed-kv? [_] (or (handle-closed? handle) (i/closed-kv? db)))
   (copy [this dest] (.copy this dest false))
   (copy
     [this dest compact?]
@@ -607,29 +501,7 @@
     (snap/txlog-copy-with-backup-pin! this db dest compact?))
 
   (dbi-opts [_ dbi-name] (i/dbi-opts db dbi-name))
-  (drop-dbi
-    [this dbi-name]
-    (check-writable! db)
-    (with-catalog-writer db dbi-name
-      (l/with-dbi-drop db dbi-name
-        (fn []
-          (when-let [control (independent-control db)]
-            (when-let [check! (:check! control)] (check!))
-            (when (or (not (:embedded? control)) (l/writing? db))
-              ((:unsupported! control) :drop-dbi)))
-          (custom-kv/guard-internal! db dbi-name)
-          (when (and (custom-kv/custom-dbi? db dbi-name)
-                     (some? @(l/write-txn db)))
-            (raise "Drop a custom DBI outside an explicit transaction"
-                   {:error :custom-type/drop-transaction :dbi dbi-name}))
-          (when (custom-kv/custom-dbi? db dbi-name)
-            (custom-kv/clear! this db dbi-name))
-          (let [before (try
-                         (i/dbi-opts db dbi-name)
-                         (catch Exception _ nil))
-                res    (i/drop-dbi db dbi-name)]
-            (txlog-log-dbi-drop! this db dbi-name before)
-            res)))))
+  (drop-dbi [this dbi-name] (admin/drop-dbi! this db dbi-name))
 
   (entries [_ dbi-name] (i/entries db dbi-name))
   (env-dir [_] (i/env-dir db))
@@ -643,55 +515,11 @@
   (list-dbis [_] (i/list-dbis db))
   (max-val-size [_] (i/max-val-size db))
   (open-dbi [this dbi-name] (.open-dbi this dbi-name nil))
-  (open-dbi
-    [this dbi-name opts]
-    (l/assert-writable! db)
-    (with-catalog-writer db dbi-name
-      (when-let [check! (:check! (independent-control db))] (check!))
-      (when (and (:embedded? (independent-control db))
-                 (l/writing? db))
-        ((:unsupported! (independent-control db)) :open-dbi))
-      (if-let [open! (:open-dbi! (independent-control db))]
-        (do (.check-ready this) (open! dbi-name opts))
-        (let [before   (try
-                         (i/dbi-opts db dbi-name)
-                         (catch Exception _ nil))
-              prepared (if l/*raw-kv?* opts
-                           (custom-kv/prepare-dbi! this db dbi-name opts))
-              res      (i/open-dbi db dbi-name prepared)
-              after    (i/dbi-opts db dbi-name)]
-          (txlog-log-dbi-registration! this db dbi-name before after)
-          res))))
+  (open-dbi [this dbi-name opts] (admin/open-dbi! this db dbi-name opts false))
 
   (open-list-dbi [this list-name] (.open-list-dbi this list-name nil))
-  (open-list-dbi
-    [this list-name opts]
-    (l/assert-writable! db)
-    (with-catalog-writer db list-name
-      (when-let [check! (:check! (independent-control db))] (check!))
-      (when (and (:embedded? (independent-control db))
-                 (l/writing? db))
-        ((:unsupported! (independent-control db)) :open-dbi))
-      (if-let [control (when-let [control (independent-control db)]
-                         (when (:open-dbi! control) control))]
-        (do
-          (i/check-ready this)
-          (when-not (some #{:dupsort} (:flags (i/dbi-opts db list-name)))
-            ((:unsupported! control) :catalog-mutation))
-          ((:open-dbi! control) list-name opts))
-        (let [before   (try
-                         (i/dbi-opts db list-name)
-                         (catch Exception _ nil))
-              supplied (assoc opts :flags
-                              (conj (set (or (:flags opts) (:flags before)
-                                             c/default-dbi-flags))
-                                    :dupsort))
-              prepared (if l/*raw-kv?* supplied
-                           (custom-kv/prepare-dbi! this db list-name supplied))
-              res      (i/open-list-dbi db list-name prepared)
-              after    (i/dbi-opts db list-name)]
-          (txlog-log-dbi-registration! this db list-name before after)
-          res))))
+  (open-list-dbi [this list-name opts]
+    (admin/open-dbi! this db list-name opts true))
 
   (return-rtx [_ rtx] (i/return-rtx db rtx))
   (set-env-flags [_ ks on-off]
@@ -711,44 +539,8 @@
   (transact-kv
     [this dbi-name txs k-type]
     (.transact-kv this dbi-name txs k-type :data))
-  (transact-kv
-    [this dbi-name txs k-type v-type]
-    (if-let [control (write-control db)]
-      (do (.check-ready this)
-          (cond
-            (and (:embedded? control)
-                 (custom-kv/custom-txs? db dbi-name txs))
-            (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
-            (l/writing? db)
-            (if (and (:embedded? control)
-                     (not (l/row-capture db)))
-              (transact-with-txlog!
-                db (txlog/state db) dbi-name txs k-type v-type)
-              (i/transact-kv db dbi-name txs k-type v-type))
-            (and (:embedded? control)
-                 (Thread/holdsLock (l/write-txn db)))
-            (transact-with-txlog!
-              db (txlog/state db) dbi-name txs k-type v-type)
-            :else ((:transact! control) dbi-name txs k-type v-type)))
-      (do
-        (check-writable! db)
-        (if-let [g (write-group db :kv)]
-          (group/submit! g
-                         (fn [execute]
-                           (l/with-transaction-kv [tx this]
-                             (execute tx)))
-                         #(i/transact-kv % dbi-name txs k-type v-type)
-                         (write-batch-delay-nanos db))
-          (if (custom-kv/custom-txs? db dbi-name txs)
-            (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
-            (with-write-txn-lock-before-runtime-txlog-state
-              db
-              (fn []
-                (if (txlog-write-path-enabled? db)
-                  (if-let [state (txlog-runtime-state db)]
-                    (transact-with-txlog! db state dbi-name txs k-type v-type)
-                    (i/transact-kv db dbi-name txs k-type v-type))
-                  (i/transact-kv db dbi-name txs k-type v-type)))))))))
+  (transact-kv [this dbi-name txs k-type v-type]
+    (transact! this db dbi-name txs k-type v-type))
   (val-compressor [_] (i/val-compressor db))
 
   (def-read-kv-forwarders this db

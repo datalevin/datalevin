@@ -15,6 +15,7 @@
    [datalevin.client.response :as response]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
+   [datalevin.ha.util :as hu]
    [datalevin.native-value :as nv])
   (:import
    [java.util.concurrent.atomic AtomicBoolean]))
@@ -75,17 +76,10 @@
   (or (retryable-ha-write-reject? err-data)
       (retryable-ha-read-reject? err-data)))
 
-(def ^:private ha-endpoint-pattern
-  #"^([^:]+):(\d+)$")
-
 (defn parse-ha-endpoint
   [endpoint]
-  (when-let [[_ host port-str]
-             (and (string? endpoint)
-                  (re-matches ha-endpoint-pattern endpoint))]
-    {:endpoint endpoint
-     :host     host
-     :port     (Long/parseLong port-str)}))
+  (when-let [parsed (hu/parse-endpoint endpoint)]
+    (assoc parsed :endpoint endpoint)))
 
 (defn collect-ha-retry-endpoints
   [seen endpoints]

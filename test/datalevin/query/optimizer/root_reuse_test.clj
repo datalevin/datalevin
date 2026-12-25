@@ -20,6 +20,7 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.parallel :as workers]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [datalevin.utl LRUCache]))
@@ -104,8 +105,23 @@
           (is (= :columns (get-in one [:executed-plan-alternative :mode])))
           (is (= #{[0 1500] [1 1500] [2 1500]} (set (:result one)))))))))
 
+(deftest direct-planning-and-prepared-queries-share-the-bound-cache
+  (with-open [conn (d/create-conn nil schema)]
+    (populate! conn 100)
+    (let [db     @conn
+          reader (d/prepare-q db counts)
+          cache  (LRUCache. 16)]
+      (binding [query/*cache?*  false
+                pc/*plan-cache* cache]
+        (execute/plan-context* (parser/parse-query counts) [db])
+        (is (not (.isEmpty cache)))
+        (is (= 1 (get-in (observed reader) [:work :plan-cache :hit])))
+        (binding [pc/*plan-cache* (LRUCache. 16)]
+          (is (= 1 (get-in (observed reader) [:work :plan-cache :miss]))))
+        (is (= 1 (get-in (observed reader) [:work :plan-cache :hit])))))))
+
 (deftest prepared-count-rechecks-live-keys
-  (binding [query/*plan-cache* (LRUCache. 16)]
+  (binding [pc/*plan-cache* (LRUCache. 16)]
     (with-open [conn (d/create-conn nil schema {:cache-limit 512})]
       (populate! conn 1500)
       (let [veto   (atom nil)
@@ -145,7 +161,7 @@
 
 (deftest prepared-order-rebinds-boundaries
   (binding [query/*cache?* false
-            query/*plan-cache* (LRUCache. 16)
+            pc/*plan-cache* (LRUCache. 16)
             fused/*min-input* 0
             fused/*min-scan-fraction* 0
             fused/*max-groups* 1
@@ -157,7 +173,10 @@
             reader (d/prepare-q (controlled @conn veto) sums)
             before #{[0 100 100] [1 100 100] [2 100 100]}
             first  (observed reader)
-            replay (bound-root @conn sums)]
+            ;; The replay uses different runtime options. Keep its plan from
+            ;; replacing the prepared reader's entry for the same query.
+            replay (binding [pc/*plan-cache* (LRUCache. 16)]
+                     (bound-root @conn sums))]
         (is (= before (:rows first)))
         (is (= 1 (get-in first [:work :group-partitions :rank-read])))
         (reset! veto :group-partitions)

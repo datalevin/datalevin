@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.db.tx.overlay
   "Order and merge pending transaction datoms with stored index results."
   (:require
+   [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
    [datalevin.db.tx.common :as txcommon]
@@ -44,10 +45,13 @@
   [schema a b]
   (let [aid-a (:db/aid (schema a))
         aid-b (:db/aid (schema b))]
-    (if (and aid-a
-             aid-b)
-      (Long/compare (long aid-a) (long aid-b))
-      (d/nil-cmp a b))))
+    ;; A pending attribute has no aid until commit, which appends it after
+    ;; the stored ones. Ordering it last keeps the comparison transitive.
+    (cond
+      (and aid-a aid-b) (Long/compare (long aid-a) (long aid-b))
+      aid-a             -1
+      aid-b             1
+      :else             (d/nil-cmp a b))))
 
 (defn- cmp-datoms-eavt-schema
   [schema value-cmp ^Datom d1 ^Datom d2]
@@ -76,11 +80,44 @@
       :ave #(cmp-datoms-avet-schema schema value-cmp %1 %2)
       nil)))
 
+(defn- open-value-bound?
+  [v]
+  (or (nil? v)
+      (identical? v c/v0)
+      (identical? v c/vmax)))
+
+(defn- pending-attr-range-predicate
+  "Match a datom whose attribute the store schema does not know yet. Without
+  an aid it has no native encoding, so compare its components directly."
+  [^Datom low ^Datom high]
+  (let [le (.-e low)
+        he (.-e high)
+        la (.-a low)
+        ha (.-a high)
+        lv (.-v low)
+        hv (.-v high)]
+    (fn [^Datom datom]
+      (let [e (.-e datom)
+            a (.-a datom)
+            v (.-v datom)]
+        (and (or (nil? le) (<= (long le) e))
+             (or (nil? he) (<= e (long he)))
+             (or (nil? la) (= la a))
+             (or (nil? ha) (= ha a))
+             (or (open-value-bound? lv) (d/value-equal? lv v))
+             (or (open-value-bound? hv) (d/value-equal? hv v)))))))
+
 (defn- tx-cache-range-datoms
   [db index start-datom end-datom]
-  (let [store (:store db)
-        kv    (when (instance? Store store) (.-lmdb ^Store store))]
-    (filter (idx/datom-range-predicate kv (schema store) start-datom end-datom)
+  (let [store    (:store db)
+        kv       (when (instance? Store store) (.-lmdb ^Store store))
+        schema   (schema store)
+        stored?  (idx/datom-range-predicate kv schema start-datom end-datom)
+        pending? (pending-attr-range-predicate start-datom end-datom)]
+    (filter (fn [^Datom datom]
+              (if (:db/aid (schema (.-a datom)))
+                (stored? datom)
+                (pending? datom)))
             (case index :eav (:eavt db) :ave (:avet db) nil))))
 
 (defn- merge-tx-cache-datoms

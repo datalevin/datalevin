@@ -14,15 +14,13 @@
   grant no permissions. These helpers do not acquire sessions or open cursors."
   (:require
    [datalevin.query.source.control :as control]
-   [datalevin.query.source.value :as value :refer [ensure! fail! fields!]])
+   [datalevin.query.source.value :as value
+    :refer [ensure! fail! fields! positive-long?]])
   (:import
    [datalevin.query.source.control Control]
    [java.io Closeable]
    [java.math BigInteger]
    [java.util LinkedList]))
-
-(defn- positive-long? [x] (and (integer? x)
-                               (<= 1 x Long/MAX_VALUE)))
 
 (defn- monitor [^Control ctl] (.-state ctl))
 

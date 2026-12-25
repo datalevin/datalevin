@@ -10,20 +10,13 @@
 (ns ^:no-doc datalevin.query-optimizer
   "Compatibility facade over datalevin.query.optimizer.*"
   (:require
-   [datalevin.constants :as c]
    [datalevin.query.optimizer.access-plan :as qaccess]
    [datalevin.query.optimizer.bound-patterns :as qbound]
    [datalevin.query.optimizer.plan-build :as qpb]
    [datalevin.query.optimizer.plan-cost :as qcost]
    [datalevin.query.optimizer.properties :as qprops]
    [datalevin.query.optimizer.rewrite :as qrewrite]
-   [datalevin.query.optimizer.selective :as qselective])
-  (:import
-   [datalevin.utl LRUCache]))
-
-(def ^:dynamic *plan-cache* (LRUCache. c/query-plan-cache-size))
-
-(qpb/set-plan-cache-provider! (fn [] *plan-cache*))
+   [datalevin.query.optimizer.selective :as qselective]))
 
 ;; Public API aliases kept for callers of `datalevin.query-optimizer`.
 (def access-sample-cost-budget qcost/access-sample-cost-budget)

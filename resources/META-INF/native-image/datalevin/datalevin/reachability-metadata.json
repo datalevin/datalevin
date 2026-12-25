@@ -119,7 +119,7 @@
             "type": "org.bytedeco.javacpp.SizeTPointer"
         },
         {
-            "type": "[Ldatalevin.search.Candidate;"
+            "type": "[Ldatalevin.search.scoring.Candidate;"
         },
         {
             "type": "datalevin.async.AsyncExecutor"
@@ -633,34 +633,37 @@
             "type": "datalevin.remote.SearchEngine"
         },
         {
-            "type": "datalevin.search.Candidate"
+            "type": "datalevin.search.scoring.Candidate"
         },
         {
-            "type": "datalevin.search.ICandidate"
+            "type": "datalevin.search.scoring.ICandidate"
         },
         {
             "type": "datalevin.search.IIndexWriter"
         },
         {
-            "type": "datalevin.search.IPositions"
+            "type": "datalevin.search.scoring.IPositions"
+        },
+        {
+            "type": "datalevin.search.scoring.IScoringSource"
         },
         {
             "type": "datalevin.interface.ISearchEngine"
         },
         {
-            "type": "datalevin.search.ISpan"
+            "type": "datalevin.search.scoring.ISpan"
         },
         {
             "type": "datalevin.search.IndexWriter"
         },
         {
-            "type": "datalevin.search.Positions"
+            "type": "datalevin.search.scoring.Positions"
         },
         {
             "type": "datalevin.search.SearchEngine"
         },
         {
-            "type": "datalevin.search.Span"
+            "type": "datalevin.search.scoring.Span"
         },
         {
             "type": "datalevin.server.IRunner"

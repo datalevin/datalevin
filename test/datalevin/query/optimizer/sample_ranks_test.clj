@@ -188,6 +188,24 @@
                   (long-array ranks))
     (mapv vec out)))
 
+(deftest string-postings-preserve-values-and-order
+  (let [schema {:payload {:db/valueType :db.type/string}}
+        prefix (.repeat "shared" 150)
+        giant  (str prefix "target")
+        point  (fn [v] [[:closed v] [:closed v]])]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :payload "λ"}
+                         {:db/id 2 :payload (str prefix "other")}
+                         {:db/id 3 :payload "λ"}
+                         {:db/id 4 :payload giant}
+                         {:db/id 5 :payload "?"}])
+      (let [store (:store @conn)
+            read! #(mapv vec (i/ave-tuples-list store :payload % nil true))]
+        (is (= [[1 "λ"] [3 "λ"] [4 giant]]
+               (read! [(point "λ") (point "missing") (point giant)])))
+        (is (= [[5 "?"]] (read! [(point (str (char 0xd800)))])))
+        (is (= [[3 "λ"]] (point-sample @conn "λ" [1] true)))))))
+
 (deftest giant-point-ranks-count-only-matching-values
   (let [schema {:payload {:db/valueType :db.type/string}
                 :owner   {:db/valueType :db.type/ref}}

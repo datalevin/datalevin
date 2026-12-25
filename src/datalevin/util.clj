@@ -21,18 +21,21 @@
     IFn$OOL]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-   [java.util Random Arrays Iterator UUID]
+   [java.util Random Arrays HexFormat Iterator UUID]
    [java.util.concurrent Executors ExecutorService Future TimeUnit
     ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy ArrayBlockingQueue
     ThreadFactory]
    [java.util.concurrent.atomic AtomicLong]
    [java.util.concurrent.locks Lock]
-   [java.io File]
+   [java.io File OutputStream]
+   [java.lang AutoCloseable]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel]
    [java.nio.file Files Path Paths LinkOption AccessDeniedException
-    CopyOption OpenOption StandardCopyOption StandardOpenOption]
-   [java.nio.file.attribute PosixFilePermissions FileAttribute]))
+    AtomicMoveNotSupportedException CopyOption OpenOption StandardCopyOption
+    StandardOpenOption]
+   [java.nio.file.attribute PosixFilePermissions FileAttribute]
+   [java.security DigestOutputStream MessageDigest]))
 
 ;; for when we need to use datalevin specific print method
 (def ^:dynamic *datalevin-print* false)
@@ -156,6 +159,15 @@
                          (reduced true)
                          false))
                      false impls)))))
+
+(defn close-quietly!
+  "Close a nullable resource during best-effort cleanup. Suppress any
+  Throwable so cleanup can continue without masking an earlier failure."
+  [^AutoCloseable resource]
+  (when resource
+    (try
+      (.close resource)
+      (catch Throwable _ nil))))
 
 (defmacro with-lock
   "Evaluate lock once, acquire it, and release it when body returns or throws."
@@ -326,25 +338,45 @@
                            [StandardOpenOption/CREATE
                             StandardOpenOption/WRITE])))
 
-(defn force-parent-directory!
-  "Sync the directory entry for path on platforms that support directory
-  channels."
+(defn force-path!
+  "Sync a file or directory, skipping directory channels on Windows."
   [path]
-  ;; Windows FileChannel rejects directory paths with AccessDeniedException.
-  (when (and path
-             (not (windows?)))
-    (when-let [^File parent (.getParentFile (io/file path))]
-      (with-open [^FileChannel ch (FileChannel/open
-                                   (.toPath parent)
-                                   (into-array OpenOption
-                                               [StandardOpenOption/READ]))]
+  (let [^File f (io/file path)]
+    (when-not (and (windows?)
+                   (.isDirectory f))
+      (with-open [ch (FileChannel/open
+                       (.toPath f)
+                       (into-array OpenOption [StandardOpenOption/READ]))]
         (PosixFsync/fsync ch)))))
 
+(defn force-parent-directory!
+  "Sync the directory entry for path where directory channels are supported."
+  [path]
+  (when-let [parent (some-> path io/file .getParentFile)]
+    (force-path! parent)))
+
+(defn atomic-move-or-fallback!
+  "Request an atomic move. Only an unsupported atomic move may fall back.
+  Pass :fallback? false to require atomicity. :replace-existing? requests
+  replacement on both attempts. Atomic target handling is provider-specific."
+  ([from to] (atomic-move-or-fallback! from to {}))
+  ([^Path from ^Path to {:keys [replace-existing? fallback?]
+                         :or   {fallback? true}}]
+   (let [options (if replace-existing?
+                   [StandardCopyOption/REPLACE_EXISTING]
+                   [])
+         atomic  (conj options StandardCopyOption/ATOMIC_MOVE)]
+     (try
+       (Files/move from to (into-array CopyOption atomic))
+       (catch AtomicMoveNotSupportedException e
+         (if fallback?
+           (Files/move from to (into-array CopyOption options))
+           (throw e)))))))
+
 (defn atomic-replace-path!
+  "Replace the target atomically or propagate the filesystem error."
   [^Path from ^Path to]
-  (Files/move from to (into-array CopyOption
-                        [StandardCopyOption/ATOMIC_MOVE
-                         StandardCopyOption/REPLACE_EXISTING])))
+  (atomic-move-or-fallback! from to {:replace-existing? true :fallback? false}))
 
 (defn durably-replace-file!
   "Force the new file before atomic replacement and sync the containing
@@ -770,6 +802,30 @@
   "Convert bytes to hex string"
   [bs]
   (apply str (mapcat hexify-byte bs)))
+
+(def ^:private ^HexFormat upper-hex (.withUpperCase (HexFormat/of)))
+
+(defn sha256-hex
+  "Hash a byte array, the remaining bytes of a ByteBuffer, or a file path.
+  Buffers advance to their limit. Files are streamed. Hex is uppercase by
+  default. Use :lower for lowercase hex."
+  ([source] (sha256-hex source :upper))
+  ([source letter-case]
+   (let [^HexFormat fmt (case letter-case
+                          :upper upper-hex
+                          :lower (HexFormat/of))
+         md             (MessageDigest/getInstance "SHA-256")]
+     (cond
+       (bytes? source) (.update md ^bytes source)
+       (instance? ByteBuffer source) (.update md ^ByteBuffer source)
+       :else
+       (let [^Path path (if (instance? Path source)
+                          source
+                          (.toPath (io/file source)))]
+         (with-open [out (DigestOutputStream. (OutputStream/nullOutputStream)
+                                              md)]
+           (Files/copy path out))))
+     (.formatHex fmt (.digest md)))))
 
 (defn unhexify-2c
   "Convert two hex characters to a byte"

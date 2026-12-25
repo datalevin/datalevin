@@ -10,6 +10,7 @@
    [datalevin.query.execute.ordered-count :as ordered]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.relation :as r]
    [datalevin.test.core :refer [db-fixture]])
   (:import
@@ -37,7 +38,7 @@
                          {:db/id 5 :a 7 :b 7}
                          {:db/id 6 :a 7}])
       (binding [q/*cache?*        false
-                q/*plan-cache*    cache
+                pc/*plan-cache*   cache
                 c/plan-search-max 1]
         (let [db       @conn
               counts   [[-1 2] [0 1] [7 3]]
@@ -153,7 +154,7 @@
       (d/transact! conn (mapv #(into [:db/add] %) facts))
       (doseq [[budget threshold] [[1 0] [10000 Long/MAX_VALUE]]]
         (binding [q/*cache?*                 false
-                  q/*plan-cache*             (LRUCache. 64)
+                  pc/*plan-cache*            (LRUCache. 64)
                   c/plan-search-max          budget
                   c/hash-join-min-input-size threshold]
           (doseq [a clauses b clauses c clauses

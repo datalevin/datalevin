@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
    [datalevin.db :as db]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.db.tx.common :as common]
    [datalevin.test.core :refer [db-fixture]])
   (:import
@@ -42,7 +43,7 @@
           parent (reduce #(step %1 [[:db/add %2 :n %2]]) @conn (range 1 65))
           left   (step parent [[:db/add 1 :n 99] [:db/retract 2 :n 2]])
           right  (:db-after
-                   (db/prepare-local-tx-data
+                   (tx/prepare-local-tx-data
                      (db/->TxReport parent parent [] {} nil)
                      [[:db/cas 1 :n 1 101]] 0))
           values (fn [view e] (mapv :v (d/datoms view :eav e :n)))

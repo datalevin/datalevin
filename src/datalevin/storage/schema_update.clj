@@ -19,7 +19,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.prepare :as prep]
    [datalevin.storage.access :refer [store-lmdb]]
-   [datalevin.storage.schema
+   [datalevin.storage.schema :as schemas
     :refer [normalize-schema-renames populated-attr? prepare-schema-update
             resolve-renamed-schema-patches schema-rename-plans update-schema
             validate-schema-operations]]
@@ -27,6 +27,7 @@
    [datalevin.validate :as vld])
   (:import
    [org.eclipse.collections.impl.list.mutable FastList]
+   [java.nio ByteBuffer]
    [datalevin.datom Datom]
    [datalevin.bits Retrieved Indexable]))
 
@@ -196,3 +197,101 @@
                                         :id vtype [:append]))))))
           ;; 3) single atomic write
           (transact-kv lmdb txs))))))
+
+(defn persist-patch!
+  "Validate all changed attributes before migrating any stored values.
+  Return the refreshed schema only when the patch changes it."
+  [store lmdb current patch migrate!]
+  (let [prepared (prepare-schema-update current patch)]
+    (when (seq prepared)
+      (let [merged (merge current prepared)]
+        (vld/validate-schema merged)
+        (cd/validate-schema! lmdb merged)))
+    (doseq [[attr new] prepared
+            :let       [old (current attr)]
+            :when      old]
+      (check store attr old new))
+    (doseq [[attr new] prepared
+            :let       [old (current attr)]
+            :when      (and old
+                            (identical? (idx/value-type old) :data))
+            :let       [vt (idx/value-type new)]
+            :when      (not (identical? vt :data))]
+      (migrate! store attr vt))
+    (when (schemas/schema-update-required? current prepared)
+      ;; Applying the patch again would restore explicitly removed properties.
+      (schemas/transact-schema lmdb (update-schema current prepared))
+      (schemas/load-schema lmdb))))
+
+(defn validate-index-attr! [current attr]
+  (vld/validate-attr attr 'index-attr)
+  (when (vld/definition? (current attr))
+    (raise "Schema definitions have no native index"
+           {:error :schema/definition-not-attribute :attribute attr})))
+
+(defn backfill-index!
+  "Copy encoded AVGs and publish the index in the same write transaction."
+  [lmdb current attr]
+  (if-let [props (current attr)]
+    (when (:db/noindex props)
+      (let [aid        (:db/aid props)
+            txs        (FastList.)
+            batch-size (max 1 (long c/*fill-db-batch-size*))
+            props      (dissoc props :db/noindex)]
+        ;; Preserve giant IDs and custom references in the encoded AVG.
+        (i/visit-list-range
+          lmdb c/eav
+          (fn [kv]
+            (let [^ByteBuffer avg (lmdb/v kv)]
+              (when (= aid (.getInt avg 0))
+                (.add txs (lmdb/kv-tx :put c/ave
+                                      (b/read-buffer avg :raw)
+                                      (b/read-buffer (lmdb/k kv) :id)
+                                      :raw :id))
+                (when (>= (.size txs) batch-size)
+                  (transact-kv lmdb txs)
+                  (.clear txs)))))
+          [:all] :id [:all] :avg)
+        (.add txs (lmdb/kv-tx :put c/schema attr props :attr :data))
+        (schemas/transact-schema-txs lmdb txs)
+        (assoc current attr props)))
+    (raise "Cannot index missing attribute " attr
+           {:error :schema/missing-attribute :attribute attr})))
+
+(defn swap-properties!
+  [store lmdb attr old f x y]
+  (let [props (cond
+                (and x
+                     y) (f old x y)
+                x       (f old x)
+                :else   (f old))]
+    (check store attr old props)
+    (schemas/transact-schema lmdb {attr props})
+    props))
+
+(defn delete-attribute! [store lmdb attr]
+  (vld/validate-attr-deletable (populated-attr? store attr))
+  (schemas/transact-schema-txs lmdb [(lmdb/kv-tx :del c/schema attr :attr)]))
+
+(defn rename-attribute!
+  "Return the renamed properties, or nil for a no-op or successful replay."
+  [lmdb current attr target]
+  (let [props (current attr)
+        dest  (current target)]
+    (cond
+      (= attr target) nil
+      (and props
+           dest)
+      (raise "Cannot rename attribute: target already exists"
+             {:error :schema/rename-conflict :attribute attr :target target})
+      props
+      (do
+        (schemas/transact-schema-txs
+          lmdb [(lmdb/kv-tx :del c/schema attr :attr)
+                (lmdb/kv-tx :put c/schema target props :attr)])
+        props)
+      dest nil
+      :else
+      (raise "Cannot rename missing attribute"
+             {:error :schema/missing-attribute
+              :attribute attr :target target}))))

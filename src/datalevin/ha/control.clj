@@ -126,10 +126,6 @@
              (min (long operation-timeout-ms)
                   (long (or timeout-ms operation-timeout-ms))))))
 
-(defn atomic-move-replace-existing-paths!
-  [from-path to-path]
-  (snapshot/atomic-move-replace-existing-paths! from-path to-path))
-
 (defn- invoke-forward-request
   [^RpcClient rpc-client rpc-timeout-ms ^PeerId leader request
    invoke-timeout attempt]
@@ -424,7 +420,7 @@
     (onSnapshotSave [^SnapshotWriter writer done]
       (try
         (snapshot/save-fsm-snapshot!
-          state-atom writer atomic-move-replace-existing-paths!)
+          state-atom writer u/atomic-replace-path!)
         (when done
           (.run ^Closure done (Status/OK)))
         (catch Exception e

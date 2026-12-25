@@ -29,6 +29,7 @@
    [datalevin.kv.txlog.watermarks :refer [txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.meta :as tmeta]
    [datalevin.txlog.recovery :as trec]
    [datalevin.util :as u]))
@@ -567,7 +568,7 @@
              (not (rdonly-env? lmdb)))
     (let [info-v (i/kv-info lmdb)
           info   @info-v]
-      (when (txlog/enabled? info)
+      (when (tcfg/enabled? info)
         (let [{:keys [future-cell]} (ensure-snapshot-scheduler-runtime! lmdb)
               running?              (snapshot-scheduler-running? future-cell)]
           (when-not running?

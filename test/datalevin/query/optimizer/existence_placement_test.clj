@@ -10,6 +10,7 @@
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan :as plan]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -134,7 +135,7 @@
     (binding [c/init-exec-size-threshold 64
               u/*reservoir-sampling-seed* 396
               q/*cache?* false
-              q/*plan-cache* (LRUCache. 64)]
+              pc/*plan-cache* (LRUCache. 64)]
       (f conn))))
 
 (def ^:private two '[:find ?x ?y :where [?x :a ?v] [?y :b ?v]])
@@ -170,7 +171,7 @@
         (for [^long i (range 6080)] {:db/id (+ 30001 i) :d i})))
     (binding [u/*reservoir-sampling-seed* 396
               q/*cache?* false
-              q/*plan-cache* (LRUCache. 16)]
+              pc/*plan-cache* (LRUCache. 16)]
       (let [db       @conn
             rare     (conj four '[(< ?z ?y)])
             common   (conj four '[(< ?y ?z)])
@@ -349,7 +350,7 @@
               (is (= expected (binding [placement/*strategy* :late]
                                 (set (d/q query db)))))
               (is (= expected (set (d/q query db))))
-              (binding [q/*plan-cache* (LRUCache. 16)]
+              (binding [pc/*plan-cache* (LRUCache. 16)]
                 (let [[decision rows] (explain query db)]
                   (is (= expected (set rows)))
                   (is (= :unsupported-lookup-key (:reason decision)))
@@ -538,7 +539,7 @@
                 strong [anti semi]
                 checks [[strong other-x] [other-x strong]]]
           (binding [c/plan-search-max limit
-                    q/*plan-cache* (LRUCache. 16)]
+                    pc/*plan-cache* (LRUCache. 16)]
             (let [query (into four checks)
                   [decision rows] (explain query @conn)
                   [cached again] (explain query @conn)

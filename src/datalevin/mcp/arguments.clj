@@ -66,3 +66,11 @@
         (keyword (subs value 1))
         value))
     x))
+
+(defn with-opts
+  "Include decoded options only when the tool caller supplied them."
+  [args arguments]
+  (cond-> args
+    (contains? arguments "opts")
+    (assoc "opts" (decode-datavalue
+                    (require-map (get arguments "opts") "opts")))))

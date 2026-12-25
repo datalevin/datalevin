@@ -480,17 +480,11 @@
 
       (and preferred-endpoint
            routing-context)
-      (let [{:keys [host port]} (ha/parse-ha-endpoint preferred-endpoint)
-            outcome             (and host
-                                     port
-                                     (attempt-ha-endpoint-request
-                                       req
-                                       routing-context
-                                       host
-                                       port
-                                       request
-                                       disconnect
-                                       new-client-for-endpoint))]
+      (let [outcome (when-let [{:keys [host port]}
+                               (ha/parse-ha-endpoint preferred-endpoint)]
+                      (attempt-ha-endpoint-request
+                        req routing-context host port
+                        request disconnect new-client-for-endpoint))]
         (case (:kind outcome)
           :success
           (:result outcome)

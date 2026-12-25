@@ -289,7 +289,7 @@
         (set! rollback-states nil)
         (set! k-comp-bf nil)
         (set! v-comp-bf nil)
-        (buffer/close-txn-quiet! txn*)
+        (u/close-quietly! txn*)
         (try
           (when states*
             ;; The writer has been detached and closed. Read committed rows
@@ -297,12 +297,12 @@
             (restore-rollback-states! lmdb* states*))
           (finally
             (when owns-buffers?
-              (buffer/close-bufval-quiet! kp*)
-              (buffer/close-bufval-quiet! vp*)
-              (buffer/close-bufval-quiet! start-kp*)
-              (buffer/close-bufval-quiet! stop-kp*)
-              (buffer/close-bufval-quiet! start-vp*)
-              (buffer/close-bufval-quiet! stop-vp*)
+              (u/close-quietly! kp*)
+              (u/close-quietly! vp*)
+              (u/close-quietly! start-kp*)
+              (u/close-quietly! stop-kp*)
+              (u/close-quietly! start-vp*)
+              (u/close-quietly! stop-vp*)
               (buffer/clean-buffer-quiet! k-comp-bf*))
             (buffer/clean-buffer-quiet! v-comp-bf*)
             (doseq [^AutoCloseable lease native-leases] (.close lease))
@@ -510,6 +510,260 @@
 
 (declare assert-copyable!)
 
+(defn- run-native-write!
+  [db env write-txn body before-commit]
+  (try
+    (let [writer (i/open-transact-kv db)
+          result (body writer)]
+      (close-native-write! env write-txn writer before-commit)
+      result)
+    (catch Throwable e
+      (when @write-txn
+        (i/abort-transact-kv db)
+        (close-native-write! env write-txn nil nil))
+      (throw e))))
+
+(defn- apply-native-write!
+  [db env write-txn body before-commit retry-resize?]
+  (locking write-txn
+    (when @write-txn
+      (throw (ex-info "Native writer is already owned"
+                      {:error    :txlog/application-writer-in-use
+                       :applied? false})))
+    ;; Only immutable WAL ranges can replay after native map growth.
+    (if retry-resize?
+      (u/repeat-try-catch c/+in-tx-overflow-times+ l/resized?
+        (run-native-write! db env write-txn body before-commit))
+      (run-native-write! db env write-txn body before-commit))))
+
+(defn- check-writer-read!
+  [^WriterContext context write-txn]
+  (assert-write-view-valid! context)
+  (when-not (and (identical? (.owner context) (Thread/currentThread))
+                 (identical? (.transaction context) @write-txn))
+    (throw (ex-info "Native transaction is no longer owned by this caller"
+                    {:error      :txlog/transaction-view-invalidated
+                     :retryable? false})))
+  ;; Flush a frozen tail before a dependent read or write.
+  (when-let [flush! (.beforeRead context)] (flush!)))
+
+(defn- fork-writer [^WriterContext context write-txn]
+  (if context
+    (.fork context (Thread/currentThread) @write-txn)
+    (WriterContext. (Thread/currentThread) @write-txn)))
+
+(defn- environment-options
+  [info]
+  (dissoc @info :compression :dbis :custom-dbis :types :custom-types-revision
+          :custom-value-id
+          :custom-type-cache :custom-payload-dbi-open? :runtime-opts
+          :write-groups :catalog-lock :native-lifetime :close-independent!
+          :independent-control :local-handle-key
+          :compat-open-lease :wal-writer-lock :manual-writer-lock
+          :unpublished-reader-lsn :await-native-publication!))
+
+(defn- dbi-options
+  [this info tl-reader dbi-name]
+  (if (or (l/read-context this) (active-reader? tl-reader))
+    (scan/get-value this c/kv-info [:dbis dbi-name] [:keyword :string]
+                    :data true)
+    (get-in @info [:dbis dbi-name])))
+
+(defn- lookup-dbi
+  [this info ^HashMap dbis dbi-name create?]
+  (or (.get dbis dbi-name)
+      (locking dbis
+        (or (.get dbis dbi-name)
+            ;; DBI metadata is durable, while an opened native DBI handle is
+            ;; process-local. Lazily restore a known handle after a server or
+            ;; environment reopen without creating an unknown database.
+            (let [known? (contains? (:dbis @info) dbi-name)]
+              (when-not known?
+                (when-not create?
+                  (raise (str "DBI " dbi-name " is not open") {}))
+                (l/assert-writable! this))
+              (i/open-dbi this dbi-name))))))
+
+(defn- clear-native-dbi!
+  [this ^Env env write-txn dbi-name]
+  (i/check-ready this)
+  (locking (l/write-txn this)
+    (let [^Rtx rtx @write-txn]
+      (when rtx (assert-native-write-owner! rtx))
+      (try
+        (let [^Dbi dbi (.-db ^DBI (i/get-dbi this dbi-name))
+              ^Txn txn (if rtx (.-txn rtx) (Txn/create env))]
+          (try
+            (when rtx (close-resolution-cursor! rtx))
+            (Util/checkRc (DTLV/mdb_drop (.get txn) (.get dbi) 0))
+            (when (= dbi-name c/ave) (card/clear-counts! this txn))
+            (when-not rtx (.commit txn))
+            (finally (when-not rtx (.close txn)))))
+        (catch Util$MapFullException _
+          (if rtx
+            (do
+              (.close ^Txn (.-txn rtx))
+              (up-db-size env)
+              (l/reset-write this)
+              (raise "DB resized" {:resized true}))
+            (do (up-db-size env) (i/clear-dbi this dbi-name))))
+        (catch Exception e
+          (if (l/resized? e)
+            (throw e)
+            (raise "Fail to clear DBI: " dbi-name " " e {})))))))
+
+(defn- database-names
+  [this info tl-reader]
+  (if (or (l/read-context this) (active-reader? tl-reader))
+    ;; The process catalog can advance while this reader is pinned.
+    (mapv second
+          (scan/key-range this c/kv-info
+                          [:closed [:dbis c/v0] [:dbis c/vmax]]
+                          [:keyword :string]))
+    (keys (@info :dbis))))
+
+(defn- copy-environment!
+  [this ^Env env dest compact?]
+  (assert-copyable! this)
+  (if (-> dest u/file u/empty-dir?)
+    (do (.copy env dest (if compact? true false))
+        (lifecycle/copy-version-file this dest)
+        (lifecycle/copy-compression-files this dest))
+    (raise "Destination directory is not empty." {})))
+
+(defn- database-stat
+  [this dbi-name]
+  (i/check-ready this)
+  (l/with-read-txn [^Rtx rtx this]
+    (try
+      ;; Environment statistics use the latest commit. Open the unnamed
+      ;; tree on this transaction to keep both arities on the same view.
+      (let [^Txn txn (.-txn rtx)
+            ^Dbi db  (if dbi-name
+                       (.-db ^DBI (i/get-dbi this dbi-name false))
+                       (Dbi/open txn nil 0))]
+        (try
+          (let [^Stat stat (Stat/create txn db)]
+            (try (buffer/stat-map stat)
+                 (finally (.close stat))))
+          (finally (when-not dbi-name (.close db)))))
+      (catch Exception e
+        (scan/record-native-read-failure! this e)
+        (raise "Fail to get statistics: " e {:dbi dbi-name})))))
+
+(defn- entry-count
+  [this dbi-name]
+  (i/check-ready this)
+  (let [^DBI dbi (i/get-dbi this dbi-name)
+        ^Dbi db  (.-db dbi)]
+    (l/with-read-txn [^Rtx rtx this]
+      (try
+        (let [^Txn txn (.-txn rtx)]
+          (if (.-counted? dbi)
+            (with-open [^LongPointer ptr (LongPointer. 1)]
+              (Util/checkRc
+                (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr))
+              (.get ptr))
+            (let [^Stat stat (Stat/create txn db)
+                  entries    (.ms_entries ^DTLV$MDB_stat (.get stat))]
+              (.close stat)
+              entries)))
+        (catch Exception e
+          (scan/record-native-read-failure! this e)
+          (raise "Fail to get entries: " (ex-message e) {:dbi dbi-name}))))))
+
+(defn- open-native-writer!
+  [this write-txn ^WriterContext writer-context]
+  (locking write-txn
+    (i/check-ready this)
+    (when-let [rtx @write-txn]
+      (assert-native-write-owner! rtx))
+    (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
+    (try
+      (l/reset-write this)
+      (l/mark-write this)
+      (catch Exception e
+        (raise "Fail to open read/write transaction in LMDB: " e {})))))
+
+(defn- commit-native-writer!
+  [env write-txn writing? ^WriterContext writer-context]
+  (when writing? (assert-write-view-valid! writer-context))
+  (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
+  (close-native-write! env write-txn nil
+                       (fn [_wdb context] (run-before-write-commit!
+                                            context))))
+
+(defn- abort-native-writer!
+  [write-txn writing? ^WriterContext writer-context]
+  (when writing? (assert-write-view-valid! writer-context))
+  (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
+  (when-let [^Rtx wtxn @write-txn]
+    (assert-native-write-owner! wtxn)
+    (vreset! (.-aborted? wtxn) true)
+    (vreset! write-txn wtxn)
+    nil))
+
+(defn- count-range
+  [lmdb ^HashMap dbis dbi-name k-range k-type]
+  (let [dupsort? (.-dupsort? ^DBI (.get dbis dbi-name))]
+    (if dupsort?
+      (i/list-range-count lmdb dbi-name k-range k-type)
+      (i/key-range-count lmdb dbi-name k-range k-type))))
+
+(defn- count-list
+  [lmdb dbi-name k kt]
+  (i/check-ready lmdb)
+  (if (some? k)
+    (scan/scan lmdb dbi-name
+               (list-count-at rtx cur k kt)
+               (raise "Fail to count list: " e {:dbi dbi-name :k k}))
+    0))
+
+(defn- nearest-list-item
+  [lmdb dbi-name k v kt vt]
+  (i/check-ready lmdb)
+  (scan/scan lmdb dbi-name
+             (near-list* dbi rtx cur k kt v vt)
+             (raise "Fail to get an item that is near in a list: "
+                    e {:dbi dbi-name :k k :v v})))
+
+(defn- contains-list-item?
+  [lmdb dbi-name k v kt vt]
+  (i/check-ready lmdb)
+  (if (and (some? k)
+           (some? v))
+    (scan/scan lmdb dbi-name
+               (in-list?* dbi rtx cur k kt v vt)
+               (raise "Fail to test if an item is in list: "
+                      e {:dbi dbi-name :k k :v v}))
+    false))
+
+(defn- open-native-list!
+  [db dbi-name {:keys [key-size val-size flags]
+                :or   {key-size c/+max-key-size+
+                       val-size c/+max-key-size+
+                       flags    c/default-dbi-flags}
+                :as   opts}]
+  (i/check-ready db)
+  (assert (and (>= c/+max-key-size+ ^long key-size)
+               (>= c/+max-key-size+ ^long val-size))
+          "Data size cannot be larger than 511 bytes")
+  (i/open-dbi db dbi-name
+              (merge (select-keys opts [:key-type :value-type])
+                     {:key-size key-size :val-size val-size
+                      :flags    (conj flags :dupsort)})))
+
+(defmacro ^:no-doc def-scan-methods
+  "Forward the full protocol arity to the matching scan function."
+  [& ops]
+  (cons 'do
+        (for [op ops
+              :let [args (last (i/kv-read-arities op))
+                    scan (symbol "datalevin.scan" (name op))]]
+          (list (symbol op) args (cons scan args)))))
+
+(declare env-view reset-native-writer! close-environment! transact-native!)
+
 (def-native-env CppLMDB
   [^Env env
    info
@@ -532,78 +786,189 @@
    meta]
 
   IApplicationWriter
-  (apply-native-once!
-    [this body before-commit]
-    (locking write-txn
-      (when @write-txn
-        (throw (ex-info "Native writer is already owned"
-                        {:error    :txlog/application-writer-in-use
-                         :applied? false})))
-      (try
-        (let [wdb    (.open-transact-kv this)
-              result (body wdb)]
-          (close-native-write! env write-txn wdb before-commit)
-          result)
-        (catch Throwable e
-          (when @write-txn
-            (.abort-transact-kv this)
-            (close-native-write! env write-txn nil nil))
-          (throw e)))))
-
-  (apply-native-range!
-    [this body before-commit]
-    (locking write-txn
-      (when @write-txn
-        (throw (ex-info "Native writer is already owned"
-                        {:error    :txlog/application-writer-in-use
-                         :applied? false})))
-      (u/repeat-try-catch
-        c/+in-tx-overflow-times+ l/resized?
-        (try
-          (let [wdb    (.open-transact-kv this)
-                result (body wdb)]
-            (close-native-write! env write-txn wdb before-commit)
-            result)
-          (catch Throwable e
-            (when @write-txn
-              (.abort-transact-kv this)
-              (close-native-write! env write-txn nil nil))
-            (throw e))))))
+  (apply-native-once! [this body before-commit]
+    (apply-native-write! this env write-txn body before-commit false))
+  (apply-native-range! [this body before-commit]
+    (apply-native-write! this env write-txn body before-commit true))
 
   l/IWriterContext
   (writer-context [_] writer-context)
 
   IWriting
   (writing? [_] writing?)
-
-  (write-txn
-    [_]
-    (when writing? (assert-write-view-valid! writer-context))
-    (when (and writing?
-               (or (not (identical? (.owner writer-context)
-                                    (Thread/currentThread)))
-                   (not (identical? (.transaction writer-context)
-                                    @write-txn))))
-      (throw (ex-info "Native transaction is no longer owned by this caller"
-                      {:error      :txlog/transaction-view-invalidated
-                       :retryable? false})))
-    ;; A frozen write tail must be visible before a body borrows its writer
-    ;; for a read (or another dependent write).
-    (when-let [flush! (when writing? (.beforeRead writer-context))] (flush!))
+  (write-txn [_]
+    (when writing? (check-writer-read! writer-context write-txn))
     write-txn)
+  (mark-write [this]
+    (env-view this tl-reader reader-registry true
+              (fork-writer writer-context write-txn) meta))
+  (reset-write [this] (reset-native-writer! this))
 
-  (mark-write
-    [_]
-    (->CppLMDB
-      env info tl-reader reader-registry dbis scheduled-sync kp-w vp-w
-      start-kp-w stop-kp-w start-vp-w stop-vp-w k-comp-bf-w
-      write-txn true k-comp v-comp
-      (if writer-context
-        (.fork writer-context (Thread/currentThread) @write-txn)
-        (WriterContext. (Thread/currentThread) @write-txn)) meta))
+  IObj
+  (withMeta [this m]
+    (env-view this tl-reader reader-registry writing? writer-context m))
+  (meta [_] meta)
 
-  (reset-write
+  ILMDB
+  (max-val-size [_] (or (:max-val-size @info) c/*init-val-size*))
+  (set-max-val-size [_ size]
+    (vswap! info assoc :max-val-size size :max-val-size-changed? true))
+  (close-kv [this] (close-environment! this))
+  (closed-kv? [_] (.isClosed env))
+  (check-ready [this]
+    (when writing? (assert-write-view-valid! writer-context))
+    (when (.closed-kv? this)
+      (raise "LMDB env is closed." {:type :lmdb/closed})))
+  (env-dir [_] (@info :dir))
+  (kv-info [_] info)
+  (env-opts [_] (environment-options info))
+  (dbi-opts [this dbi-name] (dbi-options this info tl-reader dbi-name))
+  (key-compressor [_] k-comp)
+  (set-key-compressor [_ c] (set! k-comp c))
+  (val-compressor [_] v-comp)
+  (set-val-compressor [_ c] (set! v-comp c))
+  (open-dbi [this dbi-name] (.open-dbi this dbi-name nil))
+  (open-dbi
+    [this dbi-name opts]
+    (catalog/open-dbi! this env info dbis write-txn k-comp v-comp
+                       dbi-name opts
+                       (when (active-reader? tl-reader) (.get tl-reader))))
+  (get-dbi [this dbi-name] (.get-dbi this dbi-name true))
+  (get-dbi [this dbi-name create?] (lookup-dbi this info dbis dbi-name create?))
+  (clear-dbi [this dbi-name] (clear-native-dbi! this env write-txn dbi-name))
+  (drop-dbi [this dbi-name] (catalog/drop-dbi! this env info dbis dbi-name))
+  (list-dbis [this] (database-names this info tl-reader))
+  (copy [this dest] (.copy this dest false))
+  (copy [this dest compact?] (copy-environment! this env dest compact?))
+  (get-rtx
     [this]
+    (reader/borrow! this env info tl-reader reader-registry
+                    new-reader-rtx retain-reader-lease!))
+  (return-rtx
+    [this rtx]
+    (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)
+                    (.-depth ^Rtx rtx)))
+  (stat [this] (.stat this nil))
+  (stat [this dbi-name] (database-stat this dbi-name))
+  (entries [this dbi-name] (entry-count this dbi-name))
+  (open-transact-kv [this] (open-native-writer! this write-txn writer-context))
+  (close-transact-kv [_]
+    (commit-native-writer! env write-txn writing? writer-context))
+  (abort-transact-kv [_]
+    (abort-native-writer! write-txn writing? writer-context))
+  (transact-kv [this txs] (.transact-kv this nil txs))
+  (transact-kv [this dbi-name txs] (.transact-kv this dbi-name txs :data :data))
+  (transact-kv [this dbi-name txs k-type]
+    (.transact-kv this dbi-name txs k-type :data))
+  (transact-kv [this dbi-name txs k-type v-type]
+    (transact-native! this dbi-name txs k-type v-type))
+  (set-env-flags [_ ks on-off]
+    (.setFlags env (buffer/kv-flags ks) (if on-off 1 0)))
+  (get-env-flags [_] (buffer/env-flag-keys (.getFlags env)))
+  (sync [_] (.sync env 1))
+  (sync [_ force] (.sync env force))
+  (i/def-kv-read-defaults)
+  (def-scan-methods
+    :get-value :get-rank :get-by-rank :sample-kv :get-first :get-first-n
+    :get-range :key-range :visit-key-range :range-seq :get-some :range-filter
+    :range-keep :range-some :range-filter-count :visit :visit-key-sample)
+  (key-range-count [lmdb dbi-name k-range k-type]
+    (count-key-range lmdb dbi-name k-range k-type :keys))
+  (range-count [lmdb dbi-name k-range k-type]
+    (count-range lmdb dbis dbi-name k-range k-type))
+  (visit-key-sample [db dbi-name indices visitor k-range k-type]
+    (.visit-key-sample db dbi-name indices visitor k-range k-type true))
+  (open-list-dbi [this dbi-name opts]
+    (open-native-list! this dbi-name opts))
+  (open-list-dbi [lmdb dbi-name] (.open-list-dbi lmdb dbi-name nil))
+
+  IList
+  (def-scan-methods
+    :get-list :visit-list :list-range :list-range-first :list-range-first-n
+    :list-range-filter :list-range-keep :list-range-some
+    :list-range-filter-count :visit-list-range :visit-list-key-range
+    :visit-list-sample)
+  (list-dbi? [this dbi-name]
+    (get-in (.dbi-opts this dbi-name) [:flags :dupsort]))
+  (put-list-items [this dbi-name k vs kt vt]
+    (.transact-kv this [(l/kv-tx :put-list dbi-name k vs kt vt)]))
+  (del-list-items [this dbi-name k kt]
+    (.transact-kv this [(l/kv-tx :del dbi-name k kt)]))
+  (del-list-items [this dbi-name k vs kt vt]
+    (.transact-kv this [(l/kv-tx :del-list dbi-name k vs kt vt)]))
+  (visit-list [this dbi-name visitor k kt]
+    (.visit-list this dbi-name visitor k kt :data true))
+  (visit-list [this dbi-name visitor k kt vt]
+    (.visit-list this dbi-name visitor k kt vt true))
+  (list-count [lmdb dbi-name k kt] (count-list lmdb dbi-name k kt))
+  (near-list [lmdb dbi-name k v kt vt]
+    (nearest-list-item lmdb dbi-name k v kt vt))
+  (in-list? [lmdb dbi-name k v kt vt]
+    (contains-list-item? lmdb dbi-name k v kt vt))
+  (key-range-list-count [lmdb dbi-name k-range k-type]
+    (count-key-range lmdb dbi-name k-range k-type :values))
+  (list-range-count [lmdb dbi-name k-range k-type]
+    (count-key-range lmdb dbi-name k-range k-type :values))
+  (list-range-filter [this dbi-name pred k-range kt v-range vt]
+    (.list-range-filter this dbi-name pred k-range kt v-range vt true))
+  (list-range-keep [this dbi-name pred k-range kt v-range vt]
+    (.list-range-keep this dbi-name pred k-range kt v-range vt true))
+  (list-range-some
+    [this list-name pred k-range k-type v-range v-type]
+    (.list-range-some this list-name pred k-range k-type v-range v-type
+                      true))
+  (list-range-filter-count
+    [this list-name pred k-range k-type v-range v-type]
+    (.list-range-filter-count this list-name pred k-range k-type v-range
+                              v-type true))
+  (visit-list-range
+    [this list-name visitor k-range k-type v-range v-type]
+    (.visit-list-range this list-name visitor k-range k-type v-range
+                       v-type true))
+  (visit-list-key-range
+    [this dbi-name visitor k-range k-type v-type]
+    (.visit-list-key-range this dbi-name visitor k-range k-type
+                           v-type true))
+  (visit-list-sample
+    [this list-name indices visitor k-range k-type v-type]
+    (.visit-list-sample this list-name indices visitor k-range k-type v-type
+                        true))
+
+  IAdmin
+  (re-index [this opts] (l/re-index* this opts)))
+
+(defn- env-view
+  "Share the native handles and buffers while changing the view's context."
+  [^CppLMDB db local readers writing? context metadata]
+  (->CppLMDB
+    (.-env db) (.-info db) local readers
+    (.-dbis db) (.-scheduled-sync db)
+    (.-kp-w db) (.-vp-w db) (.-start-kp-w db) (.-stop-kp-w db)
+    (.-start-vp-w db) (.-stop-vp-w db) (.-k-comp-bf-w db)
+    (.-write-txn db) writing? (key-compressor db) (val-compressor db)
+    context metadata))
+
+(defn committed-view
+  "Share the environment without retaining an expiring writer context."
+  ([^CppLMDB db]
+   (l/write-txn db)
+   (committed-view db (.-tl-reader db) (.-reader-registry db)))
+  ([^CppLMDB db local readers]
+   (env-view db local readers false nil (meta db))))
+
+(defn- reset-native-writer!
+  [^CppLMDB this]
+  (let [write-txn               (.-write-txn this)
+        info                    (.-info this)
+        ^Env env                (.-env this)
+        writing?                (.-writing? this)
+        ^BufVal kp-w            (.-kp-w this)
+        ^BufVal vp-w            (.-vp-w this)
+        ^BufVal start-kp-w      (.-start-kp-w this)
+        ^BufVal stop-kp-w       (.-stop-kp-w this)
+        ^BufVal start-vp-w      (.-start-vp-w this)
+        ^BufVal stop-vp-w       (.-stop-vp-w this)
+        ^ByteBuffer k-comp-bf-w (.-k-comp-bf-w this)]
     (locking write-txn
       (when-let [old @write-txn]
         (assert-native-write-owner! old)
@@ -623,11 +988,8 @@
                    (Rtx.
                      (if writing?
                        ;; Recovery must not borrow a retired writer.
-                       (->CppLMDB env info tl-reader reader-registry dbis
-                                  scheduled-sync kp-w vp-w start-kp-w stop-kp-w
-                                  start-vp-w stop-vp-w k-comp-bf-w write-txn
-                                  false
-                                  k-comp v-comp nil meta)
+                       (committed-view this (.-tl-reader this)
+                                       (.-reader-registry this))
                        this)
                      (Txn/create env)
                      (volatile! 1)
@@ -646,25 +1008,14 @@
                              leases) nil nil 0))
           (catch Throwable e
             (when lease (.close ^AutoCloseable lease))
-            (throw e))))))
+            (throw e)))))))
 
-  IObj
-  (withMeta [_ m]
-            (->CppLMDB
-              env info tl-reader reader-registry dbis scheduled-sync kp-w vp-w
-              start-kp-w stop-kp-w start-vp-w stop-vp-w k-comp-bf-w
-              write-txn writing? k-comp v-comp writer-context m))
-  (meta [_] meta)
-
-  ILMDB
-  (max-val-size [_] (or (:max-val-size @info) c/*init-val-size*))
-
-  (set-max-val-size
-    [_ size]
-    (vswap! info assoc :max-val-size size :max-val-size-changed? true))
-
-  (close-kv
-    [this]
+(defn- close-environment!
+  [^CppLMDB this]
+  (let [info          (.-info this)
+        ^Env env      (.-env this)
+        ^HashMap dbis (.-dbis this)
+        write-txn     (.-write-txn this)]
     (when (native-write-active? this)
       (throw (ex-info "Close KV outside its transaction" {})))
     (let [guard (:native-lifetime @info)]
@@ -677,21 +1028,17 @@
         (let [dir         (env-dir this)
               dir-key     (:local-handle-key @info)
               close-error (volatile! nil)]
-          ;; The shutdown hook can race an explicit close. All marked-write
-          ;; views
-          ;; share this lock, so guard the complete native teardown rather than
-          ;; only
-          ;; the final env close.
+          ;; Serialize shutdown hooks and explicit close across all views.
           (locking write-txn
             (when-not (.isClosed env)
               (lifecycle/unregister-shutdown-hook! dir)
-              (lifecycle/stop-scheduled-sync scheduled-sync)
-              (reader/close-all! reader-registry)
+              (lifecycle/stop-scheduled-sync (.-scheduled-sync this))
+              (reader/close-all! (.-reader-registry this))
               (when-let [^Rtx wtxn @write-txn]
                 (vreset! write-txn nil)
-                (reader/close-rtx-quiet! wtxn))
-              (.remove tl-reader)
-              (let [dir-prefix (str (.env-dir this) u/+separator+)
+                (u/close-quietly! wtxn))
+              (.remove ^ThreadLocal (.-tl-reader this))
+              (let [dir-prefix (str dir u/+separator+)
                     indices    (->> @l/vector-indices
                                     (keep
                                       (fn [[fname idx]]
@@ -707,20 +1054,16 @@
                     (catch Throwable e
                       (when-not @close-error
                         (vreset! close-error e))))))
-              (doseq [^DBI db (.values dbis)]
-                (try
-                  (buffer/close-dbi-quiet! db)
-                  (catch Throwable e
-                    (when-not @close-error
-                      (vreset! close-error e)))))
+              (doseq [db (.values dbis)]
+                (u/close-quietly! db))
               (.clear dbis)
-              (buffer/close-bufval-quiet! kp-w)
-              (buffer/close-bufval-quiet! vp-w)
-              (buffer/close-bufval-quiet! start-kp-w)
-              (buffer/close-bufval-quiet! stop-kp-w)
-              (buffer/close-bufval-quiet! start-vp-w)
-              (buffer/close-bufval-quiet! stop-vp-w)
-              (buffer/clean-buffer-quiet! k-comp-bf-w)
+              (u/close-quietly! (.-kp-w this))
+              (u/close-quietly! (.-vp-w this))
+              (u/close-quietly! (.-start-kp-w this))
+              (u/close-quietly! (.-stop-kp-w this))
+              (u/close-quietly! (.-start-vp-w this))
+              (u/close-quietly! (.-stop-vp-w this))
+              (buffer/clean-buffer-quiet! (.-k-comp-bf-w this))
               (try
                 (when-not (some #{:rdonly-env} (:flags @info))
                   (.sync env 1))
@@ -746,214 +1089,16 @@
               (l/shutdown-last-lmdb-executors!)))
           (when-let [e @close-error]
             (throw e))
-          nil))))
+          nil)))))
 
-  (closed-kv? [_] (.isClosed env))
-
-  (check-ready [this]
-               (when writing? (assert-write-view-valid! writer-context))
-               (when (.closed-kv? this)
-                 (raise "LMDB env is closed." {:type :lmdb/closed})))
-
-  (env-dir [_] (@info :dir))
-  (kv-info [_] info)
-
-  (env-opts
-    [_]
-    (dissoc @info :compression :dbis :custom-dbis :types :custom-types-revision
-            :custom-value-id
-            :custom-type-cache :custom-payload-dbi-open? :runtime-opts
-            :write-groups :catalog-lock :native-lifetime :close-independent!
-            :independent-control :local-handle-key
-            :compat-open-lease :wal-writer-lock :manual-writer-lock
-            :unpublished-reader-lsn :await-native-publication!))
-
-  (dbi-opts [this dbi-name]
-    (if (or (l/read-context this) (active-reader? tl-reader))
-      (scan/get-value this c/kv-info [:dbis dbi-name] [:keyword :string]
-                      :data true)
-      (get-in @info [:dbis dbi-name])))
-
-  (key-compressor [_] k-comp)
-
-  (set-key-compressor [_ c] (set! k-comp c))
-
-  (val-compressor [_] v-comp)
-
-  (set-val-compressor [_ c] (set! v-comp c))
-
-  (open-dbi
-    [this dbi-name]
-    (.open-dbi this dbi-name nil))
-  (open-dbi
-    [this dbi-name opts]
-    (catalog/open-dbi! this env info dbis write-txn k-comp v-comp
-                       dbi-name opts
-                       (when (active-reader? tl-reader) (.get tl-reader))))
-
-  (get-dbi
-    [this dbi-name]
-    (.get-dbi this dbi-name true))
-  (get-dbi
-    [this dbi-name create?]
-    (or (.get dbis dbi-name)
-        (locking dbis
-          (or (.get dbis dbi-name)
-              ;; DBI metadata is durable, while an opened native DBI handle is
-              ;; process-local. Lazily restore a known handle after a server or
-              ;; environment reopen without creating an unknown database.
-              (let [known? (contains? (:dbis @info) dbi-name)]
-                (when-not known?
-                  (when-not create?
-                    (raise (str "DBI " dbi-name " is not open") {}))
-                  (l/assert-writable! this))
-                (.open-dbi this dbi-name))))))
-
-  (clear-dbi
-    [this dbi-name]
-    (.check-ready this)
-    (locking (l/write-txn this)
-      (let [^Rtx rtx @write-txn]
-        (when rtx (assert-native-write-owner! rtx))
-        (try
-          (let [^Dbi dbi (.-db ^DBI (.get-dbi this dbi-name))
-                ^Txn txn (if rtx (.-txn rtx) (Txn/create env))]
-            (try
-              (when rtx (close-resolution-cursor! rtx))
-              (Util/checkRc (DTLV/mdb_drop (.get txn) (.get dbi) 0))
-              (when (= dbi-name c/ave) (card/clear-counts! this txn))
-              (when-not rtx (.commit txn))
-              (finally (when-not rtx (.close txn)))))
-          (catch Util$MapFullException _
-            (if rtx
-              (do
-                (.close ^Txn (.-txn rtx))
-                (up-db-size env)
-                (.reset-write this)
-                (raise "DB resized" {:resized true}))
-              (do (up-db-size env) (.clear-dbi this dbi-name))))
-          (catch Exception e
-            (if (l/resized? e)
-              (throw e)
-              (raise "Fail to clear DBI: " dbi-name " " e {})))))))
-
-  (drop-dbi
-    [this dbi-name]
-    (catalog/drop-dbi! this env info dbis dbi-name))
-
-  (list-dbis [this]
-    (if (or (l/read-context this) (active-reader? tl-reader))
-      ;; The process catalog can advance while this reader is pinned.
-      (mapv second
-            (scan/key-range this c/kv-info
-                            [:closed [:dbis c/v0] [:dbis c/vmax]]
-                            [:keyword :string]))
-      (keys (@info :dbis))))
-
-  (copy
-    [this dest]
-    (.copy this dest false))
-  (copy
-    [this dest compact?]
-    (assert-copyable! this)
-    (if (-> dest u/file u/empty-dir?)
-      (do (.copy env dest (if compact? true false))
-          (lifecycle/copy-version-file this dest)
-          (lifecycle/copy-compression-files this dest))
-      (raise "Destination directory is not empty." {})))
-
-  (get-rtx
-    [this]
-    (reader/borrow! this env info tl-reader reader-registry
-                    new-reader-rtx retain-reader-lease!))
-
-  (return-rtx
-    [this rtx]
-    (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)
-                    (.-depth ^Rtx rtx)))
-
-  (stat [this] (.stat this nil))
-  (stat
-    [this dbi-name]
-    (.check-ready this)
-    (l/with-read-txn [^Rtx rtx this]
-      (try
-        ;; Environment statistics use the latest commit. Open the unnamed
-        ;; tree on this transaction to keep both arities on the same view.
-        (let [^Txn txn (.-txn rtx)
-              ^Dbi db  (if dbi-name
-                         (.-db ^DBI (.get-dbi this dbi-name false))
-                         (Dbi/open txn nil 0))]
-          (try
-            (let [^Stat stat (Stat/create txn db)]
-              (try (buffer/stat-map stat)
-                   (finally (.close stat))))
-            (finally (when-not dbi-name (.close db)))))
-        (catch Exception e
-          (scan/record-native-read-failure! this e)
-          (raise "Fail to get statistics: " e {:dbi dbi-name})))))
-
-  (entries
-    [this dbi-name]
-    (.check-ready this)
-    (let [^DBI dbi (.get-dbi this dbi-name)
-          ^Dbi db  (.-db dbi)]
-      (l/with-read-txn [^Rtx rtx this]
-        (try
-          (let [^Txn txn (.-txn rtx)]
-            (if (.-counted? dbi)
-              (with-open [^LongPointer ptr (LongPointer. 1)]
-                (Util/checkRc
-                  (DTLV/mdb_count_all (.get txn) (.get db) (int 0) ptr))
-                (.get ptr))
-              (let [^Stat stat (Stat/create txn db)
-                    entries    (.ms_entries ^DTLV$MDB_stat (.get stat))]
-                (.close stat)
-                entries)))
-          (catch Exception e
-            (scan/record-native-read-failure! this e)
-            (raise "Fail to get entries: " (ex-message e) {:dbi dbi-name}))))))
-
-  (open-transact-kv
-    [this]
-    (locking write-txn
-      (.check-ready this)
-      (when-let [rtx @write-txn]
-        (assert-native-write-owner! rtx))
-      (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
-      (try
-        (.reset-write this)
-        (.mark-write this)
-        (catch Exception e
-          (raise "Fail to open read/write transaction in LMDB: " e {})))))
-
-  (close-transact-kv
-    [_]
-    (when writing? (assert-write-view-valid! writer-context))
-    (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
-    (close-native-write! env write-txn nil
-                         (fn [_wdb context] (run-before-write-commit!
-                                              context))))
-
-  (abort-transact-kv
-    [_]
-    (when writing? (assert-write-view-valid! writer-context))
-    (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
-    (when-let [^Rtx wtxn @write-txn]
-      (assert-native-write-owner! wtxn)
-      (vreset! (.-aborted? wtxn) true)
-      (vreset! write-txn wtxn)
-      nil))
-
-  (transact-kv [this txs] (.transact-kv this nil txs))
-  (transact-kv
-    [this dbi-name txs]
-    (.transact-kv this dbi-name txs :data :data))
-  (transact-kv
-    [this dbi-name txs k-type]
-    (.transact-kv this dbi-name txs k-type :data))
-  (transact-kv
-    [this dbi-name txs k-type v-type]
+(defn- transact-native!
+  [^CppLMDB this dbi-name txs k-type v-type]
+  (let [^WriterContext writer-context (.-writer-context this)
+        writing?                      (.-writing? this)
+        write-txn                     (.-write-txn this)
+        ^Env env                      (.-env this)
+        info                          (.-info this)
+        ^HashMap dbis                 (.-dbis this)]
     (if-let [capture (when writing? (.rowCapture writer-context))]
       (capture dbi-name txs k-type v-type)
       (let [^objects prepared-one-shot
@@ -1014,275 +1159,7 @@
           (if (Thread/holdsLock write-txn)
             (do-transact prepared-one-shot)
             (locking write-txn
-              (do-transact prepared-one-shot)))))))
-
-  (set-env-flags
-    [_ ks on-off]
-    (.setFlags env (buffer/kv-flags ks) (if on-off 1 0)))
-
-  (get-env-flags [_] (buffer/env-flag-keys (.getFlags env)))
-
-  (sync [_] (.sync env 1))
-  (sync [_ force] (.sync env force))
-
-  (i/def-kv-read-defaults)
-
-  (get-value
-    [this dbi-name k k-type v-type ignore-key?]
-    (scan/get-value this dbi-name k k-type v-type ignore-key?))
-
-  (get-rank
-    [this dbi-name k k-type]
-    (scan/get-rank this dbi-name k k-type))
-
-  (get-by-rank
-    [this dbi-name rank k-type v-type ignore-key?]
-    (scan/get-by-rank this dbi-name rank k-type v-type ignore-key?))
-
-  (sample-kv
-    [this dbi-name n k-type v-type ignore-key?]
-    (scan/sample-kv this dbi-name n k-type v-type ignore-key?))
-
-  (get-first
-    [this dbi-name k-range k-type v-type ignore-key?]
-    (scan/get-first this dbi-name k-range k-type v-type ignore-key?))
-
-  (get-first-n
-    [this dbi-name n k-range k-type v-type ignore-key?]
-    (scan/get-first-n this dbi-name n k-range k-type v-type ignore-key?))
-
-  (get-range
-    [this dbi-name k-range k-type v-type ignore-key?]
-    (scan/get-range this dbi-name k-range k-type v-type ignore-key?))
-
-  (key-range
-    [this dbi-name k-range k-type]
-    (scan/key-range this dbi-name k-range k-type))
-
-  (visit-key-range
-    [this dbi-name visitor k-range k-type raw-pred?]
-    (scan/visit-key-range this dbi-name visitor k-range k-type raw-pred?))
-
-  (key-range-count
-    [lmdb dbi-name k-range k-type]
-    (count-key-range lmdb dbi-name k-range k-type :keys))
-
-  (range-seq
-    [this dbi-name k-range k-type v-type ignore-key? opts]
-    (scan/range-seq this dbi-name k-range k-type v-type ignore-key? opts))
-
-  (range-count
-    [lmdb dbi-name k-range k-type]
-    (let [dupsort? (.-dupsort? ^DBI (.get dbis dbi-name))]
-      (if dupsort?
-        (.list-range-count lmdb dbi-name k-range k-type)
-        (.key-range-count lmdb dbi-name k-range k-type))))
-
-  (get-some
-    [this dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
-    (scan/get-some this dbi-name pred k-range k-type v-type ignore-key?
-                   raw-pred?))
-
-  (range-filter
-    [this dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
-    (scan/range-filter this dbi-name pred k-range k-type v-type ignore-key?
-                       raw-pred?))
-
-  (range-keep
-    [this dbi-name pred k-range k-type v-type raw-pred?]
-    (scan/range-keep this dbi-name pred k-range k-type v-type raw-pred?))
-
-  (range-some
-    [this dbi-name pred k-range k-type v-type raw-pred?]
-    (scan/range-some this dbi-name pred k-range k-type v-type raw-pred?))
-
-  (range-filter-count
-    [this dbi-name pred k-range k-type v-type raw-pred?]
-    (scan/range-filter-count this dbi-name pred k-range k-type v-type
-                             raw-pred?))
-
-  (visit
-    [this dbi-name visitor k-range k-type v-type raw-pred?]
-    (scan/visit this dbi-name visitor k-range k-type v-type raw-pred?))
-
-  (visit-key-sample
-    [db dbi-name indices visitor k-range k-type]
-    (.visit-key-sample db dbi-name indices visitor k-range k-type true))
-  (visit-key-sample
-    [db dbi-name indices visitor k-range k-type raw-pred?]
-    (scan/visit-key-sample db dbi-name indices visitor k-range k-type
-                           raw-pred?))
-
-  (open-list-dbi
-    [this dbi-name
-     {:keys [key-size val-size flags]
-      :or   {key-size c/+max-key-size+
-             val-size c/+max-key-size+
-             flags    c/default-dbi-flags}
-      :as   opts}]
-    (.check-ready this)
-    (assert (and (>= c/+max-key-size+ ^long key-size)
-                 (>= c/+max-key-size+ ^long val-size))
-            "Data size cannot be larger than 511 bytes")
-    (.open-dbi this dbi-name
-               (merge (select-keys opts [:key-type :value-type])
-                      {:key-size key-size :val-size val-size
-                       :flags    (conj flags :dupsort)})))
-  (open-list-dbi
-    [lmdb dbi-name]
-    (.open-list-dbi lmdb dbi-name nil))
-
-  IList
-  (list-dbi?
-    [this dbi-name]
-    (get-in (.dbi-opts this dbi-name) [:flags :dupsort]))
-  (put-list-items
-    [this dbi-name k vs kt vt]
-    (.transact-kv this [(l/kv-tx :put-list dbi-name k vs kt vt)]))
-
-  (del-list-items
-    [this dbi-name k kt]
-    (.transact-kv this [(l/kv-tx :del dbi-name k kt)]))
-  (del-list-items
-    [this dbi-name k vs kt vt]
-    (.transact-kv this [(l/kv-tx :del-list dbi-name k vs kt vt)]))
-
-  (get-list
-    [this dbi-name k kt vt]
-    (scan/get-list this dbi-name k kt vt))
-
-  (visit-list
-    [this dbi-name visitor k kt]
-    (.visit-list this dbi-name visitor k kt :data true))
-  (visit-list
-    [this dbi-name visitor k kt vt]
-    (.visit-list this dbi-name visitor k kt vt true))
-  (visit-list
-    [this dbi-name visitor k kt vt raw-pred?]
-    (scan/visit-list this dbi-name visitor k kt vt raw-pred?))
-
-  (list-count
-    [lmdb dbi-name k kt]
-    (.check-ready lmdb)
-    (if (some? k)
-      (scan/scan lmdb dbi-name
-                 (list-count-at rtx cur k kt)
-                 (raise "Fail to count list: " e {:dbi dbi-name :k k}))
-      0))
-
-  (near-list
-    [lmdb dbi-name k v kt vt]
-    (.check-ready lmdb)
-    (scan/scan lmdb dbi-name
-               (near-list* dbi rtx cur k kt v vt)
-               (raise "Fail to get an item that is near in a list: "
-                      e {:dbi dbi-name :k k :v v})))
-
-  (in-list?
-    [lmdb dbi-name k v kt vt]
-    (.check-ready lmdb)
-    (if (and (some? k)
-             (some? v))
-      (scan/scan lmdb dbi-name
-                 (in-list?* dbi rtx cur k kt v vt)
-                 (raise "Fail to test if an item is in list: "
-                        e {:dbi dbi-name :k k :v v}))
-      false))
-
-  (key-range-list-count
-    [lmdb dbi-name k-range k-type]
-    (count-key-range lmdb dbi-name k-range k-type :values))
-
-  (list-range
-    [this dbi-name k-range kt v-range vt]
-    (scan/list-range this dbi-name k-range kt v-range vt))
-
-  (list-range-count
-    [lmdb dbi-name k-range k-type]
-    (count-key-range lmdb dbi-name k-range k-type :values))
-
-  (list-range-first
-    [this dbi-name k-range kt v-range vt]
-    (scan/list-range-first this dbi-name k-range kt v-range vt))
-
-  (list-range-first-n
-    [this dbi-name n k-range kt v-range vt]
-    (scan/list-range-first-n this dbi-name n k-range kt v-range vt))
-
-  (list-range-filter
-    [this dbi-name pred k-range kt v-range vt]
-    (.list-range-filter this dbi-name pred k-range kt v-range vt true))
-  (list-range-filter
-    [this dbi-name pred k-range kt v-range vt raw-pred?]
-    (scan/list-range-filter this dbi-name pred k-range kt v-range vt raw-pred?))
-
-  (list-range-keep
-    [this dbi-name pred k-range kt v-range vt]
-    (.list-range-keep this dbi-name pred k-range kt v-range vt true))
-  (list-range-keep
-    [this dbi-name pred k-range kt v-range vt raw-pred?]
-    (scan/list-range-keep this dbi-name pred k-range kt v-range vt raw-pred?))
-
-  (list-range-some
-    [this list-name pred k-range k-type v-range v-type]
-    (.list-range-some this list-name pred k-range k-type v-range v-type
-                      true))
-  (list-range-some
-    [this dbi-name pred k-range kt v-range vt raw-pred?]
-    (scan/list-range-some this dbi-name pred k-range kt v-range vt raw-pred?))
-
-  (list-range-filter-count
-    [this list-name pred k-range k-type v-range v-type]
-    (.list-range-filter-count this list-name pred k-range k-type v-range
-                              v-type true))
-  (list-range-filter-count
-    [this dbi-name pred k-range kt v-range vt raw-pred?]
-    (scan/list-range-filter-count this dbi-name pred k-range kt v-range
-                                  vt raw-pred?))
-
-  (visit-list-range
-    [this list-name visitor k-range k-type v-range v-type]
-    (.visit-list-range this list-name visitor k-range k-type v-range
-                       v-type true))
-  (visit-list-range
-    [this dbi-name visitor k-range kt v-range vt raw-pred?]
-    (scan/visit-list-range this dbi-name visitor k-range kt v-range
-                           vt raw-pred?))
-
-  (visit-list-key-range
-    [this dbi-name visitor k-range k-type v-type]
-    (.visit-list-key-range this dbi-name visitor k-range k-type
-                           v-type true))
-  (visit-list-key-range
-    [this dbi-name visitor k-range k-type v-type raw-pred?]
-    (scan/visit-list-key-range this dbi-name visitor k-range k-type
-                               v-type raw-pred?))
-
-  (visit-list-sample
-    [this list-name indices visitor k-range k-type v-type]
-    (.visit-list-sample this list-name indices visitor k-range k-type v-type
-                        true))
-  (visit-list-sample
-    [this dbi-name indices visitor k-range kt vt raw-pred?]
-    (scan/visit-list-sample this dbi-name indices visitor k-range kt vt
-                            raw-pred?))
-
-  IAdmin
-  (re-index [this opts] (l/re-index* this opts)))
-
-(defn committed-view
-  "Share the environment without retaining an expiring writer context."
-  ([^CppLMDB db]
-   (l/write-txn db)
-   (committed-view db (.-tl-reader db) (.-reader-registry db)))
-  ([^CppLMDB db local readers]
-   (->CppLMDB
-     (.-env db) (.-info db) local readers
-     (.-dbis db) (.-scheduled-sync db)
-     (.-kp-w db) (.-vp-w db) (.-start-kp-w db) (.-stop-kp-w db)
-     (.-start-vp-w db) (.-stop-vp-w db) (.-k-comp-bf-w db)
-     (.-write-txn db) false (key-compressor db) (val-compressor db)
-     nil (meta db))))
+              (do-transact prepared-one-shot))))))))
 
 (defn- restore-rollback-states!
   [^CppLMDB db ^IdentityHashMap states]
@@ -1363,7 +1240,7 @@
       (when-let [^Rtx rtx (.get tl-reader)]
         (native-call (.-info lmdb)
           (.remove reader-registry thread rtx)
-          (reader/close-rtx-quiet! rtx)
+          (u/close-quietly! rtx)
           (.remove tl-reader)))))
   nil)
 

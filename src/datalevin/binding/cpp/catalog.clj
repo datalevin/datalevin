@@ -18,7 +18,7 @@
    [datalevin.constants :as c]
    [datalevin.interface :as i :refer [transact-kv]]
    [datalevin.lmdb :as l]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.binding.cpp.buffer DBI]
    [datalevin.cpp BufVal Dbi Env Txn Util]
@@ -203,7 +203,7 @@
               (finally
                 (when @dropped?
                   (.remove dbis dbi-name)
-                  (buffer/close-dbi-quiet! db))))))))
+                  (u/close-quietly! db))))))))
     (catch Exception e (raise "Fail to drop DBI: " dbi-name e {}))))
 
 (defn- dbi-state

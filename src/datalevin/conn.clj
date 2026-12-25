@@ -18,6 +18,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.db.read-cache :as cache]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.template :as txtemplate]
@@ -303,7 +304,7 @@
   ([db tx-data tx-meta] (with db tx-data tx-meta false))
   ([db tx-data tx-meta simulated?]
    (when-not simulated? (db/assert-store-writable! (.-store ^DB db)))
-   (db/transact-tx-data (db/->TxReport db db [] {} tx-meta)
+   (tx/transact-tx-data (db/->TxReport db db [] {} tx-meta)
                         tx-data simulated?)))
 
 (defn db-with
@@ -325,7 +326,7 @@
   (transact-in-scope!
     conn
     (fn [db]
-      (db/transact-tx-data (db/->TxReport db db [] {} tx-meta)
+      (tx/transact-tx-data (db/->TxReport db db [] {} tx-meta)
                            tx-data false (:max-eid db) request-shape outcome))))
 
 (def ^:private direct-local-blind-transact! local/direct-blind-transact!)
@@ -415,20 +416,13 @@
     #(transact-local-in-write-txn!
        % tx-data tx-meta kind outcome request-shape)))
 
-(defn- initial-request-shape
-  "Classify once at entry. :general selects a route without specifying a
-  shape. A nil result leaves mutable input for the writer to snapshot."
-  [tx-data kind outcome]
-  (or (when-not (identical? :general kind) kind)
-      (when-not outcome (txcompile/stable-request-shape tx-data))))
-
 (defn- -transact!
   ([conn tx-data tx-meta] (-transact! conn tx-data tx-meta nil nil))
   ([conn tx-data tx-meta kind]
    (-transact! conn tx-data tx-meta kind nil))
   ([conn tx-data tx-meta kind outcome]
    (-transact! conn tx-data tx-meta (when-not outcome kind) outcome
-               (initial-request-shape tx-data kind outcome)))
+               (tx/initial-request-shape tx-data kind outcome)))
   ([conn tx-data tx-meta kind outcome request-shape]
    ;; Kind is an optional routing override. Admission defaults to the shape
    ;; at its own checkpoint, including when it resumes a declined plan.
@@ -440,7 +434,7 @@
        (let [wal? (identical? mode :wal)]
          (execute-standalone-request!
            conn tx-data tx-meta kind wal?
-           (db/prepare-standalone-request
+           (tx/prepare-standalone-request
              database tx-data outcome kind request-shape wal?
              *local-wal-identity-upsert?* *local-wal-patch-idoc?*)))
 
@@ -571,13 +565,13 @@
   [control before outcome tx-data tx-meta]
   (observe-path! before control)
   (let [report
-        (db/prepare-local-tx-data
+        (tx/prepare-local-tx-data
           before tx-data tx-meta (System/currentTimeMillis) outcome nil
           {:stage? false :owned-max-eid (:max-eid before)
            :request-route :scalar-update
            :retain-staging? (some? txcommon/*batch-prepare*)})
         independent?
-        (db/request-storage-independent? report)
+        (tx/request-storage-independent? report)
         report
         (if independent? (dissoc report ::db/independent-scalar?) report)]
     ;; Epoch changes can select ordered execution with dependent transitions.
@@ -660,16 +654,16 @@
         owned?    (local-owned-compile-eligible? conn)
         ;; A mutable request needs a fresh writer snapshot. Keep nil as its
         ;; shape until then, even if the automatic template probe declined.
-        shape     (initial-request-shape tx-data nil submitted)
+        shape     (tx/initial-request-shape tx-data nil submitted)
         outcome   (or submitted
                       (when (and shape
                                  (not owned?))
-                        (db/admit @conn tx-data :standalone
+                        (tx/admit @conn tx-data :standalone
                                   {:request-shape shape})))
         control   (datalog/control conn)
         outcome   (if (and control
                            outcome)
-                    (db/admit @conn tx-data :collected {:outcome outcome})
+                    (tx/admit @conn tx-data :collected {:outcome outcome})
                     outcome)
         scalar?   (txcompile/scalar-update-strategy? (:strategy outcome))
         timed?    (some? (l/explicit-transaction-timeout))]
@@ -696,7 +690,7 @@
   ;; Resolve remote writes on the server under its writer.
   (let [report (transaction/run-report!
                  conn :remote #(with % tx-data tx-meta)
-                 (when ack? #(db/transact-ack % tx-data)))]
+                 (when ack? #(tx/transact-ack % tx-data)))]
     (observe-path! :direct-remote)
     report))
 
@@ -740,7 +734,7 @@
         (transaction/run-report!
           conn :remote
           (fn [database]
-            (db/remote-tx-report
+            (tx/remote-tx-report
               (db/->TxReport database database [] {} tx-meta)
               false
               #(i/tx-data-prepared (:store database) request input tx-meta))))]

@@ -226,11 +226,25 @@
   ;; A deferred alternative can pick a different clause after count-node.
   (or (::population clause) (evidence/planner-population db e clause)))
 
+(defn string-points?
+  "A union of closed string points can use a single membership test."
+  [ranges]
+  (and (vector? ranges)
+       (< 1 (count ranges))
+       (every? (fn [[lo hi]]
+                 (and (= lo hi)
+                      (= :closed (first lo))
+                      (string? (second lo))))
+               ranges)))
+
 (defn- add-back-range
   [v {:keys [pred range]}]
   (cond
     (nil? range) pred
     (= range :empty-range) (qpred/shareable-predicate (constantly false))
+    (string-points? range)
+    (let [values (into #{} (map (comp second first)) range)]
+      (add-pred pred (qpred/shareable-predicate #(contains? values %))))
     :else
     (let [range-pred
           (reduce
@@ -863,11 +877,7 @@
                    (= :db.type/string (:db/valueType props))
                    (not (:db/noindex props))
                    (not= :db.cardinality/many (:db/cardinality props))
-                   (every? (fn [[lo hi]]
-                             (and (= lo hi)
-                                  (= :closed (first lo))
-                                  (string? (second lo))))
-                           range))
+                   (string-points? range))
           {:attr attr :ref ref :entries mcount
            :values (mapv (comp second first) range)})))))
 

@@ -406,7 +406,10 @@
   "Run the correctness-gated LDBC SNB read-query latency harness."
   ([] (run-benchmark {}))
   ([opts]
-   (let [opts (if (sequential? opts)
+   (let [;; Release comparisons also run against jars with the old Var.
+         plans (or (resolve 'datalevin.query.plan-cache/*plan-cache*)
+                   (resolve 'datalevin.query/*plan-cache*))
+         opts (if (sequential? opts)
                 {:query-names opts}
                 opts)
          opts (-> (merge default-bench-options opts)
@@ -423,7 +426,7 @@
         (fn [phase _]
           (when (= phase :measurement)
             (.clear ^LRUCache query/*query-cache*)
-            (.clear ^LRUCache query/*plan-cache*)))
+            (.clear ^LRUCache @plans)))
         :measurement-cache-policy :fresh-parse-and-plan
         :report-extra
         {:datalevin-benchmark

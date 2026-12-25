@@ -4,15 +4,51 @@
    [datalevin.util :as u])
   (:import
    [java.io File]
+   [java.lang AutoCloseable]
+   [java.net URI]
+   [java.nio ByteBuffer]
    [java.nio.charset StandardCharsets]
-   [java.nio.file Path]
+   [java.nio.file AccessDeniedException AtomicMoveNotSupportedException
+    FileAlreadyExistsException FileSystem FileSystems Files Path]
    [java.util.concurrent.atomic AtomicLong]
    [java.util.concurrent.locks ReentrantLock ReentrantReadWriteLock]))
+
+(deftest sha256-hex-test
+  (let [data     (.getBytes "abc" StandardCharsets/UTF_8)
+        buffer   (ByteBuffer/wrap (.getBytes "-abc-" StandardCharsets/UTF_8)
+                                  1 3)
+        expected
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"]
+    (is (= expected (u/sha256-hex data)))
+    (is (= (.toLowerCase expected) (u/sha256-hex data :lower)))
+    (is (= expected (u/sha256-hex buffer)))
+    (is (= (.limit buffer) (.position buffer))))
+  (let [file (File/createTempFile "datalevin-sha256-" ".bin")
+        data (byte-array 65537)]
+    (try
+      (aset-byte data 65536 (byte 1))
+      (u/dump-bytes (.getPath file) data)
+      (is (= (u/sha256-hex data)
+             (u/sha256-hex file)
+             (u/sha256-hex (.toPath file))
+             (u/sha256-hex (.getPath file))))
+      (finally (u/delete-files file)))))
 
 (deftest saturating-add-test
   (doseq [x [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]
           y [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]]
     (is (= (min Long/MAX_VALUE (+' x y)) (u/saturating-add x y)))))
+
+(deftest close-quietly-test
+  (is (nil? (u/close-quietly! nil)))
+  (doseq [failure [nil (IllegalStateException.) (AssertionError.)]]
+    (let [calls    (atom 0)
+          resource (reify AutoCloseable
+                     (close [_]
+                       (swap! calls inc)
+                       (when failure (throw failure))))]
+      (is (nil? (u/close-quietly! resource)))
+      (is (= 1 @calls)))))
 
 (deftest with-lock-evaluates-once-and-releases-on-exit
   (let [lock  (ReentrantLock.)
@@ -63,6 +99,46 @@
            (u/map+ (fn [_] (throw (AssertionError.
                                     "Empty map invoked its function"))) input)))
       (is (identical? pool @u/worker-thread-pool-atom)))))
+
+(deftest moves-across-filesystems-respect-replacement-and-fallback
+  (let [^File dir (u/file (u/tmp-dir (str "move-" (random-uuid))))
+        src       (File. dir "source")
+        archive   (.toPath (File. dir "archive.zip"))
+        uri       (URI/create (str "jar:" (.toUri archive)))]
+    (try
+      (spit src "new")
+      ;; An atomic move between the default and ZIP providers cannot succeed.
+      (with-open [^FileSystem zip
+                  (FileSystems/newFileSystem uri {"create" "true"})]
+        (let [from (.toPath src)
+              to   (.getPath zip "/target" (make-array String 0))]
+          (is (thrown? AtomicMoveNotSupportedException
+                (u/atomic-move-or-fallback! from to {:fallback? false})))
+          (is (.exists src))
+          (u/atomic-move-or-fallback! from to)
+          (is (not (.exists src)))
+          (is (= "new" (Files/readString to)))
+          (spit src "replacement")
+          (is (thrown? AtomicMoveNotSupportedException
+                (u/atomic-replace-path! from to)))
+          (is (thrown? FileAlreadyExistsException
+                (u/atomic-move-or-fallback! from to)))
+          (is (= "new" (Files/readString to)))
+          (u/atomic-move-or-fallback! from to {:replace-existing? true})
+          (is (= "replacement" (Files/readString to)))
+          (is (not (.exists src)))))
+      (finally (u/delete-files dir)))))
+
+(deftest denied-moves-are-never-retried
+  (let [attempts (atom 0)
+        source   (reify Path
+                   (getFileSystem [_]
+                     (swap! attempts inc)
+                     (throw (AccessDeniedException. "source"))))
+        target   (.toPath (File. "unused"))]
+    (is (thrown? AccessDeniedException
+          (u/atomic-move-or-fallback! source target {:replace-existing? true})))
+    (is (= 1 @attempts))))
 
 (deftest durable-file-replacement-keeps-the-old-file-on-move-failure
   (let [^File dir (u/file (u/tmp-dir (str "durable-file-" (random-uuid))))

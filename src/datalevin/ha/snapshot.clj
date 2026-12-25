@@ -20,31 +20,11 @@
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [datalevin.io PosixFsync]
    [datalevin.interface IStore ILMDB]
    [datalevin.storage Store]
    [java.io File]
-   [java.nio.channels FileChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file AtomicMoveNotSupportedException Files Paths
-    StandardCopyOption StandardOpenOption]))
-
-(def ^"[Ljava.nio.file.StandardOpenOption;"
-  ha-sync-read-open-options
-  (into-array StandardOpenOption [StandardOpenOption/READ]))
-
-(defn fsync-ha-snapshot-path!
-  [path]
-  (with-open [^FileChannel ch (FileChannel/open
-                               (Paths/get path (into-array String []))
-                               ha-sync-read-open-options)]
-    (PosixFsync/fsync ch)))
-
-(defn- fsync-ha-snapshot-parent-dir!
-  [^String path]
-  (when-let [^File parent (.getParentFile (File. path))]
-    (when (.exists parent)
-      (fsync-ha-snapshot-path! (.getPath parent)))))
+   [java.nio.file AtomicMoveNotSupportedException Paths]))
 
 (defn- payload-files [dir]
   ;; Closing even a second descriptor to a locked inode drops POSIX locks.
@@ -58,32 +38,25 @@
                            (payload-files dir))]
     (if (.isDirectory f)
       (sync-ha-snapshot-dir-tree! (.getPath f))
-      (fsync-ha-snapshot-path! (.getPath f))))
-  (fsync-ha-snapshot-path! dir))
+      (u/force-path! f)))
+  (u/force-path! dir))
 
 (defn sync-ha-snapshot-install-target!
   [^String env-dir]
   (when (u/file-exists env-dir)
     (sync-ha-snapshot-dir-tree! env-dir)
-    (fsync-ha-snapshot-parent-dir! env-dir)))
+    (u/force-parent-directory! env-dir)))
 
 (defn copy-dir-contents!
   [src-dir dest-dir]
   (snapshot/copy-dir-contents! src-dir dest-dir payload-files))
-
-(defn atomic-move-replace-existing-paths!
-  [src-path dst-path]
-  (Files/move src-path dst-path
-              (into-array java.nio.file.CopyOption
-                          [StandardCopyOption/REPLACE_EXISTING
-                           StandardCopyOption/ATOMIC_MOVE])))
 
 (defn move-path!
   [src dst]
   (let [src-path (Paths/get src (into-array String []))
         dst-path (Paths/get dst (into-array String []))]
     (try
-      (atomic-move-replace-existing-paths! src-path dst-path)
+      (u/atomic-replace-path! src-path dst-path)
       (catch AtomicMoveNotSupportedException e
         (raise "HA snapshot install requires atomic path moves"
                  e
@@ -96,11 +69,11 @@
   and both lock inodes. A partial backup can be moved back entry by entry."
   [src dst]
   (u/create-dirs dst)
-  (fsync-ha-snapshot-parent-dir! dst)
+  (u/force-parent-directory! dst)
   (doseq [^File file (payload-files src)]
     (move-path! (.getPath file) (.getPath (File. ^String dst (.getName file)))))
-  (fsync-ha-snapshot-path! src)
-  (fsync-ha-snapshot-path! dst))
+  (u/force-path! src)
+  (u/force-path! dst))
 
 (def ^:private ha-snapshot-install-marker-suffix
   ".ha-snapshot-install.edn")
@@ -152,7 +125,7 @@
   (let [marker-path (ha-snapshot-install-marker-path env-dir)]
     (when (u/file-exists marker-path)
       (u/delete-files marker-path)
-      (fsync-ha-snapshot-parent-dir! marker-path))))
+      (u/force-parent-directory! marker-path))))
 
 (defn- delete-ha-snapshot-install-stage-dir!
   [{:keys [stage-dir]}]

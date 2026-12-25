@@ -838,6 +838,258 @@
           (get ((:relations handle)) root)))
       (finally ((:close pending))))))
 
+(defn- minimum-inputs!
+  [runtime pattern-inputs logical-graph logical-ids]
+  (dependency-inputs!
+    runtime logical-ids logical-graph
+    (into {}
+          (map
+            (fn [[id rule]]
+              [id
+               (vec (range (:required-count rule)))]))
+          logical-graph)
+    pattern-inputs))
+
+(defn- reference-headers
+  [logical-graph observed minimum]
+  (into {}
+        (map
+          (fn [[id rule]]
+            [id
+             (assoc (select-keys rule [:head-vars :required-count])
+                    :input-positions (get minimum id)
+                    :observable-positions (get observed id))]))
+        logical-graph))
+
+(defn- variant-keys
+  [logical-ids variants]
+  (into []
+        (mapcat
+          (fn [id] (map #(conj id %) (get variants id))))
+        logical-ids))
+
+(defn- variant-headers
+  [ids graph]
+  (into {}
+        (map
+          (fn [id]
+            [id
+             (assoc
+               (select-keys (get graph id)
+                            [:head-vars :required-count])
+               :input-positions (nth id 2))]))
+        ids))
+
+(defn- compile-variants!
+  [compile-body! check! logical-graph reference-headers ids rules-by-name]
+  (into {}
+        (map
+          (fn [id]
+            (let [rule         (get logical-graph (subvec id 0 2))
+                  body-ids     (canonical check! (:dependencies rule))
+                  body-headers (select-keys reference-headers body-ids)
+                  body-rules   (mapv rules-by-name
+                                     (distinct (map second body-ids)))]
+              [id (mapv
+                    (fn [branch]
+                      (check!)
+                      (let [head (head-vars branch)
+                            columns
+                            (mapv
+                              #(hash-map :variable % :type :data
+                                         :nullable? true)
+                              (map #(nth head %) (nth id 2)))
+                            query
+                            (parser/map->Query
+                              {:qfind  (parser/->FindRel
+                                         (mapv parser/->Variable head))
+                               :qin    []
+                               :qwhere (:clauses branch)})]
+                        {:head-vars head
+                         :inputs    (mapv :variable columns)
+                         :program   (compile-body!
+                                      query
+                                      {:rule-relations body-headers
+                                       :default-source (:source rule)}
+                                      body-rules columns)}))
+                    (:branches rule))]))) ids))
+
+(defn- union-column
+  [a b]
+  (cond
+    (nil? a) b (nil? b) a
+    :else
+    {:type      (if (= (:type a) (:type b))
+                  (:type a)
+                  :data)
+     :nullable? (or (:nullable? a) (:nullable? b))}))
+
+(defn- logical-columns
+  [logical-graph logical-ids variant-ids columns]
+  (into {}
+        (map
+          (fn [id]
+            [id
+             (reduce
+               (fn [a variant]
+                 (mapv union-column a (get columns variant)))
+               (vec (repeat (count (:head-vars (get logical-graph id)))
+                            nil))
+               (get variant-ids id))]))
+        logical-ids))
+
+(defn- validate-rule-literals!
+  [runtime node source reference-headers ids programs comparisons]
+  (let [literal-headers
+        (into {}
+              (map
+                (fn [[id header]]
+                  [id (assoc header
+                             :input-positions
+                             (vec (sort (set/union
+                                          (set (:input-positions header))
+                                          (set (:observable-positions
+                                                 header))))))]))
+              reference-headers)]
+    (check-literal-seeds! runtime literal-headers comparisons node source)
+    (doseq [id                            ids
+            {:keys [program]}             (get programs id)
+            {:keys [node default-source]} (program-clauses program)
+            :when                         (instance? RuleExpr node)]
+      (check-literal-seeds!
+        runtime literal-headers comparisons node
+        (source-symbol node default-source)))))
+
+(defn- call-columns
+  [node root head-columns]
+  (reduce
+    (fn [columns [arg column]]
+      (if (instance? Variable arg)
+        (let [v      (:symbol arg)
+              before (get columns v)
+              column (or column {:type :data :nullable? true})]
+          (assoc columns v
+                 {:variable  v
+                  :type      (if (or (nil? before)
+                                     (= (:type before) (:type column)))
+                               (:type column) :data)
+                  :nullable? (or (:nullable? before)
+                                 (:nullable? column))}))
+        columns))
+    {} (map vector (:args node) (get head-columns root))))
+
+(defn- program-dependencies!
+  [runtime ids programs]
+  (into {}
+        (map
+          (fn [id]
+            [id
+             (into #{}
+                   (for [{:keys [program]}        (get programs id)
+                         {:keys [node rule-spec]} (program-clauses
+                                                    program)
+
+                         :when
+                         (and
+                           (instance? RuleExpr node)
+                           (some? (:selected-input-positions rule-spec)))]
+                     (do (containers! runtime 1 2)
+                         (conj (:rule-reference rule-spec)
+                               (:selected-input-positions
+                                 rule-spec)))))]))
+        ids))
+
+(defn- rule-runner
+  [runtime check! heads empty-tables programs]
+  (fn [workspace tables id seeds request! complete!]
+    (binding [*iteration* {:control   (:control runtime)
+                           :query-id  (:query-id runtime)
+                           :tables    tables
+                           :request!  request!
+                           :complete! complete!}]
+      (reduce
+        (fn [acc {:keys [head-vars inputs program]}]
+          (check!)
+          (let [input (when seeds
+                        (assoc seeds :attrs (zipmap inputs (range))))
+                body  ((:run! program) input)
+                width (count head-vars)]
+            (containers! workspace (.size ^List (:tuples body)) width)
+            (let [projected (rule-relation/project-rule-result
+                              (checked check! body) head-vars)
+                  projected (rule-relation/rename-rel-attrs
+                              projected (get heads id))
+                  n         (+' (.size ^List (:tuples acc))
+                                (.size ^List (:tuples projected)))]
+              (containers! workspace n width)
+              (relation/sum-rel acc projected))))
+        (get empty-tables id) (get programs id)))))
+
+(defn- execution-strata
+  [ids levels headers empty-tables programs dependencies stratified?]
+  (when stratified?
+    (into {}
+          (map
+            (fn [[level members]]
+              (let [members  (vec members)
+                    included (set members)]
+                [level {:ids     members
+                        :headers (select-keys headers members)
+                        :empty   (select-keys empty-tables members)
+                        :dependencies
+                        (into {}
+                              (map
+                                (fn [id]
+                                  [id
+                                   (into #{}
+                                         (filter included)
+                                         (get dependencies id))]))
+                              members)
+                        :owners
+                        (vec (mapcat
+                               (fn [id]
+                                 (map
+                                   #(get-in % [:program :runtime])
+                                   (get programs id)))
+                               members))}]))
+            (group-by levels ids)))))
+
+(defn- rule-solver
+  [runtime node check! root stratified? levels strata seeded? headers ids
+   empty-tables dependencies owners run-rule!]
+  (fn [positions input-cols tuples]
+    (check!)
+    (let [root (conj root positions)]
+      (if stratified?
+        (letfn [(solve!
+                  [root node input-cols tuples]
+                  (check!)
+                  (let [level   (get levels root)
+                        stratum (get strata level)]
+                    (solve-seeded!
+                      runtime (:headers stratum) (:ids stratum)
+                      (:empty stratum) (:dependencies stratum)
+                      (:owners stratum) run-rule! root node input-cols tuples
+                      (fn [key node input-cols tuples]
+                        (ensure! (< (long (get levels key)) (long level))
+                                 :execution)
+                        (solve! key node input-cols tuples)))))]
+          (solve! root node input-cols tuples))
+        (if seeded?
+          (solve-seeded!
+            runtime headers ids empty-tables dependencies owners run-rule!
+            root node input-cols tuples nil)
+          (let [handle (recursion/evaluate!
+                         runtime empty-tables ids dependencies
+                         (fn [workspace totals _ id]
+                           (run-rule! workspace totals id nil nil nil))
+                         {:owners owners
+                          :initialize!
+                          (fn [workspace id]
+                            (run-rule!
+                              workspace empty-tables id nil nil nil))})]
+            (get ((:relations handle)) root)))))))
+
 (defn prepare!
   "Compile stratified native bodies and their bounded input adornments before
   provider acquisition. Actual step inputs select a complete correlated demand
@@ -848,29 +1100,12 @@
         logical-ids    (canonical check! (keys logical-graph))
         logical-levels (strata! runtime logical-ids logical-graph)
         observed       (input-positions! runtime logical-ids logical-graph)
-        minimum        (dependency-inputs!
-                         runtime logical-ids logical-graph
-                         (into {}
-                               (map
-                                 (fn [[id rule]]
-                                   [id
-                                    (vec (range (:required-count rule)))]))
-                               logical-graph)
-                         pattern-inputs)
+        minimum
+        (minimum-inputs! runtime pattern-inputs logical-graph logical-ids)
         variants       (adornments! runtime logical-ids minimum observed)
         reference-headers
-        (into {}
-              (map
-                (fn [[id rule]]
-                  [id
-                   (assoc (select-keys rule [:head-vars :required-count])
-                          :input-positions (get minimum id)
-                          :observable-positions (get observed id))]))
-              logical-graph)
-        ids            (into []
-                             (mapcat
-                               (fn [id] (map #(conj id %) (get variants id))))
-                             logical-ids)
+        (reference-headers logical-graph observed minimum)
+        ids            (variant-keys logical-ids variants)
         variant-ids    (group-by #(subvec % 0 2) ids)
         graph          (into {}
                              (map
@@ -880,15 +1115,7 @@
                              (map
                                #(vector % (get logical-levels (subvec % 0 2))))
                              ids)
-        headers        (into {}
-                             (map
-                               (fn [id]
-                                 [id
-                                  (assoc
-                                    (select-keys (get graph id)
-                                                 [:head-vars :required-count])
-                                    :input-positions (nth id 2))]))
-                             ids)
+        headers        (variant-headers ids graph)
         heads          (into {}
                              (map (fn [[id header]] [id (:head-vars header)]))
                              headers)
@@ -904,37 +1131,9 @@
                                        (FastList.))]))
                              heads)
         programs
-        (into {}
-              (map
-                (fn [id]
-                  (let [rule         (get logical-graph (subvec id 0 2))
-                        body-ids     (canonical check! (:dependencies rule))
-                        body-headers (select-keys reference-headers body-ids)
-                        body-rules   (mapv rules-by-name
-                                           (distinct (map second body-ids)))]
-                    [id (mapv
-                          (fn [branch]
-                            (check!)
-                            (let [head (head-vars branch)
-                                  columns
-                                  (mapv
-                                    #(hash-map :variable % :type :data
-                                               :nullable? true)
-                                    (map #(nth head %) (nth id 2)))
-                                  query
-                                  (parser/map->Query
-                                    {:qfind  (parser/->FindRel
-                                               (mapv parser/->Variable head))
-                                     :qin    []
-                                     :qwhere (:clauses branch)})]
-                              {:head-vars head
-                               :inputs    (mapv :variable columns)
-                               :program   (compile-body!
-                                            query
-                                            {:rule-relations body-headers
-                                             :default-source (:source rule)}
-                                            body-rules columns)}))
-                          (:branches rule))]))) ids)
+        (compile-variants!
+          compile-body! check! logical-graph reference-headers ids
+          rules-by-name)
         owners         (vec (mapcat
                               (fn [id]
                                 (map
@@ -942,175 +1141,28 @@
                                   (get programs id)))
                               ids))
         analysis       (analyze-heads! runtime ids headers programs)
-        union-column   (fn [a b]
-                         (cond
-                           (nil? a) b (nil? b) a
-                           :else
-                           {:type      (if (= (:type a) (:type b))
-                                         (:type a)
-                                         :data)
-                            :nullable? (or (:nullable? a) (:nullable? b))}))
         logical-columns
-        (fn [columns]
-          (into {}
-                (map
-                  (fn [id]
-                    [id
-                     (reduce
-                       (fn [a variant]
-                         (mapv union-column a (get columns variant)))
-                       (vec (repeat (count (:head-vars (get logical-graph id)))
-                                    nil))
-                       (get variant-ids id))]))
-                logical-ids))
+        (partial logical-columns logical-graph logical-ids variant-ids)
         head-columns   (logical-columns (:columns analysis))
         comparisons    (logical-columns (:comparisons analysis))
-        literal-headers
-        (into {}
-              (map
-                (fn [[id header]]
-                  [id (assoc header
-                             :input-positions
-                             (vec (sort (set/union
-                                          (set (:input-positions header))
-                                          (set (:observable-positions
-                                                 header))))))]))
-              reference-headers)
-
         _
-        (check-literal-seeds! runtime literal-headers comparisons node source)
-        _
-        (doseq [id                            ids
-                {:keys [program]}             (get programs id)
-                {:keys [node default-source]} (program-clauses program)
-                :when                         (instance? RuleExpr node)]
-          (check-literal-seeds!
-            runtime literal-headers comparisons node
-            (source-symbol node default-source)))
+        (validate-rule-literals!
+          runtime node source reference-headers ids programs comparisons)
 
-        call-columns
-        (reduce
-          (fn [columns [arg column]]
-            (if (instance? Variable arg)
-              (let [v      (:symbol arg)
-                    before (get columns v)
-                    column (or column {:type :data :nullable? true})]
-                (assoc columns v
-                       {:variable  v
-                        :type      (if (or (nil? before)
-                                           (= (:type before) (:type column)))
-                                     (:type column) :data)
-                        :nullable? (or (:nullable? before)
-                                       (:nullable? column))}))
-              columns))
-          {} (map vector (:args node) (get head-columns root)))
-        dependencies
-        (into {}
-              (map
-                (fn [id]
-                  [id
-                   (into #{}
-                         (for [{:keys [program]}        (get programs id)
-                               {:keys [node rule-spec]} (program-clauses
-                                                          program)
-
-                               :when
-                               (and
-                                 (instance? RuleExpr node)
-                                 (some? (:selected-input-positions rule-spec)))]
-                           (do (containers! runtime 1 2)
-                               (conj (:rule-reference rule-spec)
-                                     (:selected-input-positions
-                                       rule-spec)))))]))
-              ids)
-        run-rule!
-        (fn [workspace tables id seeds request! complete!]
-          (binding [*iteration* {:control   (:control runtime)
-                                 :query-id  (:query-id runtime)
-                                 :tables    tables
-                                 :request!  request!
-                                 :complete! complete!}]
-            (reduce
-              (fn [acc {:keys [head-vars inputs program]}]
-                (check!)
-                (let [input (when seeds
-                              (assoc seeds :attrs (zipmap inputs (range))))
-                      body  ((:run! program) input)
-                      width (count head-vars)]
-                  (containers! workspace (.size ^List (:tuples body)) width)
-                  (let [projected (rule-relation/project-rule-result
-                                    (checked check! body) head-vars)
-                        projected (rule-relation/rename-rel-attrs
-                                    projected (get heads id))
-                        n         (+' (.size ^List (:tuples acc))
-                                      (.size ^List (:tuples projected)))]
-                    (containers! workspace n width)
-                    (relation/sum-rel acc projected))))
-              (get empty-tables id) (get programs id))))
+        call-columns   (call-columns node root head-columns)
+        dependencies   (program-dependencies! runtime ids programs)
+        run-rule!      (rule-runner runtime check! heads empty-tables programs)
         seeded?        (some #(seq (:input-positions %)) (vals headers))
         stratified?    (some #(seq (:negative-dependencies %)) (vals graph))
         strata
-        (when stratified?
-          (into {}
-                (map
-                  (fn [[level members]]
-                    (let [members  (vec members)
-                          included (set members)]
-                      [level {:ids     members
-                              :headers (select-keys headers members)
-                              :empty   (select-keys empty-tables members)
-                              :dependencies
-                              (into {}
-                                    (map
-                                      (fn [id]
-                                        [id
-                                         (into #{}
-                                               (filter included)
-                                               (get dependencies id))]))
-                                    members)
-                              :owners
-                              (vec (mapcat
-                                     (fn [id]
-                                       (map
-                                         #(get-in % [:program :runtime])
-                                         (get programs id)))
-                                     members))}]))
-                  (group-by levels ids))))]
+        (execution-strata
+          ids levels headers empty-tables programs dependencies stratified?)]
     {:requires             (requirements node (get minimum root))
      :input-positions      (get minimum root)
      :observable-positions (get observed root)
      :columns              (mapv call-columns (variables node))
      :native-rule-program  true
      :solve!
-     (fn [positions input-cols tuples]
-       (check!)
-       (let [root (conj root positions)]
-         (if stratified?
-           (letfn [(solve!
-                     [root node input-cols tuples]
-                     (check!)
-                     (let [level   (get levels root)
-                           stratum (get strata level)]
-                       (solve-seeded!
-                         runtime (:headers stratum) (:ids stratum)
-                         (:empty stratum) (:dependencies stratum)
-                         (:owners stratum) run-rule! root node input-cols tuples
-                         (fn [key node input-cols tuples]
-                           (ensure! (< (long (get levels key)) (long level))
-                                    :execution)
-                           (solve! key node input-cols tuples)))))]
-             (solve! root node input-cols tuples))
-           (if seeded?
-             (solve-seeded!
-               runtime headers ids empty-tables dependencies owners run-rule!
-               root node input-cols tuples nil)
-             (let [handle (recursion/evaluate!
-                            runtime empty-tables ids dependencies
-                            (fn [workspace totals _ id]
-                              (run-rule! workspace totals id nil nil nil))
-                            {:owners owners
-                             :initialize!
-                             (fn [workspace id]
-                               (run-rule!
-                                 workspace empty-tables id nil nil nil))})]
-               (get ((:relations handle)) root))))))}))
+     (rule-solver
+       runtime node check! root stratified? levels strata seeded?
+       headers ids empty-tables dependencies owners run-rule!)}))

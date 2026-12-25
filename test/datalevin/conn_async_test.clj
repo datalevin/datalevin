@@ -4,7 +4,7 @@
    [datalevin.async :as async]
    [datalevin.conn :as conn]
    [datalevin.core :as d]
-   [datalevin.db :as db]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.db.tx.compile :as compile]
    [datalevin.db.tx.compile.shared :as shared])
   (:import
@@ -24,7 +24,7 @@
                     (conn/->AsyncDLTx cn (list [:db/add 1 :n 2]) nil nil)])
           forms    (.-tx-data combined)
           shape    (compile/stable-request-shape forms)
-          decision (db/prepare-local-compiled-request @cn forms shape true)]
+          decision (tx/prepare-local-compiled-request @cn forms shape true)]
       (.clear second)
       (is (identical? first-op (combine [first-op])))
       (is (= [{:db/id "new" :n 7} [:db/add 1 :n 1] [:db/add 1 :n 2]] forms))

@@ -397,13 +397,8 @@
   [runtime f]
   (let [ctl       (:control runtime)
         remaining (control/remaining-time-ms ctl)
-        local
-        (when remaining
-          (try
-            (Math/addExact (System/currentTimeMillis) (long remaining))
-            (catch ArithmeticException _ Long/MAX_VALUE)))
-        deadlines (keep identity [timeout/*deadline* (:deadline runtime) local])
-        deadline  (when (seq deadlines) (reduce min deadlines))
+        deadline  (timeout/min-millis (:deadline runtime)
+                                      (timeout/effective-deadline remaining))
         runtime   (assoc runtime :deadline deadline)
         previous  (QueryKey/setBudget
                     (reify QueryKey$Budget

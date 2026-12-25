@@ -20,19 +20,12 @@
    [java.util ArrayList Map$Entry]
    [java.util.concurrent ConcurrentHashMap]))
 
-(defn close-rtx-quiet!
-  [rtx]
-  (when rtx
-    (try
-      (.close ^AutoCloseable rtx)
-      (catch Throwable _))))
-
 (defn- discard-thread-reader!
   [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry
    ^Thread thread rtx]
   (.remove tl-reader)
   (.remove reader-registry thread rtx)
-  (close-rtx-quiet! rtx)
+  (u/close-quietly! rtx)
   nil)
 
 (defn- sweep-dead-reader-rtxs!
@@ -43,7 +36,7 @@
             rtx            (.getValue entry)]
         (when-not (.isAlive thread)
           (when (.remove reader-registry thread rtx)
-            (close-rtx-quiet! rtx)
+            (u/close-quietly! rtx)
             (vswap! closed u/long-inc)))))
     @closed))
 
@@ -53,7 +46,7 @@
     (let [^Thread thread (.getKey entry)
           rtx            (.getValue entry)]
       (when (.remove reader-registry thread rtx)
-        (close-rtx-quiet! rtx)))))
+        (u/close-quietly! rtx)))))
 
 (defn- reusable-reader-rtx
   [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry]
@@ -93,7 +86,7 @@
       (when-not virtual?
         (when-let [old (.put reader-registry thread rtx)]
           (when-not (identical? old rtx)
-            (close-rtx-quiet! old))))
+            (u/close-quietly! old))))
       rtx)))
 
 (defn read-transaction-acquisition-error
@@ -154,7 +147,7 @@
         (if (and (.isVirtual (Thread/currentThread))
                  (== 1 (long @depth)))
           (try
-            (close-rtx-quiet! rtx)
+            (u/close-quietly! rtx)
             (finally (.remove tl-reader)))
           (l/reset rtx)))
       (finally

@@ -15,6 +15,7 @@
    [datalevin.core :as d]
    [datalevin.db :as db]
    [datalevin.db.read-cache :as cache]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.template :as template]
    [datalevin.interface :as i]
@@ -184,9 +185,9 @@
   ;; Pure compilation returns ordinary declines; exceptions are defects and
   ;; must reach the caller. Only runtime operand binding retains a writer retry.
   (when-let [plan
-             (or (db/admit db txs :capture {:request-shape request-shape})
+             (or (tx/admit db txs :capture {:request-shape request-shape})
                  (try
-                   (db/admit db txs :server-binding)
+                   (tx/admit db txs :server-binding)
                    (catch Exception e
                      (db/observe-tx-compiler!
                        :compiler-exception {:phase :server-binding
@@ -201,13 +202,13 @@
 
 (defn- execute-compiled-request!
   [db prepared forms tx-meta request-shape]
-  (let [report       (db/prepare-local-tx-data
+  (let [report       (tx/prepare-local-tx-data
                        db forms tx-meta (System/currentTimeMillis) prepared nil
                        {:stage? false :route? true :owned-max-eid (:max-eid db)
                         :request-shape request-shape})
-        ordered?     (= :blind-insert (db/compiled-request-route report))
-        independent? (db/request-storage-independent? report)]
-    (commit-stamped-report (db/clear-compiled-request-route report) ordered?
+        ordered?     (= :blind-insert (tx/compiled-request-route report))
+        independent? (tx/request-storage-independent? report)]
+    (commit-stamped-report (tx/clear-compiled-request-route report) ordered?
                            independent?)))
 
 (defn- transact-prepared
@@ -258,13 +259,13 @@
                                 ;; A declined caller snapshot may become
                                 ;; eligible
                                 ;; under this writer's current schema/options.
-                                (when-let [outcome (db/admit db txs :capture
+                                (when-let [outcome (tx/admit db txs :capture
                                                              {:request-shape
                                                                 request-shape})]
                                   (transact-prepared
                                     db [:compiled outcome txs request-shape]
                                     (or tx-meta {})))))
-                          (db/transact-tx-data
+                          (tx/transact-tx-data
                             (db/->TxReport
                               db (if s? (db/transfer db (:store db)) db)
                               [] {} (or tx-meta {}))

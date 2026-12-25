@@ -52,17 +52,6 @@
    [datalevin.utl DPKey LRUCache]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defonce ^:private plan-cache-provider* (atom nil))
-
-(defn set-plan-cache-provider!
-  [f]
-  (reset! plan-cache-provider* f))
-
-(def ^:private fallback-plan-cache (LRUCache. c/query-plan-cache-size))
-
-(defn- plan-cache ^LRUCache []
-  (if-let [f @plan-cache-provider*] (f) fallback-plan-cache))
-
 (defn merge-pred-options
   [v clause]
   (scan/merge-pred-options v clause))
@@ -502,7 +491,7 @@
                         ::memo/rival ::secondary? ::parent)]
       (if (zero? i)
         (cons (dissoc stage ::join/merge-layout ::join/value-columns
-                      ::join/filtered-keys ::join/ranges)
+                      ::join/filtered-keys ::join/ranges ::join/point-union)
               plans)
         (let [table (.get tables (dec i))
               in    (:in (first (:steps plan)))
@@ -1132,7 +1121,7 @@
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses
                                   group-key check-key]
-                  cache          (plan-cache)
+                  cache          pc/*plan-cache*
                   cacheable?     (and runtime-key
                                       (not (allowance/constrained?))
                                       (cache-data? k))
@@ -1231,7 +1220,7 @@
             ;; Scoped keys already identify every input's native reader.
             tx         (when-not (snapshot/scoped?) (i/max-tx store))
             runtime    (plan-runtime-key parsed-q rules sources)
-            cache      (plan-cache)
+            cache      pc/*plan-cache*
             key
             [::existence-placement (pc/store-key store) tx
              (select-keys parsed-q [:qorig-where :qorig-find :qwith]) clauses

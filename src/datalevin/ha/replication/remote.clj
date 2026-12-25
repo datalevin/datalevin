@@ -25,19 +25,6 @@
     ExecutorService Executors ForkJoinPool Future TimeUnit]
    [java.util.concurrent.atomic AtomicLong]))
 
-(def ^:private endpoint-pattern
-  #"^(.+):([0-9]+)$")
-
-(defn- parse-endpoint
-  [endpoint]
-  (when-let [[_ host port-str] (and (string? endpoint)
-                                    (re-matches endpoint-pattern endpoint))]
-    (let [port (parse-long port-str)]
-      (when (and (not (s/blank? host))
-                 (integer? port)
-                 (<= 1 (long port) 65535))
-        {:host host :port (long port)}))))
-
 (defn- ha-client-credentials
   [m]
   (or (:ha-client-credentials m)
@@ -46,7 +33,7 @@
 
 (defn ha-endpoint-uri
   [db-name endpoint m]
-  (when-let [{:keys [host port]} (parse-endpoint endpoint)]
+  (when-let [{:keys [host port]} (hu/parse-endpoint endpoint)]
     (let [{:keys [username password]} (ha-client-credentials m)]
       (str (URI. "dtlv"
                  (str username ":" password)

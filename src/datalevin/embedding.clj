@@ -27,7 +27,6 @@
     HttpResponse$BodyHandlers]
    [java.nio.file Files Path Paths StandardCopyOption]
    [java.nio.file.attribute FileAttribute]
-   [java.security MessageDigest]
    [java.time Duration]))
 
 (defprotocol IEmbeddingProvider
@@ -311,18 +310,6 @@
              (re-find #"(?i)-([A-Za-z0-9_]+)\.[^.]+$" name)]
     (keyword (s/lower-case quantization))))
 
-(defn- file-sha256
-  [path]
-  (with-open [in (io/input-stream path)]
-    (let [^MessageDigest md (MessageDigest/getInstance "SHA-256")
-          buf               (byte-array 8192)]
-      (loop []
-        (let [n (.read in buf)]
-          (when (pos? n)
-            (.update md buf 0 n)
-            (recur))))
-      (u/hexify (.digest md)))))
-
 (defn- spec-output-metadata
   [spec dimensions]
   (assoc (select-keys spec [:pooling :normalize? :query-prefix
@@ -350,7 +337,7 @@
      :embedding/artifact
      {:format       (infer-artifact-format model-file)
       :file         model-file
-      :sha256       (file-sha256 artifact)
+      :sha256       (u/sha256-hex artifact)
       :bytes        (.length artifact)
       :quantization (infer-quantization model-file)}}))
 
@@ -744,18 +731,6 @@
               :body   body}))
     body))
 
-(defn- move-file!
-  [^Path source ^Path target]
-  (try
-    (Files/move source target
-                (into-array java.nio.file.CopyOption
-                            [StandardCopyOption/ATOMIC_MOVE
-                             StandardCopyOption/REPLACE_EXISTING]))
-    (catch Exception _
-      (Files/move source target
-                  (into-array java.nio.file.CopyOption
-                              [StandardCopyOption/REPLACE_EXISTING])))))
-
 (defn- download-file!
   [url target-path]
   (let [^Path target       (Paths/get target-path (make-array String 0))
@@ -788,7 +763,7 @@
                  {:url url :status status :target target-path}))
         (with-open [^InputStream in (.body resp)]
           (Files/copy in ^Path tmp copy-opts))
-        (move-file! tmp target)
+        (u/atomic-move-or-fallback! tmp target {:replace-existing? true})
         target-path)
       (catch clojure.lang.ExceptionInfo e
         (throw e))

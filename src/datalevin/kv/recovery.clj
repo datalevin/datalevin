@@ -42,6 +42,7 @@
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.txlog :as txlog]
    [datalevin.txlog.codec :as tcodec]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.meta :as tmeta]
    [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.segment :as tseg]
@@ -587,7 +588,7 @@
   [lmdb info-v]
   (let [info  @info-v
         flags (or (i/get-env-flags lmdb) #{})]
-    (when (and (txlog/enabled? info)
+    (when (and (tcfg/enabled? info)
                (not (contains? flags :nosync))
                (not (some #{:rdonly :rdonly-env} flags)))
       (i/set-env-flags lmdb #{:nosync} true)
@@ -597,7 +598,7 @@
    (when-let [info-v (i/kv-info lmdb)]
      (sanitize-kv-info! info-v)
      (ensure-txlog-nosync-flag! lmdb info-v)
-     (when (and (txlog/enabled? @info-v)
+     (when (and (tcfg/enabled? @info-v)
                 (txlog-write-path-enabled? lmdb))
        (let [state (or (txlog/state lmdb)
                        (init-txlog-state! lmdb info-v))]

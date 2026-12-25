@@ -10,197 +10,101 @@
 (ns ^:no-doc datalevin.mcp.search
   "Query and update text and vector indexes through the shared JSON API."
   (:require
-   [datalevin.json-api.shared :as shared]
    [datalevin.mcp.arguments :as arg]
-   [datalevin.mcp.resources :as resources]))
+   [datalevin.mcp.resources :as resources :refer [exec!]]))
 
 (defn- add-document
   [state arguments]
   (resources/require-write-enabled! state)
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")
-        args            (cond-> {"search"   (resources/search-index-handle
-                                              state
-                                              search-index-id)
-                                 "doc-ref"  (arg/decode-datavalue
-                                              (get arguments "docRef"))
-                                 "doc-text" (arg/require-string
-                                              (get arguments "docText")
-                                              "docText")}
-                          (contains? arguments "checkExist")
-                          (assoc "check-exist?" (arg/require-boolean
-                                                  (get arguments "checkExist")
-                                                  "checkExist")))]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "add-doc"
-                          "args" args})
-    {"searchIndex" search-index-id
-     "added"       true}))
+  (let [[id handle] (resources/search-index state arguments)
+        args
+        (cond-> {"search"   handle
+                 "doc-ref"  (arg/decode-datavalue (get arguments "docRef"))
+                 "doc-text" (arg/require-string (get arguments "docText")
+                                                "docText")}
+          (contains? arguments "checkExist")
+          (assoc "check-exist?" (arg/require-boolean
+                                  (get arguments "checkExist") "checkExist")))]
+    (exec! state "add-doc" args)
+    {"searchIndex" id "added" true}))
 
 (defn- remove-document
   [state arguments]
   (resources/require-write-enabled! state)
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "remove-doc"
-                          "args" {"search"  (resources/search-index-handle
-                                              state
-                                              search-index-id)
-                                  "doc-ref" (arg/decode-datavalue
-                                              (get arguments "docRef"))}})
-    {"searchIndex" search-index-id
-     "removed"     true}))
+  (let [[id handle] (resources/search-index state arguments)
+        ref         (arg/decode-datavalue (get arguments "docRef"))]
+    (exec! state "remove-doc" {"search" handle "doc-ref" ref})
+    {"searchIndex" id "removed" true}))
 
 (defn- clear-documents
   [state arguments]
   (resources/require-write-enabled! state)
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "clear-docs"
-                          "args" {"search" (resources/search-index-handle
-                                             state
-                                             search-index-id)}})
-    {"searchIndex" search-index-id
-     "cleared"     true}))
+  (let [[id handle] (resources/search-index state arguments)]
+    (exec! state "clear-docs" {"search" handle})
+    {"searchIndex" id "cleared" true}))
 
 (defn- document-indexed
   [state arguments]
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")
-        result          (get (shared/exec-request
-                               (:session-state @state)
-                               {"op"   "doc-indexed?"
-                                "args" {"search"  (resources/search-index-handle
-                                                    state
-                                                    search-index-id)
-                                        "doc-ref" (arg/decode-datavalue
-                                                    (get arguments "docRef"))}})
-                             "result")]
-    {"searchIndex" search-index-id
-     "result"      result}))
+  (let [[id handle] (resources/search-index state arguments)
+        ref         (arg/decode-datavalue (get arguments "docRef"))
+        args        {"search" handle "doc-ref" ref}]
+    {"searchIndex" id
+     "result"      (exec! state "doc-indexed?" args)}))
 
 (defn- document-count
   [state arguments]
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")
-        result          (get (shared/exec-request
-                               (:session-state @state)
-                               {"op"   "doc-count"
-                                "args" {"search" (resources/search-index-handle
-                                                   state
-                                                   search-index-id)}})
-                             "result")]
-    {"searchIndex" search-index-id
-     "result"      result}))
+  (let [[id handle] (resources/search-index state arguments)]
+    {"searchIndex" id
+     "result"      (exec! state "doc-count" {"search" handle})}))
 
 (defn- search-documents
   [state arguments]
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")
-        args            (cond-> {"search" (resources/search-index-handle
-                                            state
-                                            search-index-id)
-                                 "query"  (arg/require-string
-                                            (get arguments "query")
-                                            "query")}
-                          (contains? arguments "opts")
-                          (assoc "opts" (arg/decode-datavalue
-                                          (arg/require-map
-                                            (get arguments "opts")
-                                                       "opts"))))
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "search"
-                                                   "args" args})
-                             "result")]
-    {"searchIndex" search-index-id
-     "result"      result}))
+  (let [[id handle] (resources/search-index state arguments)
+        query       (arg/require-string (get arguments "query") "query")
+        args        (arg/with-opts {"search" handle "query" query} arguments)]
+    {"searchIndex" id
+     "result"      (exec! state "search" args)}))
 
 (defn- vector-index-info
   [state arguments]
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")
-        result          (get (shared/exec-request
-                               (:session-state @state)
-                               {"op"   "vector-index-info"
-                                "args" {"vec" (resources/vector-index-handle
-                                                state
-                                                vector-index-id)}})
-                             "result")]
-    {"vectorIndex" vector-index-id
-     "result"      result}))
+  (let [[id handle] (resources/vector-index state arguments)]
+    {"vectorIndex" id
+     "result"      (exec! state "vector-index-info" {"vec" handle})}))
 
 (defn- add-vector
   [state arguments]
   (resources/require-write-enabled! state)
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                            "vectorIndex")
-        args
-        {"vec"      (resources/vector-index-handle state vector-index-id)
-         "vec-ref"  (arg/decode-datavalue
-                      (get arguments "vectorRef"))
-         "vec-data" (arg/require-vector (get arguments "vectorData")
-                                        "vectorData")}]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "add-vec"
-                          "args" args})
-    {"vectorIndex" vector-index-id
-     "added"       true}))
+  (let [[id handle] (resources/vector-index state arguments)
+        ref         (arg/decode-datavalue (get arguments "vectorRef"))
+        data        (arg/require-vector (get arguments "vectorData")
+                                        "vectorData")]
+    (exec! state "add-vec" {"vec" handle "vec-ref" ref "vec-data" data})
+    {"vectorIndex" id "added" true}))
 
 (defn- remove-vector
   [state arguments]
   (resources/require-write-enabled! state)
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "remove-vec"
-                          "args" {"vec"     (resources/vector-index-handle
-                                              state
-                                              vector-index-id)
-                                  "vec-ref" (arg/decode-datavalue
-                                              (get arguments "vectorRef"))}})
-    {"vectorIndex" vector-index-id
-     "removed"     true}))
+  (let [[id handle] (resources/vector-index state arguments)
+        ref         (arg/decode-datavalue (get arguments "vectorRef"))]
+    (exec! state "remove-vec" {"vec" handle "vec-ref" ref})
+    {"vectorIndex" id "removed" true}))
 
 (defn- vector-indexed
   [state arguments]
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")
-        result          (get (shared/exec-request
-                               (:session-state @state)
-                               {"op"   "vec-indexed?"
-                                "args" {"vec"     (resources/vector-index-handle
-                                                    state
-                                                    vector-index-id)
-                                        "vec-ref" (arg/decode-datavalue
-                                                    (get arguments
-                                                         "vectorRef"))}})
-                             "result")]
-    {"vectorIndex" vector-index-id
-     "result"      result}))
+  (let [[id handle] (resources/vector-index state arguments)
+        ref         (arg/decode-datavalue (get arguments "vectorRef"))
+        args        {"vec" handle "vec-ref" ref}]
+    {"vectorIndex" id
+     "result"      (exec! state "vec-indexed?" args)}))
 
 (defn- search-vector-index
   [state arguments]
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")
-        args            (cond-> {"vec"       (resources/vector-index-handle
-                                               state
-                                               vector-index-id)
-                                 "query-vec" (arg/require-vector
-                                               (get arguments "queryVector")
-                                               "queryVector")}
-                          (contains? arguments "opts")
-                          (assoc "opts" (arg/decode-datavalue
-                                          (arg/require-map
-                                            (get arguments "opts")
-                                                       "opts"))))
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "search-vec"
-                                                   "args" args})
-                             "result")]
-    {"vectorIndex" vector-index-id
-     "result"      result}))
+  (let [[id handle] (resources/vector-index state arguments)
+        query       (arg/require-vector (get arguments "queryVector")
+                                         "queryVector")
+        args        (arg/with-opts {"vec" handle "query-vec" query} arguments)]
+    {"vectorIndex" id
+     "result"      (exec! state "search-vec" args)}))
 
 (def handlers
   {"datalevin_add_document"       add-document

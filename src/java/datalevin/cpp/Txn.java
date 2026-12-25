@@ -16,7 +16,7 @@ import org.eclipse.collections.impl.map.mutable.primitive.IntLongHashMap;
 /**
  * Wrap a DTLV MDB_txn
  */
-public class Txn {
+public class Txn implements AutoCloseable {
 
     private State state;
 
@@ -114,6 +114,7 @@ public class Txn {
         DTLV.mdb_txn_abort(ptr);
     }
 
+    @Override
     public void close() {
         if (state == RELEASED) return;
         closeCursorPools();

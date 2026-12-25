@@ -574,7 +574,7 @@ values;")
   (db-info [store]
     "Fetch all DB initialization info in a single round trip")
   (tx-data [store data simulated?]
-    "Send to remote server the data from call to `db/transact-tx-data`")
+    "Send to remote server the data from a transaction request")
   (tx-data-ack [store data]
     "Transact remotely, returning only acknowledgement and DB metadata.")
   (open-transact [store])

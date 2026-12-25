@@ -34,6 +34,7 @@
    [datalevin.utl BufOps QueryKey QueryKey$KeyMap TupleSort]
    [java.util.concurrent ExecutionException ForkJoinPool ForkJoinWorkerThread]
    [java.nio ByteBuffer]
+   [java.nio.charset StandardCharsets]
    [java.lang AutoCloseable]
    [java.lang.reflect Array]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -342,8 +343,28 @@
 
 (defn ave-tuples-scan-need-v
   [lmdb ^Collection out aid vt val-ranges sample-indices]
-  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
-                    (ave-tuple-visitor lmdb out nil true)))
+  (let [visit (ave-tuple-visitor lmdb out nil true)]
+    (if (and (= vt :db.type/string)
+             (nil? sample-indices))
+      (doseq [interval val-ranges]
+        (let [bounds (ave-key-range aid vt interval)
+              key    ^Indexable (second bounds)]
+          (if (and (point-range? interval)
+                   (string? (.-v key))
+                   (not (b/giant? key)))
+            ;; Decode the stored representation once for the whole posting.
+            ;; An unpaired surrogate need not round-trip through UTF-8.
+            (let [v (String. ^bytes (.-b key) StandardCharsets/UTF_8)]
+              (i/visit-list
+                lmdb c/ave
+                (fn [^ByteBuffer row]
+                  (let [tuple (object-array 2)]
+                    (aset tuple 0 (.getLong row 0))
+                    (aset tuple 1 v)
+                    (.add out tuple)))
+                key :avg :id true))
+            (visit-ave-interval lmdb vt interval bounds nil visit))))
+      (ave-tuples-scan* lmdb aid vt val-ranges sample-indices visit))))
 
 (defn- posting-string
   [lmdb rtx ^ByteBuffer key]

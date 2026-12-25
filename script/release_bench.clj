@@ -43,6 +43,7 @@
 
 (defn job [db-dir]
   (let [queries (var-get (requiring-resolve 'datalevin-bench.core/queries))
+        clear!  (requiring-resolve 'datalevin-bench.core/clear-plan-cache!)
         forms   (into (sorted-map)
                       (for [id queries]
                         [(name id) (var-get
@@ -50,7 +51,7 @@
     (with-open [conn (d/get-conn db-dir)]
       (measured-queries (keys forms)
                         (fn [id]
-                          (.clear q/*plan-cache*)
+                          (clear!)
                           (d/q (forms id) @conn))))))
 
 (defn ldbc [scratch db-dir]

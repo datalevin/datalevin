@@ -196,6 +196,27 @@
                         (:error (ex-data e))))))))
       (finally (u/delete-files dir)))))
 
+(deftest marker-publication-faults-preserve-the-expected-version
+  (let [dir    (io/file (u/tmp-dir (str "wal-marker-" (random-uuid))))
+        target (.toPath (io/file dir protocol/write-protocol-file-name))
+        old    {:version 1 :mode :legacy-writer-v1}
+        new    {:version 1 :mode :kv-independent-v1}]
+    (try
+      (.mkdirs dir)
+      (is (= old (protocol/publish-write-protocol-marker! dir old)))
+      (doseq [[fault expected] [[:before-marker-publish old]
+                                [:after-marker-publish new]]]
+        (phase/with-observer
+          (fn [event path]
+            (when (and (= fault event)
+                       (= target path))
+              (throw (ex-info "marker fault" {}))))
+          (is (thrown-with-msg? Exception #"marker fault"
+                (protocol/publish-write-protocol-marker! dir new))))
+        (is (= expected (protocol/read-write-protocol-marker dir)))
+        (is (= [protocol/write-protocol-file-name] (vec (.list dir)))))
+      (finally (u/delete-files dir)))))
+
 (deftest wal-protocol-fence-survives-local-copy-and-legacy-version
   (let [root    (u/tmp-dir (str "wal-protocol-" (random-uuid)))
         dir     (str (io/file root "db"))

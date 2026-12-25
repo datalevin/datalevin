@@ -15,39 +15,37 @@
    [datalevin.lmdb :as l]
    [datalevin.interface :as if
     :refer [clear-dbi env-dir get-value visit transact-kv closed-kv? open-dbi]]
-   [datalevin.util :as u :refer [cond+ raise]]
+   [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
    [datalevin.sparselist :as sl]
    [datalevin.analyzer :as a]
    [datalevin.search.query :as sq]
+   [datalevin.search.scoring :as scoring
+    :refer [bitmap-provider->roaring get-pos-info idf stored-doc-entry tf*]]
+   [datalevin.search.udf :refer [resolve-analyzer-options]]
    [datalevin.secondary-index :as si]
-   [datalevin.udf :as udf]
    [datalevin.constants :as c]
    [datalevin.bits :as b]
    [taoensso.nippy :as nippy]
-   [clojure.set :as set]
    [clojure.string :as s])
   (:import
-   [datalevin.utl PriorityQueue GrowingIntArray]
+   [datalevin.utl GrowingIntArray LRUCache]
    [datalevin.sparselist SparseIntArrayList]
    [datalevin.spill SpillableMap]
    [datalevin.interface IAdmin ISearchEngine]
-   [datalevin.utl LRUCache]
    [datalevin.search TermDictionary TermDictionary$Match TermDictionary$Budget
     TermDictionary$WorkLimitException]
    [java.util.function IntPredicate]
-   [java.util ArrayList List Map$Entry Arrays HashMap HashSet WeakHashMap]
+   [java.util ArrayList List Map$Entry HashMap HashSet WeakHashMap]
    [java.util.concurrent.atomic AtomicInteger]
-   [java.io Writer FileOutputStream FileInputStream DataOutputStream
+   [java.io FileOutputStream FileInputStream DataOutputStream
     DataInputStream]
-   [org.eclipse.collections.impl.map.mutable.primitive IntShortHashMap
-    IntDoubleHashMap]
+   [org.eclipse.collections.impl.map.mutable.primitive IntShortHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive IntHashSet]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]
    [org.roaringbitmap ImmutableBitmapDataProvider RoaringBitmap
-    PeekableIntIterator]
-   [org.roaringbitmap.buffer ImmutableRoaringBitmap]))
+    PeekableIntIterator]))
 
 (defn- collect-terms
   [result]
@@ -62,16 +60,6 @@
                 [(doto (IntArrayList.) (.add (int position)))
                  (doto (IntArrayList.) (.add (int offset)))]))))
     terms))
-
-(defn idf
-  "inverse document frequency of a term"
-  [^long freq N]
-  (if (zero? freq) 0 (Math/log10 (/ ^long N freq))))
-
-(defn tf*
-  "log-weighted term frequency"
-  [freq]
-  (if (zero? ^short freq) 0 (+ (Math/log10 ^short freq) 1)))
 
 (defn- add-max-weight
   [mw tf norm]
@@ -104,628 +92,6 @@
                        iter))
               max-w))))
       mw)))
-
-(defn- priority-queue
-  [top]
-  (proxy [PriorityQueue] [top]
-    (lessThan [a b]
-      (< ^double (nth a 0) ^double (nth b 0)))))
-
-(defn- pouring
-  [coll ^PriorityQueue pq ^RoaringBitmap result]
-  (let [lst (ArrayList.)]
-    (dotimes [_ (.size pq)]
-      (let [[_ did :as res] (.pop pq)]
-        (.add lst 0 res)
-        (.add result (int did))))
-    (reduce conj! coll lst)))
-
-(defn- real-score
-  [tid did tf ^IntDoubleHashMap wqs ^IntShortHashMap norms]
-  (/ (* ^double (.get wqs tid) ^double (tf* tf))
-     (double (.get norms did))))
-
-(defprotocol ICandidate
-  (skip-before [this limit] "move the iterator to just before the limit")
-  (advance [this] "move the iterator to the next position")
-  (has-next? [this] "return true if there's next in iterator")
-  (get-did [this] "return the current did the iterator points to")
-  (get-tf [this did] "return tf of the given did"))
-
-(deftype Candidate [^int tid
-                    ^SparseIntArrayList sl
-                    ^objects alternatives
-                    ^PeekableIntIterator iter]
-  ICandidate
-  (skip-before [this limit] (.advanceIfNeeded iter limit) this)
-
-  (advance [this] (.next iter) this)
-
-  (has-next? [_] (.hasNext iter))
-
-  (get-did [_] (.peekNext iter))
-
-  (get-tf [_ did]
-    (.get ^GrowingIntArray (.-items sl)
-          (dec (.rank ^ImmutableBitmapDataProvider (.-indices sl) did)))))
-
-(defn- candidate-comp
-  [^Candidate a ^Candidate b]
-  (- ^int (get-did a) ^int (get-did b)))
-
-(defmethod print-method Candidate [^Candidate c, ^Writer w]
-  (.write w (pr-str
-              (let [hn? (has-next? c)]
-                (cond-> {:tid (.-tid c)
-                         :sl  (.-sl c)}
-                  hn?  ((fn [m]
-                          (let [did (get-did c)]
-                            (merge m {:did did
-                                      :tf  (when (.-sl c) (get-tf c did))}))))
-                  true (merge {:has-next? hn?}))))))
-
-(defn- candidate-score
-  ^double [^Candidate candidate did ^IntDoubleHashMap wqs ^IntShortHashMap
-           norms]
-  (if-let [^objects alternatives (.-alternatives candidate)]
-    (let [best (loop [i    (int 0),
-                      best (double 0.0)]
-                 (if (< i (alength alternatives))
-                   (let [^objects entry (aget alternatives i)
-                         postings       (aget entry 0)
-                         boost          (double (aget entry 1))
-                         tf             (sl/get postings did)]
-                     (recur (unchecked-inc-int i)
-                            (if tf (max best (* boost (double (tf* tf))))
-                              best)))
-                   best))]
-      (/ (* (.get wqs (.-tid candidate)) (double best))
-         (double (.get norms did))))
-    (real-score (.-tid candidate) did (get-tf candidate did) wqs norms)))
-
-(defn- find-pivot
-  [^IntDoubleHashMap mxs tao-1 minimal-score
-   ^"[Ldatalevin.search.Candidate;" candidates]
-  (let [n (alength candidates)]
-    (loop [score 0.0
-           p     0]
-      (if (< p n)
-        (let [candidate ^Candidate (aget candidates p)
-              s         (+ score ^double (.get mxs (.-tid candidate)))]
-          (if (and (<= ^long tao-1 p)
-                   (< ^double minimal-score s))
-            [s p (get-did candidate)]
-            (recur s (inc p))))
-        (let [n-1 (dec n)]
-          [score n-1 (get-did (aget candidates n-1))])))))
-
-(defn- score-pivot
-  [wqs ^IntDoubleHashMap mxs norms pivot-did minimal-score mxscore tao n
-   ^"[Ldatalevin.search.Candidate;" candidates]
-  (let [c (alength candidates)]
-    (loop [score mxscore
-           hits  0
-           k     0]
-      (if (< k c)
-        (let [candidate ^Candidate (aget candidates k)
-              did       (get-did candidate)]
-          (if (= ^int did ^int pivot-did)
-            (let [h (inc hits)]
-              (if (< ^long (+ h ^long (- ^long n k 1)) ^long tao)
-                :prune
-                (let [tid (.-tid candidate)
-                      s   (+ (- ^double score ^double (.get mxs tid))
-                             (candidate-score candidate did wqs norms))]
-                  (if (< s ^double minimal-score)
-                    :prune
-                    (recur s h (inc k))))))
-            score))
-        score))))
-
-(defmacro candidate-array
-  [& body]
-  `(let [~'lst (FastList.)]
-     ~@body
-     (.toArray ~'lst ^"[Ldatalevin.search.Candidate;"
-               (make-array Candidate (.size ~'lst)))))
-
-(defn- bitmap-provider->roaring
-  ^RoaringBitmap [bm]
-  (cond
-    (instance? RoaringBitmap bm)
-    (doto (RoaringBitmap.) (.or ^RoaringBitmap bm))
-
-    (instance? ImmutableRoaringBitmap bm)
-    (.toRoaringBitmap ^ImmutableRoaringBitmap bm)
-
-    (instance? ImmutableBitmapDataProvider bm)
-    (let [result (RoaringBitmap.)
-          iter   (.getIntIterator ^ImmutableBitmapDataProvider bm)]
-      (while (.hasNext iter) (.add result (.next iter)))
-      result)
-
-    :else
-    (RoaringBitmap.)))
-
-(defn- prefix-union-bm
-  ^RoaringBitmap [^"[Lorg.roaringbitmap.ImmutableBitmapDataProvider;" rbms
-                  ^long z]
-  (let [limit    (min (alength rbms) (int z))
-        union-bm (bitmap-provider->roaring (aget rbms 0))]
-    (loop [i (int 1)]
-      (if (< i limit)
-        (do
-          (.or union-bm (bitmap-provider->roaring (aget rbms i)))
-          (recur (unchecked-inc-int i)))
-        union-bm))))
-
-(defn- first-candidates
-  [{:keys [tids rbms rsls bbm score-groups]} ^RoaringBitmap result tao n]
-  (let [rbms     ^"[Lorg.roaringbitmap.ImmutableBitmapDataProvider;" rbms
-        z        (inc (- ^long n ^long tao))
-        union-bm (prefix-union-bm rbms z)]
-    (candidate-array
-      (dotimes [i (count tids)]
-        (let [tid  (nth tids i)
-              bm   (aget rbms i)
-              bm'  (doto (bitmap-provider->roaring bm)
-                     (.and ^RoaringBitmap bbm)
-                     (.and ^RoaringBitmap union-bm)
-                     (.andNot result))
-              iter (.getIntIterator ^RoaringBitmap bm')]
-          (when (.hasNext ^PeekableIntIterator iter)
-            (.add lst (Candidate. tid (nth rsls i) (get score-groups tid)
-                                  iter))))))))
-
-(defn- next-candidates
-  [did ^"[Ldatalevin.search.Candidate;" candidates]
-  (let [did+1 (inc ^int did)]
-    (candidate-array
-      (dotimes [i (alength candidates)]
-        (let [candidate (aget candidates i)]
-          (skip-before candidate did+1)
-          (when (has-next? candidate) (.add lst candidate)))))))
-
-(defn- skip-candidates
-  [pivot pivot-did ^"[Ldatalevin.search.Candidate;" candidates]
-  (candidate-array
-    (dotimes [i (alength candidates)]
-      (let [candidate (aget candidates i)]
-        (if (< i ^long pivot)
-          (do (skip-before candidate pivot-did)
-              (when (has-next? candidate) (.add lst candidate)))
-          (.add lst candidate))))))
-
-(defn- current-threshold
-  [^PriorityQueue pq]
-  (if (< (.size pq) (.maxSize pq))
-    -0.1
-    (nth (.top pq) 0)))
-
-(declare search-view search* doc-ref->id stored-doc-entry remove-doc*
-         add-doc* hydrate-query
-         display-xf
-         cached-search-results score-docs get-rawtext new-search-engine*
-         restore-search-state!
-         parse-query* parse-query get-pos-info hydrate-matching-query
-         invalidate-cache!)
-
-(defprotocol IPositions
-  (cur-pos [this] "return the current position, or nil if there is no more")
-  (go-next [this] "move cursor to the next position"))
-
-(deftype Positions [^int tid
-                    ^ints positions
-                    ^:unsynchronized-mutable cur]
-  IPositions
-  (cur-pos [_] (when (< ^long cur (alength positions)) (aget positions cur)))
-  (go-next [_] (set! cur (u/long-inc cur))))
-
-(defn- get-positions
-  [engine doc-id term-id]
-  (when-let [pos-info (get-pos-info engine doc-id term-id)]
-    (Positions. term-id (first pos-info) 0)))
-
-(defprotocol ISpan
-  (get-n [this] "return the number of terms in the span")
-  (get-width [this max-dist] "return the width of the span")
-  (add-term [this tid position] "add a term to the span")
-  (find-term [this tid] "return the index of a term, or return nil")
-  (get-ith-pos [this i] "return the ith position")
-  (get-next-pos [this i] "return the i+1'th position")
-  (split [this i] "split span into two after ith term"))
-
-(deftype Span [^FastList hits]
-  ISpan
-  (get-n [_] (.size hits))
-  (get-width [_ max-dist]
-    (if (= 1 (.size hits))
-      max-dist
-      (inc (- ^long (peek (.getLast hits)) ^long (peek (.getFirst hits))))))
-  (add-term [_ tid position] (.add hits [tid position]))
-  (find-term [_ tid] (u/index-of #(= tid (first %)) hits))
-  (get-ith-pos [_ i] (peek (.get hits i)))
-  (get-next-pos [_ i] (peek (.get hits (inc ^long i))))
-  (split [_ i] [(Span. (.take hits ^int i)) (Span. (.drop hits ^int i))]))
-
-(defmethod print-method Span [^Span s, ^Writer w]
-  (.write w "[")
-  (.write w (str (with-out-str
-                   (let [^FastList hits (.-hits s)]
-                     (dotimes [i (.size hits)]
-                       (print (.get hits i))
-                       (print " "))))))
-  (.write w "]"))
-
-(defn- segment-doc
-  [engine did tids max-dist group-tids]
-  (let [max-dist (long max-dist)
-        pos-lst  (FastList.)
-        spans    (FastList.)]
-    (doseq [tid tids]
-      (when-let [poss (if-let [actual-tids (get group-tids tid)]
-                        (let [positions (into (sorted-set)
-                                              (mapcat
-                                                (fn [actual-tid]
-                                                  (when-let [info (get-pos-info
-                                                                    engine did
-                                                                    actual-tid)]
-                                                    (first info))))
-                                              actual-tids)]
-                          (when (seq positions)
-                            (Positions. tid (int-array positions) 0)))
-                        (get-positions engine did tid))]
-        (.add pos-lst poss)))
-    (when (seq pos-lst)
-      (loop [cur-poss (apply min-key cur-pos pos-lst)
-             cur-span (Span. (FastList.))]
-        (let [^long cpos (cur-pos cur-poss)
-              ctid       (.-tid ^Positions cur-poss)]
-          (add-term cur-span ctid cpos)
-          (go-next cur-poss)
-          (when-not (cur-pos cur-poss) (.remove pos-lst cur-poss))
-          (if (.isEmpty pos-lst)
-            (.add spans cur-span)
-            (let [next-poss  (apply min-key cur-pos pos-lst)
-                  ^long npos (cur-pos next-poss)
-                  ntid       (.-tid ^Positions next-poss)
-                  ndist      (- npos cpos)]
-              (cond+
-                (or (< max-dist ndist) (= ctid ntid))
-                (let [next-span (Span. (FastList.))]
-                  (.add spans cur-span)
-                  (recur next-poss next-span))
-                :let [found (find-term cur-span ntid)]
-                found
-                (let [[cur-span next-span]
-                      (if (< ndist (- ^long (get-next-pos cur-span found)
-                                      ^long (get-ith-pos cur-span found)))
-                        (split cur-span found)
-                        [cur-span (Span. (FastList.))])]
-                  (.add spans cur-span)
-                  (recur next-poss next-span))
-                :else
-                (recur next-poss cur-span)))))))
-    spans))
-
-(defn- proximity-score*
-  [max-dist did spans ^IntDoubleHashMap wqs ^IntShortHashMap norms tid]
-  (let [^double rc (reduce
-                     (fn [^double score span]
-                       (if (find-term span tid)
-                         (+ score
-                            (let [^long n (get-n span)
-                                  ^long w (get-width span max-dist)]
-                              (* (Math/pow (/ n w) 0.25)
-                                 (Math/pow n 0.3))))
-                         score))
-                     0.0 spans)]
-    (/ (* ^double (.get wqs tid) rc) (double (.get norms did)))))
-
-(defn- proximity-score
-  [engine max-dist tids did wqs norms group-tids]
-  (when-let [spans (segment-doc engine did tids max-dist group-tids)]
-    (transduce (map #(proximity-score* max-dist did spans wqs norms %))
-               + 0.0 tids)))
-
-(defn- matching-proximity-weights
-  [tids did ^IntDoubleHashMap wqs score-groups]
-  (let [result (IntDoubleHashMap.)]
-    (doseq [tid tids
-            :let [^objects alts (get score-groups tid)
-                  boost
-                  (loop [i     (int 0),
-                         best  (double -1.0),
-                         boost (double 0.0)]
-                    (if (< i (alength alts))
-                      (let [^objects entry (aget alts i)
-                            tf             (sl/get (aget entry 0) did)
-                            b              (double (aget entry 1))
-                            score          (if tf (* b (double (tf* tf))) -1.0)]
-                        (if (or (> score best) (and (= score best)
-                                                    (> b boost)))
-                          (recur (unchecked-inc-int i) score b)
-                          (recur (unchecked-inc-int i) best boost)))
-                      boost))]]
-      (.put result (int tid) (* (.get wqs (int tid)) (double boost))))
-    result))
-
-(defn- proximity-scoring
-  [engine max-dist tids wqs norms ^PriorityQueue pq0 ^PriorityQueue pq context]
-  (dotimes [_ (.size pq0)]
-    (let [[tscore did] (.pop pq0)
-          weights      (if-let [groups (:score-groups context)]
-                         (matching-proximity-weights tids did wqs groups)
-                         wqs)]
-      (if-let [pscore (proximity-score engine max-dist tids did weights norms
-                                     (:score-group-tids context))]
-        (.insertWithOverflow pq [pscore did])
-        (.insertWithOverflow pq [tscore did])))))
-
-(defn- tid-positions
-  [engine did tid]
-  (when tid
-    (when-let [poss (get-positions engine did tid)]
-      (.-positions ^Positions poss))))
-
-(defn- match-phrase
-  [did phrase engine tmid]
-  (when-let [poss (reduce
-                    (fn [coll token]
-                      (if-let [ps (tid-positions engine did (tmid token))]
-                        (conj coll ps)
-                        (reduced nil)))
-                    [] phrase)]
-    (let [pos-count        (count poss)
-          ^ints first-poss (nth poss 0)]
-      (loop [i 0]
-        (when (< i (alength first-poss))
-          (let [fp (aget first-poss i)]
-            (if (loop [offset 1]
-                  (if (< offset pos-count)
-                    (let [^ints positions (nth poss offset)]
-                      (if (neg? (Arrays/binarySearch positions
-                                                     (int (+ fp offset))))
-                        false
-                        (recur (unchecked-inc offset))))
-                    true))
-              true
-              (recur (unchecked-inc i)))))))))
-
-(defn- match-phrases*
-  [did phrases engine tmid req?]
-  (when did
-    (let [match #(match-phrase did % engine tmid)]
-      (if req?
-        (when (every? match phrases) did)
-        (when (not-any? match phrases) did)))))
-
-(defn- match-phrases
-  [{:keys [engine phrases tmid phrase-tmid]} did]
-  (let [{:keys [req fbd]} phrases]
-    (cond-> did
-      req (match-phrases* req engine (or phrase-tmid tmid) true)
-      fbd (match-phrases* fbd engine (or phrase-tmid tmid) false))))
-
-(defn- score-term
-  [{:keys [^IntDoubleHashMap mxs wqs phrases] :as context} ^Candidate candidate
-   norms minimal-score pq]
-  (let [no-phrases? (empty? phrases)
-        tid         (.-tid candidate)]
-    (when (< ^double minimal-score (.get mxs tid))
-      (loop [did      (get-did candidate)
-             minscore minimal-score]
-        (let [score (candidate-score candidate did wqs norms)]
-          (when (and (< ^double minscore ^double score)
-                     (or no-phrases? (match-phrases context did)))
-            (.insertWithOverflow ^PriorityQueue pq [score did])))
-        (when (has-next? (advance candidate))
-          (recur (get-did candidate) (current-threshold pq)))))))
-
-(defn- tf-idf-scoring
-  [{:keys [mxs wqs phrases] :as context} result tao n pq norms]
-  (let [no-phrases? (empty? phrases)]
-    (loop [^"[Ldatalevin.search.Candidate;" candidates
-           (first-candidates context result tao n)]
-      (let [nc (alength candidates)]
-        (cond+
-          (or (= nc 0) (< nc ^long tao)) :finish
-
-          :let [minimal-score ^double (current-threshold pq)]
-
-          (= nc 1)
-          (score-term context (aget candidates 0) norms minimal-score pq)
-
-          :do (Arrays/sort candidates candidate-comp)
-
-          :else
-          (let [[mxscore pivot did] (find-pivot mxs (dec ^long tao)
-                                                minimal-score
-                                                candidates)]
-            (if (= ^int did ^int (get-did (aget candidates 0)))
-              (let [score (score-pivot wqs mxs norms did minimal-score
-                                       mxscore tao n candidates)]
-                (when (and (not (identical? score :prune))
-                           (or no-phrases? (match-phrases context did)))
-                  (.insertWithOverflow ^PriorityQueue pq [score did]))
-                (recur (next-candidates did candidates)))
-              (recur (skip-candidates pivot did candidates)))))))))
-
-(defn- to-tokens
-  [query-analyzer s]
-  (into []
-        (comp (map first) (remove s/blank?))
-        (query-analyzer s)))
-
-(defn- parse-string
-  [query-analyzer s]
-  (when-not (s/blank? s)
-    (let [tokens (to-tokens query-analyzer s)]
-      (case (count tokens)
-        0 nil
-        1 (first tokens)
-        (vec (cons :or tokens))))))
-
-(def operators #{:or :and :not})
-
-(defn- parse-vector
-  [query-analyzer [op & exps]]
-  (if (and (seq exps)
-           (operators op))
-    (let [es (into []
-                   (comp
-                     (map #(parse-query* query-analyzer %))
-                     (remove nil?))
-                   exps)]
-      (when (seq es) (vec (cons op es))))
-    (raise "Invalid search query" {:op op})))
-
-(defn parse-query*
-  [query-analyzer query]
-  (cond
-    (string? query)  (parse-string query-analyzer query)
-    (vector? query)  (parse-vector query-analyzer query)
-    (keyword? query) query
-    :else            (raise "Invalid search query" {:query query})))
-
-(defn- collect-query-terms
-  [acc expr positive?]
-  (cond
-    (string? expr)
-    (let [[required tokens] acc]
-      [(if positive? (conj required expr) required) (conj tokens expr)])
-
-    (keyword? expr) acc
-
-    :else
-    (let [[op & args] expr]
-      (case op
-        :not (collect-query-terms acc (first args) (not positive?))
-        ;; Scoring needs the union of positive terms. The bitmap evaluator
-        ;; handles the distinction between conjunction and disjunction.
-        (:and :or)
-        (reduce #(collect-query-terms %1 %2 positive?) acc args)))))
-
-(defn required-terms
-  "Collect positive scoring terms and preserve token order and multiplicity
-  for term frequencies, including negated terms and forbidden phrases."
-  [{:keys [query phrases] :as context}]
-  (let [[required tokens] (collect-query-terms [#{} []] query true)]
-    (assoc context :req required :tokens (reduce into tokens (:fbd phrases)))))
-
-(defn- term-bm
-  [tmid bms term]
-  (if-let [tid (tmid term)]
-    (bms tid)
-    (RoaringBitmap.)))
-
-(defn- boolean-bm
-  [tmid bms ^AtomicInteger max-doc query]
-  (cond
-    (string? query)
-    (bitmap-provider->roaring (term-bm tmid bms query))
-
-    (identical? query :empty)
-    (RoaringBitmap.)
-
-    :else
-    (let [op        (nth query 0)
-          first-arg (nth query 1)]
-      (case op
-        :not
-        (RoaringBitmap/flip ^RoaringBitmap (boolean-bm tmid bms max-doc
-                                                       first-arg)
-                            0 (u/long-inc (.get max-doc)))
-
-        :and
-        (let [^RoaringBitmap acc (boolean-bm tmid bms max-doc first-arg)
-              cnt                (count query)]
-          (loop [i 2]
-            (if (< i cnt)
-              (let [^RoaringBitmap bm (boolean-bm tmid bms max-doc
-                                                  (nth query i))]
-                (.and acc bm)
-                (recur (unchecked-inc-int i)))
-              acc)))
-
-        :or
-        (let [^RoaringBitmap acc (boolean-bm tmid bms max-doc first-arg)
-              cnt                (count query)]
-          (loop [i 2]
-            (if (< i cnt)
-              (let [^RoaringBitmap bm (boolean-bm tmid bms max-doc
-                                                  (nth query i))]
-                (.or acc bm)
-                (recur (unchecked-inc-int i)))
-              acc)))))))
-
-(defn- setup-env
-  [{:keys [qterms req max-doc query] :as context}]
-  (let [wqs (IntDoubleHashMap.)
-        mxs (IntDoubleHashMap.)]
-    (loop [qterms qterms
-           rtids  (transient [])
-           rbms   (transient [])
-           rsls   (transient [])
-           tmid   (transient {})
-           bms    (transient {})
-           tms    (transient {})]
-      (if-let [{:keys [id mw sl tm wq bm]} (first qterms)]
-        (let [bm        (or bm (.-indices ^SparseIntArrayList sl))
-              required? (req tm)]
-          (.put wqs id wq)
-          (.put mxs id (* ^double wq ^double mw))
-          (recur (next qterms)
-                 (if required? (conj! rtids id) rtids)
-                 (if required? (conj! rbms bm) rbms)
-                 (if required? (conj! rsls sl) rsls)
-                 (assoc! tmid tm id)
-                 (assoc! bms id bm)
-                 (assoc! tms id tm)))
-        (let [tmid (persistent! tmid)
-              bms  (persistent! bms)]
-          (assoc context
-                 :wqs wqs
-                 :tmid tmid
-                 :tids (persistent! rtids)
-                 :rbms (into-array ImmutableBitmapDataProvider
-                                   (persistent! rbms))
-                 :rsls (persistent! rsls)
-                 :bms bms
-                 :tms (or (:matched-terms context) (persistent! tms))
-                 :mxs mxs
-                 :bbm (boolean-bm tmid bms max-doc query)))))))
-
-(defn- all-docs
-  [{:keys [bbm phrases engine live-docs matching-groups] :as context} top]
-  (let [no-phrases? (empty? phrases)]
-    (into []
-          (comp
-            (map (fn [did]
-                   (when (and (or (nil? matching-groups)
-                                  (= did (first (stored-doc-entry
-                                                  engine (live-docs did)))))
-                              (or no-phrases? (match-phrases context did)))
-                     [0.1 did])))
-            (remove nil?)
-            (take top))
-          bbm)))
-
-(defn- tiered-scoring
-  [top scoring this proximity-expansion proximity-max-dist result n]
-  (persistent!
-    (unreduced
-      (reduce
-        (fn [coll tao]
-          (let [to-get (- ^long top (count coll))]
-            (if (< 0 to-get)
-              (let [^PriorityQueue pq (priority-queue to-get)]
-                (scoring this pq tao to-get proximity-expansion
-                         proximity-max-dist)
-                (pouring coll pq result))
-              (reduced coll))))
-        (transient [])
-        (range n 0 -1)))))
 
 (def default-search-opts {:display             c/default-display
                           :top                 c/default-top
@@ -795,6 +161,23 @@
      :limit  limit
      :top    top}))
 
+(defmacro wrap-cache
+  [engine k v]
+  ;; An enclosing reader can predate the shared cache generation.
+  `(let [^LRUCache c# (.-cache ~engine)
+         local?#      (or (l/writing? (.-lmdb ~engine))
+                          (and (l/read-context (.-lmdb ~engine))
+                               (not (Thread/holdsLock (.-docs ~engine)))))
+         k#           ~k
+         generation#  (.generation c#)]
+     (or (when-not local?# (.get c# k#))
+         (let [v# ~v]
+           (when-not local?# (.putIfGeneration c# k# v# generation#))
+           v#))))
+
+(declare search-view search* doc-ref->id remove-doc* add-doc* get-rawtext
+         new-search-engine* restore-search-state! invalidate-cache!)
+
 (def ^:dynamic ^:no-doc *document-write-observer*
   "Optional local phase observer for contention tests: (phase lmdb documents)."
   nil)
@@ -847,6 +230,19 @@
   l/ITransactionState
   (restore-transaction-state! [this committed-db]
     (restore-search-state! this committed-db))
+
+  scoring/IScoringSource
+  (get-pos-info [this doc-id term-id]
+    (wrap-cache
+      this [:get-pos-info doc-id term-id]
+      (get-value lmdb positions-dbi [doc-id term-id] :int-int :pos-info)))
+
+  (stored-doc-entry [this doc-ref]
+    (if-let [doc-id (doc-ref->id this doc-ref)]
+      [doc-id doc-ref]
+      (when-let [legacy-ref (si/legacy-giant-ref doc-ref 4)]
+        (when-let [doc-id (doc-ref->id this legacy-ref)]
+          [doc-id legacy-ref]))))
 
   ISearchEngine
   (add-doc [this doc-ref doc-text check-exist?]
@@ -919,143 +315,6 @@
             (raise "Unable to re-index search. " e {:dir (env-dir lmdb)})))
         (raise "Can only re-index search when :include-text? is true" {})))))
 
-(defn- phrase-stats-empty
-  [query]
-  {:query query
-   :all #{}
-   :possible #{}
-   :always #{}})
-
-(defn- merge-phrase-stats
-  [children always-op]
-  (if-let [child (first children)]
-    (loop [children (next children)
-           all      (:all child)
-           possible (:possible child)
-           always   (:always child)]
-      (if-let [child (first children)]
-        (recur (next children)
-               (set/union all (:all child))
-               (set/union possible (:possible child))
-               (always-op always (:always child)))
-        {:all all
-         :possible possible
-         :always always}))
-    {:all #{}
-     :possible #{}
-     :always #{}}))
-
-(defn- phrase-tokens
-  [query-analyzer ^HashMap cache ^String phrase]
-  (or (.get cache phrase)
-      (let [tokens (to-tokens query-analyzer phrase)]
-        (.put cache phrase tokens)
-        tokens)))
-
-(defn- analyze-phrase-query
-  [query-analyzer ^HashMap phrase-cache pos? query protected?]
-  (cond
-    (string? query)  (phrase-stats-empty query)
-    (keyword? query) (phrase-stats-empty query)
-    (map? query)
-    (cond
-      (:phrase query)
-      (let [tokens (phrase-tokens query-analyzer phrase-cache (:phrase query))
-            match  #{tokens}
-            empty  #{}]
-        {:query    (if pos?
-                     (into [:and] (if protected?
-                                    (map #(hash-map ::sq/exact-token %) tokens)
-                                    tokens))
-                     :empty)
-         :all      match
-         :possible (if pos? match empty)
-         :always   (if pos? match empty)})
-
-      (:term query)
-      (phrase-stats-empty (if protected? query (:term query)))
-
-      (and protected?
-           (or (contains? query :fuzzy) (contains? query :prefix)))
-      (phrase-stats-empty query)
-
-      :else
-      (raise "Invalid search query" {:map query}))
-
-    (vector? query)
-    (let [[op & args] query]
-      (if (and (seq args)
-               (operators op))
-        (let [child-pos? (if (= op :not) (not pos?) pos?)
-              children   (mapv #(analyze-phrase-query query-analyzer
-                                                      phrase-cache
-                                                      child-pos?
-                                                      % protected?)
-                               args)
-              rewritten  (vec (cons op (mapv :query children)))]
-          (case op
-            :not
-            (let [stats       (merge-phrase-stats children set/union)
-                  first-child (first children)]
-              {:query    rewritten
-               :all      (:all stats)
-               :possible (:possible first-child)
-               :always   (:always first-child)})
-
-            :and
-            (assoc (merge-phrase-stats children (if pos? set/union
-                                                    set/intersection))
-                   :query rewritten)
-
-            :or
-            (assoc (merge-phrase-stats children (if pos? set/intersection
-                                                    set/union))
-                   :query rewritten)))
-        (raise "Invalid search query" {:op op})))
-
-    :else
-    (raise "Invalid search query" {:query query})))
-
-(defn- handle-maps
-  [position? phrases analyzer query protected?]
-  (let [{:keys [query all possible always]}
-        (analyze-phrase-query analyzer (HashMap.) true query protected?)]
-    (if (seq all)
-      (if (not position?)
-        (raise "Phrase search requires :index-position? true" {})
-        (let [fbd (set/difference all possible)]
-          (when (seq always) (vswap! phrases assoc :req always))
-          (when (seq fbd) (vswap! phrases assoc :fbd fbd))
-          query))
-      query)))
-
-(defn- parse-query
-  [{:keys [engine fuzzy prefix] :as context} query-analyzer query]
-  (let [position? (.-index-position? ^SearchEngine engine)
-        phrases   (volatile! {})
-        expanded? (sq/expanded? query fuzzy prefix)
-        prepared  (handle-maps position? phrases query-analyzer query
-                               expanded?)]
-    (if expanded?
-      (when-let [parsed (sq/parse-groups query-analyzer prepared fuzzy prefix)]
-        (merge context parsed {:phrases @phrases}))
-      (when-let [q (parse-query* query-analyzer prepared)]
-        (assoc context :query q :phrases @phrases)))))
-
-(defmacro wrap-cache
-  [engine k v]
-  ;; An enclosing reader can predate the shared cache generation.
-  `(let [^LRUCache c# (.-cache ~engine)
-         local?#      (or (l/writing? (.-lmdb ~engine))
-                          (and (l/read-context (.-lmdb ~engine))
-                               (not (Thread/holdsLock (.-docs ~engine)))))
-         k#           ~k
-         generation#  (.generation c#)]
-     (or (when-not local?# (.get c# k#))
-         (let [v# ~v]
-           (when-not local?# (.putIfGeneration c# k# v# generation#))
-           v#))))
-
 (defn ^:no-doc invalidate-cache!
   "Discard the committed view's postings and reject in-flight publications."
   [^SearchEngine engine]
@@ -1064,36 +323,9 @@
       (.beginInvalidation cache (.target cache))
       (.clear cache))))
 
-(defn- get-pos-info
-  [^SearchEngine engine doc-id term-id]
-  (wrap-cache
-    engine [:get-pos-info doc-id term-id]
-    (get-value (.-lmdb engine) (.-positions-dbi engine)
-               [doc-id term-id] :int-int :pos-info)))
-
 (defn- get-offsets
   [engine doc-id term-id]
   (peek (get-pos-info engine doc-id term-id)))
-
-(defn- score-docs
-  [{:keys [tids wqs] :as context} n norms result]
-  (fn [engine pq tao to-get expansion max-dist]
-    (if (.-index-position? ^SearchEngine engine)
-      (let [pq0 (priority-queue (* ^long to-get ^long expansion))]
-        (tf-idf-scoring context result tao n pq0 norms)
-        (proximity-scoring engine max-dist tids wqs norms pq0 pq context))
-      (tf-idf-scoring context result tao n pq norms))))
-
-(defn- raw-search-results
-  [^SearchEngine engine {:keys [req] :as context} top proximity-expansion
-   proximity-max-dist]
-  (let [n (count req)]
-    (if (zero? n)
-      (all-docs context top)
-      (let [result  (RoaringBitmap.)
-            scoring (score-docs context n (.-norms engine) result)]
-        (tiered-scoring top scoring engine proximity-expansion
-                        proximity-max-dist result n)))))
 
 (defn- cached-search-results
   [^SearchEngine engine {:keys [query phrases matching-groups] :as context} top
@@ -1103,8 +335,8 @@
             query phrases matching-groups top
             proximity-expansion
             proximity-max-dist]
-    (raw-search-results engine context top proximity-expansion
-                        proximity-max-dist)))
+    (scoring/rank context (.-norms engine) (.-index-position? engine)
+                  top proximity-expansion proximity-max-dist)))
 
 (defn- get-term-info
   [^SearchEngine engine term]
@@ -1131,14 +363,6 @@
     engine [:doc-ref->id doc-ref]
     (get-value (.-lmdb engine) (.-docs-dbi engine)
                doc-ref :data :int)))
-
-(defn- stored-doc-entry
-  [^SearchEngine engine doc-ref]
-  (if-let [doc-id (doc-ref->id engine doc-ref)]
-    [doc-id doc-ref]
-    (when-let [legacy-ref (si/legacy-giant-ref doc-ref 4)]
-      (when-let [doc-id (doc-ref->id engine legacy-ref)]
-        [doc-id legacy-ref]))))
 
 (defn- term-ids-via-positions-dbi
   [^SearchEngine engine doc-ref]
@@ -1544,7 +768,7 @@
                           result)))
         ^IntPredicate live
         (reify IntPredicate
-  (test [_ tid] (boolean (info tid))))
+          (test [_ tid] (boolean (info tid))))
         group-data
         (into []
               (keep-indexed
@@ -1760,10 +984,11 @@
                                  (search-option opts search-opts
                                                 :max-prefix-expansions nil)
                                  :max-term-visits max-term-visits}
-                               (parse-query query-analyzer query)
-                               required-terms
+                               (sq/parse-query query-analyzer query
+                                               (.-index-position? engine))
+                               sq/required-terms
                                hydrate-query
-                               setup-env)]
+                               scoring/setup-env)]
         (let [{:keys [tms]}              context
               {:keys [offset limit top]} (search-page opts search-opts)
               offset                     (long offset)
@@ -1916,82 +1141,6 @@
                    :index-position? false
                    :include-text?   false
                    :search-opts     default-search-opts})
-
-(def ^:private analyzer-udf-kinds
-  {:analyzer       #{:analyzer}
-   :query-analyzer #{:analyzer :query-analyzer}})
-
-(defn- analyzer-udf-reference?
-  [x]
-  (or (udf/descriptor? x) (keyword? x)))
-
-(defn- analyzer-token-int?
-  [x]
-  (and (integer? x)
-       (<= 0 (long x) Integer/MAX_VALUE)))
-
-(defn- analyzer-token
-  [udf-desc token]
-  (let [items (try
-                (vec token)
-                (catch Exception e
-                  (raise "Analyzer UDF returned a non-sequential token"
-                         e
-                         {:descriptor udf-desc
-                          :token      token})))]
-    (when-not (= 3 (count items))
-      (raise "Analyzer UDF token must be [term position offset]"
-             {:descriptor udf-desc
-              :token      token}))
-    (let [[term position offset] items]
-      (when-not (string? term)
-        (raise "Analyzer UDF token term must be a string"
-               {:descriptor udf-desc
-                :token      token}))
-      (when-not (analyzer-token-int? position)
-        (raise "Analyzer UDF token position must be a non-negative integer"
-               {:descriptor udf-desc
-                :token      token}))
-      (when-not (analyzer-token-int? offset)
-        (raise "Analyzer UDF token offset must be a non-negative integer"
-               {:descriptor udf-desc
-                :token      token}))
-      [term (int position) (int offset)])))
-
-(defn- analyzer-result
-  [udf-desc result]
-  (mapv #(analyzer-token udf-desc %) (or result [])))
-
-(defn- resolve-analyzer-udf
-  [udf-registry domain k value]
-  (let [udf-desc (udf/descriptor-or-registered udf-registry
-                                                (analyzer-udf-kinds k)
-                                                value)
-        callable (udf/materialize udf-registry
-                                  {:feature :fulltext-analyzer
-                                   :domain  domain
-                                   :kind    k}
-                                  udf-desc)]
-    (fn [text]
-      (analyzer-result udf-desc (callable text)))))
-
-(defn- resolve-analyzer-option
-  [udf-registry domain k value]
-  (if (analyzer-udf-reference? value)
-    (resolve-analyzer-udf udf-registry domain k value)
-    value))
-
-(defn- resolve-analyzer-options
-  [{:keys [domain udf-registry] :as opts}]
-  (-> opts
-      (cond-> (contains? opts :analyzer)
-        (update :analyzer
-                #(resolve-analyzer-option udf-registry domain :analyzer %)))
-      (cond-> (contains? opts :query-analyzer)
-        (update :query-analyzer
-                #(resolve-analyzer-option udf-registry domain :query-analyzer
-                                          %)))
-      (dissoc :udf-registry)))
 
 (defn new-search-engine*
   ([lmdb]
@@ -2169,13 +1318,3 @@
                     (FastList.)
                     (HashMap.)
                     (FastList.)))))
-
-
-
-(comment
-  (def lmdb (time (if/open-kv "search-bench/data/wiki-datalevin-all")))
-  (def engine (time (new-search-engine lmdb)))
-  (doc-count engine)
-  (search engine "debian linux")
-
-  )

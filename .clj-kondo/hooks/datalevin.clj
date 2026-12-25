@@ -67,12 +67,6 @@
                                     (token 'dbi) (token 'cur)])]
                      body)}))
 
-(defn candidate-array
-  [{:keys [node]}]
-  (let [[_ & body] (:children node)]
-    {:node (let-node [(token 'lst) (nil-node)]
-                     body)}))
-
 (defn- node-sexpr
   [node]
   (try
@@ -136,7 +130,8 @@
                 (list* (token 'fn) binding body))])}))
 
 (def ^:private deftype-plus-markers
-  '#{defremote-forward defremote-txlog-methods def-read-kv-forwarders})
+  '#{defremote-forward defremote-txlog-methods def-read-kv-forwarders
+     def-scan-methods})
 
 (defn- sexpr->node
   [x]
@@ -222,6 +217,11 @@
       (map #(remote-forward-method-sexpr '(cl/normal-request client) %)
            remote-txlog-specs)
       remote-txlog-shims)
+
+    ;; The full signatures are supplied by the protocol at compile time.
+    def-scan-methods
+    (for [op (rest s)]
+      (list (symbol op) '[_] (symbol "scan" (name op))))
 
     def-read-kv-forwarders
     (let [[_ store lmdb & specs] s]

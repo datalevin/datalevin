@@ -13,9 +13,11 @@
    [datalevin.txlog :as txlog]
    [datalevin.txlog.append :as append]
    [datalevin.txlog.codec :as tcodec]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.meta :as tmeta]
    [datalevin.txlog.segment :as tseg]
    [datalevin.txlog.spool :as spool]
+   [datalevin.txlog.sync :as sync]
    [datalevin.txlog.writer-lock :as writer]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -173,7 +175,7 @@
 (defn txlog-config-enabled?
   [lmdb]
   (when-let [info-v (i/kv-info lmdb)]
-    (txlog/enabled? @info-v)))
+    (tcfg/enabled? @info-v)))
 
 (def txlog-rollout-mode-values #{:active :rollback})
 
@@ -226,8 +228,10 @@
 
 (defn txlog-reset-pending!
   [info-v]
-  (when (spool/spool? (:txlog-pending-ops @info-v))
-    (spool/close-quietly! (:txlog-pending-ops @info-v)))
+  ;; Cleanup must allow the caller to abort its native transaction.
+  (let [pending (:txlog-pending-ops @info-v)]
+    (when (spool/spool? pending)
+      (u/close-quietly! pending)))
   (vswap! info-v assoc :txlog-pending-ops (FastList.))
   (when-let [arena (:kv-encode-buffer (:txlog-state @info-v))]
     (encoding/reset-arena! arena)))
@@ -314,7 +318,7 @@
   ([lmdb info-v]
    (sanitize-kv-info! info-v)
    (let [info @info-v]
-     (when (txlog/enabled? info)
+     (when (tcfg/enabled? info)
        (let [marker (read-commit-marker-state lmdb)
              {:keys [dir state]}
              (txlog/init-runtime-state info marker)
@@ -995,7 +999,7 @@
                           (long (max now-ms
                                      (long @(:last-sync-ms sync-manager)))))
                  (vreset! (:unsynced-count sync-manager) 0)
-                 (txlog/reset-group-counts! sync-manager)
+                 (sync/reset-group-counts! sync-manager)
                  (vreset! (:sync-requested? sync-manager) false)
                  (vreset! (:sync-request-reason sync-manager) nil)
                  (vreset! (:sync-in-progress? sync-manager) false)

@@ -12,7 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
-   [datalevin.util :as u :refer [raise]])
+   [datalevin.util :as u])
   (:import
    [java.util.concurrent TimeUnit]))
 
@@ -20,14 +20,9 @@
 (def ^:private lease-suffix "/lease")
 (def ^:private membership-hash-suffix "/ha/v2/membership-hash")
 
-
 (defn- require-non-blank-string
   [x where]
-  (when-not (u/non-blank-string? x)
-    (raise "HA value must be a non-blank string"
-           {:error :ha/validation
-            :where where
-            :value x}))
+  (hu/require-non-blank-string! x where :ha/validation "HA value")
   x)
 
 (defn lease-key

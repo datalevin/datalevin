@@ -166,10 +166,7 @@
 
 (defn- api-info
   [state _arguments]
-  (let [result (get (shared/exec-request (:session-state @state)
-                                         {"op"   "api-info"
-                                          "args" {}})
-                    "result")]
+  (let [result (resources/exec! state "api-info" {})]
     {"mcp"       {"protocolVersion" protocol-version
                   "transport"       "stdio"
                   "allowWrites"     (:allow-writes? @state)}

@@ -21,8 +21,7 @@
   (:import
    [java.io BufferedInputStream DataInputStream File RandomAccessFile]
    [java.net URL]
-   [java.nio.file AtomicMoveNotSupportedException Files Paths Path
-    StandardCopyOption]
+   [java.nio.file Files Paths Path]
    [java.util UUID]))
 
 (def java-opts
@@ -36,15 +35,6 @@
       "https://github.com/juji-io/datalevin/releases/download/%s/datalevin-%"
       "s-standalone.jar")
     version version))
-
-(defn- move-path
-  [source target]
-  (try
-    (Files/move source target
-                (into-array StandardCopyOption
-                            [StandardCopyOption/ATOMIC_MOVE]))
-    (catch AtomicMoveNotSupportedException _
-      (Files/move source target (make-array StandardCopyOption 0)))))
 
 (defonce ^:private jar-download-lock (Object.))
 
@@ -64,7 +54,7 @@
                 (with-open [in  (io/input-stream source)
                             out (io/output-stream temp)]
                   (io/copy in out))
-                (move-path (.toPath temp) (.toPath jar))
+                (u/atomic-move-or-fallback! (.toPath temp) (.toPath jar))
                 (finally
                   (Files/deleteIfExists (.toPath temp))))))))))
   (.getAbsolutePath jar))
@@ -178,14 +168,14 @@
   [dir]
   (let [src (.toAbsolutePath ^Path (path dir))
         dst (.toAbsolutePath ^Path (path (backup-path dir)))]
-    (move-path src dst)
+    (u/atomic-move-or-fallback! src dst)
     (.toFile ^Path dst)))
 
 (defn- restore-backup
   [^File backup dir]
   (when (.exists (io/file dir))
     (u/delete-files dir))
-  (move-path (.toPath backup) (.toPath (io/file dir))))
+  (u/atomic-move-or-fallback! (.toPath backup) (.toPath (io/file dir))))
 
 (def empty-db (delay (requiring-resolve 'datalevin.db/empty-db)))
 (def fill-db (delay (requiring-resolve 'datalevin.db/fill-db)))
@@ -364,7 +354,7 @@
   (let [^File backup (backup-dir dir)
         backup-path  (.getAbsolutePath backup)]
     (try
-      (move-path (.toPath staged) (.toPath (io/file dir)))
+      (u/atomic-move-or-fallback! (.toPath staged) (.toPath (io/file dir)))
       (catch Throwable e
         (restore-backup backup dir)
         (throw e)))

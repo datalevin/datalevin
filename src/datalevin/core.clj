@@ -21,6 +21,7 @@
    [datalevin.llm :as llm]
    [datalevin.vector :as v]
    [datalevin.db :as db]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.datom :as dd]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
@@ -644,7 +645,7 @@ Only usable for debug output.
        :doc
        "Returns a transaction report without side-effects. Useful for obtaining
   the would-be db state and the would-be set of datoms."}
-  tx-data->simulated-report db/tx-data->simulated-report)
+  tx-data->simulated-report tx/tx-data->simulated-report)
 
 (def ^:no-doc db-with conn/db-with)
 

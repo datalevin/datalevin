@@ -19,7 +19,7 @@
             estimate-round truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-build.scan
-    :refer [col-var col-attr merge-cost-layout string-range-init?
+    :refer [col-var col-attr merge-cost-layout string-points? string-range-init?
             prepared-merge-scan-cost merge-scan-step min-reference-sample]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
@@ -110,12 +110,19 @@
        bases
        (fn [base]
          (let [rows (dimension-range-keys base nodes)
-               e    (first (:vars (first (:steps base))))]
+               init (first (:steps base))
+               e    (first (:vars init))]
            (cond-> (assoc base
                           ::bindings (plan-bindings base)
                           ::merge-layout (merge-cost-layout (:steps base))
                           ::value-columns (value-columns base))
              (contains? ranges e) (assoc ::ranges ranges)
+             ;; Beyond the linking field and one payload, other joins
+             ;; can strongly condition the distribution of these values.
+             (and (string-points? (:range init))
+                  (<= (count (:attrs-v (second (:steps base)))) 2)
+                  (qplan/projected-init-key init))
+             (assoc ::point-union true)
              rows (assoc ::filtered-keys rows))))))))
 
 (defn- multi-key-divisor
@@ -661,6 +668,24 @@
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
     (cond
+      ;; Pay for every posting visited. A separate point filter reduces
+      ;; downstream fanout, but its global frequency can badly understate
+      ;; matches for correlated keys. Without a conditional sample, do
+      ;; not assume it reduces the prefix itself.
+      (and (::point-union fact)
+           (not= (:attr init)
+                 (or (:attr link) (get-in link [:attrs (:tgt link)])))
+           (scalar-string? (db/-schema db) (:attr init)))
+      (let [input (long (:size prev-plan))
+            rate  (double (range-fraction db ratios ledger init))
+            rows  (estimate-round (* (double size) rate))]
+        ;; Keep a broad hash build from winning solely on an assumed
+        ;; reduction to one match per key.
+        (cond
+          (> rows input) rows
+          (< input (long c/hash-join-min-input-size)) (min (long size) input)
+          :else size))
+
       (not= :_ref (:type link)) size
 
       ;; An exact driver still pays for every reverse posting. Price

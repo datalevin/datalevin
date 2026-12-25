@@ -14,6 +14,7 @@
    [clojure.string :as s]
    [datalevin.interface :as i
     :refer [schema opts populated? visit-list-range]]
+   [datalevin.ha.util :as hu]
    [datalevin.index :as idx]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
@@ -28,8 +29,7 @@
    [java.util Arrays]
    [datalevin.datom Datom]
    [datalevin.lmdb KVTxData]
-   [java.nio.charset StandardCharsets]
-   [java.security MessageDigest]))
+   [java.nio.charset StandardCharsets]))
 
 ;; ---- Storage / schema validators ----
 
@@ -265,36 +265,20 @@
    :wal-segment-prealloc-mode #{:native :none}
    :wal-rollout-mode          #{:active :rollback}})
 
-(def ^:private peer-id-pattern
-  #"^(.+):([0-9]+)$")
-
 (defn- validate-peer-id
   [peer-id where]
-  (when-not (u/non-blank-string? peer-id)
-    (raise "HA peer-id must be a non-blank host:port string"
-           {:error   :ha/validation
-            :where   where
-            :peer-id peer-id}))
-  (let [[_ host port-str] (re-matches peer-id-pattern peer-id)]
-    (when (or (s/blank? host) (nil? port-str))
-      (raise "HA peer-id must have host:port format"
-             {:error   :ha/validation
-              :where   where
-              :peer-id peer-id}))
-    (let [port (try
-                 (Long/parseLong ^String port-str)
-                 (catch NumberFormatException _
-                   (raise "HA peer-id port must be a valid integer"
-                          {:error   :ha/validation
-                           :where   where
-                           :peer-id peer-id
-                           :port    port-str})))]
-      (when-not (<= 1 port 65535)
-        (raise "HA peer-id port must be in [1, 65535]"
-               {:error   :ha/validation
-                :where   where
-                :peer-id peer-id
-                :port    port}))))
+  (let [data {:error :ha/validation :where where :peer-id peer-id}]
+    (when-not (u/non-blank-string? peer-id)
+      (raise "HA peer-id must be a non-blank host:port string" data))
+    (hu/parse-endpoint
+      peer-id
+      (fn [reason port]
+        (case reason
+          :format   (raise "HA peer-id must have host:port format" data)
+          :overflow (raise "HA peer-id port must be a valid integer"
+                           (assoc data :port port))
+          :range    (raise "HA peer-id port must be in [1, 65535]"
+                           (assoc data :port port))))))
   true)
 
 (defn- validate-ha-member
@@ -313,12 +297,13 @@
               :where  :ha-members
               :index  idx
               :member m}))
-    (when-not (u/non-blank-string? endpoint)
-      (raise "HA member :endpoint must be a non-blank string"
-             {:error  :ha/validation
-              :where  :ha-members
-              :index  idx
-              :member m})))
+    (when-not (hu/parse-endpoint endpoint)
+      (let [data {:error :ha/validation :where :ha-members
+                  :index idx :member m}]
+        (if (u/non-blank-string? endpoint)
+          (raise "HA member :endpoint must be host:port with port in [1, 65535]"
+                 data)
+          (raise "HA member :endpoint must be a non-blank string" data)))))
   true)
 
 (defn- validate-ha-members-shape
@@ -568,9 +553,8 @@
 (defn derive-ha-membership-hash
   "Derive deterministic SHA-256 membership hash for consensus HA options."
   [opts]
-  (let [payload           (pr-str (canonical-ha-membership-payload opts))
-        ^MessageDigest md (MessageDigest/getInstance "SHA-256")]
-    (u/hexify (.digest md (.getBytes payload StandardCharsets/UTF_8)))))
+  (let [payload (pr-str (canonical-ha-membership-payload opts))]
+    (u/sha256-hex (.getBytes payload StandardCharsets/UTF_8))))
 
 (def ^:private non-persistable-ha-option-keys
   #{:ha-node-id
@@ -1742,6 +1726,39 @@
   (when-not match?
     (raise "Can\u2019t modify tuple attrs directly: " entity
              {:error :transact/syntax, :tx-data entity})))
+
+(defn validate-tuple-ref-slot
+  "Validate that a tuple ref slot holds no lookup ref. Ref slots take entity
+  ids, tempids and idents; lookup refs are not resolved inside tuples."
+  [a v at]
+  (when (sequential? v)
+    (raise "Lookup refs are not resolved inside tuple values: " v
+           " in attribute " a ". Resolve the entity id with entid first"
+           {:error :transact/syntax, :attribute a, :value v, :context at})))
+
+(defn validate-tuple-value
+  "Validate a typed tuple value: its shape, its element count for
+  :db/tupleTypes, and that no ref slot holds a lookup ref."
+  [a props v at]
+  (let [types (:db/tupleTypes props)]
+    (cond
+      (and types
+           (not (and (sequential? v)
+                     (= (count types) (count v)))))
+      (raise "Attribute " a " expected a " (count types)
+             "-element vector, got: " v " in " at
+             {:error :transact/syntax, :attribute a, :value v, :context at})
+
+      (and (nil? types)
+           (not (sequential? v)))
+      (raise "Attribute " a " expected a vector, got: " v " in " at
+             {:error :transact/syntax, :attribute a, :value v, :context at}))
+    (dorun
+      (map (fn [t x]
+             (when (identical? t :db.type/ref)
+               (validate-tuple-ref-slot a x at)))
+           (or types (repeat (:db/tupleType props)))
+           v))))
 
 (defn validate-tx-op
   "Validate that the operation is a known transaction operation."

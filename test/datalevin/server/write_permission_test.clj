@@ -4,9 +4,9 @@
    [datalevin.client :as client]
    [datalevin.core :as d]
    [datalevin.ha.client-cache :as ha-client]
-   [datalevin.server :as server]
    [datalevin.server.auth :as auth]
    [datalevin.server.handlers :as handlers]
+   [datalevin.server.store-open :as open]
    [datalevin.test.core :refer [server-fixture]]
    [datalevin.util :as u])
   (:import
@@ -104,11 +104,11 @@
 (deftest session-restore-opens-only-persisted-dbis
   (let [root (u/tmp-dir (str "restore-dbis-" (random-uuid)))]
     (try
-      (let [kv (#'server/open-store root "books" #{} false)]
+      (let [kv (open/open-store root "books" #{} false)]
         (try
           (d/open-dbi kv "titles")
           (finally (d/close-kv kv))))
-      (let [kv (#'server/open-store root "books" #{"titles" "stale"} false)]
+      (let [kv (open/open-store root "books" #{"titles" "stale"} false)]
         (try
           (is (some #{"titles"} (d/list-dbis kv)))
           (is (not (some #{"stale"} (d/list-dbis kv))))

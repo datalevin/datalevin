@@ -17,10 +17,11 @@
    [datalevin.buffer :as bf]
    [datalevin.interface :refer [bf-compress set-max-val-size]]
    [datalevin.lmdb :as l :refer [IBuffer IDB]]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.dtlvnative DTLV DTLV$MDB_val DTLV$MDB_stat]
    [datalevin.cpp BufVal Cursor Dbi Stat Txn Util]
+   [java.lang AutoCloseable]
    [java.nio BufferOverflowException ByteBuffer]
    [java.util.concurrent ConcurrentHashMap]
    [org.bytedeco.javacpp LongPointer]))
@@ -38,9 +39,6 @@
   []
   (when-let [f @buffer-allocation-observer*]
     (f)))
-
-(defprotocol ICloseableResource
-  (close-resource! [_]))
 
 (defprotocol IValueScratch
   (trim-value-scratch! [_] "Release oversized input buffers after native use."))
@@ -66,21 +64,8 @@
 
 (defn new-bufval [size] (BufVal. size))
 
-(defn close-txn-quiet!
-  [^Txn txn]
-  (when txn
-    (try
-      (.close txn)
-      (catch Exception _))))
-
-(defn close-bufval-quiet!
-  [^BufVal bufval]
-  (when bufval
-    (try
-      (.close bufval)
-      (catch Throwable _))))
-
-(defn close-mdb-val-quiet!
+(defn- close-mdb-val-quiet!
+  ;; JavaCPP must release the array from its base position.
   [^DTLV$MDB_val value]
   (when value
     (try
@@ -302,7 +287,7 @@
               new-capacity        (long (max size doubled-capacity))
               ^BufVal replacement (new-bufval new-capacity)]
           (set! multiple-vp replacement)
-          (close-bufval-quiet! current)
+          (u/close-quietly! current)
           (when-let [observer (buffer-allocation-observer)]
             (observer new-capacity))))
       multiple-vp))
@@ -483,26 +468,15 @@
   (close-cursor [_ cur] (.close ^Cursor cur))
   (return-cursor [_ cur] (.release ^Cursor cur))
 
-  ICloseableResource
-  (close-resource!
-    [_]
-    (close-bufval-quiet! kp)
-    (close-bufval-quiet! vp)
-    (close-bufval-quiet! multiple-vp)
+  AutoCloseable
+  (close [_]
+    (u/close-quietly! kp)
+    (u/close-quietly! vp)
+    (u/close-quietly! multiple-vp)
     (close-mdb-val-quiet! multiple-vals)
     (clean-buffer-quiet! k-comp-bf)
     (clean-buffer-quiet! v-comp-bf)
-    (try
-      (.close db)
-      (catch Throwable _))
-    nil))
-
-(defn close-dbi-quiet!
-  [^DBI dbi]
-  (when dbi
-    (try
-      (close-resource! dbi)
-      (catch Throwable _))))
+    (.close db)))
 
 (defn dbi-val-compressor
   [^DBI dbi]

@@ -13,27 +13,32 @@
    [datalevin.util :refer [raise]]))
 
 (def ^:dynamic *deadline*
-  "When non nil, query pr pull will throw if its not done before *deadline*
-  -- as returned by (System/currentTimeMillis) or (.now js/Date)"
+  "Wall-clock deadline in milliseconds for query and pull, or nil if unbound."
   nil)
 
 (defn to-deadline
-  "Converts a timeout in milliseconds (or nil) to a deadline (or nil)."
+  "Convert a timeout in milliseconds to a deadline, capping overflow at
+  Long/MAX_VALUE. A nil timeout has no deadline."
   [timeout-in-ms]
-  (some-> timeout-in-ms
-          (#(+ ^long % ^long (System/currentTimeMillis)))))
+  (when (some? timeout-in-ms)
+    (try
+      (Math/addExact (System/currentTimeMillis) (long timeout-in-ms))
+      (catch ArithmeticException _ Long/MAX_VALUE))))
+
+(defn min-millis
+  "Return the smaller of two durations or deadlines. Nil means unbounded."
+  [a b]
+  (cond
+    (nil? a) b
+    (nil? b) a
+    :else    (min (long a) (long b))))
 
 (defn ^:no-doc effective-deadline
   "Return the earliest of the currently bound deadline and a query-local
   timeout. A nested query without its own timeout inherits its parent's
   deadline, and an explicit nested timeout cannot extend the parent deadline."
   [timeout-in-ms]
-  (let [local-deadline (to-deadline timeout-in-ms)]
-    (cond
-      (nil? *deadline*)     local-deadline
-      (nil? local-deadline) *deadline*
-      :else                 (min (long *deadline*)
-                                 (long local-deadline)))))
+  (min-millis *deadline* (to-deadline timeout-in-ms)))
 
 (defn time-left
   "Returns the remaining timeout in milliseconds, or nil when no deadline is

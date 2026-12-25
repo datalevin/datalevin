@@ -2,9 +2,9 @@
  {:analyze-call
   {datalevin.scan/scan hooks.datalevin/scan
    datalevin.protocol.context/with-compression hooks.datalevin/with-binding
-   datalevin.search/candidate-array hooks.datalevin/candidate-array
    datalevin.util/cond+ hooks.datalevin/cond-plus
    datalevin.util/defcomp hooks.datalevin/defn-like
+   datalevin.binding.cpp/def-native-env hooks.datalevin/deftype-plus
    datalevin.util/deftype+ hooks.datalevin/deftype-plus
    datalevin.util/import-macro hooks.datalevin/import-macro
    datalevin.interpret/inter-fn hooks.datalevin/inter-fn
@@ -33,7 +33,6 @@
 
  :lint-as
  {datalevin.parser/deftrecord clojure.core/defrecord
-  datalevin.binding.cpp/def-native-env clojure.core/deftype
   datalevin.bits/with-serialized-bf clojure.core/let
   datalevin.db.tx.execute/scalar-loop clojure.core/let
   datalevin.test-adapter.bits/with-serialized-bf clojure.core/let

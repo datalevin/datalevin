@@ -36,6 +36,18 @@
     (doseq [kind [:fulltext :embedding :vector :idoc]]
       (is (nil? (attr-index-domains :doc/other {} kind))))))
 
+(deftest auto-domains-keep-their-first-explicit-position
+  (let [props {:db/fulltext true
+               :db.fulltext/autoDomain true
+               :db.fulltext/domains ["a" "doc/text" "b" "doc/text"]
+               :db/embedding true
+               :db.embedding/autoDomain true
+               :db.embedding/domains ["a" "doc_text" "b" "doc_text"]}]
+    (is (= ["a" "doc/text" "b"]
+           (attr-index-domains :doc/text props :fulltext)))
+    (is (= ["a" "doc_text" "b"]
+           (attr-index-domains :doc/text props :embedding)))))
+
 (deftest mixed-dump-excludes-only-derived-domains
   (let [schema {:doc/text {:db/fulltext true :db.fulltext/autoDomain true
                            :db/embedding true :db.embedding/autoDomain true}

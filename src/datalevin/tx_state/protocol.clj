@@ -7,13 +7,12 @@
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [datalevin.tx-group.phase :as phase]
-   [datalevin.tx-state.lifetime :as lifetime])
+   [datalevin.tx-state.lifetime :as lifetime]
+   [datalevin.util :as u])
   (:import
-   [java.nio ByteBuffer]
    [java.nio.channels FileChannel FileLock OverlappingFileLockException]
    [java.nio.charset StandardCharsets]
-   [java.nio.file Files OpenOption StandardOpenOption CopyOption
-    StandardCopyOption]
+   [java.nio.file Files OpenOption StandardOpenOption]
    [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
 
@@ -31,7 +30,6 @@
 (def ^:private open-options
   (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/READ
                           StandardOpenOption/WRITE]))
-(def ^:private read-options (into-array OpenOption [StandardOpenOption/READ]))
 
 (def ^:dynamic *independent-native-open?*
   "Bound only by the independent runtime while opening recovery/native files."
@@ -58,25 +56,13 @@
 (defn publish-write-protocol-marker!
   "Publish only under exclusive ownership, before installing the protocol."
   [dir marker]
-  (let [parent (.toPath (io/file dir))
-        tmp    (Files/createTempFile parent "write-protocol-" ".tmp"
-                                     (make-array
-                                       java.nio.file.attribute.FileAttribute 0))
-        target (.toPath (io/file dir write-protocol-file-name))]
-    (try
-      (phase/phase! :before-marker-publish target)
-      (with-open [ch (FileChannel/open tmp open-options)]
-        (let [buffer (ByteBuffer/wrap (.getBytes (pr-str marker)
-                                                 StandardCharsets/UTF_8))]
-          (while (.hasRemaining buffer) (.write ch buffer)))
-        (.force ch true))
-      (Files/move tmp target
-                  (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
-                                          StandardCopyOption/REPLACE_EXISTING]))
-      (with-open [ch (FileChannel/open parent read-options)] (.force ch true))
-      (phase/phase! :after-marker-publish target)
-      marker
-      (finally (Files/deleteIfExists tmp)))))
+  (let [file   (io/file dir write-protocol-file-name)
+        target (.toPath file)]
+    (phase/phase! :before-marker-publish target)
+    (u/durably-replace-file!
+      file (.getBytes (pr-str marker) StandardCharsets/UTF_8))
+    (phase/phase! :after-marker-publish target)
+    marker))
 
 (defn wal-writer-marker? [dir]
   (= wal-writer-marker (read-write-protocol-marker dir)))

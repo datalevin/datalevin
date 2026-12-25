@@ -29,6 +29,7 @@
     :refer [txlog-watermarks-map]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.sync :as sync]
    [datalevin.util :as u :refer [raise]]))
 
 (def snapshot-meta-file-name "snapshot.edn")
@@ -295,7 +296,7 @@
 (defn snapshot-scheduler-contention-state
   [lmdb now-ms]
   (when-let [state (txlog/state lmdb)]
-    (let [sync-state     (txlog/sync-manager-state (:sync-manager state))
+    (let [sync-state     (sync/manager-state (:sync-manager state))
           sample-age-ms  (long (snapshot-contention-sample-max-age-ms lmdb))
           recent-sample? (fn [sample-at]
                            (and (number? sample-at)

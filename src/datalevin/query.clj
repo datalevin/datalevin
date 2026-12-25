@@ -25,8 +25,8 @@
    [datalevin.query.optimizer.producer-trace :as producers]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.query-optimizer :as qo]
    [datalevin.read-encode :as enc]
    [datalevin.interface :as i]
    [datalevin.util :as u :refer [raise]])
@@ -46,19 +46,13 @@
   "Query parse/result cache, kept for compatibility with older callers."
   qcache/*query-cache*)
 
-(def ^:dynamic *plan-cache*
-  "Query plan cache, kept for compatibility with older callers."
-  qo/*plan-cache*)
-
 (defmacro ^:private with-query-runtime
   [& body]
-  ;; binding builds a hash map even for three entries. An array-map literal
-  ;; keeps the same binding frame and restoration without that temporary trie.
+  ;; Use an array-map literal to avoid building a temporary hash trie.
   `(do
      (push-thread-bindings {#'qcache/*cache?* (and qcache/*cache?*
                                                    *cache?*)
-                            #'qcache/*query-cache* *query-cache*
-                            #'qo/*plan-cache* *plan-cache*})
+                            #'qcache/*query-cache* *query-cache*})
      (try ~@body (finally (pop-thread-bindings)))))
 
 (defmacro ^:private source-inputs?
@@ -115,7 +109,6 @@
             qplan/*intermediate-counts?* intermediate-counts?
             qcache/*cache?*              false
             qcache/*query-cache*         *query-cache*
-            qo/*plan-cache*              *plan-cache*
             qplan/*start-time*           (System/nanoTime)]
     (let [parsed (qcache/parsed-q query)
           root   (qexec/resolve-window parsed inputs)]
@@ -131,11 +124,11 @@
   [opts & args]
   (if (:evidence? opts)
     ;; Trace fresh observations without evicting a cached application plan.
-    (binding [*plan-cache*      (LRUCache. 16)
+    (binding [pc/*plan-cache*     (LRUCache. 16)
               allowance/*account* (allowance/account true)
-              producers/*trace* (producers/new-trace)
-              producers/*trial* nil
-              evidence/*trace*  (atom {:observations [] :omitted 0 :work {}})]
+              producers/*trace*   (producers/new-trace)
+              producers/*trial*   nil
+              evidence/*trace*    (atom {:observations [] :omitted 0 :work {}})]
       (assoc (apply explain-plan opts args)
              :evidence (assoc @evidence/*trace* :allowance (allowance/report))
              :producer-search @producers/*trace*))
@@ -281,7 +274,6 @@
   "Reuse matching cache bindings. Every invocation still pins its read view."
   [parsed-q inputs execute]
   (if (and (identical? qcache/*query-cache* *query-cache*)
-           (identical? qo/*plan-cache* *plan-cache*)
            (or *cache?* (not qcache/*cache?*)))
     (qcache/run-query parsed-q inputs execute)
     (run-native-query parsed-q inputs execute)))

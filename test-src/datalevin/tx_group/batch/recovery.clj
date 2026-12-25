@@ -17,6 +17,7 @@
    [datalevin.tx-group.phase :refer [phase!]]
    [datalevin.txlog :as wal]
    [datalevin.txlog.codec :as codec]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.segment :as segment]
    [datalevin.util :as u])
   (:import
@@ -68,7 +69,7 @@
         required     (+ (long fixed-workspace)
                         (* 5 (long (:batch-max-bytes limits))))
         retained     (retention-limit opts)
-        segment-size (long (wal/segment-max-bytes opts))]
+        segment-size (long (tcfg/segment-max-bytes opts))]
     ;; Two snapshot anchors can pin two full segments. A lower hard limit can
     ;; stop writes before rollover and make reclamation impossible indefinitely.
     (when (< retained (* 2 segment-size))
@@ -450,7 +451,7 @@
       ;; Establish configured durability for recovered records even in relaxed
       ;; mode, before init-runtime-state initializes A=D and opens admission.
       (doseq [{:keys [file]} segments]
-        (force-file! file (let [mode (wal/sync-mode opts)]
+        (force-file! file (let [mode (tcfg/sync-mode opts)]
                            (if (= :none mode) :fsync mode))))
       (segment/force-parent-directory! (str (wal-dir opts) "/recovery"))
       {:floor-lsn floor :last-lsn last-lsn :records @replayed

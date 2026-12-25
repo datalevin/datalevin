@@ -35,11 +35,6 @@
     (when failure (throw failure))
     (when closed? (throw (ClosedChannelException.)))))
 
-(defn close-quietly!
-  "Cleanup must not prevent the caller from aborting its native transaction."
-  [^PendingSpool spool]
-  (try (.close spool) (catch Throwable _)))
-
 (defn create!
   "Buffer owned WAL bytes in memory up to memory-limit, then spill to disk.
   Creating an empty buffer does not allocate memory for rows or open a file."

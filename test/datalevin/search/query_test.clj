@@ -1,12 +1,25 @@
 (ns datalevin.search.query-test
   (:require
    [clojure.test :refer [deftest is testing]]
-   [datalevin.search :as search]
    [datalevin.search.query :as query])
   (:import
    [clojure.lang ExceptionInfo]))
 
 (defn- analyzer [text] [[text 0 0]])
+
+(deftest phrase-tokens-stay-exact-in-expanded-queries
+  (let [expr [:and {:phrase "red"} [:or "" "fox"]]
+        ctx  (query/parse-query {:fuzzy true} analyzer expr true)
+        [_ [_ red] [_ fox]] (:query ctx)
+        groups (:matching-groups ctx)]
+    (is (= [:and [:and "red"] [:or "fox"]]
+           (:query (query/parse-query {} analyzer expr true))))
+    (is (= {:req #{["red"]}} (:phrases ctx)))
+    (is (= {:mode :exact :term "red"} (groups red)))
+    (is (= :fuzzy (:mode (groups fox))))
+    (is (= "fox" (:term (groups fox))))
+    (is (thrown-with-msg? ExceptionInfo #"Phrase search requires"
+                          (query/parse-query {} analyzer expr false)))))
 
 (deftest scoring-terms-preserve-token-order-and-negation
   (let [query   [:and "a" [:or :empty "b" "a"]
@@ -14,13 +27,13 @@
         context {:query query :phrases {:fbd [["e" "a"]]}}]
     (is (= (assoc context :req #{"a" "b" "d"}
                           :tokens ["a" "b" "a" "c" "d" "e" "a"])
-           (search/required-terms context)))))
+           (query/required-terms context)))))
 
 (deftest scoring-terms-do-not-expand-boolean-products
   (let [terms (mapv str (range 64))
         pairs (partition 2 terms)
         query (into [:and] (map (fn [[a b]] [:or a b])) pairs)
-        found (search/required-terms {:query query})]
+        found (query/required-terms {:query query})]
     (is (= (set terms) (:req found)))
     (is (= terms (:tokens found)))))
 

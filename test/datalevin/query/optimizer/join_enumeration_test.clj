@@ -12,15 +12,19 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.plan-build.join :as join]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite :as rewrite]
    [datalevin.query.plan :as plan]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [datalevin.utl LRUCache]
-   [java.io Closeable]))
+   [java.io Closeable]
+   [java.util IdentityHashMap]
+   [java.util.concurrent ConcurrentHashMap]))
 
 (use-fixtures :each db-fixture)
 
@@ -233,8 +237,8 @@
       (d/transact! conn [{:db/id 1 :name "Alice"}
                          {:db/id 2 :owner 1}
                          {:db/id 3 :owner 1}])
-      (binding [q/*cache?*     false
-                q/*plan-cache* cache]
+      (binding [q/*cache?*      false
+                pc/*plan-cache* cache]
         (is (= [["Alice"] ["Alice"]] (vec (d/q form @conn))))
         (let [key     (first (.keys cache))
               entry   (.get cache key)
@@ -247,6 +251,47 @@
           (is (= 1 (count joins)))
           (is (= :extend-prefix (get-in program [:sink :op])))
           (is (#{:index-join :hash-join} (:kernel (ir/analyze program)))))))))
+
+(deftest point-unions-price-survivors-separately-from-visits
+  (let [schema {:owner {:db/valueType :db.type/ref}
+                :tag   {:db/valueType :db.type/string}}
+        ranges [[[:closed "x"] [:closed "x"]]
+                [[:closed "y"] [:closed "y"]]]
+        init   (plan/map->InitStep
+                 {:attr :tag :vars '[?i ?v] :cols '[?i #{:tag ?v}]
+                  :range ranges :mcount 8})
+        parent (plan/map->InitStep {:vars '[?p] :cols '[?p]})
+        target (fn [step]
+                 (get (join/prepare-join-targets
+                        {'?i {:size 8 :steps [step]}}) '?i))]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn
+                   (for [i (range 32)]
+                     {:db/id (+ 10 i)
+                      :owner (cond (< i 16) 1 (< i 20) 2 :else 7)
+                      :tag   (cond (< i 4) "x" (< i 8) "y" :else "z")}))
+      (let [price
+            (fn [step ids]
+              (let [rows (mapv #(object-array [%]) ids)]
+                (join/estimate-join-size
+                  @conn nil nil '?p '{:type :_ref :attr :owner :tgt ?i}
+                  (ConcurrentHashMap.) (IdentityHashMap.)
+                  {:size (count ids) :steps [(assoc parent :result rows)]}
+                  0 (target step))))
+            residual (assoc init :pred #(not= "x" %))
+            pred     (:pred (scan/merge-pred-options '?v residual))]
+        (is (= [16 4] (price init [1])))
+        (is (= [16 16] (price residual [1])))
+        (is (= [4 3] (price init [2 3 4])))
+        (binding [c/hash-join-min-input-size 3]
+          (is (= [4 4] (price init [2 3 4])))
+          (is (= [16 16] (price init [1 3 4 5 6]))))
+        (is (= ["y"] (filter pred ["x" "y" "z"])))
+        ;; The correlated owner actually has all eight matches.
+        (is (= 8 (count (d/q '[:find ?i ?v :where
+                                [?i :owner 1] [?i :tag ?v]
+                                [(in ?v ["x" "y"])]]
+                              @conn))))))))
 
 (deftest posting-membership-uses-the-current-reader
   (let [schema {:owner {:db/valueType :db.type/ref}
@@ -263,8 +308,8 @@
                                                {:cache-limit 0 :wal? false})]
       (d/transact! conn (into [{:db/id 1 :area "a"} {:db/id 2 :area "b"}]
                               rows))
-      (binding [q/*cache?*     false
-                q/*plan-cache* (LRUCache. 8)]
+      (binding [q/*cache?*      false
+                pc/*plan-cache* (LRUCache. 8)]
         (let [info (d/explain {:run? true} form @conn)
               join (get-in info [:plan '$ 0 1 :join-ir])]
           (is (= :posting-membership (:kernel (ir/analyze join))))

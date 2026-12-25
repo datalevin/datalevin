@@ -13,6 +13,7 @@
    [datalevin.conn.transaction :as transaction]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.tx.admission :as tx]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.execute :as txexec]
@@ -133,7 +134,7 @@
       (with-direct-writer
         conn
         (fn [db commit!]
-          (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta
+          (when-let [report (tx/stamp-direct-blind-insert db prepared tx-meta
                                                           fused?)]
             (commit! report true fused?))))
       (catch clojure.lang.ExceptionInfo e
@@ -149,7 +150,7 @@
                  conn
                  (fn [db commit!]
                    (when-let [[report identity-upsert?]
-                              (db/stamp-direct-blind-upsert
+                              (tx/stamp-direct-blind-upsert
                                 db prepared tx-meta)]
                      (vreset! upsert? identity-upsert?)
                      (commit! report (not identity-upsert?) false))))]
@@ -160,7 +161,7 @@
   (with-direct-writer
     conn
     (fn [db commit!]
-      (when-let [report (db/stamp-prepared-request db prepared tx-meta)]
+      (when-let [report (tx/stamp-prepared-request db prepared tx-meta)]
         (commit! report c/*ordered-datom-writes?*
                  s/*enforce-blind-unique-inserts?*)))))
 
@@ -171,7 +172,7 @@
   (with-direct-writer
     conn
     (fn [db commit!]
-      (when-let [report (db/prepare-local-tx-data
+      (when-let [report (tx/prepare-local-tx-data
                           db tx-data tx-meta (System/currentTimeMillis) prepared
                           nil
                           {:stage? false :owned-max-eid (:max-eid db)
@@ -184,7 +185,7 @@
   (let [fused? (boolean (and fuse-unique?
                              (:fuse-unique-inserts? prepared)))]
     (try
-      (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta
+      (when-let [report (tx/stamp-direct-blind-insert db prepared tx-meta
                                                       fused?)]
         (commit-writing-report!
           db report true :blind-insert
@@ -205,7 +206,7 @@
         (commit-blind-insert! db outcome tx-meta true observe!))
       (let [after        (if (or outcome txcommon/*batch-prepare*)
                            db (db/transfer db (.-store db)))
-            report       (db/prepare-local-tx-data
+            report       (tx/prepare-local-tx-data
                            after tx-data tx-meta (System/currentTimeMillis)
                            outcome
                            (db/->TxReport db after [] {} tx-meta)
@@ -216,9 +217,9 @@
                             :request-shape    request-shape
                             :request-route    route
                             :identity-upsert? identity-upsert?})
-            route        (db/compiled-request-route report)
-            independent? (db/request-storage-independent? report)
-            report       (db/clear-compiled-request-route report)]
+            route        (tx/compiled-request-route report)
+            independent? (tx/request-storage-independent? report)
+            report       (tx/clear-compiled-request-route report)]
         (commit-writing-report! db report (= route :blind-insert)
                                 (if (= route :compiled-scalar)
                                   :scalar-update
@@ -234,7 +235,7 @@
                           (or txcommon/*batch-prepare*
                               (s/current-write-group
                                 (.-lmdb ^Store (:store db)))))
-        outcome      (db/admit db tx-data :owned
+        outcome      (tx/admit db tx-data :owned
                                {:outcome outcome
                                 :kind (or kind request-shape)
                                 :request-shape request-shape

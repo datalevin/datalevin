@@ -11,6 +11,7 @@
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.producer :as producer]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.util :as u])
   (:import
@@ -55,7 +56,7 @@
     ;; Each team has 60 open orders, 20 closed orders and 200 members.
     (populate! conn 1600 200)
     (binding [q/*cache?*                  false
-              q/*plan-cache*              (LRUCache. 16)
+              pc/*plan-cache*             (LRUCache. 16)
               c/magic-cost-hash-join      60.0
               c/hash-join-max-probe-keys  1200
               u/*reservoir-sampling-seed* 396]
@@ -117,7 +118,7 @@
                                               :background-sampling? false})]
     (populate! conn 160 12)
     (binding [q/*cache?*                          false
-              q/*plan-cache*                      (LRUCache. 16)
+              pc/*plan-cache*                     (LRUCache. 16)
               c/query-pipe-batch-size             30
               c/init-exec-size-threshold          5
               c/hash-join-max-probe-keys          120
@@ -148,7 +149,7 @@
               (is (= (= 120 limit) (= :ordered-count (:aggregation agg)))))))
         ;; A more expensive membership build can still avoid replay.
         (binding [c/magic-cost-hash-join 100.0
-                  q/*plan-cache* (LRUCache. 16)]
+                  pc/*plan-cache* (LRUCache. 16)]
           (let [report (explain form)
                 [_ scan semi] (:alternatives
                                 (decision report :initial-producers))]
@@ -165,7 +166,7 @@
         ;; A materialized lookup can remove the ordered alternative. The
         ;; sort still sees only the 20 teams, never the 1440 witnesses.
         (binding [c/init-exec-size-threshold 1000
-                  q/*plan-cache* (LRUCache. 16)]
+                  pc/*plan-cache* (LRUCache. 16)]
           (let [report (explain form)]
             (is (= expected (:result report)))
             (is (= (* 20.0 (/ (Math/log 20.0) (Math/log 2.0)))

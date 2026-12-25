@@ -67,8 +67,6 @@
        :membership-hash membership-hash
        :voters          (vec (sort peer-ids))})))
 
-(def atomic-move-replace-existing-paths! u/atomic-replace-path!)
-
 (defn move-replace-existing!
   [^String from ^String to move-paths!]
   (let [from-path (Paths/get from (make-array String 0))

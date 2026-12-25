@@ -509,20 +509,116 @@
          (max 0 (store/read-kv-info-lsn kv-store c/wal-local-payload-lsn))]))
     [0 0]))
 
-(defn bootstrap-ha-follower-from-snapshot*
-  [{:keys [normalize-ha-bootstrap-retry-state
-           ha-local-store-reopen-info
-           fetch-ha-endpoint-snapshot-copy!
-           validate-ha-snapshot-copy!
-           install-ha-local-snapshot!
-           explicit-raw-local-kv-store
-           raw-local-kv-store
+(defn- snapshot-replay-bounds
+  [lease manifest local-snapshot-lsn local-payload-lsn]
+  ;; Only the payload proves which rows are queryable. A copied WAL
+  ;; can be ahead of it, and the authority lease can lag behind it.
+  (let [floor    (long local-payload-lsn)
+        tail     (max 0 (long (or (:txlog-last-applied-lsn manifest) 0)))
+        target   (hu/long-max2 floor
+                               (cap-lsn-to-authority
+                                 lease (hu/long-max2 floor tail)))
+        manifest-lsn
+        (max tail
+             (long (or (:snapshot-last-applied-lsn manifest) 0))
+             (long (or (:payload-last-applied-lsn manifest) 0))
+             (long (or (:install-last-applied-lsn manifest) 0)))]
+    {:snapshot-last-applied-lsn          target
+     :local-snapshot-last-applied-lsn    local-snapshot-lsn
+     :local-payload-last-applied-lsn     local-payload-lsn
+     :materialized-floor-lsn             floor
+     :manifest-install-last-applied-lsn  manifest-lsn
+     :manifest                           manifest}))
+
+(defn- resume-follower!
+  [sync-ha-follower-batch db-name state lease endpoint now-ms
+   {:keys [installed-last-applied-lsn resume-next-lsn] :as progress}]
+  (try
+    (let [result (sync-ha-follower-batch db-name state lease resume-next-lsn
+                                         now-ms)]
+      {:ok?   true
+       :state (assoc (:state result)
+                     :ha-follower-last-bootstrap-ms now-ms
+                     :ha-follower-bootstrap-source-endpoint endpoint
+                     :ha-follower-bootstrap-snapshot-last-applied-lsn
+                     installed-last-applied-lsn)})
+    (catch Exception e
+      {:ok?   false
+       :state state
+       :error {:error   (or (:error (ex-data e))
+                            :ha/follower-snapshot-resume-failed)
+               :message (ex-message e)
+               :data    (merge (ex-data e) progress)}})))
+
+(defn- reconcile-and-resume!
+  [{:keys [explicit-raw-local-kv-store raw-local-kv-store
            read-ha-local-snapshot-current-lsn
-           reconcile-ha-installed-snapshot-state
-           persist-ha-local-applied-lsn!
-           note-ha-bootstrap-installed-state
-           apply-ha-follower-record!
+           reconcile-ha-installed-snapshot-state apply-ha-follower-record!
+           persist-ha-local-applied-lsn! note-ha-bootstrap-installed-state
            sync-ha-follower-batch]}
+   db-name installed endpoint lease manifest required-lsn now-ms]
+  (let [kv-store (or explicit-raw-local-kv-store raw-local-kv-store)
+        [snapshot-lsn payload-lsn]
+        (store/with-ha-local-store-read
+          #(installed-snapshot-lsns (kv-store installed)
+                                    read-ha-local-snapshot-current-lsn))
+        bounds   (snapshot-replay-bounds lease manifest snapshot-lsn
+                                         payload-lsn)
+        {:keys [state installed-lsn replayed-last-term] :as replay}
+        (reconcile-installed-snapshot-state
+          reconcile-ha-installed-snapshot-state installed
+          (:materialized-floor-lsn bounds) (:snapshot-last-applied-lsn bounds)
+          apply-ha-follower-record!)
+        persisted (persist-ha-local-applied-lsn! state installed-lsn)
+        current
+        (cond-> (note-ha-bootstrap-installed-state
+                  state installed-lsn endpoint installed-lsn now-ms persisted)
+          replayed-last-term
+          (assoc :ha-follower-last-applied-term replayed-last-term))
+        progress (assoc bounds
+                        :installed-last-applied-lsn installed-lsn
+                        :resume-next-lsn (unchecked-inc (long installed-lsn))
+                        :replay replay)]
+    (if (< (long installed-lsn) (long required-lsn))
+      {:ok?   false
+       :state current
+       :error {:error   :ha/follower-snapshot-installed-too-stale
+               :message (str "HA snapshot copy installed below the required "
+                             "follower floor")
+               :data    (assoc progress :required-lsn (long required-lsn))}}
+      (resume-follower! sync-ha-follower-batch db-name current lease endpoint
+                        now-ms progress))))
+
+(defn- try-snapshot-source!
+  [{:keys [fetch-ha-endpoint-snapshot-copy! validate-ha-snapshot-copy!
+           install-ha-local-snapshot!]
+    :as   deps}
+   db-name current endpoint lease required-lsn now-ms]
+  (let [dir (u/tmp-dir (str "ha-snapshot-copy-" (UUID/randomUUID)))]
+    (try
+      (let [{:keys [copy-meta]}
+            (fetch-ha-endpoint-snapshot-copy! db-name current endpoint dir)
+            manifest (validate-ha-snapshot-copy! db-name current endpoint dir
+                                                 copy-meta required-lsn)
+            result   (install-ha-local-snapshot! current dir)]
+        (if (:ok? result)
+          (reconcile-and-resume! deps db-name (:state result) endpoint lease
+                                 manifest required-lsn now-ms)
+          {:ok? false :state (:state result) :error (:error result)}))
+      (catch Exception e
+        {:ok?   false
+         :state current
+         :error {:error   (or (:error (ex-data e))
+                              :ha/follower-snapshot-bootstrap-failed)
+                 :message (ex-message e)
+                 :data    (ex-data e)}})
+      (finally
+        (when (u/file-exists dir)
+          (u/delete-files dir))))))
+
+(defn bootstrap-ha-follower-from-snapshot*
+  [{:keys [normalize-ha-bootstrap-retry-state ha-local-store-reopen-info]
+    :as   deps}
    db-name m lease source-order next-lsn now-ms]
   (let [required-lsn          (cap-lsn-to-authority
                                 lease
@@ -549,244 +645,9 @@
            current-reopen-info (or
                                  (ha-local-store-reopen-info current-m)
                                  current-reopen-info)
-           snapshot-dir        (u/tmp-dir
-                                 (str
-                                   "ha-snapshot-copy-"
-                                   (UUID/randomUUID)))
            attempt
-           (try
-             (let [{:keys [copy-meta]}
-                   (fetch-ha-endpoint-snapshot-copy!
-                     db-name
-                     current-m
-                     source-endpoint
-                     snapshot-dir)
-
-                   manifest
-                   (validate-ha-snapshot-copy!
-                     db-name
-                     current-m
-                     source-endpoint
-                     snapshot-dir
-                     copy-meta
-                     required-lsn)
-
-                   install-res
-                   (install-ha-local-snapshot! current-m snapshot-dir)]
-               (if (:ok? install-res)
-                 (let [installed-state (:state install-res)
-                       installed-raw-local-kv-store
-                       (or explicit-raw-local-kv-store raw-local-kv-store)
-
-                       [local-snapshot-lsn local-payload-lsn]
-                       (store/with-ha-local-store-read
-                         #(installed-snapshot-lsns
-                            (installed-raw-local-kv-store installed-state)
-                            read-ha-local-snapshot-current-lsn))
-
-                       manifest-snapshot-lsn
-                       (long
-                         (max
-                           0
-                           (long
-                             (or
-                               (:snapshot-last-applied-lsn
-                                 manifest)
-                               0))))
-
-                       manifest-payload-lsn
-                       (long
-                         (max
-                           0
-                           (long
-                             (or
-                               (:payload-last-applied-lsn
-                                 manifest)
-                               0))))
-
-                       manifest-txlog-lsn
-                       (long
-                         (max
-                           0
-                           (long
-                             (or
-                               (:txlog-last-applied-lsn
-                                 manifest)
-                               0))))
-
-                       manifest-install-lsn
-                       (long
-                         (max
-                           manifest-snapshot-lsn
-                           manifest-payload-lsn
-                           manifest-txlog-lsn
-                           (long
-                             (or
-                               (:install-last-applied-lsn
-                                 manifest)
-                               0))))
-
-                       materialized-floor-lsn
-                       ;; The copied WAL tail can be ahead of the copied
-                       ;; datalog payload. Snapshot markers are retention
-                       ;; floors; only the local payload marker proves what
-                       ;; is already queryable.
-                       (long local-payload-lsn)
-
-                       install-target-lsn
-                       ;; The authority lease can lag a leader's copied
-                       ;; snapshot metadata. Never clamp the installed floor
-                       ;; below rows already materialized in the copied
-                       ;; payload, or bootstrap will try to replay records
-                       ;; that are already queryable in the snapshot.
-                       (hu/long-max2
-                         materialized-floor-lsn
-                         (cap-lsn-to-authority
-                           lease
-                           (hu/long-max2
-                             materialized-floor-lsn
-                             manifest-txlog-lsn)))
-
-                       {:keys [state installed-lsn replayed-last-term]
-                        :as   replay}
-                       (reconcile-installed-snapshot-state
-                         reconcile-ha-installed-snapshot-state
-                         installed-state
-                         materialized-floor-lsn
-                         install-target-lsn
-                         apply-ha-follower-record!)
-
-                       persisted-installed-lsn
-                       (persist-ha-local-applied-lsn!
-                         state
-                         installed-lsn)
-
-                       installed-state
-                       (cond->
-                         (note-ha-bootstrap-installed-state
-                           state
-                           installed-lsn
-                           source-endpoint
-                           installed-lsn
-                           now-ms
-                           persisted-installed-lsn)
-                         replayed-last-term
-                         (assoc
-                           :ha-follower-last-applied-term
-                           replayed-last-term))]
-                   (if (< (long installed-lsn) (long required-lsn))
-                     {:ok? false
-                      :state installed-state
-                      :error
-                      {:error :ha/follower-snapshot-installed-too-stale
-                       :message
-                       (clojure.core/str
-                         "HA snapshot copy installed below the required "
-                         "follower floor")
-
-                       :data
-                       {:required-lsn
-                        (long required-lsn)
-
-                        :snapshot-last-applied-lsn
-                        install-target-lsn
-
-                        :local-snapshot-last-applied-lsn
-                        local-snapshot-lsn
-
-                        :local-payload-last-applied-lsn
-                        local-payload-lsn
-
-                        :materialized-floor-lsn
-                        materialized-floor-lsn
-
-                        :manifest-install-last-applied-lsn
-                        manifest-install-lsn
-
-                        :installed-last-applied-lsn
-                        installed-lsn
-
-                        :resume-next-lsn
-                        (unchecked-inc (long installed-lsn))
-
-                        :manifest manifest
-                        :replay replay}}}
-                     (try
-                       (let
-                         [sync-res (sync-ha-follower-batch
-                                     db-name
-                                     installed-state
-                                     lease
-                                     (unchecked-inc (long installed-lsn))
-                                     now-ms)
-                          next-state
-                          (->
-                            (:state sync-res)
-                            (assoc
-                              :ha-follower-last-bootstrap-ms
-                              now-ms
-
-                              :ha-follower-bootstrap-source-endpoint
-                              source-endpoint
-
-                              :ha-follower-bootstrap-snapshot-last-applied-lsn
-                              installed-lsn))]
-                         {:ok?   true
-                          :state next-state})
-                       (catch Exception e
-                         {:ok? false
-                          :state installed-state
-                          :error
-                          {:error
-                           (or
-                             (:error (ex-data e))
-                             :ha/follower-snapshot-resume-failed)
-
-                           :message (ex-message e)
-                           :data
-                           (merge
-                             (or (ex-data e) {})
-                             {:snapshot-last-applied-lsn
-                              install-target-lsn
-
-                              :local-snapshot-last-applied-lsn
-                              local-snapshot-lsn
-
-                              :local-payload-last-applied-lsn
-                              local-payload-lsn
-
-                              :materialized-floor-lsn
-                              materialized-floor-lsn
-
-                              :manifest-install-last-applied-lsn
-                              manifest-install-lsn
-
-                              :installed-last-applied-lsn
-                              installed-lsn
-
-                              :resume-next-lsn
-                              (unchecked-inc
-                                (long installed-lsn))
-
-                              :manifest manifest
-                              :replay replay})}}))))
-                 {:ok?   false
-                  :state (:state install-res)
-                  :error (:error install-res)}))
-             (catch Exception e
-               {:ok? false
-                :state current-m
-                :error
-                {:error
-                 (or
-                   (:error (ex-data e))
-                   :ha/follower-snapshot-bootstrap-failed)
-
-                 :message (ex-message e)
-                 :data (ex-data e)}})
-             (finally
-               (when (u/file-exists snapshot-dir)
-                 (u/delete-files snapshot-dir))))]
+           (try-snapshot-source! deps db-name current-m source-endpoint
+                                 lease required-lsn now-ms)]
           (if (:ok? attempt)
             attempt
             (let [next-m           (normalize-ha-bootstrap-retry-state

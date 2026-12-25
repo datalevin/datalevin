@@ -21,8 +21,7 @@
    [java.io File IOException]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel FileLock OverlappingFileLockException]
-   [java.nio.file Files Path StandardCopyOption StandardOpenOption LinkOption
-    AtomicMoveNotSupportedException]
+   [java.nio.file Files Path StandardOpenOption LinkOption]
    [java.nio.file.attribute BasicFileAttributes]))
 
 (def ^:private segment-pattern #"^segment-(\d{16})\.wal$")
@@ -778,15 +777,7 @@
   [^String tmp-path ^String final-path]
   (let [^Path src (.toPath (io/file tmp-path))
         ^Path dst (.toPath (io/file final-path))]
-    (try
-      (Files/move src dst
-                  (into-array StandardCopyOption
-                              [StandardCopyOption/REPLACE_EXISTING
-                               StandardCopyOption/ATOMIC_MOVE]))
-      (catch AtomicMoveNotSupportedException _
-        (Files/move src dst
-                    (into-array StandardCopyOption
-                                [StandardCopyOption/REPLACE_EXISTING]))))
+    (u/atomic-move-or-fallback! src dst {:replace-existing? true})
     (force-parent-directory! final-path)
     final-path))
 

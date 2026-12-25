@@ -18,7 +18,9 @@
             txlog-config-enabled? txlog-rollout-mode]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.meta :as tmeta]
+   [datalevin.txlog.sync :as sync]
    [datalevin.util :as u :refer [nonneg-long]]))
 
 (defn- lmdb-sync-interval-ms
@@ -131,7 +133,7 @@
 (defn txlog-watermarks-map
   [lmdb state]
   (let [sync-state
-        (txlog/sync-manager-state (:sync-manager state))
+        (sync/manager-state (:sync-manager state))
         vec-summary                       (txlog-vector-checkpoint-summary lmdb)
         rollout-mode                      (txlog-rollout-mode lmdb)
         write-path-enabled?               (= :active rollout-mode)
@@ -238,7 +240,7 @@
          :read-only? true
          :write-path-enabled? false
          :dir dir
-         :durability-profile (txlog/durability-profile info)
+         :durability-profile (tcfg/durability-profile info)
          :last-committed-lsn applied
          :last-applied-lsn applied
          :last-durable-lsn (long (or (:last-durable-lsn meta) 0))})

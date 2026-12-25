@@ -6,6 +6,7 @@
    [datalevin.core :as d]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u]
    [jsonista.core :as json]
@@ -71,7 +72,7 @@
                    (let [result
                          (binding [q/*cache?* false
                                    cache/*cache?* false
-                                   q/*plan-cache* (LRUCache. 20)
+                                   pc/*plan-cache* (LRUCache. 20)
                                    u/*reservoir-sampling-seed* optimizer-seed
                                    timeout/*deadline*
                                    (timeout/to-deadline timeout-ms)

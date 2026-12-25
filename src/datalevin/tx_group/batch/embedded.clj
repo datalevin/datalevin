@@ -22,6 +22,7 @@
    [datalevin.tx-group.failure :as failure]
    [datalevin.txlog :as wal]
    [datalevin.txlog.append :as append]
+   [datalevin.txlog.config :as tcfg]
    [datalevin.txlog.writer-lock :as writer])
   (:import
    [datalevin.binding.cpp Rtx]
@@ -174,428 +175,291 @@
                      (throw e))))]
       (try (execute! b) (finally (writer/leave! lock))))))
 
+(defn- collector-limits [info]
+  ;; Production bounds request count only. The allowance covers controls,
+  ;; excluding payload preparation, WAL bodies and results. See doc/wal.md.
+  (let [requested (or (:write-batch-size info) (tcfg/group-commit info))
+        maximum   (:max-requests charge/default-limits)
+        size      (max 1 (min (long maximum) (long requested)))]
+    (assoc (charge/resolve-limits {:write-batch-size size})
+           :rmw-allowance-bytes charge/request-control-bundle)))
+
+(defn- ensure-writer-ready! [hooks wdb]
+  ;; The opener owns flags and scheduler startup. Keep recovery as a
+  ;; fallback, but validate the payload floor in every acquired writer.
+  (when-not (:txlog-recovered? @(i/kv-info wdb))
+    (kv/ensure-txlog-ready! wdb false))
+  (kvtx/align-runtime-txlog-payload-floor! wdb true)
+  (when-let [native-view! (:native-view! hooks)]
+    (native-view! wdb)))
+
+(defn- before-append! [b]
+  (let [term (:ha-term (batch/context (batch/batch-at b 0)))]
+    (dotimes [idx (batch/batch-count b)]
+      (let [d (batch/batch-at b idx)]
+        (when-not (= term (:ha-term (batch/context d)))
+          (application-error!
+            (ex-info "Cannot combine writes from different HA terms"
+                     {:error :ha/write-rejected
+                      :reason :leadership-changed
+                      :retryable? true})))
+        (when (or (:storage-staged? (batch/data d))
+                  (seq (:rows (batch/data d))))
+          (when-let [before (:before-append! (batch/context d))]
+            (try
+              (before)
+              (catch Throwable t (application-error! t)))))))))
+
+(defn- write-metadata! [state metadata wdb token]
+  (vreset! metadata (kvtx/write-batch-commit-metadata! wdb state token)))
+
+(defn- publish-commit! [state metadata hooks b]
+  (kvtx/finish-batch-commit! state @metadata)
+  (dotimes [idx (batch/batch-count b)]
+    (when-let [info (:append-info (batch/context (batch/batch-at b idx)))]
+      (vreset! info (:append-res @metadata))))
+  (vreset! metadata nil)
+  (when-let [committed! (:committed! hooks)]
+    (committed! b)))
+
+(defn- embedded-executor
+  [raw info state hooks scratch collector ^AtomicBoolean closing metadata]
+  (factory/executor
+    state raw
+    {:execution-profile (if (:datalog? hooks) :datalog-rmw :kv-rmw)
+     :runtime-control
+     (merge kvtx/txlog-append-hooks
+            {:check-admission! #(when-not (.get closing)
+                                  (when @collector
+                                    (batch/check-serving! @collector)))
+             :on-failure!      #(when @collector (batch/fence! @collector %))})
+     :native-opts
+     (cond-> {:write-metadata! #(write-metadata! state metadata %1 %2)}
+       (and (:datalog? hooks)
+            (not (:ha-mode @info)))
+       (assoc :install-commit-gate!
+              (fn [wdb gate]
+                (let [^Rtx rtx @(l/write-txn wdb)]
+                  (.setCommitGate ^Txn (.-txn rtx) gate)))))
+     :rmw-opts
+     {:charge-fn           (fn [_ _])
+      :finish-preparation! (:finish-preparation! hooks)
+      :storage-rows!       (:storage-rows! hooks)
+      :storage-tail!       (:storage-tail! hooks)
+      :before-batch!       (:before-batch! hooks)
+      :before-body!        (:before-body! hooks)
+      :ensure-body-ready!  #(ensure-writer-ready! hooks %)
+      :application-error!  application-error!
+      :before-append!      before-append!
+      :prepare-rows!
+      (fn [raw descriptor name txs kt vt]
+        (prepare raw name txs kt vt
+                 (:datalog-prepare? (batch/context descriptor)) scratch))
+      :encode-body         #(wal/prepare-append-body %1 %2)
+      :committed!
+      (fn [b _] (publish-commit! state metadata hooks b))}}))
+
+(defn- execute-batch! [raw hooks run-batch! b]
+  ;; Commit and metadata publication share the admin writer lock.
+  (let [execute (fn []
+                  (locking (l/write-txn raw)
+                    (if-let [wrap (:wrap-execution hooks)]
+                      (wrap #(run-batch! b) b)
+                      (run-batch! b))))]
+    ;; Remote admission takes its semaphore before the native monitor.
+    (if-let [wrap (:wrap-batch! hooks)]
+      (wrap execute b)
+      (execute))))
+
+(defn- close-collector!
+  [raw state ^objects scratch ^AtomicBoolean closing runtime c]
+  ;; An idle writer monitor also coordinates background
+  ;; indexing with close. Reject only an active writer.
+  (when (cpp/native-write-active? raw)
+    (throw (ex-info "Close KV outside its transaction"
+                    {})))
+  (.set closing true)
+  ;; Let the current native transaction establish its
+  ;; outcome before rejecting queued requests, as close
+  ;; did before collector integration.
+  (locking (l/write-txn raw) (batch/close! c))
+  (when-not (batch/await-quiescence! c 30000)
+    (throw
+      (ex-info "Native writer did not stop before close"
+               {:error :txlog/native-close-timeout})))
+  (when-not ((:close! runtime))
+    (throw
+      (ex-info "WAL worker did not stop before close"
+               {:error :txlog/wal-close-timeout})))
+  (try
+    (when @(:healthy? (:sync-manager state))
+      (wal/force-through!
+        state (dec (long @(:next-lsn state))) 0))
+    (finally
+      (aset scratch 0 nil)
+      (i/close-kv raw))))
+
+(defn- check-submission! [check! hooks]
+  (check!)
+  (when-let [check (:check-submission! hooks)] (check)))
+
+(defn- submit-body! [c hooks check! body opts]
+  (check-submission! check! hooks)
+  (let [result     (volatile! nil)
+        completed? (volatile! false)
+        aborted?   (volatile! false)
+        submitter  (Thread/currentThread)
+        ;; The submitter keeps its frame alive. Only a foreign owner
+        ;; needs a binding map and thread-local boxes for dynamic set!.
+        frame      (Var/getThreadBindingFrame)
+        run        (fn [tx]
+                     (vreset! result (body tx))
+                     (vreset! completed? true)
+                     @result)]
+    (try
+      (public/run-body
+        c
+        (fn [tx]
+          (if (identical? submitter (Thread/currentThread))
+            (run tx)
+            (with-bindings (frame-bindings frame) (run tx))))
+        ;; An explicit body can abort after arbitrary caller effects.
+        ;; Isolate it so an abort requires no replay of other requests.
+        (assoc opts :ready? true
+               :context
+               (assoc (merge (:context opts) (caller-context))
+                      :isolated? (or (not (get-in opts
+                                                  [:context :datalog-prepare?]))
+                                     (get-in opts [:context :isolated?]))
+                      ::rmw/explicit-abort? aborted?)))
+      (catch Throwable t
+        ;; Only this request's own abort may return its completed result.
+        (if (and @completed?
+                 @aborted?
+                 (= :txlog/request-aborted (:error (ex-data t))))
+          @result
+          (throw (public-error t)))))))
+
+(defn- prepare-transaction [raw name txs kt vt context]
+  (let [{:keys [rows wal-rows]} (prepare raw name txs kt vt)
+        conditional? (some #(if (instance? KVTxData %)
+                              (seq (.-flags ^KVTxData %))
+                              (.-no-overwrite? ^DatomKVTxData %))
+                           rows)]
+    {:rows rows :state-dependent? (boolean conditional?)
+     :wal-body (when (seq rows) (wal/prepare-append-body wal-rows context))
+     :result :transacted}))
+
+(defn- submit-transaction! [raw c hooks check! name txs kt vt]
+  (check-submission! check! hooks)
+  (if (seq txs)
+    (let [context (caller-context)]
+      (submit! c {:allowance charge/request-control-bundle
+                  :context context
+                  :prepare
+                  (fn [_] (prepare-transaction raw name txs kt vt context))}))
+    :transacted))
+
+(defn- clear-dbi! [raw state c runtime metadata dbi]
+  (public/clear-admin!
+    raw state c (get-in runtime [:worker :wake!])
+    (assoc (i/env-opts raw)
+           :check-retention? false
+           :wal-context {:ha-term kvtx/*commit-payload-ha-term*}
+           :before-append!
+           (fn []
+             (when-let [f cpp/*before-write-commit-fn*]
+               (f {:operation :clear-dbi})))
+           :write-metadata! #(write-metadata! state metadata %1 %2)
+           :committed!
+           (fn [token]
+             (kvtx/finish-batch-commit! state @metadata)
+             (vreset! metadata nil)
+             (when-let [f kvtx/*after-txlog-append-fn*]
+               (f {:operation :clear-dbi
+                   :txlog-lsn (append/last-lsn token)}))))
+    dbi))
+
+(defn- embedded-control
+  [raw state c runtime metadata hooks check! close!]
+  {:embedded? true :server? (:server? hooks)
+   :datalog-context (:context hooks)
+   :direct-write? (fn [] (and (:server? hooks)
+                              kv/*server-write-slot-held?*))
+   :collector c :body! #(submit-body! c hooks check! %1 %2)
+   :close! close! :check! check!
+   :update!
+   (fn [op]
+     (check-submission! check! hooks)
+     (submit! c {:op op :context (assoc (caller-context)
+                                        :kv-update? true)}))
+   :internal-body!
+   (fn [op context]
+     (check-submission! check! hooks)
+     (submit! c
+              {:op op :context (merge context (caller-context))}))
+   :transact! #(submit-transaction! raw c hooks check! %1 %2 %3 %4)
+   :clear-dbi! #(clear-dbi! raw state c runtime metadata %)
+   :watermarks #(wm/txlog-watermarks raw)
+   :last-applied-lsn #(wm/local-applied-lsn raw)
+   :force! #(kvtx/with-write-txn-lock-before-runtime-txlog-state
+              raw (fn [] (assoc (kvtx/txlog-force-sync! state)
+                                :watermarks
+                                (wm/txlog-watermarks-map
+                                  raw state))))
+   :snapshot!
+     #(kvtx/with-write-txn-lock-before-runtime-txlog-state
+        raw (fn [] (snapshot/create-snapshot-now! raw)))
+   :snapshots #(snapshot/list-snapshot-entries raw)
+   :scheduler-state #(scheduler/snapshot-scheduler-state-map raw)
+   :unsupported! (fn [op]
+                   (throw
+                     (ex-info
+                       "Operation requires its own transaction"
+                             {:operation op
+                              :outcome :not-committed})))})
+
+(defn- install-collector! [db raw info state hooks]
+  (let [limits    (collector-limits @info)
+        ;; Only serialized native owners use this scratch buffer.
+        scratch   (object-array 1)
+        collector (volatile! nil)
+        closing   (AtomicBoolean.)
+        metadata  (volatile! nil)
+        runtime   (embedded-executor raw info state hooks scratch collector
+                                     closing metadata)
+        run-batch! (cond->> (:executor runtime)
+                     (:writer-lock state) (shared-writer-executor raw))
+        c         (batch/create
+                    #(execute-batch! raw hooks run-batch! %)
+                    {:limits limits :preparation-timeout-ms 0
+                     :collection-delay-nanos (kv/write-batch-delay-nanos raw)})
+        _         (vreset! collector c)
+        _         (batch/initialize-prefix!
+                    c (long @(:meta-last-applied-lsn state)))
+        check!    (fn []
+                    (when (.get closing)
+                      (throw (ex-info "LMDB handle is closed"
+                                      {:type :lmdb/closed})))
+                    (batch/check-serving! c))
+        close!    #(close-collector! raw state scratch closing runtime c)
+        control   (embedded-control raw state c runtime metadata hooks
+                                    check! close!)]
+    (vswap! info assoc :independent-control control :close-independent! close!)
+    (lifecycle/register-shutdown-close! raw #(i/close-kv db))))
+
 (defn attach!
   "Install the data collector once on an existing embedded WAL handle."
   ([db] (attach! db nil))
   ([db hooks]
-  (let [raw   (kv/raw-lmdb db)
-        info  (i/kv-info raw)
-        state (wal/state raw)]
-    (when (and (not *defer-attachment?*)
-               state
-               (or (not (:ha-mode @info)) (:server? hooks))
-               (or (:datalog? hooks) (not (i/dbi-opts raw c/eav))))
-      (locking info
-        (when-not (:independent-control @info)
-          (let [limits  (assoc (charge/resolve-limits
-                                {:write-batch-size
-                                 (max
-                                   1
-                                   (min
-                                     (long
-                                       (:max-requests charge/default-limits))
-                                     (long
-                                       (or
-                                         (:write-batch-size
-                                           @info)
-                                         (wal/group-commit
-                                           @info)))))})
-                               ;; Production bounds request count only. Charges
-                               ;; cover controls, excluding payload preparation,
-                               ;; WAL bodies and results. Byte-limit options are
-                               ;; validated by the opener, but not applied here.
-                               ;; Preserve accepted input sizes and body
-                               ;; timeouts;
-                               ;; see doc/wal.md for the memory limitation.
-                               :rmw-allowance-bytes
-                               charge/request-control-bundle)
-                ;; Collector execution serializes native owners. Caller-side
-                ;; preparation never touches this reusable value buffer.
-                scratch (object-array 1)
-                collector
-                (volatile! nil)
-                closing (AtomicBoolean.)
-                metadata
-                (volatile! nil)
-                runtime (factory/executor
-                          state raw
-                          {:execution-profile (if (:datalog? hooks) :datalog-rmw
-                                                :kv-rmw)
-                           :runtime-control
-                           (merge kvtx/txlog-append-hooks
-                           {:check-admission! #(when-not (.get closing)
-                                                 (when @collector
-                                                   (batch/check-serving!
-                                                     @collector)))
-                            :on-failure! #(when @collector
-                                           (batch/fence! @collector %))})
-                           :native-opts
-                           (cond-> {:write-metadata!
-                                    (fn [wdb token]
-                                      (vreset!
-                                        metadata
-                                        (kvtx/write-batch-commit-metadata!
-                                          wdb
-                                          state
-                                          token)))}
-                             (and (:datalog? hooks)
-                                  (not (:ha-mode @info)))
-                             (assoc :install-commit-gate!
-                                    (fn [wdb gate]
-                                      (let [^Rtx rtx @(l/write-txn wdb)]
-                                        (.setCommitGate ^Txn (.-txn rtx)
-                                                        gate)))))
-                           :rmw-opts
-                           {:charge-fn (fn [_ _])
-                            :finish-preparation! (:finish-preparation! hooks)
-                            :storage-rows! (:storage-rows! hooks)
-                            :storage-tail! (:storage-tail! hooks)
-                            :before-batch! (:before-batch! hooks)
-                            :before-body! (:before-body! hooks)
-                            :ensure-body-ready!
-                            (fn [wdb]
-                              ;; The opener owns flags and
-                              ;; scheduler startup.
-                              ;; Keep recovery as a
-                              ;; fallback, but validate the
-                              ;; payload floor in every
-                              ;; acquired writer.
-                              (when-not
-                                (:txlog-recovered?
-                                  @(i/kv-info wdb))
-                                (kv/ensure-txlog-ready!
-                                  wdb
-                                  false))
-                              (kvtx/align-runtime-txlog-payload-floor!
-                                wdb
-                                true)
-                              (when-let [native-view!
-                                         (:native-view!
-                                           hooks)]
-                                (native-view! wdb)))
-
-                            :application-error! application-error!
-                            :before-append!
-                            (fn [b]
-                              (let [term (:ha-term
-                                           (batch/context
-                                             (batch/batch-at
-                                               b
-                                               0)))]
-                                (dotimes [idx (batch/batch-count
-                                                b)]
-                                  (let [d (batch/batch-at
-                                            b
-                                            idx)]
-                                    (when-not
-                                      (=
-                                        term
-                                        (:ha-term
-                                          (batch/context d)))
-                                      (application-error!
-                                        (ex-info
-                                          (clojure.core/str
-                                            "Cannot combine writes from "
-                                            "different HA terms")
-                                          {:error :ha/write-rejected
-                                           :reason :leadership-changed
-                                           :retryable?
-                                           true})))
-                                    (when
-                                      (or
-                                        (:storage-staged?
-                                          (batch/data d))
-                                        (seq
-                                          (:rows
-                                            (batch/data
-                                              d))))
-                                      (when-let [before
-                                                 (:before-append!
-                                                   (batch/context d))]
-                                        (try
-                                          (before)
-                                          (catch Throwable t
-                                            (application-error!
-                                              t)))))))))
-
-                            :prepare-rows!
-                            (fn [raw descriptor name txs kt vt]
-                              (prepare
-                                raw
-                                name
-                                txs
-                                kt
-                                vt
-                                (:datalog-prepare?
-                                  (batch/context
-                                    descriptor))
-                                scratch))
-
-                            :encode-body #(wal/prepare-append-body %1 %2)
-                            :committed!
-                            (fn [b _]
-                              (kvtx/finish-batch-commit!
-                                state
-                                @metadata)
-                              (dotimes [idx (batch/batch-count b)]
-                                (when-let [info (:append-info
-                                                  (batch/context
-                                                    (batch/batch-at
-                                                      b
-                                                      idx)))]
-                                  (vreset!
-                                    info
-                                    (:append-res @metadata))))
-                              (vreset! metadata nil)
-                              (when-let [committed! (:committed!
-                                                      hooks)]
-                                (committed! b)))}})
-                run-batch! (cond->> (:executor runtime)
-                             (:writer-lock state) (shared-writer-executor raw))
-                c
-                (batch/create (fn [b]
-                                ;; Native commit and existing metadata cache
-                                ;; publication share the same writer lock as
-                                ;; standalone admin/manual transactions.
-                                (let [execute (fn []
-                                                (locking (l/write-txn raw)
-                                                  (if-let [wrap
-                                                           (:wrap-execution
-                                                             hooks)]
-                                                    (wrap #(run-batch! b) b)
-                                                    (run-batch! b))))]
-                                  ;; Server admission precedes the native
-                                  ;; monitor; explicit remote transactions
-                                  ;; acquire their semaphore in that order.
-                                  (if-let [wrap (:wrap-batch! hooks)]
-                                    (wrap execute b)
-                                    (execute))))
-                              {:limits limits :preparation-timeout-ms 0
-                               :collection-delay-nanos
-                                 (kv/write-batch-delay-nanos raw)})
-                _       (vreset! collector c)
-                _       (batch/initialize-prefix!
-                          c (long @(:meta-last-applied-lsn state)))
-                check!  (fn []
-                          (when (.get closing)
-                            (throw (ex-info "LMDB handle is closed"
-                                            {:type :lmdb/closed})))
-                          (batch/check-serving! c))
-                close!  (fn []
-                          ;; An idle writer monitor also coordinates background
-                          ;; indexing with close. Reject only an active writer.
-                          (when (cpp/native-write-active? raw)
-                            (throw (ex-info "Close KV outside its transaction"
-                                            {})))
-                          (.set closing true)
-                          ;; Let the current native transaction establish its
-                          ;; outcome before rejecting queued requests, as close
-                          ;; did before collector integration.
-                          (locking (l/write-txn raw) (batch/close! c))
-                          (when-not (batch/await-quiescence! c 30000)
-                            (throw
-                              (ex-info "Native writer did not stop before close"
-                                       {:error :txlog/native-close-timeout})))
-                          (when-not ((:close! runtime))
-                            (throw
-                              (ex-info "WAL worker did not stop before close"
-                                       {:error :txlog/wal-close-timeout})))
-                          (try
-                            (when @(:healthy? (:sync-manager state))
-                              (wal/force-through!
-                                state (dec (long @(:next-lsn state))) 0))
-                            (finally
-                              (aset scratch 0 nil)
-                              (i/close-kv raw))))
-                body!
-                (fn [body opts]
-                  (check!)
-                  (when-let [check-submission! (:check-submission! hooks)]
-                    (check-submission!))
-                  (let [result     (volatile! nil)
-                        completed? (volatile! false)
-                        aborted?   (volatile! false)
-                        submitter  (Thread/currentThread)
-                        ;; The blocking submitter keeps its frame alive.
-                        ;; Only foreign owners need a binding map and
-                        ;; thread-local boxes for dynamic set!.
-                        frame      (Var/getThreadBindingFrame)
-                        run        (fn [tx]
-                                     (vreset! result (body tx))
-                                     (vreset! completed? true)
-                                     @result)]
-                    (try (public/run-body
-                           c
-                           (fn [tx]
-                             (if
-                               (identical?
-                                 submitter
-                                 (Thread/currentThread))
-                               (run tx)
-                               (with-bindings
-                                 (frame-bindings frame)
-                                 (run tx))))
-                           (assoc
-                             opts
-                             :ready?  true
-                             :context
-                             (assoc
-                               (merge
-                                 (:context opts)
-                                 (caller-context))
-                               ;; Explicit bodies
-                               ;; can abort after
-                               ;; arbitrary
-                               ;; caller effects.
-                               ;; Give them their
-                               ;; own native
-                               ;; outcome without
-                               ;; replaying the
-                               ;; body or
-                               ;; cancelling
-                               ;; unrelated
-                               ;; queued
-                               ;; requests.
-                               ;; Both local and
-                               ;; server Datalog
-                               ;; preparation
-                               ;; mark internal
-                               ;; requests,
-                               ;; independently
-                               ;; of
-                               ;; how pending
-                               ;; scalar datoms
-                               ;; are drained.
-                               :isolated?
-                               (or
-                                 (not
-                                   (get-in
-                                     opts
-                                     [:context :datalog-prepare?]))
-                                 (get-in
-                                   opts
-                                   [:context
-                                    :isolated?]))
-
-                               ::rmw/explicit-abort?
-                               aborted?)))
-                         (catch Throwable t
-                           ;; A peer can abort after this body finishes.
-                           ;; Only this request's own abort may return its
-                           ;; body result when the shared batch rolls
-                           ;; back.
-                           (if (and @completed?
-                                    @aborted?
-                                    (= :txlog/request-aborted
-                                       (:error (ex-data t))))
-                             @result (throw (public-error t)))))))
-                control
-                {:embedded? true :server? (:server? hooks)
-                 :datalog-context (:context hooks)
-                 :direct-write? (fn [] (and (:server? hooks)
-                                            kv/*server-write-slot-held?*))
-                 :collector c :body! body! :close! close! :check! check!
-                 :update!
-                 (fn [op]
-                   (check!)
-                   (when-let [check-submission! (:check-submission! hooks)]
-                     (check-submission!))
-                   (submit! c {:op op :context (assoc (caller-context)
-                                                      :kv-update? true)}))
-                 :internal-body!
-                 (fn [op context]
-                   (check!)
-                   (when-let [check-submission! (:check-submission! hooks)]
-                     (check-submission!))
-                   (submit! c
-                            {:op op :context (merge context (caller-context))}))
-                 :transact!
-                 (fn [name txs kt vt]
-                   (check!)
-                   (when-let [check-submission! (:check-submission! hooks)]
-                     (check-submission!))
-                   (if (seq txs)
-                     (let [context (caller-context)]
-                       (submit!
-                         c {:allowance charge/request-control-bundle
-                            :context context
-                            :prepare
-                            (fn [_]
-                              (let [{:keys [rows wal-rows]}
-                                    (prepare raw name
-                                             txs kt vt)
-                                    conditional? (boolean
-                                                   (some
-                                                     #(if (instance? KVTxData %)
-                                                        (seq
-                                                          (.-flags ^KVTxData %))
-                                                        (.-no-overwrite?
-                                                          ^DatomKVTxData %))
-                                                     rows))]
-                                {:rows rows :state-dependent? conditional?
-                                 :wal-body (when (seq rows)
-                                             (wal/prepare-append-body
-                                               wal-rows context))
-                                 :result :transacted}))}))
-                     :transacted))
-                 :clear-dbi! #(public/clear-admin!
-                                raw
-                                state
-                                c
-                                (get-in
-                                  runtime
-                                  [:worker :wake!])
-                                (assoc
-                                  (i/env-opts raw)
-                                  :check-retention? false
-                                  :wal-context
-                                  {:ha-term kvtx/*commit-payload-ha-term*}
-
-                                  :before-append!
-                                  (fn []
-                                    (when-let [f cpp/*before-write-commit-fn*]
-                                      (f {:operation :clear-dbi})))
-
-                                  :write-metadata!
-                                  (fn [wdb token]
-                                    (vreset!
-                                      metadata
-                                      (kvtx/write-batch-commit-metadata!
-                                        wdb
-                                        state
-                                        token)))
-
-                                  :committed!
-                                  (fn [token]
-                                    (kvtx/finish-batch-commit! state @metadata)
-                                    (vreset!
-                                      metadata
-                                      nil)
-                                    (when-let
-                                      [f kvtx/*after-txlog-append-fn*]
-                                      (f
-                                        {:operation :clear-dbi
-                                         :txlog-lsn (append/last-lsn token)}))))
-                                %)
-                 :watermarks #(wm/txlog-watermarks raw)
-                 :last-applied-lsn #(wm/local-applied-lsn raw)
-                 :force! #(kvtx/with-write-txn-lock-before-runtime-txlog-state
-                            raw (fn [] (assoc (kvtx/txlog-force-sync! state)
-                                              :watermarks
-                                              (wm/txlog-watermarks-map
-                                                raw state))))
-                 :snapshot!
-                   #(kvtx/with-write-txn-lock-before-runtime-txlog-state
-                      raw (fn [] (snapshot/create-snapshot-now! raw)))
-                 :snapshots #(snapshot/list-snapshot-entries raw)
-                 :scheduler-state #(scheduler/snapshot-scheduler-state-map raw)
-                 :unsupported! (fn [op]
-                                 (throw
-                                   (ex-info
-                                     "Operation requires its own transaction"
-                                           {:operation op
-                                            :outcome :not-committed})))}]
-            (vswap! info assoc :independent-control control
-                    :close-independent! close!)
-            (lifecycle/register-shutdown-close! raw #(i/close-kv db))))))
-    db)))
+   (let [raw   (kv/raw-lmdb db)
+         info  (i/kv-info raw)
+         state (wal/state raw)]
+     (when (and (not *defer-attachment?*)
+                state
+                (or (not (:ha-mode @info)) (:server? hooks))
+                (or (:datalog? hooks) (not (i/dbi-opts raw c/eav))))
+       (locking info
+         (when-not (:independent-control @info)
+           (install-collector! db raw info state hooks))))
+     db)))

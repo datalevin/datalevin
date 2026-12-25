@@ -166,6 +166,439 @@
                           [:const (mapv #(get-in % [1 :value]) args)]]})))))
         sites))))
 
+(defn- external?
+  [{:keys [check! reserve-node! entries-by-source
+           rules-by-name compiler-context] :as ctx}
+   node inherited seen depth]
+  (check!)
+  (when (> (long depth) 128)
+    (fail! :query-source/limit :planning))
+  (reserve-node! 256)
+  (let [source (source-symbol node inherited)]
+    (cond
+      (instance? Pattern node)
+      (do (ensure! (entries-by-source source) :planning)
+        (boolean (:descriptor (entries-by-source source))))
+      (instance? RuleExpr node)
+      (let [name (get-in node [:name :symbol])
+            key  [source name]]
+        (ensure! (rules-by-name name) :planning)
+        ;; Explicit body references already belong to the
+        ;; caller's validated native graph. Their definitions
+        ;; supply headers here; bodies compile separately.
+        (when-not
+          (or (contains? (:rule-relations compiler-context)
+                         key) (contains? @seen key))
+          (vswap! seen conj key)
+          (some #(external? ctx % source seen (inc (long depth)))
+                (mapcat :clauses
+                        (:branches (rules-by-name name))))))
+      (or (instance? Or node) (instance? And node)
+          (instance? Not node))
+      (some #(external? ctx % source seen (inc (long depth)))
+            (:clauses node))
+      :else false)))
+
+(defn- native-core?
+  [{:keys [check! reserve-node! rules-by-name] :as ctx}
+   node inherited stack depth]
+  ;; Positive acyclic native calls can use the same bounded
+  ;; scoped operators as mapped calls. Recursive/negative
+  ;; native programs retain their existing core rule node for
+  ;; the native evaluator's separate controlled-emission gate.
+  (check!)
+  (when (> (long depth) 128)
+    (fail! :query-source/limit :planning))
+  (reserve-node! 256)
+  (let [source (source-symbol node inherited)]
+    (cond
+      (instance? Not node) true
+      (instance? RuleExpr node)
+      (let [name (get-in node [:name :symbol])
+            key  [source name]
+            rule (rules-by-name name)]
+        (ensure! rule :planning)
+        (or (contains? stack key)
+            (some #(native-core? ctx % source (conj stack key)
+                                 (inc (long depth)))
+                  (mapcat :clauses (:branches rule)))))
+      (or (instance? Or node) (instance? And node))
+      (some #(native-core? ctx % source stack (inc (long depth)))
+            (:clauses node))
+      :else false)))
+
+(defn- region!
+  [{:keys [check! reserve-node! regions]}
+   path input-vars live bindings literals inherited]
+  (check!)
+  (reserve-node!
+    (+ 2048 (* 128 (+ (count input-vars) (count live)
+                      (count bindings)))))
+  (let [id (count @regions)]
+    (swap! regions conj
+             {:region-id id :path path :input-vars input-vars
+              :required-vars live
+              :bindings (select-keys bindings input-vars)
+              :literal-vars (set/intersection literals input-vars)
+              :default-source inherited
+              :available-vars input-vars :patterns [] :core-clauses []
+              :empty? false})
+      id))
+
+(defn- add-core!
+  [{:keys [reserve-node! regions]}
+   id node path]
+  (reserve-node! 512)
+  (swap! regions update-in [id :core-clauses] conj
+         {:path path :node node
+          :literal-terms (::literal-terms (meta node))}))
+
+(defn- site!
+  [{:keys [reserve-node! sites]}
+   site]
+  (reserve-node! 2048)
+  (swap! sites conj site))
+
+(defn- bind-pattern-literals [node bindings literals]
+  ;; Preserve the original values for scalar operators and rule heads.
+  (let [literal? (fn [x]
+                   (and (instance? Variable x)
+                        (contains? literals (:symbol x))))
+        terms    (into {} (keep-indexed
+                            (fn [i x]
+                              (when (literal? x) [(:symbol x) i])))
+                       (:pattern node))]
+    (-> node
+        (update :pattern
+                #(mapv (fn [x]
+                         (if (literal? x)
+                           (dp/->Constant (get bindings (:symbol x)))
+                           x)) %))
+        (vary-meta assoc ::literal-terms terms))))
+
+(defn- append-pattern!
+  [{:keys [regions reserve-node!]} id source path branch]
+  (reserve-node! 1024)
+  (swap! regions update-in [id :available-vars]
+         into (contract/variables (:clause branch)))
+  (swap! regions update-in [id :patterns] conj
+         (assoc branch :source-symbol source :origin path)))
+
+(defn- attribute-site!
+  [{:keys [check! node-vars next-occurrence!] :as ctx}
+   id node path source inherited outside bindings literals lowered]
+  (let [child-ids
+        (mapv (fn [i branch]
+                (check!)
+                (let [restored (set (keys (:restore branch)))
+                      live     (set/difference (node-vars node) restored)
+                      child    (region! ctx (conj path :attribute i)
+                                        outside live bindings literals
+                                        inherited)]
+                  (append-pattern! ctx child source path
+                                   (assoc-in branch [:clause :id]
+                                             (next-occurrence!)))
+                  child))
+              (range) (:branches lowered))
+        attr (:attribute-variable lowered)]
+    (site! ctx {:kind :attribute :path path :node node :parent-region id
+                :mode (:mode lowered) :attribute-variable attr
+                :exports (node-vars node)
+                :required-inputs (if (= :dispatch (:mode lowered)) #{attr} #{})
+                :branches child-ids})))
+
+(defn- pattern!
+  [{:keys [runtime entries-by-source next-occurrence! children regions] :as ctx}
+   id node path inherited outside bindings literals]
+  (let [node   (bind-pattern-literals node bindings literals)
+        source (source-symbol node inherited)
+        entry  (entries-by-source source)]
+    (ensure! entry :planning)
+    (if-let [descriptor (:descriptor entry)]
+      (let [terms   (mapv term (:pattern node))
+            clause  {:id (next-occurrence!) :kind :pattern :terms terms}
+            lowered (lowering/lower-captured! runtime descriptor clause
+                                              bindings outside)]
+        (vswap! children conj (:close lowered))
+        (cond
+          (:empty-proof lowered)
+          (do
+            (swap! regions assoc-in [id :empty?] true)
+            (site! ctx {:kind :empty :path path :parent-region id
+                        :proof (:empty-proof lowered)}))
+
+          (= :fixed (:mode lowered))
+          (append-pattern! ctx id source path (first (:branches lowered)))
+
+          :else
+          (attribute-site! ctx id node path source inherited outside
+                           bindings literals lowered)))
+      (add-core! ctx id node path))))
+
+(declare body!)
+
+(defn- rule-arguments [branch args outside bindings literals]
+  (let [head     (head-vars branch)
+        _        (ensure! (= (count head) (count args)) :planning)
+        mapping  (zipmap head args)
+        bound-by (fn [known]
+                   (into #{}
+                         (keep (fn [[v [tag x]]]
+                                 (when (or (= :const tag)
+                                           (and (= :var tag)
+                                                (contains? known x)))
+                                   v)))
+                         mapping))
+        constants
+        (into {}
+              (keep (fn [[v [tag x]]]
+                      (cond
+                        (= :const tag) [v x]
+                        (and (= :var tag)
+                             (contains? bindings x)) [v (get bindings x)])))
+              mapping)]
+    {:head-vars       head
+     :arguments       mapping
+     :required-inputs (into #{} (map :symbol) (get-in branch [:vars :required]))
+     :input-vars      (bound-by outside)
+     :constants       constants
+     :literal-vars    (bound-by literals)}))
+
+(defn- rule-site!
+  [{:keys [rules-by-name compiler-context node-vars regions] :as ctx}
+   id node location inherited source outside bindings literals stack depth]
+  (let [name (get-in node [:name :symbol])
+        rule (rules-by-name name)
+        key  [source name]]
+    (ensure! rule :planning)
+    (if (or (contains? (:rule-relations compiler-context) key)
+            (and (not (external? ctx node inherited (volatile! #{}) 0))
+                 (native-core? ctx node inherited #{} 0)))
+      (add-core! ctx id node location)
+      (do
+        (when (contains? stack key) (unsupported!))
+        (let [args (mapv term (:args node))
+              branches
+              (mapv
+                (fn [j branch]
+                  (let [{:keys [head-vars input-vars constants literal-vars]
+                         :as   spec}
+                        (rule-arguments branch args outside bindings literals)
+                        child
+                        (body! ctx (:clauses branch)
+                               (conj location :rule-branch j)
+                               source input-vars (set head-vars)
+                               constants literal-vars (conj stack key)
+                               (inc (long depth)))]
+                    (assoc (dissoc spec :constants :literal-vars)
+                           :region-id child)))
+                (range) (:branches rule))]
+          (site! ctx {:kind :rule :path location :node node :rule rule
+                      :parent-region id :exports (node-vars node)
+                      :branches branches})
+          (when (every? #(:empty? (nth @regions (:region-id %))) branches)
+            (swap! regions assoc-in [id :empty?] true)))))))
+
+(defn- sibling-vars [input-vars variables i]
+  (reduce-kv (fn [s j vs] (if (= i j) s (set/union s vs)))
+             input-vars variables))
+
+(defn- union-site!
+  [{:keys [node-vars regions] :as ctx}
+   id node location source outside bindings literals stack depth]
+  (let [exports  (node-vars node)
+        required (into #{} (map :symbol) (get-in node [:rule-vars :required]))
+        inputs   (set/intersection outside exports)
+        branches
+        (mapv (fn [j branch]
+                (body! ctx
+                       (if (instance? And branch) (:clauses branch) [branch])
+                       (conj location :branch j)
+                       source inputs exports (select-keys bindings inputs)
+                       (set/intersection literals inputs) stack
+                       (inc (long depth))))
+              (range) (:clauses node))]
+    (site! ctx {:kind :union :path location :node node :parent-region id
+                :exports exports :required-inputs required :branches branches})
+    (when (every? #(:empty? (nth @regions %)) branches)
+      (swap! regions assoc-in [id :empty?] true))))
+
+(defn- negation-site!
+  [{:keys [node-vars] :as ctx}
+   id node location source inherited positive bindings literals stack depth]
+  (let [form      (dp/source node)
+        form      (if (instance? DefaultSrc (:source node)) form (rest form))
+        explicit? (= "not-join" (some-> (first form) name))
+        inputs    (if explicit?
+                    (node-vars node)
+                    (set/intersection positive (node-vars node)))]
+    (when (empty? inputs) (unsupported!))
+    (if (external? ctx node inherited (volatile! #{}) 0)
+      ;; Only fact bodies and bounded scalar qualifications share the
+      ;; parent's sessions. Other operators need separate admission.
+      (let [kept (without-constant-projections (:clauses node) inputs)]
+        (when-not (every? #(or (instance? Pattern %)
+                               (and (or (instance? Predicate %)
+                                        (instance? Function %))
+                                    (expression/flat-scalar? %)))
+                          kept)
+          (fail! :query-source/unsupported :clauses))
+        (let [child (body! ctx kept (conj location :negative)
+                           source inputs inputs (select-keys bindings inputs)
+                           (set/intersection literals inputs) stack
+                           (inc (long depth)))]
+          (site! ctx {:kind :negation :path location :node node
+                      :parent-region id :exports inputs :required-inputs inputs
+                      :branches [child]})))
+      (add-core! ctx id
+                 (vary-meta node assoc
+                            ::negation-inputs inputs
+                            ::negation-literals
+                            (set/intersection literals inputs))
+                 location))))
+
+(defn- grouped-site!
+  [{:keys [node-vars runtime parsed entries-by-source] :as ctx}
+   id node location source depth]
+  (let [{:keys [query clauses] :as spec}
+        (grouped/capture! runtime node
+                          (:qtimeout parsed)
+                          entries-by-source)
+        live  (node-vars
+                [(:qfind query) (:qwith query)])
+        child (body! ctx clauses (conj location :grouped)
+                     source #{} live {} #{} #{}
+                     (inc (long depth)))]
+    (site! ctx (assoc (dissoc spec :clauses)
+                      :kind :grouped-query :path location
+                      :parent-region id :branches [child]))))
+
+(defn- body!
+  [{:keys [check! reserve-node! regions node-vars] :as ctx}
+   clauses path inherited input-vars live bindings literals stack depth]
+  (check!)
+  (when (> (long depth) 128)
+    (fail! :query-source/limit :planning))
+  (reserve-node! (+ 1024 (* 256 (count clauses))))
+  (let [id        (region! ctx path input-vars live bindings literals inherited)
+        variables (mapv node-vars clauses)
+        producers (mapv (fn [node vs]
+                          (cond
+                            (or (instance? Pattern node)
+                                (instance? RuleExpr node)
+                                (instance? Or node)) vs
+                            (instance? Function node)
+                            (node-vars (:binding node))
+                            :else #{}))
+                        clauses variables)]
+    (swap! regions update-in [id :available-vars]
+           #(reduce set/union % variables))
+    (doseq [[i node] (map-indexed vector clauses)]
+      (check!)
+      (reserve-node! 1024)
+      (let [location (conj path i)
+            source   (source-symbol node inherited)
+            outside  (sibling-vars input-vars variables i)]
+        (cond
+          (instance? Pattern node)
+          (pattern! ctx id node location inherited outside bindings literals)
+          (and (empty? path)
+               (grouped/call? node))
+          (grouped-site! ctx id node location source depth)
+          ;; The parser only emits And under Or.
+          (instance? And node) (fail! :query-source/unsupported :clauses)
+          (instance? Or node)
+          (union-site! ctx id node location source outside bindings literals
+                       stack depth)
+          (instance? RuleExpr node)
+          (rule-site! ctx id node location inherited source outside
+                      bindings literals stack depth)
+          (instance? Not node)
+          (negation-site! ctx id node location source inherited
+                          (sibling-vars input-vars producers i)
+                          bindings literals stack depth)
+          :else (add-core! ctx id node location))))
+    id))
+
+(defn- resolve-region-liveness [regions sites check!]
+  (let [parents (into {}
+                      (for [{:keys [parent-region branches]} sites
+                            branch branches]
+                        [(if (map? branch) (:region-id branch) branch)
+                         parent-region]))]
+    ;; Region IDs are allocated before visiting children.
+    (reduce (fn [resolved r]
+              (check!)
+              (let [parent (get parents (:region-id r))
+                    live?  (and (not (:empty? r))
+                                (or (nil? parent)
+                                    (:live? (nth resolved parent))))]
+                (conj resolved (assoc r :parent-region parent :live? live?))))
+            [] regions)))
+
+(defn- attach-prefilters!
+  [resolved sites owner check! reserve-node!]
+  (let [by-parent (group-by :parent-region sites)]
+    (mapv (fn [region]
+            (let [filters (like-union-prefilters
+                            region resolved (get by-parent (:region-id region))
+                            check!)]
+              (when (seq filters)
+                (reserve-node! (+ 256 (* 512 (count filters)))))
+              (cond-> (assoc region :owner owner)
+                (seq filters) (assoc :source-prefilters filters))))
+          resolved)))
+
+(defn- release-annotations! [children tokens]
+  (doseq [f (reverse children)] (f))
+  (doseq [token tokens] (control/release! token)))
+
+(defn- finish-regions!
+  [{:keys [node-vars reserve-node! regions sites runtime compiler-context
+           check! tokens children parsed ctl] :as ctx}
+   entries rules bindings input-vars]
+  (let [live     (node-vars [(:qfind parsed) (:qwith parsed)])
+        root     (body! ctx (:qwhere parsed) []
+                        (or (:default-source compiler-context) '$)
+                        input-vars live bindings
+                        (or (:literal-vars compiler-context) #{}) #{} 0)
+        _        (reserve-node! (+ 2048 (* 512 (count @regions))))
+        resolved (resolve-region-liveness @regions @sites check!)
+        closed?  (atom false)
+        owner    {:control ctl :query-id (:query-id runtime) :closed? closed?
+                  :descriptors (into {} (map (juxt :symbol :descriptor))
+                                     entries)}
+        result   (attach-prefilters! resolved @sites owner check! reserve-node!)
+        held     @tokens
+        closes   @children
+        close    (rt/own! runtime #(do (reset! closed? true)
+                                      (release-annotations! closes held)))]
+    {:parsed parsed :root-region root :regions result :sites @sites
+     :rules rules :rule-relations (:rule-relations compiler-context)
+     :close close}))
+
+(defn- validate-compiler-context!
+  [compiler-context entries-by-source rules-by-name bindings check!]
+  (when compiler-context
+    (ensure! (value/plain-map? compiler-context) :planning)
+    (let [{:keys [default-source rule-relations literal-vars]}
+          compiler-context
+          entry (entries-by-source default-source)]
+      (ensure! (and (every? #{:default-source :rule-relations
+                              :literal-vars} (keys compiler-context))
+                    (shape/source? default-source)
+                    (or (nil? entry) (:native entry))
+                    (value/plain-map? rule-relations))
+               :planning)
+      (when (some? literal-vars)
+        (ensure! (and (set? literal-vars)
+                      (every? #(contains? bindings %) literal-vars))
+                 :planning))
+      (doseq [[key header] rule-relations]
+        (check!)
+        (check-rule-header! entries-by-source rules-by-name key
+                            header)))))
+
 (defn annotate!
   "Attach stable regions/occurrence IDs and explicit rule/union/attribute
   edges to an engine-owned parsed query. entries contain already validated v2
@@ -178,559 +611,64 @@
   ([runtime parsed entries rules bindings input-vars]
    (annotate! runtime parsed entries rules bindings input-vars nil))
   ([runtime parsed entries rules bindings input-vars compiler-context]
-    (let [ctl              (:control runtime)
-          check!           #(control/check-active! ctl)
-          tokens           (volatile! [])
-          children         (volatile! [])
-          success?         (volatile! false)
-          own!             #(do (vswap! tokens conj %) %)
-          regions          (atom [])
-          sites            (atom [])
-          occurrence       (volatile! 0)
-          next-occurrence! (fn [] (check!)
-                             (let [id @occurrence]
-                               (when (= Long/MAX_VALUE id)
-                                 (fail! :query-source/limit :planning))
-                               (vswap! occurrence (fn [n] (inc (long n)))) id))
-          reserve-node!    #(own! (control/reserve! ctl {:retained-bytes %}))]
-      (try
-        (ensure! (and (instance? datalevin.parser.Query parsed)
-                      (vector? entries)
-                      (vector? rules)
-                      (every? #(instance? Rule %) rules)
-                      (value/plain-map? bindings)
-                      (set? input-vars))
-                 :planning)
-        (ensure! (and (every? shape/free-var? input-vars)
-                      (reduce-kv (fn [_ v _] (if (contains? input-vars v) true
-                                               (reduced false)))
-                                 true bindings))
-                 :planning)
-        (own! (rt/charge-copy! runtime [bindings input-vars]))
-        (reserve-node! (+ 4096 (* 1024 (count entries)) (* 1024 (count rules))))
-        (let [entries-by-source (reduce (fn [by-source entry]
-                                          (assoc by-source (:symbol entry)
-                                                 entry)) {} entries)
-              rules-by-name     (reduce (fn [by-name rule]
-                                          (assoc by-name
-                                                 (get-in rule [:name :symbol])
-                                                 rule))
-                                        {} rules)
-              bindings          (value/owned-copy bindings check!)
-              node-vars         #(vars % check! reserve-node!)]
-          (ensure! (and (= (count entries-by-source) (count entries))
-                        (= (count rules-by-name) (count rules)))
-                   :planning)
-          (when compiler-context
-            (ensure! (value/plain-map? compiler-context) :planning)
-            (let [{:keys [default-source rule-relations literal-vars]}
-                  compiler-context
-                  entry (entries-by-source default-source)]
-              (ensure! (and (every? #{:default-source :rule-relations
-                                      :literal-vars} (keys compiler-context))
-                            (shape/source? default-source)
-                            (or (nil? entry) (:native entry))
-                            (value/plain-map? rule-relations))
-                       :planning)
-              (when (some? literal-vars)
-                (ensure! (and (set? literal-vars)
-                              (every? #(contains? bindings %) literal-vars))
-                         :planning))
-              (doseq [[key header] rule-relations]
-                (check!)
-                (check-rule-header! entries-by-source rules-by-name key
-                                    header))))
-          (doseq [entry entries]
-            (own! (rt/charge-metadata! runtime (:symbol entry) :inputs))
-            (ensure! (shape/source? (:symbol entry)) :planning))
-          (letfn [(external? [node inherited seen depth]
-                    (check!)
-                    (when (> (long depth) 128)
-                      (fail! :query-source/limit :planning))
-                    (reserve-node! 256)
-                    (let [source (source-symbol node inherited)]
-                      (cond
-                        (instance? Pattern node)
-                        (do (ensure! (entries-by-source source) :planning)
-                          (boolean (:descriptor (entries-by-source source))))
-                        (instance? RuleExpr node)
-                        (let [name (get-in node [:name :symbol])
-                              key  [source name]]
-                          (ensure! (rules-by-name name) :planning)
-                          ;; Explicit body references already belong to the
-                          ;; caller's validated native graph. Their definitions
-                          ;; supply headers here; bodies compile separately.
-                          (when-not
-                            (or (contains? (:rule-relations compiler-context)
-                                           key) (contains? @seen key))
-                            (vswap! seen conj key)
-                            (some #(external? % source seen (inc (long depth)))
-                                  (mapcat :clauses
-                                          (:branches (rules-by-name name))))))
-                        (or (instance? Or node) (instance? And node)
-                            (instance? Not node))
-                        (some #(external? % source seen (inc (long depth)))
-                              (:clauses node))
-                        :else false)))
-                  (native-core? [node inherited stack depth]
-                    ;; Positive acyclic native calls can use the same bounded
-                    ;; scoped operators as mapped calls. Recursive/negative
-                    ;; native programs retain their existing core rule node for
-                    ;; the native evaluator's separate controlled-emission gate.
-                    (check!)
-                    (when (> (long depth) 128)
-                      (fail! :query-source/limit :planning))
-                    (reserve-node! 256)
-                    (let [source (source-symbol node inherited)]
-                      (cond
-                        (instance? Not node) true
-                        (instance? RuleExpr node)
-                        (let [name (get-in node [:name :symbol])
-                              key  [source name]
-                              rule (rules-by-name name)]
-                          (ensure! rule :planning)
-                          (or (contains? stack key)
-                              (some #(native-core? % source (conj stack key)
-                                                   (inc (long depth)))
-                                    (mapcat :clauses (:branches rule)))))
-                        (or (instance? Or node) (instance? And node))
-                        (some #(native-core? % source stack (inc (long depth)))
-                              (:clauses node))
-                        :else false)))
-                  (region! [path input-vars live bindings literals inherited]
-                    (check!)
-                    (reserve-node!
-                      (+ 2048 (* 128 (+ (count input-vars) (count live)
-                                        (count bindings)))))
-                    (let [id (count @regions)]
-                      (swap! regions conj {:region-id id :path path :input-vars
-                                             input-vars :required-vars live
-                                           :bindings (select-keys
-                                                       bindings input-vars)
-                                           :literal-vars (set/intersection
-                                                           literals input-vars)
-                                           :default-source inherited
-                                           :available-vars input-vars :patterns
-                                             [] :core-clauses [] :empty? false})
-                      id))
-                  (add-core! [id node path]
-                    (reserve-node! 512)
-                    (swap! regions update-in [id :core-clauses] conj
-                           {:path path :node node
-                            :literal-terms (::literal-terms (meta node))}))
-                  (site! [site]
-                    (reserve-node! 2048)
-                    (swap! sites conj site))
-                  (pattern! [id node path inherited outside bindings literals]
-                    (let [;; A literal argument constrains facts by ordinary
-                          ;; equality while its original value remains available
-                          ;; to scalar operators and the complete rule head.
-                          literal-terms (into {} (keep-indexed
-                                                  (fn [i x]
-                                                    (when
-                                                      (and
-                                                        (instance? Variable x)
-                                                        (contains?
-                                                          literals (:symbol x)))
-                                                      [(:symbol x) i])))
-                                              (:pattern node))
-                          node
-                          (update node :pattern
-                                  (fn [terms]
-                                    (mapv (fn [x]
-                                            (if (and (instance? Variable x)
-                                                     (contains?
-                                                       literals
-                                                       (:symbol x)))
-                                              (dp/->Constant
-                                                (get bindings (:symbol x)))
-                                              x)) terms)))
-                          node          (vary-meta node assoc ::literal-terms
-                                                   literal-terms)
-                          source        (source-symbol node inherited)
-                          entry         (entries-by-source source)]
-                      (ensure! entry :planning)
-                      (if-let [descriptor (:descriptor entry)]
-                        (let [terms    (mapv term (:pattern node))
-                              clause   {:id (next-occurrence!) :kind :pattern
-                                        :terms terms}
-                              lowered  (lowering/lower-captured!
-                                         runtime descriptor clause bindings
-                                         outside)
-                              _        (vswap! children conj (:close lowered))
-                              branches (:branches lowered)
-                              append!  (fn [region branch]
-                                         (reserve-node! 1024)
-                                         (swap! regions update-in
-                                                [region :available-vars]
-                                                into (contract/variables
-                                                       (:clause branch)))
-                                         (swap! regions update-in
-                                                [region :patterns] conj
-                                                (assoc branch :source-symbol
-                                                       source :origin path)))]
-                          (cond
-                            (:empty-proof lowered)
-                            (do (swap! regions assoc-in [id :empty?] true)
-                                (site! {:kind :empty :path path :parent-region
-                                          id :proof (:empty-proof lowered)}))
-                            (= :fixed (:mode lowered))
-                            (append! id (first branches))
-                            :else
-                            (let [child-ids
-                                  (mapv (fn [i branch]
-                                          (check!)
-                                          (let [restored
-                                                (set (keys (:restore branch)))
-                                                child (region!
-                                                        (conj path :attribute i)
-                                                        outside
-                                                        (set/difference
-                                                          (node-vars node)
-                                                          restored)
-                                                        bindings literals
-                                                        inherited)]
-                                            (append! child
-                                                     (assoc-in
-                                                       branch [:clause :id]
-                                                       (next-occurrence!)))
-                                            child)) (range) branches)]
-                              (site! {:kind :attribute :path path :node node
-                                      :parent-region id
-                                      :mode (:mode lowered) :attribute-variable
-                                        (:attribute-variable lowered)
-                                      :exports (node-vars node) :required-inputs
-                                        (if (= :dispatch (:mode lowered))
-                                          #{(:attribute-variable lowered)}
-                                          #{})
-                                      :branches child-ids}))))
-                        (add-core! id node path))))
-                  (body! [clauses path inherited input-vars live bindings
-                          literals stack depth]
-                    (check!)
-                    (when (> (long depth) 128)
-                      (fail! :query-source/limit :planning))
-                    (reserve-node! (+ 1024 (* 256 (count clauses))))
-                    (let [id
-                          (region! path input-vars live bindings literals
-                                   inherited)
-                          variables (mapv node-vars clauses)
-                          producers (mapv (fn [node vs]
-                                            (cond (or (instance? Pattern node)
-                                                      (instance? RuleExpr node)
-                                                      (instance? Or node)) vs
-                                                  (instance? Function node)
-                                              (node-vars (:binding node))
-                                                  :else #{})) clauses
-                                          variables)]
-                      (swap! regions update-in [id :available-vars]
-                             #(reduce set/union % variables))
-                      (doseq [[i node] (map-indexed vector clauses)]
-                        (check!)
-                        (reserve-node! 1024)
-                        (let [location (conj path i)
-                              source   (source-symbol node inherited)
-                              outside  (reduce-kv
-                                         (fn [s j vs]
-                                           (if (= i j) s (set/union s vs)))
-                                         input-vars variables)]
-                          (cond
-                            (instance? Pattern node)
-                            (pattern! id node location inherited outside
-                                      bindings literals)
-                            (and (empty? path)
-                                 (grouped/call? node))
-                            (let [{:keys [query clauses] :as spec}
-                                  (grouped/capture! runtime node
-                                                    (:qtimeout parsed)
-                                                    entries-by-source)
-                                  live  (node-vars
-                                          [(:qfind query) (:qwith query)])
-                                  child (body! clauses (conj location :grouped)
-                                               source #{} live {} #{} #{}
-                                               (inc (long depth)))]
-                              (site! (assoc (dissoc spec :clauses) :kind
-                                            :grouped-query :path location
-                                            :parent-region id :branches
-                                            [child])))
-                            (instance? And node)
-                            ;; And is grouping, so its clauses belong to this
-                            ;; same
-                            ;; conjunction. The parser only emits And under Or.
-                            (fail! :query-source/unsupported :clauses)
-                            (instance? Or node)
-                            (let [exports  (node-vars node)
-                                  required (into #{} (map :symbol)
-                                                 (get-in
-                                                   node [:rule-vars :required]))
-                                  inputs   (set/intersection outside exports)
-                                  branch-ids
-                                  (mapv (fn [j branch]
-                                          (body! (if (instance? And branch)
-                                                   (:clauses branch) [branch])
-                                                 (conj location :branch j)
-                                                 source inputs exports
-                                                 (select-keys bindings inputs)
-                                                 (set/intersection
-                                                   literals inputs)
-                                                 stack (inc (long depth))))
-                                        (range) (:clauses node))]
-                              (site! {:kind :union :path location :node node
-                                      :parent-region id :exports exports
-                                      :required-inputs required
-                                      :branches branch-ids})
-                              (when (every? #(:empty? (nth @regions %))
-                                            branch-ids)
-                                (swap! regions assoc-in [id :empty?] true)))
-                            (instance? RuleExpr node)
-                            (let [name (get-in node [:name :symbol])
-                                  rule (rules-by-name name)
-                                  key  [source name]]
-                              (ensure! rule :planning)
-                              (if (or (contains?
-                                        (:rule-relations compiler-context) key)
-                                      (and (not (external? node inherited
-                                                           (volatile! #{}) 0))
-                                           (native-core? node inherited #{} 0)))
-                                (add-core! id node location)
-                                (do
-                                  (when (contains? stack key)
-                                    (unsupported!))
-                                  (let [args (mapv term (:args node))
-                                        branches
-                                        (mapv
-                                          (fn [j branch]
-                                            (let [head     (head-vars branch)
-                                                  _        (ensure!
-                                                             (=
-                                                               (count head)
-                                                               (count args))
-                                                             :planning)
-                                                  mapping  (zipmap head args)
-                                                  inputs
-                                                  (into
-                                                    #{}
-                                                    (keep
-                                                      (fn
-                                                        [[v [tag x]]]
-                                                        (when
-                                                          (or
-                                                            (= :const tag)
-                                                            (and
-                                                              (= :var tag)
-                                                              (contains?
-                                                                outside
-                                                                x)))
-                                                          v)))
-                                                    mapping)
-
-                                                  required (into
-                                                             #{}
-                                                             (map
-                                                               :symbol)
-                                                             (get-in
-                                                               branch
-                                                               [:vars
-                                                                :required]))
-                                                  constants
-                                                  (into
-                                                    {}
-                                                    (keep
-                                                      (fn [[v [tag x]]]
-                                                        (cond
-                                                          (=
-                                                            :const
-                                                            tag)
-                                                          [v x]
-
-                                                          (and
-                                                            (=
-                                                              :var
-                                                              tag)
-                                                            (contains?
-                                                              bindings
-                                                              x))
-                                                          [v
-                                                           (get
-                                                             bindings
-                                                             x)])))
-                                                    mapping)
-
-                                                  literal-vars
-                                                  (into
-                                                    #{}
-                                                    (keep
-                                                      (fn [[v [tag x]]]
-                                                        (when
-                                                          (or
-                                                            (=
-                                                              :const
-                                                              tag)
-                                                            (and
-                                                              (=
-                                                                :var
-                                                                tag)
-                                                              (contains?
-                                                                literals
-                                                                x)))
-                                                          v)))
-                                                    mapping)
-
-                                                  child    (body!
-                                                             (:clauses branch)
-                                                             (conj
-                                                               location
-                                                               :rule-branch
-                                                               j)
-                                                             source
-                                                             inputs
-                                                             (set head)
-                                                             constants
-                                                             literal-vars
-                                                             (conj stack key)
-                                                             (inc
-                                                               (long depth)))]
-                                              {:region-id child
-                                               :head-vars
-                                               head
-
-                                               :arguments mapping
-                                               :required-inputs required
-                                               :input-vars inputs}))
-                                          (range)
-                                          (:branches rule))]
-                                    (site! {:kind :rule :path location :node
-                                              node :rule rule :parent-region id
-                                            :exports (node-vars node)
-                                            :branches branches})
-                                    (when
-                                      (every?
-                                        #(:empty? (nth @regions (:region-id %)))
-                                        branches)
-                                      (swap! regions assoc-in [id :empty?]
-                                             true))))))
-                            (instance? Not node)
-                            (let [form      (dp/source node)
-                                  form
-                                  (if (instance? DefaultSrc (:source node))
-                                    form (rest form))
-                                  explicit? (= "not-join"
-                                               (some-> (first form) name))
-                                  positive  (reduce-kv
-                                              (fn [s j vs]
-                                                (if (= i j) s (set/union s vs)))
-                                              input-vars producers)
-                                  inputs    (if explicit? (node-vars node)
-                                              (set/intersection
-                                                positive (node-vars node)))]
-                              (when (empty? inputs)
-                                (unsupported!))
-                              (if (external? node inherited (volatile! #{}) 0)
-                                (do
-                                  ;; Complete fact bodies and their bounded
-                                  ;; scalar
-                                  ;; qualifications share the parent's sessions.
-                                  ;; Other external operators need separate
-                                  ;; admission.
-                                  (when-not (every?
-                                              #(or
-                                                 (instance? Pattern %)
-                                                 (and
-                                                   (or (instance? Predicate %)
-                                                       (instance? Function %))
-                                                   (expression/flat-scalar? %)))
-                                              (without-constant-projections
-                                                (:clauses node) inputs))
-                                    (fail! :query-source/unsupported :clauses))
-                                  (let [kept  (without-constant-projections
-                                                (:clauses node) inputs)
-                                        child (body! kept
-                                                     (conj location :negative)
-                                                    source inputs inputs
-                                                     (select-keys
-                                                       bindings inputs)
-                                                    (set/intersection
-                                                      literals inputs) stack
-                                                     (inc (long depth)))]
-                                    (site! {:kind :negation :path location
-                                            :node node :parent-region id
-                                            :exports inputs :required-inputs
-                                              inputs :branches [child]})))
-                                (add-core! id
-                                           (vary-meta node assoc
-                                                      ::negation-inputs inputs
-                                                        ::negation-literals
-                                                      (set/intersection
-                                                        literals inputs))
-                                           location)))
-                            :else (add-core! id node location))))
-                      id))]
-            (let [live     (node-vars [(:qfind parsed) (:qwith parsed)])
-                  root
-                  (body! (:qwhere parsed) []
-                         (or (:default-source compiler-context) '$)
-                         input-vars live bindings
-                         (or (:literal-vars compiler-context) #{}) #{} 0)
-                  _        (reserve-node! (+ 2048 (* 512 (count @regions))))
-                  parents  (into {} (mapcat (fn [site]
-                                             (map (fn [branch]
-                                                    [(if (map? branch)
-                                                       (:region-id branch)
-                                                       branch)
-                                                     (:parent-region site)])
-                                                  (:branches site)))) @sites)
-                  resolved (reduce (fn [result r]
-                                     (check!)
-                                     (let [parent (get parents (:region-id r))]
-                                       (conj
-                                         result
-                                         (assoc
-                                           r
-                                           :parent-region parent
-                                           :live?
-                                           (and
-                                             (not (:empty? r))
-                                             (or
-                                               (nil? parent)
-                                               (:live?
-                                                 (nth
-                                                   result
-                                                   parent))))))))
-                                   [] @regions)
-                  sites-by-parent
-                  (group-by :parent-region @sites)
-                  held     @tokens
-                  closes   @children
-                  closed?  (atom false)
-                  owner
-                  {:control ctl :query-id (:query-id runtime)
-                   :closed? closed?
-                   :descriptors (into {} (map (juxt :symbol :descriptor))
-                                      entries)}
-                  close    (rt/own! runtime #(do (reset! closed? true)
-                                                (doseq [f (reverse closes)] (f))
-                                                (doseq [token held]
-                                                  (control/release! token))))]
-              (vreset! success? true)
-              {:parsed parsed :root-region root
-               :regions (mapv (fn [region]
-                                (let [filters (like-union-prefilters
-                                                region resolved
-                                               (get sites-by-parent
-                                                    (:region-id region))
-                                                check!)]
-                                  (when (seq filters)
-                                    (reserve-node!
-                                      (+ 256 (* 512 (count filters)))))
-                                  (cond-> (assoc region :owner owner)
-                                    (seq filters) (assoc :source-prefilters
-                                                         filters)))) resolved)
-               :sites @sites :rules rules :rule-relations
-                 (:rule-relations compiler-context) :close close})))
-        (finally
-          (when-not @success?
-            (doseq [f (reverse @children)] (f))
-            (doseq [token @tokens] (control/release! token))))))))
+   (let [ctl              (:control runtime)
+         check!           #(control/check-active! ctl)
+         tokens           (volatile! [])
+         children         (volatile! [])
+         own!             #(do (vswap! tokens conj %) %)
+         regions          (atom [])
+         sites            (atom [])
+         occurrence       (volatile! 0)
+         next-occurrence! (fn [] (check!)
+                            (let [id @occurrence]
+                              (when (= Long/MAX_VALUE id)
+                                (fail! :query-source/limit :planning))
+                              (vswap! occurrence (fn [n] (inc (long n)))) id))
+         reserve-node!    #(own! (control/reserve! ctl {:retained-bytes %}))]
+     (try
+       (ensure! (and (instance? datalevin.parser.Query parsed)
+                     (vector? entries)
+                     (vector? rules)
+                     (every? #(instance? Rule %) rules)
+                     (value/plain-map? bindings)
+                     (set? input-vars))
+                :planning)
+       (ensure! (and (every? shape/free-var? input-vars)
+                     (reduce-kv (fn [_ v _] (if (contains? input-vars v) true
+                                              (reduced false)))
+                                true bindings))
+                :planning)
+       (own! (rt/charge-copy! runtime [bindings input-vars]))
+       (reserve-node! (+ 4096 (* 1024 (count entries)) (* 1024 (count rules))))
+       (let [entries-by-source (reduce (fn [by-source entry]
+                                         (assoc by-source (:symbol entry)
+                                                entry)) {} entries)
+             rules-by-name     (reduce (fn [by-name rule]
+                                         (assoc by-name
+                                                (get-in rule [:name :symbol])
+                                                rule))
+                                       {} rules)
+             bindings          (value/owned-copy bindings check!)
+             node-vars         #(vars % check! reserve-node!)]
+         (ensure! (and (= (count entries-by-source) (count entries))
+                       (= (count rules-by-name) (count rules)))
+                  :planning)
+         (validate-compiler-context! compiler-context entries-by-source
+                                     rules-by-name bindings check!)
+         (doseq [entry entries]
+           (own! (rt/charge-metadata! runtime (:symbol entry) :inputs))
+           (ensure! (shape/source? (:symbol entry)) :planning))
+         (finish-regions!
+           {:runtime runtime :parsed parsed :compiler-context compiler-context
+            :entries-by-source entries-by-source :rules-by-name rules-by-name
+            :ctl ctl :check! check! :reserve-node! reserve-node!
+            :regions regions :sites sites :node-vars node-vars
+            :next-occurrence! next-occurrence! :tokens tokens
+            :children children}
+           entries rules bindings input-vars))
+       (catch Throwable e
+         (release-annotations! @children @tokens)
+         (throw e))))))
 
 (defn predicate-clauses
   "Export only binary scalar predicates within this conjunction and visible
