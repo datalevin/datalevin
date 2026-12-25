@@ -13,6 +13,16 @@
    [java.util.concurrent.atomic AtomicLong]
    [java.util.concurrent.locks ReentrantLock ReentrantReadWriteLock]))
 
+(deftest raise-distinguishes-message-text-from-values
+  (let [field "text"
+        error (try
+                (u/raise (str field " must be ")
+                         (format "%s" "a string") ", got " field
+                         {:field field})
+                (catch clojure.lang.ExceptionInfo e e))]
+    (is (= "text must be a string, got \"text\"" (ex-message error)))
+    (is (= {:field field} (ex-data error)))))
+
 (deftest sha256-hex-test
   (let [data     (.getBytes "abc" StandardCharsets/UTF_8)
         buffer   (ByteBuffer/wrap (.getBytes "-abc-" StandardCharsets/UTF_8)
@@ -35,9 +45,12 @@
       (finally (u/delete-files file)))))
 
 (deftest saturating-add-test
-  (doseq [x [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]
-          y [0 1 42 (dec Long/MAX_VALUE) Long/MAX_VALUE]]
-    (is (= (min Long/MAX_VALUE (+' x y)) (u/saturating-add x y)))))
+  (let [values [Long/MIN_VALUE (inc Long/MIN_VALUE) -42 -1 0 1 42
+                (dec Long/MAX_VALUE) Long/MAX_VALUE]]
+    (doseq [x values
+            y values]
+      (is (= (max Long/MIN_VALUE (min Long/MAX_VALUE (+' x y)))
+             (u/saturating-add x y))))))
 
 (deftest close-quietly-test
   (is (nil? (u/close-quietly! nil)))

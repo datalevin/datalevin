@@ -14,8 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.ha.client-cache :as cache]
    [datalevin.ha.util :as hu
-    :refer [ha-request-timeout-ms ha-thread-label saturated-long-add
-            shutdown-ha-executor!]]
+    :refer [ha-request-timeout-ms ha-thread-label shutdown-ha-executor!]]
    [datalevin.remote :as r]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -191,7 +190,7 @@
             completed                 (boolean-array n)
             timeout-ms                (long (round-timeout-ms m))
             deadline-nanos
-            (saturated-long-add
+            (u/saturating-add
               (long (hu/ha-now-nanos))
               (.toNanos TimeUnit/MILLISECONDS timeout-ms))]
         (dotimes [idx n]

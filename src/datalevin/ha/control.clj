@@ -56,11 +56,6 @@
     "Replace authoritative control-plane voters using a manual
   reconfiguration."))
 
-(defn current-term
-  "Helper read: current authoritative term for db-identity, defaulting to 0."
-  [authority db-identity]
-  (lease/observed-term (:lease (read-lease authority db-identity))))
-
 (defn owner
   "Helper read: current authoritative owner node-id for db-identity."
   [authority db-identity]

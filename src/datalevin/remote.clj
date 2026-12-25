@@ -215,12 +215,6 @@
   "Return true if the given string is a Datalevin connection string."
   u/dtlv-uri?)
 
-(defn redact-uri
-  [s]
-  (if (dtlv-uri? s)
-    (str/replace-first s #"(dtlv://.+):(.+)@" "$1:***@")
-    s))
-
 (defn- batch-mode [items]
   (if (< (count items) ^long c/+wire-datom-batch-size+) :request :copy-in))
 
@@ -351,8 +345,6 @@
                          (send-write! client req ha-source send!))))))))
 
 ;; remote datalog db
-
-(declare ->DatalogStore)
 
 ;; The remote datalog protocol now lives in `datalevin.interface` so the
 ;; local layers can dispatch without depending on this namespace. Keep these
@@ -970,22 +962,14 @@
     (update-read-floor-tx! (.-read-floor-tx store) (:max-tx info))
     info))
 
-#_{:clj-kondo/ignore [:redefined-var]}
-(defn ->DatalogStore
-  ;; Retain the old constructor arities for callers that pass a sampler flag.
-  ([uri db-name client write-txn writing? open-db-info
-    _ owns-client? closed?]
-   (->DatalogStore uri db-name client client write-txn writing? open-db-info
-                   nil owns-client? closed?))
-  ([uri db-name client tx-client write-txn writing? open-db-info
-    _ owns-client? closed?]
-   (DatalogStore. uri db-name client tx-client
-                  write-txn writing?
-                  open-db-info
-                  (new-metadata-cache @open-db-info)
-                  (AtomicLong. (long (or (:max-tx @open-db-info) 0)))
-                  owns-client?
-                  closed?)))
+(defn ^:no-doc datalog-store
+  "Initialize a store from the opening response and its two clients."
+  [uri db-name client tx-client db-info owns-client?]
+  (->DatalogStore uri db-name client tx-client
+                  (volatile! :remote-dl-mutex) false
+                  (volatile! db-info) (new-metadata-cache db-info)
+                  (AtomicLong. (long (or (:max-tx db-info) 0)))
+                  owns-client? (AtomicBoolean. false)))
 
 (defn open
   "Open a remote Datalog store"
@@ -1007,19 +991,14 @@
                            schema opts true)
          opts))
      (fn [client tx-client db-name _query db-info]
-       (->DatalogStore uri-str db-name client tx-client
-                       (volatile! :remote-dl-mutex) false
-                       (volatile! db-info)
-                       nil
-                       owns-client?
-                       (AtomicBoolean. false))))))
+       (datalog-store uri-str db-name client tx-client db-info owns-client?)))))
 
 ;; Let `datalevin.db` open remote stores without depending on this namespace.
 (i/set-remote-open-fn! open)
 
 ;; remote kv store
 
-(declare ->KVStore batch-kv get-values new-search-engine new-vector-index)
+(declare kv-write-view batch-kv get-values new-search-engine new-vector-index)
 
 (defn- advance-k-range [[kind start stop] key include-key?]
   (l/resume-range (l/range-table kind start stop) key include-key?))
@@ -1266,10 +1245,7 @@
 
   (write-txn [_] write-txn)
 
-  (mark-write [_]
-    (->KVStore uri db-name tx-client (volatile! :remote-kv-mutex) true
-               open-db-opts
-               owns-client? closed?))
+  (mark-write [this] (kv-write-view this tx-client))
 
   ILMDB
 
@@ -1348,13 +1324,8 @@
 
   (open-transact-kv [this]
     (snapshot/assert-writable! this)
-    (let [active-client
-          (open-ha-transaction! client tx-client :open-transact-kv db-name)]
-      (->KVStore uri db-name active-client
-                 (volatile! :remote-kv-mutex) true
-                 open-db-opts
-                 owns-client?
-                 closed?)))
+    (kv-write-view this (open-ha-transaction! client tx-client
+                                              :open-transact-kv db-name)))
 
   (close-transact-kv [this]
     (snapshot/assert-writable! this)
@@ -1500,26 +1471,19 @@
     (cl/normal-request client :kv-re-index [db-name opts])
     db))
 
-#_{:clj-kondo/ignore [:redefined-var]}
-(defn ->KVStore
+(defn- kv-write-view
+  [^KVStore store active-client]
+  (->KVStore (.-uri store) (.-db-name store) active-client active-client
+             (volatile! :remote-kv-mutex) true (.-open-db-opts store)
+             (.-owns-client? store) (.-closed? store) nil))
+
+(defn ^:no-doc kv-store
+  "Initialize a KV store. Only HA retry hints use the supplied open options."
   ([uri db-name client]
-   (->KVStore uri db-name client (volatile! :remote-kv-mutex)))
-  ([uri db-name client write-txn]
-   (->KVStore uri db-name client write-txn false))
-  ([uri db-name client write-txn writing?]
-   (->KVStore uri db-name client write-txn writing? (volatile! nil)))
-  ([uri db-name client write-txn writing? open-db-opts]
-   (->KVStore uri db-name client write-txn writing? open-db-opts false))
-  ([uri db-name client write-txn writing? open-db-opts owns-client?]
-   (->KVStore uri db-name client write-txn writing? open-db-opts
-              owns-client? (AtomicBoolean. false)))
-  ([uri db-name client write-txn writing? open-db-opts owns-client? closed?]
-   (->KVStore uri db-name client client write-txn writing? open-db-opts
-              owns-client? closed?))
-  ([uri db-name client tx-client write-txn writing? open-db-opts owns-client?
-    closed?]
-   (KVStore. uri db-name client tx-client write-txn writing? open-db-opts
-             owns-client? closed? nil)))
+   (kv-store uri db-name client client nil false))
+  ([uri db-name client tx-client opts owns-client?]
+   (->KVStore uri db-name client tx-client (volatile! :remote-kv-mutex) false
+              (volatile! opts) owns-client? (AtomicBoolean. false) nil)))
 
 (defn read-transaction
   ([store f] (read-transaction store nil f))
@@ -1542,7 +1506,7 @@
 (defn datalog-kv
   "Return a KV view sharing a remote Datalog store's clients and transaction."
   [^DatalogStore store]
-  (KVStore. (.-uri store) (.-db-name store)
+  (->KVStore (.-uri store) (.-db-name store)
              (.-client store) (.-tx-client store)
              (.-write-txn store) (.-writing? store)
              (.-open-db-info store) false (.-closed? store)
@@ -1620,14 +1584,8 @@
      (fn [client db-name _query]
        (cl/open-database client db-name c/db-store-kv opts))
      (fn [client tx-client db-name query _db-info]
-       (->KVStore (str uri-str (if query "&" "?") "store=" c/db-store-kv)
-                  db-name client tx-client
-                  (volatile! :remote-kv-mutex) false
-                  ;; KV stores do not implement IStore/opts on the server.
-                  ;; Preserve caller-supplied open opts only for HA retry hints.
-                  (volatile! opts)
-                  owns-client?
-                  (AtomicBoolean. false))))))
+       (kv-store (str uri-str (if query "&" "?") "store=" c/db-store-kv)
+                 db-name client tx-client opts owns-client?)))))
 
 (defn batch-kv
   "Run multiple KV calls against a remote KV store in one RPC round trip.

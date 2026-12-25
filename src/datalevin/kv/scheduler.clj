@@ -34,8 +34,6 @@
    [datalevin.txlog.recovery :as trec]
    [datalevin.util :as u]))
 
-(declare snapshot-current-lsn)
-
 (defn- snapshot-scheduler-defer-reason
   [lmdb trigger now-ms]
   (let [trigger-k         (:trigger trigger)
@@ -79,160 +77,6 @@
 
       :else nil)))
 
-(defn snapshot-scheduler-state-map
-  [lmdb]
-  (let [info-v                        (i/kv-info lmdb)
-        info                          (if info-v @info-v {})
-        snapshots                     (list-snapshot-entries lmdb)
-        enabled?                      (snapshot-scheduler-enabled? lmdb)
-        future-cell                   (:snapshot-scheduler-future info)
-        running?
-        (boolean (snapshot-scheduler-running? future-cell))
-        now-ms                        (System/currentTimeMillis)
-        defer-since-ms                (:snapshot-scheduler-defer-since-ms info)
-        current-defer-ms              (when (number? defer-since-ms)
-                                        (max 0
-                                             (- now-ms (long defer-since-ms))))
-        offpeak-windows               (snapshot-offpeak-windows lmdb)
-        in-offpeak?                   (in-offpeak-window? offpeak-windows
-                                                          now-ms)
-        defer-contention?             (snapshot-defer-on-contention? lmdb)
-        thresholds                    (snapshot-contention-thresholds lmdb)
-        latest-snapshot               (first snapshots)
-        latest-created-ms
-        (when-let [v (or (:completed-ms latest-snapshot)
-                         (:created-ms latest-snapshot))]
-          (long v))
-        latest-lsn                    (snapshot-current-lsn latest-snapshot)
-        max-age-ms                    (long (snapshot-max-age-ms lmdb))
-        watermarks                    (when-let [state (txlog/state lmdb)]
-                                        (txlog-watermarks-map lmdb state))
-        applied-lsn
-        (long (or (:last-applied-lsn watermarks) 0))
-        snapshot-age-ms
-        (when (some? latest-created-ms)
-          (long (max 0 (- (long now-ms)
-                          (long latest-created-ms)))))
-        failure-count
-        (long (or (:snapshot-scheduler-failure-count info) 0))
-        consecutive-failure-count
-        (long (or (:snapshot-scheduler-consecutive-failure-count info) 0))
-        snapshot-age-alert?
-        (and (some? snapshot-age-ms)
-             (pos? max-age-ms)
-             (>= ^long snapshot-age-ms ^long max-age-ms))
-        snapshot-build-failure-alert? (pos? consecutive-failure-count)
-        bytes-state
-        (when-let [state (txlog/state lmdb)]
-          (let [dir (:dir state)]
-            (when (and (string? dir)
-                       (.isDirectory (io/file dir)))
-              (try
-                (let [summary
-                      (trec/segment-summaries
-                        dir
-                        {:record->lsn txlog-record-lsn
-                         :cache-v     (:segment-summaries-cache state)
-                         :cache-key   :txlog-record-lsn
-                         :active-segment-id
-                         (some-> state :segment-id deref long)
-                         :active-segment-offset
-                         (some-> state
-                                 :segment-offset
-                                 deref
-                                 long)})
-                      bytes-since
-                      (if (some? latest-lsn)
-                        (reduce
-                          (fn [acc {:keys [max-lsn bytes]}]
-                            (if (and (some? max-lsn)
-                                     (> ^long (long max-lsn)
-                                        ^long latest-lsn))
-                              (+ ^long acc ^long bytes)
-                              acc))
-                          0
-                          (:segments summary))
-                        (:total-bytes summary))]
-                  {:txlog-total-bytes (long (:total-bytes
-                                             summary))
-                   :txlog-segment-count
-                   (count (:segments summary))
-                   :txlog-bytes-since-snapshot
-                   (long bytes-since)})
-                (catch Exception e
-                  {:txlog-bytes-error (.getMessage e)})))))]
-    {:enabled?                       enabled?
-     :running?                       running?
-     :mode                           (if enabled? :auto :manual)
-     :snapshot-dir                   (snapshot-root-dir lmdb)
-     :snapshot-count                 (count snapshots)
-     :latest-snapshot                latest-snapshot
-     :snapshot-current-lsn           latest-lsn
-     :last-applied-lsn               applied-lsn
-     :snapshot-age-ms                snapshot-age-ms
-     :snapshot-interval-ms           (snapshot-interval-ms lmdb)
-     :snapshot-max-lsn-delta         (snapshot-max-lsn-delta lmdb)
-     :snapshot-max-log-bytes-delta   (snapshot-max-log-bytes-delta lmdb)
-     :snapshot-max-age-ms            max-age-ms
-     :snapshot-age-alert?            snapshot-age-alert?
-     :snapshot-offpeak-windows       offpeak-windows
-     :in-offpeak-window?             in-offpeak?
-     :snapshot-defer-on-contention?  defer-contention?
-     :snapshot-contention-thresholds thresholds
-     :snapshot-defer-backoff-min-ms  (snapshot-defer-backoff-min-ms lmdb)
-     :snapshot-defer-backoff-max-ms  (snapshot-defer-backoff-max-ms lmdb)
-     :txlog-total-bytes              (:txlog-total-bytes bytes-state)
-     :txlog-segment-count            (:txlog-segment-count bytes-state)
-
-     :txlog-bytes-since-snapshot (:txlog-bytes-since-snapshot bytes-state)
-     :txlog-bytes-error          (:txlog-bytes-error bytes-state)
-     :last-run-ms                (:snapshot-scheduler-last-run-ms info)
-     :last-success-ms            (:snapshot-scheduler-last-success-ms info)
-     :last-trigger               (:snapshot-scheduler-last-trigger info)
-     :last-trigger-details       (:snapshot-scheduler-last-trigger-details
-                                  info)
-     :last-defer-ms              (:snapshot-scheduler-last-defer-ms info)
-     :last-defer-reason          (:snapshot-scheduler-last-defer-reason info)
-     :last-defer-trigger         (:snapshot-scheduler-last-defer-trigger info)
-     :last-defer-details         (:snapshot-scheduler-last-defer-details info)
-     :next-eligible-ms           (:snapshot-scheduler-next-eligible-ms info)
-     :defer-backoff-ms           (:snapshot-scheduler-defer-backoff-ms info)
-
-     :defer-since-ms            defer-since-ms
-     :current-defer-duration-ms current-defer-ms
-
-     :last-defer-duration-ms (:snapshot-scheduler-last-defer-duration-ms
-                              info)
-     :defer-duration-ms      (:snapshot-scheduler-defer-duration-ms info)
-     :defer-count            (:snapshot-scheduler-defer-count info)
-     :run-count              (:snapshot-scheduler-run-count info)
-     :last-run-start-ms      (:snapshot-scheduler-last-run-start-ms info)
-     :last-run-finished-ms   (:snapshot-scheduler-last-run-finished-ms
-                              info)
-     :last-run-duration-ms   (:snapshot-scheduler-last-run-duration-ms
-                              info)
-     :run-duration-ms        (:snapshot-scheduler-run-duration-ms info)
-     :max-age-breach-count   (:snapshot-scheduler-max-age-breach-count
-                              info)
-     :last-max-age-breach-ms (:snapshot-scheduler-last-max-age-breach-ms
-                              info)
-     ;; Phase-4 metric names (retain short aliases above for compatibility).
-     :snapshot-defer-count   (:snapshot-scheduler-defer-count info)
-
-     :snapshot-defer-duration-ms
-     (:snapshot-scheduler-defer-duration-ms info)
-     :snapshot-run-duration-ms
-     (:snapshot-scheduler-run-duration-ms info)
-     :snapshot-max-age-breach-count
-     (:snapshot-scheduler-max-age-breach-count info)
-     :snapshot-failure-count             failure-count
-     :snapshot-consecutive-failure-count consecutive-failure-count
-     :snapshot-last-failure-ms
-     (:snapshot-scheduler-last-failure-ms info)
-     :snapshot-build-failure-alert?      snapshot-build-failure-alert?
-     :last-error
-     (:snapshot-scheduler-last-error info)}))
-
 (defn- snapshot-current-lsn
   [snapshot]
   (let [v (:applied-lsn snapshot)]
@@ -240,12 +84,12 @@
       (long v))))
 
 (defn- txlog-bytes-since-snapshot
-  [lmdb snapshot-lsn]
-  (when-let [state (txlog/state lmdb)]
+  [state snapshot-lsn]
+  (try
     (let [dir (:dir state)]
       (when (and (string? dir)
                  (.isDirectory (io/file dir)))
-        (let [summary
+        (let [{:keys [segments total-bytes]}
               (trec/segment-summaries
                 dir
                 {:record->lsn txlog-record-lsn
@@ -257,19 +101,113 @@
                  (some-> state :segment-offset deref long)})
               bytes-since
               (if (some? snapshot-lsn)
-                (reduce
-                  (fn [acc {:keys [max-lsn bytes]}]
-                    (if (and (some? max-lsn)
-                             (> ^long (long max-lsn)
-                                ^long snapshot-lsn))
-                      (+ ^long acc ^long bytes)
-                      acc))
-                  0
-                  (:segments summary))
-                (:total-bytes summary))]
-          {:txlog-total-bytes          (long (:total-bytes summary))
-           :txlog-segment-count        (count (:segments summary))
-           :txlog-bytes-since-snapshot (long bytes-since)})))))
+                (reduce (fn [acc {:keys [max-lsn bytes]}]
+                          (if (and (some? max-lsn)
+                                   (> (long max-lsn) (long snapshot-lsn)))
+                            (+ (long acc) (long bytes))
+                            acc))
+                        0 segments)
+                total-bytes)]
+          {:txlog-total-bytes          (long total-bytes)
+           :txlog-segment-count        (count segments)
+           :txlog-bytes-since-snapshot (long bytes-since)})))
+    (catch Exception e
+      {:txlog-bytes-error (.getMessage e)})))
+
+(def ^:private scheduler-metric-keys
+  {:last-run-ms            :snapshot-scheduler-last-run-ms
+   :last-success-ms        :snapshot-scheduler-last-success-ms
+   :last-trigger           :snapshot-scheduler-last-trigger
+   :last-trigger-details   :snapshot-scheduler-last-trigger-details
+   :last-defer-ms          :snapshot-scheduler-last-defer-ms
+   :last-defer-reason      :snapshot-scheduler-last-defer-reason
+   :last-defer-trigger     :snapshot-scheduler-last-defer-trigger
+   :last-defer-details     :snapshot-scheduler-last-defer-details
+   :next-eligible-ms       :snapshot-scheduler-next-eligible-ms
+   :defer-backoff-ms       :snapshot-scheduler-defer-backoff-ms
+   :defer-since-ms         :snapshot-scheduler-defer-since-ms
+   :last-defer-duration-ms :snapshot-scheduler-last-defer-duration-ms
+   :defer-duration-ms      :snapshot-scheduler-defer-duration-ms
+   :defer-count            :snapshot-scheduler-defer-count
+   :run-count              :snapshot-scheduler-run-count
+   :last-run-start-ms      :snapshot-scheduler-last-run-start-ms
+   :last-run-finished-ms   :snapshot-scheduler-last-run-finished-ms
+   :last-run-duration-ms   :snapshot-scheduler-last-run-duration-ms
+   :run-duration-ms        :snapshot-scheduler-run-duration-ms
+   :max-age-breach-count   :snapshot-scheduler-max-age-breach-count
+   :last-max-age-breach-ms :snapshot-scheduler-last-max-age-breach-ms
+   :last-error             :snapshot-scheduler-last-error
+
+   ;; Phase-4 metric names coexist with the original short names.
+   :snapshot-defer-count          :snapshot-scheduler-defer-count
+   :snapshot-defer-duration-ms    :snapshot-scheduler-defer-duration-ms
+   :snapshot-run-duration-ms      :snapshot-scheduler-run-duration-ms
+   :snapshot-max-age-breach-count :snapshot-scheduler-max-age-breach-count
+   :snapshot-last-failure-ms      :snapshot-scheduler-last-failure-ms})
+
+(defn- add-scheduler-metrics
+  [info status]
+  (reduce-kv (fn [m k source]
+               (assoc m k (get info source)))
+             status scheduler-metric-keys))
+
+(defn snapshot-scheduler-state-map
+  [lmdb]
+  (let [info           (some-> (i/kv-info lmdb) deref)
+        snapshots      (list-snapshot-entries lmdb)
+        enabled?       (snapshot-scheduler-enabled? lmdb)
+        running?       (snapshot-scheduler-running?
+                         (:snapshot-scheduler-future info))
+        now-ms         (System/currentTimeMillis)
+        defer-since-ms (:snapshot-scheduler-defer-since-ms info)
+        offpeak        (snapshot-offpeak-windows lmdb)
+        latest         (first snapshots)
+        latest-lsn     (snapshot-current-lsn latest)
+        max-age-ms     (long (snapshot-max-age-ms lmdb))
+        age-ms         (when-let [v (or (:completed-ms latest)
+                                        (:created-ms latest))]
+                         (max 0 (- now-ms (long v))))
+        state          (txlog/state lmdb)
+        watermarks     (when state (txlog-watermarks-map lmdb state))
+        applied-lsn    (long (or (:last-applied-lsn watermarks) 0))
+        bytes-state    (txlog-bytes-since-snapshot state latest-lsn)
+        failures       (long (or (:snapshot-scheduler-failure-count info) 0))
+        consecutive
+        (long (or (:snapshot-scheduler-consecutive-failure-count info) 0))]
+    (add-scheduler-metrics
+      info
+      {:enabled?                       enabled?
+       :running?                       (boolean running?)
+       :mode                           (if enabled? :auto :manual)
+       :snapshot-dir                   (snapshot-root-dir lmdb)
+       :snapshot-count                 (count snapshots)
+       :latest-snapshot                latest
+       :snapshot-current-lsn           latest-lsn
+       :last-applied-lsn               applied-lsn
+       :snapshot-age-ms                age-ms
+       :snapshot-interval-ms           (snapshot-interval-ms lmdb)
+       :snapshot-max-lsn-delta         (snapshot-max-lsn-delta lmdb)
+       :snapshot-max-log-bytes-delta   (snapshot-max-log-bytes-delta lmdb)
+       :snapshot-max-age-ms            max-age-ms
+       :snapshot-age-alert?            (and (some? age-ms)
+                                            (pos? max-age-ms)
+                                            (>= (long age-ms) max-age-ms))
+       :snapshot-offpeak-windows       offpeak
+       :in-offpeak-window?             (in-offpeak-window? offpeak now-ms)
+       :snapshot-defer-on-contention?  (snapshot-defer-on-contention? lmdb)
+       :snapshot-contention-thresholds (snapshot-contention-thresholds lmdb)
+       :snapshot-defer-backoff-min-ms  (snapshot-defer-backoff-min-ms lmdb)
+       :snapshot-defer-backoff-max-ms  (snapshot-defer-backoff-max-ms lmdb)
+       :txlog-total-bytes              (:txlog-total-bytes bytes-state)
+       :txlog-segment-count            (:txlog-segment-count bytes-state)
+       :txlog-bytes-since-snapshot     (:txlog-bytes-since-snapshot bytes-state)
+       :txlog-bytes-error              (:txlog-bytes-error bytes-state)
+       :current-defer-duration-ms
+       (when (number? defer-since-ms)
+         (max 0 (- now-ms (long defer-since-ms))))
+       :snapshot-failure-count             failures
+       :snapshot-consecutive-failure-count consecutive
+       :snapshot-build-failure-alert?      (pos? consecutive)})))
 
 (defn- snapshot-scheduler-gc-safety-state
   [lmdb]
@@ -279,7 +217,7 @@
       {:txlog-retention-error (.getMessage e)})))
 
 (defn- snapshot-scheduler-trigger
-  [lmdb now-ms]
+  [lmdb state now-ms]
   (let [snapshots           (list-snapshot-entries lmdb)
         snapshot-count      (count snapshots)
         latest-snapshot     (first snapshots)
@@ -287,8 +225,7 @@
                                              (:created-ms latest-snapshot))]
                               (long v))
         latest-lsn          (snapshot-current-lsn latest-snapshot)
-        watermarks          (when-let [state (txlog/state lmdb)]
-                              (txlog-watermarks-map lmdb state))
+        watermarks          (txlog-watermarks-map lmdb state)
         applied-lsn         (long (or (:last-applied-lsn watermarks) 0))
         snapshot-age-ms     (when (some? latest-created)
                               (long (max 0 (- (long now-ms)
@@ -299,10 +236,7 @@
         max-age-ms          (long (snapshot-max-age-ms lmdb))
         bytes-state         (when (and (some? latest-lsn)
                                        (pos? max-log-bytes-delta))
-                              (try
-                                (txlog-bytes-since-snapshot lmdb latest-lsn)
-                                (catch Exception e
-                                  {:txlog-bytes-error (.getMessage e)})))
+                              (txlog-bytes-since-snapshot state latest-lsn))
         txlog-total-bytes   (when (number? (:txlog-total-bytes bytes-state))
                               (long (:txlog-total-bytes bytes-state)))
         bytes-since-snapshot
@@ -549,7 +483,8 @@
                        (:snapshot-scheduler-next-eligible-ms @info-v)]
                    (when-not (and (number? next-eligible-ms)
                                   (< now-ms (long next-eligible-ms)))
-                     (if-let [trigger (snapshot-scheduler-trigger lmdb now-ms)]
+                     (if-let [trigger
+                              (snapshot-scheduler-trigger lmdb state now-ms)]
                        (let [trigger-k (:trigger trigger)]
                          (note-snapshot-max-age-breach! info-v trigger-k
                                                         now-ms)

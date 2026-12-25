@@ -893,6 +893,15 @@
               0)))]
     (add-plan-cost (:cost prev-plan) work)))
 
+(defn scan-semi-join-plan
+  [previous new-key index base target cost]
+  (let [{:keys [out cols strata seen-or-joins]} (peek (:steps previous))
+        result (if (set? out) (set new-key) new-key)
+        step   (qplan/->SemiJoinStep out result cols cols strata
+                                     seen-or-joins (:steps base))]
+    (qplan/->Plan [(assoc step :key-indices [index] :scan-key-index target)]
+                  cost (:size previous) (:recency previous))))
+
 (defn index-semi-join-plan
   [db prev-plan link-e link new-key new-base-plan e-size result-size]
   (let [last-step (peek (:steps prev-plan))

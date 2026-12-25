@@ -76,7 +76,6 @@
                       (dissoc report ::txexec/staged-resolver-trace)
                       report)
         preparation txcommon/*batch-prepare*
-        no-op-db    (volatile! nil)
         ;; Add-only native batches already select ordered index passes. Avoid
         ;; forcing eager encoding when the collector can freeze ordinary datoms.
         ordered?    (and ordered?
@@ -89,20 +88,14 @@
                (txcommon/retain-pending-index? preparation))
       (txcommon/stage-batch-datoms!
         (:db-after report) (:tx-data report) preparation))
-    (let [committed
-          (if (and (= s/*enforce-blind-unique-inserts?* fused?)
-                   (= c/*ordered-datom-writes?* ordered?))
-            (db/commit-prepared-tx-data!
-              (:db-after report) (:tx-data report) report
-              independent-scalar?)
-            (binding [s/*enforce-blind-unique-inserts?* fused?
-                      c/*ordered-datom-writes?*         ordered?]
-              (db/commit-prepared-tx-data!
-                (:db-after report) (:tx-data report) report
-                independent-scalar?)))]
-      ;; A no-op keeps the prior transaction ID in the published view.
-      (when (empty? (:tx-data report))
-        (vreset! no-op-db committed)))
+    (if (and (= s/*enforce-blind-unique-inserts?* fused?)
+             (= c/*ordered-datom-writes?* ordered?))
+      (db/commit-prepared-tx-data!
+        (:db-after report) (:tx-data report) report independent-scalar?)
+      (binding [s/*enforce-blind-unique-inserts?* fused?
+                c/*ordered-datom-writes?*         ordered?]
+        (db/commit-prepared-tx-data!
+          (:db-after report) (:tx-data report) report independent-scalar?)))
     ;; Publish resolver state only after conditional native inserts succeed.
     (when (and preparation
                fused?)
@@ -115,8 +108,7 @@
     (when observe! (observe! path))
     (cond-> report
       (::txexec/encoded-inserts report) (dissoc ::txexec/encoded-inserts)
-      (not (identical? (:db-before report) db)) (assoc :db-before db)
-      @no-op-db (assoc :db-after @no-op-db))))
+      (not (identical? (:db-before report) db)) (assoc :db-before db))))
 
 (defn- with-direct-writer
   "Run write! with refreshed writer counters and a stamped report commit

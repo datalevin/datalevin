@@ -226,6 +226,32 @@
           (is (= [[4 2]] (d/q form db)
                  (#'execute/execute-planned-query retry [db]))))))))
 
+(deftest private-value-witnesses-do-not-expand-the-prefix
+  (let [schema {:key   {:db/valueType :db.type/long}
+                :label {:db/valueType :db.type/string}
+                :seed  {:db/valueType :db.type/boolean}}
+        form   '[:find ?e ?label ?key
+                 :where [?w :seed true] [?w :key ?key]
+                        [?e :key ?key] [?e :label ?label]]
+        ids    (range 1 501)]
+    (with-open [conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn
+        (mapv (fn [id]
+                {:db/id id :label (str id) :key (mod id 5) :seed (even? id)})
+              ids))
+      (binding [c/hash-join-min-input-size 0
+                q/*cache?*                 false]
+        (let [info (d/explain {:run? true} form @conn)]
+          (is (= (set (map #(vector % (str %) (mod % 5)) ids))
+                 (:result info)))
+          (is (= 500 (get-in info [:terminal-result-collection
+                                   :input-tuples]))))
+        (is (= 25000 (count (d/q (into form '[:with ?w]) @conn))))
+        (d/transact! conn [[:db/add 501 :key 6] [:db/add 501 :label "new"]])
+        (is (= 500 (count (d/q form @conn))))
+        (d/transact! conn [[:db/add 502 :key 6] [:db/add 502 :seed true]])
+        (is (contains? (d/q form @conn) [501 "new" 6]))))))
+
 (deftest cached-join-preserves-with-witnesses
   (let [schema {:owner {:db/valueType :db.type/ref}
                 :name  {:db/valueType :db.type/string}}

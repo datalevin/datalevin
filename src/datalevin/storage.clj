@@ -956,25 +956,6 @@
   ([group lmdb compact-eav?]
    (detach-group-storage! group lmdb :freeze compact-eav?)))
 
-(defn ^:no-doc commit-empty-tx!
-  "Consume a Datalog transaction ID without preparing any datom/index work.
-  Standalone writes persist the metadata pair; groups defer it to their commit."
-  [^Store store]
-  (locking (.-write-txn store)
-    (let [^WriteGroup group (current-write-group (.-lmdb store))]
-      ;; Retain the ordinary planner's schema-version refresh without draining
-      ;; an owned group's pending storage on an empty request.
-      (when (and (not group)
-                 (seq (:db/noindex (rschema store))))
-        (ensure-current! store))
-      (if group
-        (metadata/reserve-group-tx! store (.-metadata group))
-        (let [tx-id       (long (.advance-max-tx store))
-              modified-ms (metadata/commit-time store nil)]
-          (transact-kv (.-lmdb store)
-                       (metadata/transaction-rows tx-id modified-ms))
-          modified-ms)))))
-
 (deftype ^:no-doc EncodedInserts [schema datoms ^FastList rows])
 
 (defn ^:no-doc prepared-insert-data
@@ -1040,7 +1021,8 @@
                                     store datoms embedding-plan commit-opts)
                              res  (commit-datoms-kv-plan!
                                    store tx-lmdb plan coalesce-fulltext?)]
-                         (when *enforce-blind-unique-inserts?*
+                         (when (and *enforce-blind-unique-inserts?*
+                                    (:spent? plan))
                            (.advance-max-tx store)
                            (when-let [^WriteGroup group
                                       (current-write-group tx-lmdb)]

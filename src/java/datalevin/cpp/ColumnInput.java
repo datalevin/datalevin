@@ -25,13 +25,14 @@ public interface ColumnInput {
     int LONG = -1;
     int DOUBLE = -2;
     int INSTANT = -3;
+    int OBJECT = -4;
     int ENTITY = -1;
 
     long size();
     boolean dense();
     int blockCount();
     Block block(int index);
-    /** LONG, DOUBLE, INSTANT, or the capacity of a string dictionary. */
+    /** A negative type tag or the capacity of a string dictionary. */
     int kind(int slot);
     String dictionaryValue(int slot, int code);
 
@@ -110,6 +111,8 @@ public interface ColumnInput {
                 case LONG -> longValue(slot, row);
                 case INSTANT -> new Date(longValue(slot, row));
                 case DOUBLE -> doubleValue(slot, row);
+                case OBJECT -> ((Object[]) vectors[slot])[
+                    Objects.checkIndex(row, size)];
                 default -> strings[slot][code(slot, row)];
             };
         }

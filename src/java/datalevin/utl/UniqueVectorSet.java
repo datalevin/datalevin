@@ -22,9 +22,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * An immutable, eagerly indexed set built from tuples whose producer has
- * already proved distinctness. Construction therefore needs no duplicate
- * comparisons, while lookup retains ordinary Clojure set semantics.
+ * The producer has proved distinctness. Materialize every vector eagerly,
+ * but only hash the rows if a consumer needs membership or lookup.
  */
 public final class UniqueVectorSet extends AFn
         implements IPersistentSet, IObj, IHashEq, Set<Object>, Serializable {
@@ -34,8 +33,7 @@ public final class UniqueVectorSet extends AFn
     private static final int MAX_TABLE_SIZE = 1 << 30;
 
     private final Object[] values;
-    private final int[] table;
-    private final int mask;
+    private transient volatile int[] table;
     private final IPersistentMap meta;
     private transient int hash;
     private transient int hasheq;
@@ -43,7 +41,6 @@ public final class UniqueVectorSet extends AFn
     private UniqueVectorSet(Object[] values, int[] table, IPersistentMap meta) {
         this.values = values;
         this.table = table;
-        this.mask = table.length - 1;
         this.meta = meta;
     }
 
@@ -68,8 +65,7 @@ public final class UniqueVectorSet extends AFn
      */
     public static UniqueVectorSet fromUniqueTuples(List<?> tuples) {
         int size = tuples.size();
-        int[] table = new int[requiredTableSize(size)];
-        int mask = table.length - 1;
+        requiredTableSize(size);
         Object[] values = new Object[size];
         for (int i = 0; i < size; i++) {
             Object[] tuple = (Object[]) tuples.get(i);
@@ -77,13 +73,23 @@ public final class UniqueVectorSet extends AFn
                     ? PersistentVector.adopt(tuple)
                     : PersistentVector.create(Arrays.asList(tuple));
             values[i] = vector;
-            int slot = spread(Util.hasheq(vector)) & mask;
-            while (table[slot] != 0) {
+        }
+        return new UniqueVectorSet(values, null, null);
+    }
+
+    private synchronized int[] buildIndex() {
+        if (table != null) return table;
+        int[] index = new int[requiredTableSize(values.length)];
+        int mask = index.length - 1;
+        for (int i = 0; i < values.length; i++) {
+            int slot = spread(Util.hasheq(values[i])) & mask;
+            while (index[slot] != 0) {
                 slot = (slot + 1) & mask;
             }
-            table[slot] = i + 1;
+            index[slot] = i + 1;
         }
-        return new UniqueVectorSet(values, table, null);
+        table = index;
+        return index;
     }
 
     private static int requiredTableSize(int size) {
@@ -108,9 +114,12 @@ public final class UniqueVectorSet extends AFn
         if (values.length == 0) {
             return null;
         }
+        int[] index = table;
+        if (index == null) index = buildIndex();
+        int mask = index.length - 1;
         int slot = spread(Util.hasheq(value)) & mask;
         while (true) {
-            int entry = table[slot];
+            int entry = index[slot];
             if (entry == 0) {
                 return null;
             }

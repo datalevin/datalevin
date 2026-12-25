@@ -279,30 +279,9 @@
                     base-ms)]
     (long-min2 max-ms candidate)))
 
-;; Keep the internal Vars used by the sibling replication tests.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private ha-leader-endpoint source/ha-leader-endpoint)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private ha-follower-source-endpoints source/ha-follower-source-endpoints)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private ha-gap-bootstrap-next-lsn source/ha-gap-bootstrap-next-lsn)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private bootstrap-floor-covers-source-behind?
+(def ^:no-doc ha-gap-bootstrap-next-lsn source/ha-gap-bootstrap-next-lsn)
+(def ^:no-doc bootstrap-floor-covers-source-behind?
   source/bootstrap-floor-covers-source-behind?)
-
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- ha-source-advertised-last-applied-lsn
-  ([db-name m lease source-endpoint]
-   (ha-source-advertised-last-applied-lsn
-     db-name m lease source-endpoint (fetch-leader-watermark-lsn
-                                       db-name m lease)))
-  ([db-name m lease source-endpoint leader-watermark]
-   (ha-source-advertised-last-applied-lsn
-     db-name m lease source-endpoint leader-watermark nil))
-  ([db-name m lease source-endpoint leader-watermark source-watermark]
-   (source/ha-source-advertised-last-applied-lsn
-     safe-fetch-ha-endpoint-watermark-lsn db-name m lease source-endpoint
-     leader-watermark source-watermark)))
 
 (defn- ha-gap-fallback-source-endpoints
   [db-name m lease next-lsn]

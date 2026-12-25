@@ -270,9 +270,6 @@
                  ^Selector selector
                  ^ConcurrentLinkedQueue register-queue
                  ^ExecutorService dispatcher
-                 ;; Legacy constructor slot; production uses the background
-                 ;; executor here. Requests run on their connection threads.
-                 ^ExecutorService work-executor
                  sys-conn
                  ;; client session data, a map of
                  ;; client-id -> { ip, uid, username, roles, permissions,
@@ -304,36 +301,30 @@
         (.countDown ^CountDownLatch (:event-loop-stop execution))
         (shutdown-server! server)))))
 
-#_{:clj-kondo/ignore [:redefined-var]}
-(defn ^:no-doc ->Server
-  "Preserve the constructor used by server fixtures."
-  ([running port root idle-timeout server-socket selector register-queue
-    dispatcher work-executor sys-conn clients dbs]
-   (->Server running port root idle-timeout server-socket selector
-             register-queue
-             dispatcher work-executor sys-conn clients dbs
-             {:routing work-executor :transactions work-executor
-              :background work-executor :lock-timeout-ms 1000}))
-  ([^AtomicBoolean running port root idle-timeout server-socket selector
-    register-queue dispatcher work-executor sys-conn clients dbs execution]
-   (Server. running port root idle-timeout server-socket selector register-queue
-            dispatcher work-executor sys-conn clients dbs
-            (atom (if (.get running) :running :created))
-            (assoc execution
-                   :session-maintenance
-                   (or (:session-maintenance execution)
-                       (Executors/newSingleThreadExecutor))
-                   :connection-maintenance
-                   (or (:connection-maintenance execution)
-                       (Executors/newSingleThreadExecutor))
-                   :connection-limits
-                   (or (:connection-limits execution) (connection/limits {}))
-                   :event-loop-stop (CountDownLatch. 1)
-                   :connections (ConcurrentHashMap/newKeySet)
-                   :connection-keys (ConcurrentHashMap.)
-                   :connection-threads (ConcurrentHashMap.)
-                   :db-open-locks (ConcurrentHashMap.)
-                   :db-runtime-locks (ConcurrentHashMap.)))))
+(defn ^:no-doc make-server
+  "Assemble a server from its resources and initialize per-server state."
+  [{:keys [running? port root idle-timeout server-socket selector dispatcher
+           sys-conn clients dbs execution]
+    :or   {port 0 idle-timeout 0}}]
+  (->Server
+    (AtomicBoolean. (boolean running?)) port root idle-timeout
+    server-socket selector (ConcurrentLinkedQueue.) dispatcher sys-conn
+    clients dbs (atom (if running? :running :created))
+    (assoc execution
+           :session-maintenance
+           (or (:session-maintenance execution)
+               (Executors/newSingleThreadExecutor))
+           :connection-maintenance
+           (or (:connection-maintenance execution)
+               (Executors/newSingleThreadExecutor))
+           :connection-limits
+           (or (:connection-limits execution) (connection/limits {}))
+           :event-loop-stop (CountDownLatch. 1)
+           :connections (ConcurrentHashMap/newKeySet)
+           :connection-keys (ConcurrentHashMap.)
+           :connection-threads (ConcurrentHashMap.)
+           :db-open-locks (ConcurrentHashMap.)
+           :db-runtime-locks (ConcurrentHashMap.))))
 
 (defn- shutdown-server!
   [^Server server]
@@ -404,14 +395,8 @@
                                             (.-register-queue server))]
           (cleanup! #(.close ch))
           (recur)))
-      (cleanup! #(shutdown-executor! (.-work-executor server)
-                                    "Server worker executor"))
-      (doseq [executor (distinct (vals (select-keys (.-execution server)
-                                                  [:routing :transactions
-                                                   :background])))
-              :when (not (identical? executor (.-work-executor server)))]
-        (cleanup! #(shutdown-executor! executor
-                                       "Server routing/runner executor")))
+      (cleanup! #(shutdown-executor! (:background (.-execution server))
+                                    "Server background executor"))
       (doseq [db-name (keys (.-dbs server))]
         (cleanup! #(remove-store server db-name)))
       (cleanup! #(sess/flush-sessions! session-deps server))
@@ -1030,28 +1015,6 @@
     (not (store-closed? store))))
 
 (defn- in-use-dbs [server] (keep store-in-use? (get-stores server)))
-
-(defmacro normal-dt-store-handler
-  "Handle request to Datalog store that needs no copy-in or copy-out"
-  [f]
-  `(connection/write-message!
-     ~'skey
-     {:type   :command-complete
-      :result (apply
-                ~(symbol "datalevin.interface" (str f))
-                (store ~'server ~'skey (nth ~'args 0) ~'writing?)
-                (rest ~'args))}))
-
-(defmacro normal-kv-store-handler
-  "Handle request to key-value store that needs no copy-in or copy-out"
-  [f]
-  `(connection/write-message!
-     ~'skey
-     {:type   :command-complete
-      :result (apply
-                ~(symbol "datalevin.interface" (str f))
-                (lmdb ~'server ~'skey (nth ~'args 0) ~'writing?)
-                (rest ~'args))}))
 
 (defn- search-engine*
   [^Server server ^SelectionKey skey db-name]
@@ -1922,26 +1885,34 @@
               dbs         (own! (ConcurrentHashMap.) close-reopened-dbs!)]
           (sess/reopen-dbs session root clients dbs migration-threads)
           (.register server-socket selector SelectionKey/OP_ACCEPT)
-          (->Server (AtomicBoolean. false) port root idle-timeout
-                    server-socket selector (ConcurrentLinkedQueue.)
-                    dispatcher background sys-conn clients dbs
-                    {:background background
-                     :dispatch-deps dispatch
-                     :handlers handlers
-                     :runtime-opts-fn *server-runtime-opts-fn*
-                     :ha-deps (assoc ha-deps
-                                     :start-ha-authority-fn
-                                     *start-ha-authority-fn*
-                                     :stop-ha-authority-fn
-                                     *stop-ha-authority-fn*)
-                     :copy-options (select-keys opts [:copy-phase-observer
-                                                      :copy-timeout-ms])
-                     ::tx-compiler-observer (::tx-compiler-observer opts)
-                     :connection-limits connection-limits
-                     :connection-maintenance connection-maintenance
-                     :session-maintenance maintenance
-                     :transaction-slots (Semaphore. transaction-limit)
-                     :lock-timeout-ms transaction-lock-timeout-ms}))))
+          (make-server
+            {:port          port
+             :root          root
+             :idle-timeout  idle-timeout
+             :server-socket server-socket
+             :selector      selector
+             :dispatcher    dispatcher
+             :sys-conn      sys-conn
+             :clients       clients
+             :dbs           dbs
+             :execution
+             {:background background
+              :dispatch-deps dispatch
+              :handlers handlers
+              :runtime-opts-fn *server-runtime-opts-fn*
+              :ha-deps (assoc ha-deps
+                              :start-ha-authority-fn
+                              *start-ha-authority-fn*
+                              :stop-ha-authority-fn
+                              *stop-ha-authority-fn*)
+              :copy-options (select-keys opts [:copy-phase-observer
+                                               :copy-timeout-ms])
+              ::tx-compiler-observer (::tx-compiler-observer opts)
+              :connection-limits connection-limits
+              :connection-maintenance connection-maintenance
+              :session-maintenance maintenance
+              :transaction-slots (Semaphore. transaction-limit)
+              :lock-timeout-ms transaction-lock-timeout-ms}}))))
     (catch Exception e
       (throw (ex-info (str "Error creating server: " (ex-message e))
                       (ex-data e) e)))))

@@ -60,9 +60,7 @@
   [doc segments]
   (path/get-path doc segments))
 
-;; Keep the path collector accessible to the sibling position tests.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private doc->path-values path/doc->path-values)
+(def ^:no-doc doc->path-values path/doc->path-values)
 
 ;; borrow triple index encoding for path + value
 (defn- indexable-key
@@ -259,12 +257,6 @@
                           (.-doc-index-dbi index) (.-path-dict-dbi index))
              (fn [^IdocIndex view]
                (.empty ^SpillableMap (.-doc-refs view)))))))))
-
-(defn doc-ref-by-id
-  [index doc-id]
-  (with-index-read index
-    (fn [^IdocIndex view]
-      (.get ^SpillableMap (.-doc-refs view) doc-id))))
 
 (declare ids-iterate)
 
@@ -759,14 +751,6 @@
    (plan-doc-change! index txs state-actions pending-paths pending-doc-ids
                      old-ref old-doc new-ref new-doc nil)))
 
-(defn update-doc
-  [^IdocIndex index old-ref old-doc new-ref new-doc]
-  (let [txs           (FastList.)
-        state-actions (FastList.)
-        res           (update-doc-plan! index txs state-actions
-                                        old-ref old-doc new-ref new-doc)]
-    (commit-idoc-plan! index res txs state-actions)))
-
 (defn patch-doc-plan!
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     old-ref old-doc new-ref new-doc patch]
@@ -781,14 +765,6 @@
     old-ref old-doc new-ref new-doc {:keys [paths]}]
    (plan-doc-change! index txs state-actions pending-paths pending-doc-ids
                      old-ref old-doc new-ref new-doc (or paths []))))
-
-(defn patch-doc
-  [^IdocIndex index old-ref old-doc new-ref new-doc patch]
-  (let [txs           (FastList.)
-        state-actions (FastList.)
-        res           (patch-doc-plan! index txs state-actions
-                                       old-ref old-doc new-ref new-doc patch)]
-    (commit-idoc-plan! index res txs state-actions)))
 
 ;; query evaluation
 

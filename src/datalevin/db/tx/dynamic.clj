@@ -576,7 +576,10 @@
                       (dissoc-present ::runtime/pending-attr-index)
                       (dissoc-present ::runtime/tx-retracted)
                       (dissoc-present ::runtime/new-attributes))
-        report    (update report :db-after update :max-tx u/long-inc)]
+        ;; A no-op spends no transaction ID.
+        report    (if (empty? (:tx-data report))
+                    report
+                    (update report :db-after update :max-tx u/long-inc))]
     (cond-> report
       (seq new-attrs) (assoc :new-attributes new-attrs))))
 

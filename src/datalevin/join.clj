@@ -18,7 +18,7 @@
   (:import
    [java.math BigInteger]
    [java.util AbstractList BitSet Collection Map Set List Map$Entry]
-   [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
+   [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.roaringbitmap PeekableIntIterator RoaringBitmap]))
@@ -877,7 +877,7 @@
         key-fn-b (tuple-key-fn attrs-b attrs)
         key-fn-a (second (tuple-key-fns attrs-a attrs))
         size-b   (if tuples-b (.size tuples-b) 0)
-        keys     (QueryKey$KeySet. (int size-b))
+        keys     (QueryKey$KeyAccumulator. (int size-b))
         res      (FastList.)]
     (dotimes [i size-b]
       (.add keys (key-fn-b (.get tuples-b i))))

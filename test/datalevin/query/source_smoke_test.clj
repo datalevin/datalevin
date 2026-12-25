@@ -13,6 +13,12 @@
 
 (def pairs-query '[:find ?id ?name :in $s :where [$s ?id :row/value ?name]])
 
+(deftest validate-provider-types
+  (let [tuple {:kind :tuple :elements [:long :string]}]
+    (is (= tuple (source/validate-type! tuple)))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (source/validate-type! (assoc tuple :elements []))))))
+
 (deftest query-entry-and-fresh-invocations
   (let [rows [[1 "Ada"] [2 nil] [3 "Ada"] [3 "Ada"]]
         s    (pair-source row-info rows)]

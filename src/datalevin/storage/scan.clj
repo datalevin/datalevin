@@ -20,7 +20,7 @@
    [datalevin.index :as idx
     :refer [datom->indexable index->ktype index->vtype gt->datom retrieved->v]]
    [datalevin.interface :as i
-    :refer [visit-list-sample visit-list-key-range near-list get-list attrs]]
+    :refer [visit-list-sample visit-list-key-range near-list get-list]]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as qpred]
@@ -43,10 +43,6 @@
    [datalevin.cpp ColumnBuild$Writer Cursor EavProjection
     EavProjection$DoubleCell
     EavProjection$EntityCell EavStringCache]))
-
-(defn e-aid-v->datom
-  [store e-aid-v]
-  (d/datom (nth e-aid-v 0) ((attrs store) (nth e-aid-v 1)) (peek e-aid-v)))
 
 (defn retrieved->attr [attrs ^Retrieved r] (attrs (.-a r)))
 

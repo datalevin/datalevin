@@ -14,6 +14,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.query.optimizer.acquisition :as acq]
+   [datalevin.query.view :as view]
    [datalevin.timeout :as timeout]))
 
 (set! *warn-on-reflection* true)
@@ -41,22 +42,50 @@
   (and (pos? cardinality)
        (above-sip-threshold? cardinality (min in-size tgt-size))))
 
+(defn- bitmap-size
+  "Use a power of two for masking. Budget one byte per estimated point
+  entry, rounded down and capped at one MiB per active filter."
+  ^long [^long entries]
+  (* 8 (Long/highestOneBit (min 1048576 entries))))
+
+(defn- bitmap-cost
+  "Price both posting walks and bitmap initialization in scan units.
+  A scalar posting can contribute at most one true match per entity.
+  Allow additional lookups for collisions, assuming uniform low bits."
+  ^double [^double postings ^double scan ^long rows ^long bits]
+  (let [unit      (double c/magic-cost-link-retrieval)
+        lookup    (double c/magic-cost-merge-scan-v)
+        occupancy (min 1.0 (/ (double rows) bits))
+        visits    (+ postings scan (* unit (quot bits 64)))]
+    (+ (* visits (/ unit lookup)) (* unit rows) (* scan occupancy))))
+
 (defn decide
   "Price probes from distinct keys and live posting sizes. A partial sum
   can only rule out probing. Only a complete pass may select it. The
   callback measures a half-open slice and retains its keys for execution."
-  [database {:keys [attr initial-rows]} ^long n measure]
-  (let [seeks (* (double n) (double c/magic-cost-link-probe))
+  [database {:keys [attr initial-rows bitmap?]} ^long n measure]
+  (let [bits  (when (and bitmap?
+                         (view/revision database))
+                (bitmap-size (long initial-rows)))
+        seeks (* (double n) (double c/magic-cost-link-probe))
         unit  (double c/magic-cost-link-retrieval)
         scan  (* (double initial-rows) unit)
-        limit (/ scan (double c/sip-ratio-threshold))]
+        ratio (double c/sip-ratio-threshold)]
     (loop [i    0
            rows 0]
       (timeout/assert-time-left)
-      (let [cost (+ seeks (* (double rows) unit))
-            stop (cond
-                   (> cost limit) :dense-domain
-                   (= i n) :probe
+      (let [cost   (+ seeks (* (double rows) unit))
+            ;; The existing SIP threshold discounts a sequential scan
+            ;; relative to the random lookups of a direct probe.
+            direct (* cost ratio)
+            bitmap (if bits
+                     (bitmap-cost cost scan rows (long bits))
+                     Double/POSITIVE_INFINITY)
+            stop   (cond
+                   ;; Both costs are lower bounds until the final batch.
+                   (and (> direct scan)
+                        (>= bitmap scan)) :dense-domain
+                   (= i n) (if (< bitmap direct) :posting-bitmap :probe)
                    (and (zero? i)
                         (acq/policy database)
                         (= :skip
@@ -70,9 +99,13 @@
                                           (min 1024 (- n i))))
                    :budget)]
         (if stop
-          (cond-> {:domain-size n :degree-lookups i :candidate-rows rows
-                   :probe-cost cost :scan-cost scan
-                   :method (if (= stop :probe) :probe :scan)}
-            (not= stop :probe) (assoc :reason stop))
+          (let [method (case stop
+                         (:probe :posting-bitmap) stop
+                         :scan)]
+            (allowance/record! :hash-probe method)
+            (cond-> {:domain-size n :degree-lookups i :candidate-rows rows
+                     :probe-cost cost :scan-cost scan :method method}
+              bits (assoc :bitmap-cost bitmap :bitmap-bits bits)
+              (= method :scan) (assoc :reason stop)))
           (let [end (min n (+ i 1024))]
             (recur end (+ rows (long (measure i end))))))))))

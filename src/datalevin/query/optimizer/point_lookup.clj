@@ -183,7 +183,8 @@
     (let [props (get schema (key-attr shape))
           type  (:db/valueType props)]
       (or (lookup/exact-index-key? type value)
-          (and (:db/unique props)
+          (and (or (:db/unique props)
+                   (= lookup :value))
                (bound/exact-key? props value))
           ;; Keep the existing tuple reader for other unique key codecs.
           (and (:identity shape)

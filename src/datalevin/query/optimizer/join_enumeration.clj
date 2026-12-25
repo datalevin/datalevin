@@ -238,6 +238,21 @@
                    (estimate-link-cost (:size previous) visits)
                    (add-plan-cost build work))))
 
+(defn- scan-key
+  "A leaf can test membership in the independent target scan when the
+  driving value is the only correlation. Other shared columns require
+  the indexed implementation to check the full tuple."
+  [previous link base]
+  (when (and (= :val-eq (:type link))
+             base
+             (<= (long c/hash-join-min-input-size) (long (:size previous))))
+    (let [key    (:var link)
+          prefix (join/plan-bindings previous)
+          target (join/plan-bindings base)]
+      (when (and (contains? target key)
+                 (not-any? prefix (disj target key)))
+        (qplan/find-index key (:cols (peek (:steps base))))))))
+
 (defn- price
   [candidate demand ^Extension facts]
   (let [kind      (:kind candidate)
@@ -254,11 +269,20 @@
                                    (hash-join-work previous base rows))
                     (join/indexed-join-cost previous link base visits))
         semi?     (= kind :semi)
-        size      (if semi? (:size previous) rows)]
+        size      (if semi? (:size previous) rows)
+        scan-idx  (when semi? (scan-key previous link base))
+        scan-cost (when scan-idx
+                    (add-plan-cost (:cost previous) (or (:cost base) 0)
+                                   (estimate-hash-join-cost
+                                     size (:size base) size 1)))
+        scan?     (and scan-idx
+                       (< (long scan-cost) (long cost)))]
     (evidence/inherit-price
-      (->JoinChoice cost size kind link (.-index facts) base visits rows
-                    (:required-vars demand)
-                    (:opportunity (:properties candidate)))
+      (cond-> (->JoinChoice (if scan? scan-cost cost)
+                            size kind link (.-index facts) base visits rows
+                            (:required-vars demand)
+                            (:opportunity (:properties candidate)))
+        scan? (assoc :scan-key-index scan-idx))
       (if semi? previous estimates))))
 
 (defn- preserves-prefix?
@@ -304,8 +328,11 @@
                     (join/hash-join-plan
                       db previous source link output base rows)
                     :semi-join
-                    (join/index-semi-join-plan
-                      db previous source link output base visits rows)
+                    (if-let [target (:scan-key-index choice)]
+                      (join/scan-semi-join-plan
+                        previous output key base target (.-cost choice))
+                      (join/index-semi-join-plan
+                        db previous source link output base visits rows))
                     (:index-join :posting-membership)
                     (let [p (join/e-plan db previous key source link output
                                          base visits rows)]

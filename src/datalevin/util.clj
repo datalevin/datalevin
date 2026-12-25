@@ -184,13 +184,22 @@
   ([x & more]
    `(let [x# ~x] (if (nil? x#) (some-of ~@more) x#))))
 
-(defmacro raise [& fragments]
-  (let [msgs (butlast fragments)
+(defn- message-fragment
+  [form]
+  (if (or (string? form)
+          (and (seq? form)
+               (contains? '#{str format clojure.core/str clojure.core/format}
+                          (first form))))
+    form
+    `(pr-str ~form)))
+
+(defmacro raise
+  "Throw ex-info with the final argument as data. Use literal strings and
+  str or format calls as text, and print other fragments with pr-str."
+  [& fragments]
+  (let [msgs (map message-fragment (butlast fragments))
         data (last fragments)]
-    `(throw
-       (ex-info
-         (str ~@(map (fn [m#] (if (string? m#) m# (list 'pr-str m#))) msgs))
-         ~data))))
+    `(throw (ex-info (str ~@msgs) ~data))))
 
 (defmacro cond+ [& clauses]
   (when-some [[test expr & rest] clauses]
@@ -653,11 +662,12 @@
   (max 0 (long (or x 0))))
 
 (defn saturating-add
-  "Add two nonnegative longs, capping the sum at Long/MAX_VALUE."
+  "Add two signed longs, clamping overflow to Long/MIN_VALUE or Long/MAX_VALUE."
   ^long [^long x ^long y]
-  (if (> y (- Long/MAX_VALUE x))
-    Long/MAX_VALUE
-    (+ x y)))
+  (try
+    (Math/addExact x y)
+    (catch ArithmeticException _
+      (if (neg? x) Long/MIN_VALUE Long/MAX_VALUE))))
 
 (def conjv (fnil conj []))
 (def conjs (fnil conj #{}))

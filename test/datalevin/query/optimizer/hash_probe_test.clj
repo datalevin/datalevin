@@ -4,15 +4,85 @@
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.pipe :as pipe]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.hash-probe :as probe]
+   [datalevin.query.optimizer.predicate-probe :as predicate-probe]
+   [datalevin.query.plan :as plan]
    [datalevin.query.plan.hash-join :as hash-join]
    [datalevin.test.core :refer [db-fixture]])
   (:import
-   [java.io Closeable]))
+   [java.io Closeable]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (use-fixtures :each db-fixture)
+
+(deftest posting-bitmap-competes-only-on-a-complete-domain
+  (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]
+    (d/with-read-transaction [db conn]
+      (let [target {:attr :owner :initial-rows 1244716 :bitmap? true}
+            choose (fn [n]
+                     (probe/decide db target 6706
+                                   (fn [i end] (* n (- end i)))))
+            middle (choose 70)]
+        (is (= :probe (:method (choose 1))))
+        (is (= :posting-bitmap (:method middle)))
+        (is (= 8388608 (:bitmap-bits middle)))
+        (is (= 6706 (:degree-lookups middle)))
+        (is (< (:bitmap-cost middle) (:scan-cost middle)))
+        (is (= :scan (:method (choose 200))))
+        (binding [allowance/*limits* {:positions 4096}]
+          (binding [allowance/*account* (allowance/account true)]
+            (is (= [:scan :budget 4096]
+                   ((juxt :method :reason :degree-lookups) (choose 70)))))))))
+
+(deftest posting-bitmap-preserves-exact-join-and-multiplicity
+  (let [schema {:owner {:db/valueType :db.type/ref}
+                :tag   {:db/valueType :db.type/string}}
+        cols   '[?e #{:tag ?v}]
+        init   (plan/map->InitStep
+                 {:attr :tag :vars '[?e ?v] :cols cols :mcount 256
+                  :range [[[:closed "a"] [:closed "a"]]
+                          [[:closed "b"] [:closed "b"]]]})
+        lookup (plan/map->MergeScanStep
+                 {:index 0 :attrs-v [[:owner {:skip? false}]]
+                  :cols (conj cols #{:owner '?k})})
+        step   (plan/map->HashJoinStep
+                 {:link {:type :_ref :attr :owner :tgt '?e}
+                  :link-e '?k :in-cols '[?k ?v] :tgt-size 256
+                  :tgt-steps [init lookup]})
+        rows   [[1 "a"] [1 "a"] [1 "b"]]]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact!
+        conn
+        (conj (mapv (fn [i]
+                      {:db/id (+ 10 i) :owner (if (< i 64) 1 2)
+                       :tag (if (zero? i) "a" "b")})
+                    (range 255))
+              ;; Same low bits as entity 10, different actual owner.
+              {:db/id (+ 10 2048) :owner 2 :tag "a"}))
+      (d/with-read-transaction [db conn]
+        (binding [c/hash-join-min-input-size 32]
+          (doseq [size [3 256]
+                  pipe? [false true]]
+            (binding [allowance/*account* (allowance/account true)]
+              (let [marked (predicate-probe/annotate-target
+                             db (assoc step :in-size size))
+                    input  (FastList. ^java.util.Collection
+                                      (mapv object-array rows))
+                    output (if pipe?
+                             (let [out (FastList.)]
+                               (plan/step-execute-pipe
+                                 marked db (pipe/list-tuple-pipe input) out)
+                               out)
+                             (plan/step-execute marked db input))]
+                (is (= {:posting-bitmap 1}
+                       (get-in (allowance/report) [:decisions :hash-probe])))
+                (is (= (frequencies
+                         (into [[1 "a" 10] [1 "a" 10]]
+                               (map #(vector 1 "b" %)) (range 11 74)))
+                       (frequencies (map vec output))))))))))))
 
 (deftest sip-cutoff-remains-strict-for-large-estimates
   (let [link   {:type :_ref}

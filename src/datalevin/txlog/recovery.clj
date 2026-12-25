@@ -689,10 +689,6 @@
                 r))
             records))))
 
-(defn validate-commit-marker-reference
-  [marker records]
-  (valid-commit-marker marker (marker-record-by-reference marker records)))
-
 (defn resolve-applied-lsn
   [{:keys [commit-marker?
            marker

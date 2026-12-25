@@ -994,9 +994,7 @@
 
 (def coerce-uuid prepare/coerce-uuid)
 
-;; The sibling bulk-loading suite exercises this bounded loader directly.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private pour store/pour)
+(def ^:no-doc pour store/pour)
 
 (defn ^:no-doc assert-store-writable!
   "Reject writes before taking writer locks or changing shared state."
@@ -1245,9 +1243,7 @@
        (do
          (when ensures
            (run-report-ensures! (transfer (:db-after report) store) report))
-         (assoc db :max-tx (if report
-                             (:max-tx (:db-before report))
-                             (max-tx store))))
+         db)
 
        (and ensures
             (instance? Store store)
@@ -1277,13 +1273,6 @@
                modified-ms
                (long
                  (or staged-ms
-                     ;; Staging already reserves grouped metadata. Only check
-                     ;; for an empty report before the full storage planner.
-                     (when (and (empty? tx-data)
-                                (not ensures)
-                                (not s/*enforce-blind-unique-inserts?*)
-                                (not (:client-op/id tx-meta)))
-                       (s/commit-empty-tx! store))
                      (let [client-op? (and (:client-op/id tx-meta)
                                            (:client-op/request-type tx-meta)
                                            (:client-op/hash tx-meta)

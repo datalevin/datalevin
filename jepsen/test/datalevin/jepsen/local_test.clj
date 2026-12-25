@@ -20,7 +20,7 @@
    [datalevin.server Server]
    [java.net ServerSocket]
    [java.util UUID]
-   [java.util.concurrent ConcurrentHashMap ConcurrentLinkedQueue CountDownLatch
+   [java.util.concurrent ConcurrentHashMap CountDownLatch
     TimeUnit]
    [java.util.concurrent.atomic AtomicBoolean]))
 
@@ -537,19 +537,10 @@
 
 (defn- ha-test-server
   [dbs]
-  (srv/->Server (AtomicBoolean. true)
-                0
-                ""
-                0
-                nil
-                nil
-                (ConcurrentLinkedQueue.)
-                nil
-                nil
-                nil
-                (ConcurrentHashMap.)
-                (doto (ConcurrentHashMap.)
-                  (.putAll dbs))))
+  (srv/make-server {:running? true
+                    :root     ""
+                    :clients  (ConcurrentHashMap.)
+                    :dbs      (doto (ConcurrentHashMap.) (.putAll dbs))}))
 
 (defn- assert-local-query-refreshes-ha-read-view!
   [db-state]

@@ -63,10 +63,10 @@
     (try
       (UUID/fromString x)
       (catch IllegalArgumentException e
-        (raise (str field " must be a valid UUID.")
-               {:code  :invalid-request
-                :field field}
-               e)))
+        (throw (ex-info (str field " must be a valid UUID.")
+                        {:code  :invalid-request
+                         :field field}
+                        e))))
 
     :else
     (raise (str field " must be a UUID string.")

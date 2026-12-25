@@ -1039,8 +1039,8 @@
             :error              :client/closed
             :termination-reason :client-disconnected})))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- retry-client-cache
+(defn ^:no-doc retry-client-cache
+  "Return or create the retry cache for an open parent client."
   ^ConcurrentHashMap [client]
   (routing/retry-client-cache client check-retry-parent-open!))
 
@@ -1060,8 +1060,8 @@
              (not= expected-retry-timeout-ms
                    (long (:ha-write-retry-timeout-ms settings)))))))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- cache-retry-client!
+(defn ^:no-doc cache-retry-client!
+  "Cache a retry client for an endpoint while the parent is open."
   [client endpoint retry-client]
   (routing/cache-retry-client!
     client endpoint retry-client check-retry-parent-open!))
@@ -1083,8 +1083,8 @@
   (routing/evict-retry-client! client endpoint disconnect-fn
                                dispose-retry-client!))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- disconnect-retry-clients!
+(defn ^:no-doc disconnect-retry-clients!
+  "Detach the retry cache and disconnect its clients."
   [client disconnect-fn]
   (routing/disconnect-retry-clients! client disconnect-fn
                                      dispose-retry-client!))
@@ -1101,8 +1101,8 @@
    :retry-client-timeout-mismatch? retry-client-timeout-mismatch?
    :dispose-client! dispose-retry-client!})
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- prepare-retry-client
+(defn ^:no-doc prepare-retry-client
+  "Reuse or create an endpoint client for a retry within the request budget."
   [req retry-context host port disconnect-fn new-client-fn]
   (routing/prepare-retry-client
     req retry-context host port disconnect-fn new-client-fn retry-client-ops))

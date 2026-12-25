@@ -3,9 +3,11 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.bound-domain :as domain]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.join-columns :as joins]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.resolve.pattern :as pattern]
@@ -13,6 +15,45 @@
    [datalevin.test.core :refer [db-fixture]]))
 
 (use-fixtures :each db-fixture)
+
+(deftest literal-postings-and-negation
+  (let [schema {:tag {:db/valueType :db.type/keyword
+                      :db/cardinality :db.cardinality/many}
+                :n   {:db/valueType :db.type/long}}
+        match  '[:find ?e :where [?e :tag :test/yes]]
+        reject '[:find ?e ?n :where [?e :n ?n] (not [?e :tag :test/yes])]]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :n 1 :tag [:test/yes :test/no]}
+                         {:db/id 2 :n 2 :tag [:test/no]}
+                         {:db/id 3 :n 3}
+                         {:db/id 4 :tag [:test/yes]}])
+      (is (= #{[1] [4]} (d/q match @conn)))
+      (is (= #{[2 2] [3 3]} (d/q reject @conn)))
+      (let [tx   [[:db/add 2 :tag :test/yes]]
+            view (:db-after (d/with @conn tx {} true))]
+        (is (= #{[1] [2] [4]} (d/q match view)))
+        (is (= #{[3 3]} (d/q reject view))))
+      (is (= #{[2 2] [3 3]} (d/q reject @conn))))))
+
+(deftest dense-lookups-retain-short-immutable-values
+  (let [schema {:kind {:db/valueType :db.type/keyword}
+                :name {:db/valueType :db.type/string}}
+        attrs  [[:kind {:skip? false}] [:name {:skip? false}]]
+        rows   (mapv #(object-array [(inc (mod % 5000))]) (range 32768))]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn
+        (mapv #(hash-map :db/id % :name (str %) :kind :group/member)
+              (range 1 5001)))
+      (let [store      (:store @conn)
+            pool       (.-column-pool ^datalevin.storage.Store store)
+            batch      #(i/eav-scan-v-list store rows 0 attrs)
+            run        #(joins/execute [@conn] batch)
+            first-pass (mapv vec (run))]
+        (run)
+        (is (some :lookup? (:entries @pool)))
+        (is (= first-pass (mapv vec (run))))
+        (d/transact! conn [[:db/add 1 :kind :group/changed]])
+        (is (= [1 :group/changed "1"] (vec (first (run)))))))))
 
 (defn- account [n]
   (binding [allowance/*limits* {:positions n}]

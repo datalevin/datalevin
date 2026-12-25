@@ -10,6 +10,7 @@
    [datalevin.kv :as kv]
    [datalevin.remote :as r]
    [datalevin.server :as srv]
+   [datalevin.server.store-open :as store-open]
    [datalevin.util :as u]
    [datalevin.validate :as vld]
    [taoensso.timbre :as log])
@@ -1046,7 +1047,7 @@
                                               cluster-id
                                               logical-node
                                               cluster-timeout-ms)
-      (let [store (#'srv/open-store root db-name nil true)]
+      (let [store (store-open/open-store root db-name nil true)]
         (try
           (i/assoc-opt store k v)
           (finally

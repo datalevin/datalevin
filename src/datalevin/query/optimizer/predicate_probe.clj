@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.predicate-probe
   "Identify hash targets whose known join keys can restrict the initial scan."
   (:require
+   [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.plan-build.scan :as scan]
@@ -83,6 +84,23 @@
                      (not= :db.cardinality/many (:db/cardinality value)))
             (value-lookup init (:db/valueType value))))))))
 
+(defn- bitmap-points?
+  "After posting-lookup has proved exact point equality, require inline
+  indexed strings so each literal identifies one complete AVE posting."
+  [database {:keys [attr range mcount]}]
+  (and (vector? range)
+       (<= 1 (count range) (long c/hash-join-max-probe-keys))
+       (>= (long mcount) (long c/hash-join-min-input-size))
+       (let [props (get (db/-schema database) attr)
+             aid   (:db/aid props)]
+         (and (= :db.type/string (:db/valueType props))
+              (not (:db/noindex props))
+              (every?
+                (fn [[[_ value]]]
+                  (not (b/giant? (b/indexable nil aid value
+                                             :db.type/string c/g0))))
+                range)))))
+
 (defn- filtered-posting-target
   [database {:keys [link link-e in-cols tgt-steps]}]
   (let [init (first tgt-steps)]
@@ -104,6 +122,7 @@
                 {:attr         attr
                  :index        index
                  :initial-rows (:mcount init)
+                 :bitmap?      (bitmap-points? database init)
                  :lookup       lookup}))))))))
 
 (defn annotate-target
@@ -113,7 +132,10 @@
   (if (or sip-target-attr (probe/late-sip? link in-size tgt-size))
     (if-let [lookup (posting-lookup database tgt-steps
                                    (or sip-target-attr (:attr link)))]
-      (assoc-in step [:tgt-steps 0 :sip-lookup] lookup)
+      (update-in step [:tgt-steps 0]
+                 (fn [init]
+                   (assoc init :sip-lookup lookup
+                          :bitmap? (bitmap-points? database init))))
       step)
     (if-let [target (filtered-posting-target database step)]
       (assoc step :posting-target target)

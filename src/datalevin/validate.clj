@@ -359,14 +359,12 @@
                               " hook :retries must be a non-negative integer")]
                         [:retry-delay-ms u/non-negative-int?
                          (str "HA " hook-label
-                              (clojure.core/str
-                                " hook :retry-delay-ms must be a "
-                                "non-negative integer"))]]]
+                              " hook :retry-delay-ms must be a "
+                              "non-negative integer")]]]
     (when-not (pred (get hook k))
-      (raise msg
-             {:error  :ha/validation
-              :option option
-              :hook   hook})))
+      (throw (ex-info msg {:error  :ha/validation
+                           :option option
+                           :hook   hook}))))
   true)
 
 (defn- validate-ha-fencing-hook-shape
@@ -571,6 +569,24 @@
   (raise "Option :ha-node-id must be a positive integer in consensus mode"
          {:error :ha/validation :option :ha-node-id :value node-id}))
 
+(def ^:private ha-integer-checks
+  ;; Resolve dynamic defaults at validation time. Promotion lag is required.
+  [[:ha-max-promotion-lag-lsn nil u/non-negative-int? "non-negative"]
+   [:ha-demotion-drain-ms #'c/*ha-demotion-drain-ms*
+    u/non-negative-int? "non-negative"]
+   [:ha-clock-skew-budget-ms #'c/*ha-clock-skew-budget-ms*
+    u/positive-int? "positive"]
+   [:ha-follower-max-batch-records #'c/*ha-follower-max-batch-records*
+    u/positive-int? "positive"]
+   [:ha-follower-target-batch-bytes #'c/*ha-follower-target-batch-bytes*
+    u/positive-int? "positive"]])
+
+(defn- ha-integer-values [opts]
+  (into {}
+        (for [[k default] ha-integer-checks
+              :let [v (get opts k)]]
+          [k (if default (long (or v @default)) v)])))
+
 (defn validate-ha-store-opts
   "Validate the persistable/shared portion of consensus-lease HA options.
    Accepts node-local HA fields when present in memory, but does not require
@@ -610,19 +626,8 @@
               (- (long timeout-ms) (long renew-ms)))
             base-delay-ms          (:ha-promotion-base-delay-ms opts)
             rank-delay-ms          (:ha-promotion-rank-delay-ms opts)
-            max-lag-lsn            (:ha-max-promotion-lag-lsn opts)
-            demotion-drain-ms
-            (long (or (:ha-demotion-drain-ms opts)
-                      c/*ha-demotion-drain-ms*))
-            clock-skew-budget-ms
-            (long (or (:ha-clock-skew-budget-ms opts)
-                      c/*ha-clock-skew-budget-ms*))
-            follower-max-batch-records
-            (long (or (:ha-follower-max-batch-records opts)
-                      c/*ha-follower-max-batch-records*))
-            follower-target-batch-bytes
-            (long (or (:ha-follower-target-batch-bytes opts)
-                      c/*ha-follower-target-batch-bytes*))
+            values                 (ha-integer-values opts)
+            clock-skew-budget-ms   (:ha-clock-skew-budget-ms values)
             cp                     (validate-ha-control-plane-shape
                                      (:ha-control-plane opts) false)
             voters                 (:voters cp)
@@ -652,34 +657,11 @@
                   :timeout-ms    timeout-ms
                   :base-delay-ms base-delay-ms
                   :rank-delay-ms rank-delay-ms}))
-        (when-not (u/non-negative-int? max-lag-lsn)
-          (raise
-            "Option :ha-max-promotion-lag-lsn must be a non-negative integer"
-            {:error  :ha/validation
-             :option :ha-max-promotion-lag-lsn
-             :value  max-lag-lsn}))
-        (when-not (u/non-negative-int? demotion-drain-ms)
-          (raise "Option :ha-demotion-drain-ms must be a non-negative integer"
-                 {:error  :ha/validation
-                  :option :ha-demotion-drain-ms
-                  :value  demotion-drain-ms}))
-        (when-not (u/positive-int? clock-skew-budget-ms)
-          (raise "Option :ha-clock-skew-budget-ms must be a positive integer"
-                 {:error  :ha/validation
-                  :option :ha-clock-skew-budget-ms
-                  :value  clock-skew-budget-ms}))
-        (when-not (u/positive-int? follower-max-batch-records)
-          (raise
-            "Option :ha-follower-max-batch-records must be a positive integer"
-            {:error  :ha/validation
-             :option :ha-follower-max-batch-records
-             :value  follower-max-batch-records}))
-        (when-not (u/positive-int? follower-target-batch-bytes)
-          (raise
-            "Option :ha-follower-target-batch-bytes must be a positive integer"
-            {:error  :ha/validation
-             :option :ha-follower-target-batch-bytes
-             :value  follower-target-batch-bytes}))
+        (doseq [[k _ pred kind] ha-integer-checks
+                :let [v (get values k)]]
+          (when-not (pred v)
+            (raise (str "Option " k " must be a " kind " integer")
+                   {:error :ha/validation :option k :value v})))
         (when (< (long timeout-ms) (unchecked-multiply 2 (long renew-ms)))
           (raise "Option :ha-lease-timeout-ms must be >= 2 * :ha-lease-renew-ms"
                  {:error               :ha/validation
@@ -690,11 +672,9 @@
                   (> (unchecked-multiply 2 (long clock-skew-budget-ms))
                      (long stale-leader-window-ms)))
           (raise
-            (str (clojure.core/str
-                   "Option :ha-clock-skew-budget-ms is too large for the "
-                   "lease window; ")
-                 "require 2 * :ha-clock-skew-budget-ms <= "
-                 "(:ha-lease-timeout-ms - :ha-lease-renew-ms)")
+            "Option :ha-clock-skew-budget-ms is too large for the lease "
+            "window; require 2 * :ha-clock-skew-budget-ms <= "
+            "(:ha-lease-timeout-ms - :ha-lease-renew-ms)"
             {:error                   :ha/validation
              :ha-clock-skew-budget-ms clock-skew-budget-ms
              :ha-lease-timeout-ms     timeout-ms

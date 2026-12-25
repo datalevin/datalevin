@@ -10,9 +10,8 @@
   (:import
    [datalevin.server Server]
    [java.nio.channels Selector ServerSocketChannel]
-   [java.util.concurrent ConcurrentHashMap ConcurrentLinkedQueue
-    CountDownLatch ExecutorService Executors TimeUnit]
-   [java.util.concurrent.atomic AtomicBoolean]))
+   [java.util.concurrent ConcurrentHashMap CountDownLatch ExecutorService
+    Executors TimeUnit]))
 
 (use-fixtures :once db-fixture)
 
@@ -38,12 +37,16 @@
         ^ExecutorService dispatcher
         (Executors/newSingleThreadExecutor)
         ^Server srv
-        (server/->Server
-          (AtomicBoolean. false) 0 root 60000
-          (ServerSocketChannel/open) (Selector/open)
-          (ConcurrentLinkedQueue.) dispatcher
-          (Executors/newSingleThreadExecutor) conn
-          (ConcurrentHashMap.) (ConcurrentHashMap.))
+        (server/make-server
+          {:root          root
+           :idle-timeout  60000
+           :server-socket (ServerSocketChannel/open)
+           :selector      (Selector/open)
+           :dispatcher    dispatcher
+           :sys-conn      conn
+           :clients       (ConcurrentHashMap.)
+           :dbs           (ConcurrentHashMap.)
+           :execution     {:background (Executors/newSingleThreadExecutor)}})
         release (CountDownLatch. 1)
         entered (promise)
         stopped (promise)

@@ -834,17 +834,15 @@
   (when (current-plan? (:store (:db-after initial)) plan)
     (execute-current-request-plan initial plan options)))
 
-;; The compiler regressions also exercise the individual provenance checks.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- execute-bound-request
+(defn ^:no-doc execute-bound-request
   "Execute only operand layouts supported by the caller-binding adapter."
   [initial plan options]
   (assert (true? (::db/bound-operands? plan))
           "Expected caller-bound transaction operands")
   (execute-request-plan initial plan options))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- execute-compiled-request
+(defn ^:no-doc execute-compiled-request
+  "Execute a compiler plan after rejecting caller-bound operands."
   [initial plan options]
   (assert (not (::db/bound-operands? plan))
           "Caller-bound plan cannot enter the compiler route")
@@ -994,7 +992,11 @@
                    :db-after
                    (-> (db/carry-runtime-opts (db/new-db store info db) db)
                        (assoc :max-eid (:max-eid info))
-                       (#(if simulated? (update % :max-tx u/long-inc) %)))
+                       ;; A simulated no-op spends no transaction ID.
+                       (#(if (and simulated?
+                                  (seq tx-data))
+                           (update % :max-tx u/long-inc)
+                           %)))
                    :tx-data tx-data
                    :tempids tempids)
           (seq new-attributes) (assoc :new-attributes new-attributes)

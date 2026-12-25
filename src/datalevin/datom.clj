@@ -457,8 +457,6 @@
 
 (defn datom-eav [^Datom d] [(.-e d) (.-a d) (.-v d)])
 
-(def datom->vec-xf (map datom-eav))
-
 (nippy/extend-freeze Datom :datalevin/datom
     [^Datom x ^DataOutput out]
   (.writeLong out (.-e x))

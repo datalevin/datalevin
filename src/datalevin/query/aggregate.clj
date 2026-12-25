@@ -335,13 +335,6 @@
              :producer-count (count producer-plans)}
             reduction))))
 
-(defn keyed-sum-relations
-  "Feed projected, branch-distinct terminal producers directly into an exact
-  keyed sum. Cross-producer duplicates are removed in the sink, so the caller
-  need not materialize their union."
-  [outer-rel fragment-rels plan]
-  (keyed-sum-producers outer-rel fragment-rels plan))
-
 (defprotocol IContextResolve
   (-context-resolve [var context]))
 

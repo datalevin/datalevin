@@ -955,6 +955,16 @@
 
 (defn- cache-data? [x]
   (cond
+    (map? x) (reduce-kv (fn [_ k v]
+                          (if (and (cache-data? k)
+                                   (cache-data? v))
+                            true
+                            (reduced false)))
+                        true x)
+    (vector? x) (loop [i 0]
+                  (or (= i (count x))
+                      (and (cache-data? (nth x i))
+                           (recur (inc i)))))
     (coll? x) (every? cache-data? x)
     (ifn? x) (or (symbol? x) (keyword? x))
     :else true))

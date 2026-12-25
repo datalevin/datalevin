@@ -559,9 +559,13 @@
                                              (:idoc/patch (meta op))])
                                           changes)})
                           (group-by first ops)))
-          tx-id   (if enforce-unique?
-                    (inc (long (max-tx store)))
-                    (long (i/advance-max-tx store)))
+          ;; A commit without datoms, such as an idempotent client record,
+          ;; is not a transaction and spends no ID.
+          spent?  (or (pos? n) (some? encoded))
+          tx-id   (cond
+                    (not spent?)    (long (max-tx store))
+                    enforce-unique? (inc (long (max-tx store)))
+                    :else           (long (i/advance-max-tx store)))
           modified-ms
           (metadata/commit-time store last-modified-ms)]
       (when (or ft-jobs vi-jobs em-jobs id-jobs)
@@ -574,11 +578,13 @@
                                       :created-ms modified-ms
                                       :updated-ms modified-ms)))))
       (if metadata
-        (when-not enforce-unique?
+        (when (and spent?
+                   (not enforce-unique?))
           (aset metadata 0 tx-id)
           (aset metadata 1 modified-ms))
         (do
-          (.add txs (lmdb/kv-tx :put c/meta :max-tx tx-id :attr :long))
+          (when spent?
+            (.add txs (lmdb/kv-tx :put c/meta :max-tx tx-id :attr :long)))
           (.add txs (lmdb/kv-tx :put c/meta :last-modified
                                  modified-ms
                                  :attr :long))))
@@ -589,6 +595,7 @@
           (.add txs tx)))
       (cond-> {:txs txs
                :tx-id tx-id
+               :spent? spent?
                :modified-ms modified-ms
                :ft-ds ft-ds
                :vi-ds vi-ds

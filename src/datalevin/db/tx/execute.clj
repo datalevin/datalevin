@@ -939,13 +939,12 @@
   (let [db           (:db-after initial-report)
         entry        (assoc (first (:entries prepared)) 0 e)
         [_ attr ops] entry
-        tx-id        (inc (long (:max-tx db)))
-        base-report  (txcommon/stamped-report initial-report db tx-id [])]
+        tx-id        (inc (long (:max-tx db)))]
     (if (empty? ops)
-      base-report
+      (txcommon/stamped-report initial-report db tx-id [])
       (let [add      (prepare-patch-addition
                        (:ctx prepared) entry old-doc tx-id (:store db))
-            db-after (cond-> (:db-after base-report)
+            db-after (cond-> db
                        (nil? old-doc)
                        (assoc :max-eid
                               (max (long (:max-eid db)) (long e))))
@@ -955,7 +954,8 @@
               (= (idx/logical-value old-doc)
                  (.-v ^Datom add)) []
               :else                [(idx/retraction e attr old-doc tx-id) add])]
-        (assoc base-report :db-after db-after :tx-data tx-data)))))
+        ;; Stamp the final datoms: an unchanged document is a no-op.
+        (txcommon/stamped-report initial-report db-after tx-id tx-data)))))
 
 (defn execute-patch-region
   "Execute a single-document patch plan under the current writer. Empty patches

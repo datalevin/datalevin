@@ -290,9 +290,7 @@
               (conj (or (.get buckets resolved) []) original))))
     buckets))
 
-;; The sibling regression suite also exercises the price bound directly.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private bounded-side-cost lookup/bounded-side-cost)
+(def ^:no-doc bounded-side-cost lookup/bounded-side-cost)
 (def ^:private bounded-both-strategy lookup/bounded-both-strategy)
 
 (defn- pair-input-list

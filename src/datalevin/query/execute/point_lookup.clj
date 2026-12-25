@@ -16,8 +16,8 @@
    [datalevin.inline :refer [assoc]]
    [datalevin.query.execute.bound-projection :as bound]
    [datalevin.query.execute.result
-    :refer [query-result-size result-explain tuple->persistent-vector
-            tuples->return-map]]
+    :refer [indexed-unique-result-set query-result-size result-explain
+            tuple->persistent-vector tuples->return-map]]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.point-lookup :as point]
    [datalevin.query.plan :as qplan]
@@ -77,7 +77,7 @@
     (tuple->persistent-vector result)))
 
 (defn- point-projection-result
-  [{:keys [find-type batch] :as shape} ^List tuples ^ints result-indexes]
+  [{:keys [find-type batch lookup] :as shape} ^List tuples ^ints result-indexes]
   (let [size (.size tuples)]
     (case find-type
       :scalar
@@ -96,8 +96,11 @@
         (point-projection-row (.get tuples 0) result-indexes))
 
       :relation
-      (if (zero? size)
-        #{}
+      (cond
+        (zero? size) #{}
+        ;; A fixed attribute and value have at most one datom per entity.
+        (= lookup :value) (indexed-unique-result-set tuples)
+        :else
         (let [result (sp/new-spillable-set nil {:initial-capacity size})]
           (dotimes [i size]
             (.cons ^IPersistentCollection result

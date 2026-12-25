@@ -48,11 +48,6 @@
   [^String s]
   (.decode ^Base64$Decoder base64-decoder s))
 
-(defn text-ba->str
-  "Convert a byte array to string, the array is known to contain text data"
-  [^bytes ba]
-  (String. ba StandardCharsets/UTF_8))
-
 ;; writer/reader
 
 (defonce std-print-bytes (get-method print-method (Class/forName "[B")))

@@ -32,12 +32,14 @@
           (empty? (:tempids report#)))))
 
 (defn stamped-report
-  "Attach resolved datoms and advance the report's transaction counter.
-  Callers that bind entity IDs supply the complete tempid map."
+  "Attach resolved datoms and advance the report's transaction counter. A
+  no-op spends no transaction ID: its :db/current-tx is only the ID it would
+  have used. Callers that bind entity IDs supply the complete tempid map."
   ([report db tx-id datoms]
    (stamped-report report db tx-id datoms {:db/current-tx tx-id}))
   ([report db tx-id datoms tempids]
-   (assoc report :db-after (assoc db :max-tx tx-id)
+   (assoc report
+          :db-after (if (empty? datoms) db (assoc db :max-tx tx-id))
           :tx-data datoms :tempids tempids)))
 
 (definline addition-transition

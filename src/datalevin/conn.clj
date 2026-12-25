@@ -361,9 +361,8 @@
     (and (instance? DatalogStore store)
          (not (l/writing? store)))))
 
-;; Expose the blind writer entry point to the focused connection regressions.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- commit-blind-insert!
+(defn ^:no-doc commit-blind-insert!
+  "Commit a prepared blind insert using the local WAL observer."
   [db prepared tx-meta fuse-unique?]
   (local/commit-blind-insert! db prepared tx-meta fuse-unique?
                              observe-local-wal-tx-path!))

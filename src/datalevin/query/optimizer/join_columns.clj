@@ -30,6 +30,9 @@
 
 (def ^:private ^:const history-size 32)
 (def ^:private ^:const min-lookups 65536)
+;; At the maximum charge of 256 bytes per value, cap a direct column at
+;; 16 MiB. The shared pool must still admit the entire projection.
+(def ^:private ^:const small-span 65536)
 
 (defn- combine
   "Add observed work, taking the union of the requested ID intervals."
@@ -81,11 +84,15 @@
   (inc (- (long hi) (long lo))))
 
 (defn- savings
-  "Forecast eight revisits. Credit at most half the measured chunk time,
-  capped at 200 ns per lookup to discount concurrent work and stalls."
-  ^double [{:keys [rows nanos visits]}]
-  (/ (* 8.0 (min (* 0.5 (long nanos)) (* 200.0 (long rows))))
-     (long visits)))
+  "Forecast eight revisits. For small spans, allow sustained demand to
+  justify a build costing up to the work already observed. Discount stalls."
+  ^double [{:keys [rows nanos visits] :as sample}]
+  (let [visits   (long visits)
+        forecast (if (<= (span sample) small-span)
+                   (max 8 (min visits 256))
+                   8)]
+    (/ (* forecast (min (* 0.5 (long nanos)) (* 200.0 (long rows))))
+       visits)))
 
 (defn- cost
   "Estimated dense scan and packing time in ns, calibrated on SF1 with
@@ -222,16 +229,22 @@
                                 (not= :db.cardinality/many
                                       (:db/cardinality spec))
                                 (#{:db.type/long :db.type/double :db.type/ref
-                                   :db.type/string} (:db/valueType spec)))))
+                                   :db.type/string :db.type/keyword}
+                                 (:db/valueType spec)))))
                        attrs)
                (dense-sample? store attrs lo hi))
-      ;; Counting all distinct AVE keys can cost more than the scan.
-      ;; Reserve a bounded dictionary and stop on the first overflow.
-      (let [limit (min EavStringCache/MAX_ENTRIES (span bounds))
-            caps  (:capacities
-                    (scan/string-value-cache-plan
-                      schema attrs (constantly limit)))]
-        (when-let [layout (columns/layout schema attrs caps false)]
+      ;; Counting distinct AVE keys can cost more than the scan. When a
+      ;; small span might overflow the dictionary, budget for direct values.
+      (let [n      (span bounds)
+            limit  (min EavStringCache/MAX_ENTRIES n)
+            caps   (:capacities
+                     (scan/string-value-cache-plan
+                       schema attrs (constantly limit)))
+            direct (when (<= n small-span)
+                     (cond-> #{:db.type/keyword}
+                       (and caps
+                            (< limit n)) (conj :db.type/string)))]
+        (when-let [layout (columns/layout schema attrs caps false direct)]
           (project! pool store version schema (:schema-revision stamp)
                     attrs layout caps lo hi
                     (+ (double gain) (cost attrs bounds))))))))

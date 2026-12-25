@@ -66,22 +66,29 @@
       (reset! pool (update state :reserved - bytes)))))
 
 (defn layout
-  "Choose fixed-width values and short, bounded string dictionaries."
-  [schema attrs ^ints capacities entity?]
-  (let [kinds
-        (map-indexed
-          (fn [j attr]
-            (case (:db/valueType (schema attr))
-              (:db.type/ref :db.type/long) EavColumns/LONG
-              :db.type/instant EavColumns/INSTANT
-              :db.type/double EavColumns/DOUBLE
-              :db.type/string (when (and capacities
-                                         (pos? (aget capacities (int j))))
-                                (aget capacities (int j)))
-              nil))
-          attrs)]
-    (when (every? some? kinds)
-      (int-array (if entity? (cons EavColumns/LONG kinds) kinds)))))
+  "Choose fixed-width values and short, bounded string dictionaries.
+  A lookup can also retain short immutable values directly."
+  ([schema attrs capacities entity?]
+   (layout schema attrs capacities entity? nil))
+  ([schema attrs ^ints capacities entity? direct?]
+   (let [kinds
+         (map-indexed
+           (fn [j attr]
+             (let [vt (:db/valueType (schema attr))]
+               (if (and direct?
+                        (direct? vt))
+                 EavColumns/OBJECT
+                 (case vt
+                   (:db.type/ref :db.type/long) EavColumns/LONG
+                   :db.type/instant EavColumns/INSTANT
+                   :db.type/double EavColumns/DOUBLE
+                   :db.type/string (when (and capacities
+                                              (pos? (aget capacities (int j))))
+                                     (aget capacities (int j)))
+                   nil))))
+           attrs)]
+     (when (every? some? kinds)
+       (int-array (if entity? (cons EavColumns/LONG kinds) kinds))))))
 
 (defn- covering
   "All requested attributes are distinct scalars. An exact group has the

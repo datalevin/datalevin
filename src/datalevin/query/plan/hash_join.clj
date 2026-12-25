@@ -33,7 +33,8 @@
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.storage Store]
-   [java.util Collection List]
+   [java.nio ByteBuffer]
+   [java.util BitSet Collection List]
    [java.util.concurrent CompletableFuture ConcurrentHashMap]
    [datalevin.db DB]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -199,21 +200,49 @@
                                   (.subList keys i end)))
         decision (probe/decide database target (long domain-size) measure)]
     (cond-> decision
-      (= :probe (:method decision)) (assoc :keys keys))))
+      (not= :scan (:method decision)) (assoc :keys keys))))
+
+(defn- visit-postings
+  [^DB database attr keys visit]
+  (let [store ^Store (.-store database)
+        props (get (db/-schema database) attr)]
+    (scan/visit-ave-entities
+      (.-lmdb store) (:db/aid props) (:db/valueType props) keys
+      timeout/assert-time-left visit)))
 
 (defn- posting-tuples
   "The keys are already distinct. Stream the requested columns without
   sorting or grouping the same keys again."
   [^DB database attr keys include-key?]
-  (let [store ^Store (.-store database)
-        props (get (db/-schema database) attr)
-        out   (FastList.)]
-    (scan/visit-ave-entities
-      (.-lmdb store) (:db/aid props) (:db/valueType props) keys
-      timeout/assert-time-left
+  (let [out (FastList.)]
+    (visit-postings
+      database attr keys
       (if include-key?
         (fn [k e] (.add out (object-array [e k])))
         (fn [_ e] (.add out (object-array [e])))))
+    out))
+
+(defn- bitmap-tuples
+  "Keep possible entity matches in the original point scan order.
+  The merge and exact hash join still check every retained candidate."
+  [^DB database init attr {:keys [keys bitmap-bits]}]
+  (let [lmdb (.-lmdb ^Store (.-store database))
+        aid  (:db/aid (get (db/-schema database) (:attr init)))
+        bits (BitSet. (int bitmap-bits))
+        mask (dec (long bitmap-bits))
+        out  (FastList.)]
+    (visit-postings database attr keys
+                    (fn [_ e] (.set bits (int (bit-and mask (long e))))))
+    (doseq [[[_ v]] (:range init)]
+      (timeout/assert-time-left)
+      (i/visit-list
+        lmdb c/ave
+        (fn [^ByteBuffer row]
+          (timeout/assert-time-left)
+          (let [e (.getLong row 0)]
+            (when (.get bits (int (bit-and mask e)))
+              (.add out (object-array [e v])))))
+        (b/indexable nil aid v :db.type/string c/g0) :avg :id true))
     out))
 
 (defn- probe-hash-target
@@ -225,9 +254,12 @@
 
 (defn- indexed-sip-init
   "Each entity occurs in at most one posting for a scalar attribute."
-  [database init attr keys lookup]
-  (let [entities (posting-tuples database attr keys false)]
-    (assoc init :result (db/-eav-scan-v-list database entities 0 lookup))))
+  [database init attr {:keys [keys method] :as choice} lookup]
+  (assoc init :result
+         (if (= method :posting-bitmap)
+           (bitmap-tuples database init attr choice)
+           (let [entities (posting-tuples database attr keys false)]
+             (db/-eav-scan-v-list database entities 0 lookup)))))
 
 (defn- batched-target-relation
   [database steps target decision step-execute execute-steps]
@@ -237,7 +269,7 @@
 
     (:lookup target)
     (let [init (indexed-sip-init database (first steps) (:attr target)
-                                 (:keys decision) (:lookup target))]
+                                 decision (:lookup target))]
       (execute-steps nil database (assoc steps 0 init)))
 
     :else
@@ -453,9 +485,11 @@
                (<= (long cardinality) (long c/hash-join-max-probe-keys))
                (not (db/pending-tx-cache? database)))
       (let [domain {:bitmap bitmap :domain-size cardinality}
-            target {:attr attr :initial-rows (:mcount init)}]
-        (when-let [keys (:keys (hash-probe-cost database target domain))]
-          (indexed-sip-init database init attr keys (:sip-lookup init)))))))
+            target {:attr attr :initial-rows (:mcount init)
+                    :bitmap? (:bitmap? init)}
+            choice (hash-probe-cost database target domain)]
+        (when (:keys choice)
+          (indexed-sip-init database init attr choice (:sip-lookup init)))))))
 
 (defn- sip-join-into
   [database steps bitmap cardinality attr step-type execute-steps target

@@ -500,12 +500,6 @@
          (doseq [v vs] (.appendItem svec v write-scope))))
      svec)))
 
-(defn map-sv
-  [f sv]
-  (let [out     (new-spillable-vector)
-        append! (spill-vector-appender out)]
-    (reduce (fn [_ r] (append! (f r))) out sv)))
-
 (nippy/extend-freeze
     SpillableVector :spillable-vec
     [^SpillableVector x ^DataOutput out]

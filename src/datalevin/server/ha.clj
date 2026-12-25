@@ -708,10 +708,6 @@
   [deps server db-name running? stopped-latch]
   (run-ha-loop! deps server db-name running? stopped-latch renew-loop))
 
-(defn run-ha-follower-sync-loop
-  [deps server db-name running? stopped-latch]
-  (run-ha-loop! deps server db-name running? stopped-latch follower-loop))
-
 (defn- submit-ha-loop!
   [^ExecutorService executor ^FutureTask task]
   (let [caller           (Thread/currentThread)

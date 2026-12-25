@@ -9,8 +9,10 @@
    [datalevin.interface :as i]
    [datalevin.jepsen.local.remote :as lremote]
    [datalevin.server :as srv]
+   [datalevin.server.event-loop :as event]
    [datalevin.server.ha :as sha]
    [datalevin.server.session :as session]
+   [datalevin.server.store-open :as store-open]
    [datalevin.util :as u])
   (:import
    [datalevin.jepsen PartitionFaults]
@@ -350,7 +352,7 @@
   (let [dir (io/file (node-db-dir root db-name))]
     (or (not (.exists dir))
         (try
-          (let [store (#'srv/open-store root db-name nil true)]
+          (let [store (store-open/open-store root db-name nil true)]
             (try
               true
               (finally
@@ -620,9 +622,10 @@
   (.set ^java.util.concurrent.atomic.AtomicBoolean (.-running server) true)
   (.submit ^ExecutorService (.-dispatcher server)
            ^Callable (fn []
-                       (#'srv/run-event-loop! server
-                                             #'srv/event-loop-backoff-ms
-                                             #'srv/wait-event-loop-retry!))))
+                       (event/run-event-loop!
+                         (#'srv/event-loop-context server)
+                         event/event-loop-backoff-ms
+                         #'srv/wait-event-loop-retry!))))
 
 (defn- disconnect-server-client-channels!
   [^Server server]

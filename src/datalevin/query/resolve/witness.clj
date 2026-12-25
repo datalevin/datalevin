@@ -12,10 +12,12 @@
   (:require
    [clojure.set :as set]
    [datalevin.built-ins :as built-ins]
+   [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.join :as join]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
@@ -45,10 +47,36 @@
        (not (db/pending-tx-cache? database))
        (nil? (:delta-bound-values context))))
 
+(defn- literal-posting
+  "Subtract a fixed AVE posting directly. A key outside the outer relation
+  has no effect. Keep lookup refs and oversized postings on the resolver."
+  [database outer key-var [entity attr value] props]
+  (when (and (= key-var entity)
+             (:db/aid props)
+             (not (:db/noindex props))
+             (not= c/v0 value)
+             (not= c/vmax value)
+             (bound/exact-key? props value))
+    (let [idx          (get (:attrs outer) key-var)
+          ^List tuples (:tuples outer)]
+      (when (and idx
+                 (<= (long (i/av-size (:store database) attr value))
+                     (* 2 (count tuples)))
+                 (loop [i 0]
+                   (or (= i (.size tuples))
+                       (and (int? (aget ^objects (.get tuples i) (int idx)))
+                            (recur (inc i))))))
+        (let [rows (db/-search-tuples database [nil attr value])]
+          (when *explain*
+            (vswap! *explain* update :existence-witness-plans (fnil conj [])
+                    {:strategy :posting :attribute attr
+                     :correlation-vars [key-var] :posting-size (count rows)}))
+          (r/relation! {key-var 0} rows))))))
+
 (defn resolve-single-pattern
-  "Match distinct correlation keys with one bounded index probe per key.
-  Admit one bound entity or value and a local witness; leave equality between
-  pattern positions, lookup refs and unsupported value domains to the resolver."
+  "Find exclusion keys by reading a fixed posting or probing once per
+  distinct input key. Leave equality between pattern positions, lookup
+  refs and unsupported value domains to the resolver."
   [context outer vars clauses]
   (when (and *enabled?*
              (= 1 (count clauses))
@@ -77,7 +105,8 @@
                               (not (:db/noindex props))
                               (#{:db.type/long :db.type/ref :db.type/string}
                                 (:db/valueType props)))          :ave))]
-          (when index
+          (if-not index
+            (literal-posting database outer key-var pattern props)
             (let [keys         (r/project-distinct outer vars)
                   ^List tuples (:tuples keys)
                   key-idx      (int ((:attrs keys) key-var))
@@ -404,8 +433,8 @@
           (r/relation! (:attrs outer-keys) tuples))))))
 
 (defn resolve-existence
-  "Return distinct matched correlation keys without retaining complete witness
-  relations. Unsupported bodies and transactional overlays use the resolver."
+  "Return the exclusion keys needed for subtraction. A fixed posting may
+  include keys absent from the input. Overlays use the ordinary resolver."
   [context outer vars clauses compile-predicate]
   (let [database qu/*implicit-source*]
     (or (resolve-single-pattern context outer vars clauses)

@@ -761,15 +761,10 @@
   []
   (pipeline/shutdown-pipe-thread-pool!))
 
-;; The sibling test project uses these to check the executor lifecycle and
-;; capacity.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private get-pipe-thread-pool pipeline/get-pipe-thread-pool)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private partition-participant-capacity
+(def ^:no-doc get-pipe-thread-pool pipeline/get-pipe-thread-pool)
+(def ^:no-doc partition-participant-capacity
   partition/partition-participant-capacity)
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private partition-participant-count
+(def ^:no-doc partition-participant-count
   partition/partition-participant-count)
 
 (defrecord ^:private BoundTupleStep [inst params tail out attrs-v result]
@@ -877,8 +872,8 @@
     (r/relation! attrs tuples)))
 
 (defn- entity-scan-key
-  "Prove one row per entity for a cardinality-one initialization followed only
-  by cardinality-one lookups on that same entity. Other plans need deduping."
+  "Prove one row per entity through cardinality-one lookups on that
+  entity and filters that can only remove rows."
   [db steps]
   (when (instance? DB db)
     (let [init       (first steps)
@@ -894,11 +889,14 @@
                  (some? entity-idx)
                  (single? (:attr init))
                  (every? (fn [step]
-                           (and (instance? MergeScanStep step)
-                                (= entity-idx (:index step))
-                                (= entity-idx
+                           (and (= entity-idx
                                    (get (cols->attrs (:cols step)) entity))
-                                (every? #(single? (first %)) (:attrs-v step))))
+                                (or (instance? NotJoinStep step)
+                                    (instance? SemiJoinStep step)
+                                    (and (instance? MergeScanStep step)
+                                         (= entity-idx (:index step))
+                                         (every? #(single? (first %))
+                                                 (:attrs-v step))))))
                          (next steps))
                  (qor/disjoint-scan-ranges?
                    (get-in schema [(:attr init) :db/valueType]) (:range init)))
@@ -912,6 +910,10 @@
           attrs (cols->attrs (:cols (peek steps)))
           key   (entity-scan-key db steps)
           pipe? (< 2 (count steps))
+          batch? (and pipe?
+                      key
+                      (<= 1 (long (or (:mcount (first steps)) 0))
+                          (* 2 (long c/query-pipe-batch-size))))
           steps (prepare-pipeline db steps {:op :tuples} nil)
           segment
           (when pipe? (partition/first-plan-segment context db steps -type))
@@ -923,6 +925,19 @@
                   (let [tuples (step-execute (first steps) db nil)]
                     (save-intermediates context steps nil tuples)
                     (r/relation! attrs tuples))
+                  batch?
+                  ;; A non-expanding chain fits in a few batches. Avoid
+                  ;; worker handoffs and repeated per-batch sorts.
+                  (let [counts (when (and *explain* *intermediate-counts?*)
+                                 (:intermediates context))
+                        run    (fn [rows step]
+                                 (let [out (step-execute step db rows)]
+                                   (when counts
+                                     (vswap! counts assoc (:out step)
+                                             {:tuples-count (count out)}))
+                                   out))]
+                    (report-pipelines! steps)
+                    (r/relation! attrs (reduce run nil steps)))
                   pipe? (pipelining context db attrs steps n)
                   :else
                   (let [src    (step-execute (first steps) db nil)

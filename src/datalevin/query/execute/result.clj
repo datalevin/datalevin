@@ -158,7 +158,7 @@
     context
     (assoc context :result-set
            (or (collect-exact-unique-relation rels symbols)
-               (into (sp/new-spillable-set) (map vec)
+               (into (sp/new-spillable-set) (map tuple->persistent-vector)
                      (-collect context symbols))))))
 
 (defn- typed-aget [a i]
