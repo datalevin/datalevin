@@ -36,14 +36,18 @@
 ;; 16 MiB. The shared pool must still admit the entire projection.
 (def ^:private ^:const small-span 65536)
 
+(defn- chunk-count ^long [sample]
+  (long (or (:chunks sample) (:visits sample) 1)))
+
 (defn- combine
   "Add observed work, taking the union of the requested ID intervals."
   [a b]
   (if a
-    {:lo    (min (long (:lo a)) (long (:lo b)))
-     :hi    (max (long (:hi a)) (long (:hi b)))
-     :rows  (+ (long (:rows a)) (long (:rows b)))
-     :nanos (+ (long (:nanos a)) (long (:nanos b)))}
+    {:lo     (min (long (:lo a)) (long (:lo b)))
+     :hi     (max (long (:hi a)) (long (:hi b)))
+     :rows   (+ (long (:rows a)) (long (:rows b)))
+     :chunks (+ (chunk-count a) (chunk-count b))
+     :nanos  (+ (long (:nanos a)) (long (:nanos b)))}
     b))
 
 (defn- observe! [stats attrs ^List chunk key elapsed]
@@ -54,13 +58,31 @@
     (when (and (<= 0 low hi)
                (< hi Long/MAX_VALUE)
                (<= (count attrs) 32))
-      (let [sample {:lo low :hi hi :rows n :nanos elapsed}]
+      (let [sample {:lo low :hi hi :rows n :chunks 1 :nanos elapsed}]
         (swap! stats
                (fn [m]
                  (if (or (< (count m) history-size)
                          (contains? m attrs))
                    (update m attrs combine sample)
                    m)))))))
+
+(defn- visit-rate ^double [visit]
+  (/ (double (:nanos visit)) (long (:rows visit))))
+
+(defn- add-visit [old visit]
+  ;; A single cold read or pause should not finance a build. Exclude the
+  ;; slowest visit from the rate only, retaining its bounds and demand.
+  (let [total   (combine old visit)
+        slowest (if-let [prior (:slowest old)]
+                  (max-key visit-rate prior visit)
+                  visit)
+        rows    (- (long (:rows total)) (long (:rows slowest)))
+        nanos   (- (long (:nanos total)) (long (:nanos slowest)))]
+    (assoc total
+           :age 0
+           :visits (inc (long (get old :visits 0)))
+           :slowest slowest
+           :rate (if (pos? rows) (/ (double nanos) rows) (visit-rate visit)))))
 
 (defn- history [previous stats]
   ;; Count at most one visit per group per query. Expire both cold and
@@ -71,12 +93,10 @@
                           [k (assoc v :age (inc age))]))
         seen   (reduce-kv
                  (fn [m k v]
-                   (let [{:keys [visits tried?] :as old} (m k)]
-                     (if tried?
+                   (let [old (m k)]
+                     (if (:tried? old)
                        m
-                       (assoc m k (assoc (combine old v)
-                                         :visits (inc (long (or visits 0)))
-                                         :age 0)))))
+                       (assoc m k (add-visit old v)))))
                  recent stats)]
     (if (> (count seen) history-size)
       (into {} (take history-size (sort-by (comp :age val) seen)))
@@ -85,34 +105,45 @@
 (defn- span ^long [{:keys [lo hi]}]
   (inc (- (long hi) (long lo))))
 
+(defn- dense-rate ^double [attrs]
+  (+ 100.0 (* 25.0 (count attrs))))
+
 (defn- lookup-prices
-  "Nanoseconds for the same batch. Discount stalls in the EAV observations.
-  Allow half the indexed time for fetching packed cells, plus the fixed
-  cost of a snapshot lease and resolving the requested slots."
-  [attrs ^long rows sample]
-  (let [rate (if sample
-               (min 400.0 (/ (double (:nanos sample)) (long (:rows sample))))
-               400.0)
-        eav  (* rate rows)]
-    {:eav eav :reuse (+ (* 0.5 eav) 400.0 (* 12.0 (count attrs)))}))
+  "Price sorted reads in ns. Each chunk leases the snapshot and resolves
+  slots once. Packed replay copies a row and reads each requested field.
+  Use the measured EAV rate when available, otherwise a dense scan rate."
+  [attrs ^long rows ^long chunks sample]
+  (let [fields (count attrs)
+        rate   (if sample
+                 (double (or (:rate sample) (visit-rate sample)))
+                 (dense-rate attrs))
+        lease  (+ 320.0 (* 100.0 fields))
+        replay (+ 16.0 (* 8.0 fields))]
+    {:eav (* rate rows) :reuse (+ (* lease chunks) (* replay rows))}))
 
 (defn- reuse?
   [attrs rows sample]
-  (let [prices (lookup-prices attrs rows sample)]
+  (let [prices (lookup-prices attrs rows 1 sample)]
     (= :reuse (:kind (cost/choose :column-lookup
                                   {:kind :eav :cost (:eav prices)}
                                   {:kind :reuse :cost (:reuse prices)})))))
 
 (defn- forecast
-  "Forecast eight revisits. Credit longer observed runs up to a bounded
-  scan volume, so a sparse, wide interval cannot accrue unlimited credit."
+  "Project the observed visits, limiting extra credit for wide spans.
+  Scale total work together so partial chunks and uneven visits count."
   [attrs {:keys [rows visits] :as sample}]
-  (let [visits   (long visits)
-        volume   (* history-size (long workers/*scan-rows-per-worker*))
-        forecast (max 8 (min visits (quot volume (span sample))))
-        prices   (lookup-prices attrs (quot (long rows) visits) sample)]
-    {:eav   (* forecast (double (:eav prices)))
-     :reuse (* forecast (double (:reuse prices)))}))
+  (let [volume (* history-size (long workers/*scan-rows-per-worker*))
+        limit  (max 2 (quot volume (span sample)))
+        scale  (min 1.0 (/ (double limit) (long visits)))
+        prices (lookup-prices attrs rows (chunk-count sample) sample)
+        ;; Trimming leaves at most one observation for the first two
+        ;; visits. Cap the forecast at dense rates until the cost repeats.
+        eav    (double (:eav prices))
+        bound  (if (<= (long visits) 2)
+                 (min eav (* (dense-rate attrs) (long rows)))
+                 eav)]
+    {:eav   (* scale bound)
+     :reuse (* scale (double (:reuse prices)))}))
 
 (defn- cost
   "Estimated dense scan and packing time in ns, calibrated on SF1 with
@@ -122,9 +153,15 @@
         p (workers/participants n workers/*scan-rows-per-worker*)]
     (* n (+ 40.0 (* 12.0 (count attrs))) (/ 4.0 p))))
 
-(defn- repeated? [{:keys [visits tried?]}]
+(defn- repeated? [{:keys [visits tried? rows] :as sample}]
   (and (not tried?)
-       (> (long visits) 1)))
+       (or (> (long visits) 1)
+           ;; Only credit repeated batches within one query at scan
+           ;; scale. Chunking a small lookup alone is weak evidence.
+           (and (> (chunk-count sample) 1)
+                (>= (long rows) (long workers/*scan-rows-per-worker*))
+                (<= (span sample) small-span)
+                (>= (long rows) (* 2 (span sample)))))))
 
 (defn- candidate [[attrs sample]]
   (when (and (zero? (long (:age sample)))

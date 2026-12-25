@@ -5,13 +5,18 @@
    [clojure.test.check :as tc]
    [clojure.test.check.generators :as gen]
    [clojure.test.check.properties :as prop]
+   [clojure.walk :as walk]
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.corpus :as corpus]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.query.plan-cases :as plans]
+   [datalevin.query.plan-invariants :as invariants]
    [datalevin.query.reference :as ref]
    [datalevin.storage.scan :as scan])
   (:import
+   [datalevin.utl LRUCache]
    [java.io Closeable]))
 
 (def ^:private number-gen (gen/choose -3 5))
@@ -78,6 +83,7 @@
             [input args]
             (gen/elements [['[?x] [x]]
                            ['[[?x ...]] [[x y]]]
+                           ['[[?x ...]] [[nil x y]]]
                            ['[[[?e ?x]]] [[[id y]]]]
                            ['[[?e ?x]] [[id y]]]])
             clauses (gen/one-of
@@ -220,16 +226,18 @@
             right  (gen/elements '[< <=])
             n      (gen/choose 16 51)
             values (gen/shuffle
-                     (let [hi (+ lo width)]
+                     (let [lo (long lo)
+                           hi (+ lo (long width))]
                        (into [(dec lo) lo (inc lo) (dec hi) hi (inc hi)]
-                             (take (- n 6) (cycle [lo lo lo hi (inc lo)])))))]
+                             (take (- (long n) 6)
+                                   (cycle [lo lo lo hi (inc lo)])))))]
     {:chunks 4
      :schema {:a (attr :db.type/long false)}
      :datoms (mapv (fn [i v] [i :a v]) (iterate inc 1) values)
      :query  {:find '[?e ?v] :in '[$ ?lo ?hi]
               :where ['[?e :a ?v] [(list left '?lo '?v)]
                       [(list right '?v '?hi)]]}
-     :args   [lo (+ lo width)]}))
+     :args   [lo (+ (long lo) (long width))]}))
 
 (def threshold-joins
   ;; Cross the eager execution threshold with live rows. Estimates alone
@@ -238,26 +246,62 @@
             delta (gen/elements [-1 0 1])
             bound number-gen
             arms  (gen/shuffle '[[?e :edge ?f] [?f :a ?v]])]
-    (let [n (+ limit delta)]
+    (let [n     (+ (long limit) (long delta))
+          bound (long bound)]
       {:threshold limit
        :schema    {:edge (attr :db.type/ref false)
                    :a    (attr :db.type/long false)}
        :datoms    (into []
-                        (mapcat (fn [i v]
-                                  [[i :edge (inc (mod i n))] [i :a v]])
+                        (mapcat (fn [^long i v]
+                                  [[i :edge (inc (rem i n))] [i :a v]])
                                 (range 1 (inc n))
                                 (cycle [bound bound (dec bound) (inc bound)])))
-       :query     {:find '[?e ?f ?v] :in '[$ [?v ...]] :where arms}
-       :args      [[nil bound (inc bound)]]})))
+       :query     {:find '[?e ?f ?v] :where arms}
+       :args      []})))
+
+(def issue-variants
+  ;; Preserve correlations and clause order while varying variable names
+  ;; and insertion order. Keep the original ID in shrunk counterexamples.
+  (gen/let [seed   (gen/elements corpus/seeds)
+            facts  (gen/shuffle (:datoms seed))
+            suffix (gen/choose 0 99)]
+    (update (assoc seed :datoms facts) :query
+            #(walk/postwalk
+               (fn [x]
+                 (if (and (symbol? x)
+                          (.startsWith (name x) "?"))
+                   (symbol (str x "-" suffix))
+                   x))
+               %))))
 
 (def families
   [[:repeated repeated-attributes] [:inputs bound-inputs]
    [:intersection intersections] [:correlation correlations]
    [:function functions-and-negation] [:join reference-joins]
    [:rule recursive-rules] [:aggregate aggregates] [:mixed mixed-clauses]
-   [:skewed-range skewed-ranges] [:threshold-join threshold-joins]])
+   [:skewed-range skewed-ranges] [:threshold-join threshold-joins]
+   [:issue issue-variants]])
 
-(defn- answers-agree? [query expected actual]
+(def smoke-seeds [402 406])
+(def smoke-trials 10)
+
+(defn smoke-cases
+  "Collect the same sequences that quick-check gives CI, including its
+  size progression. A separate gen/generate call uses a different stream."
+  []
+  (for [[family generator] families
+        seed smoke-seeds
+        :let [examples (volatile! [])
+              record   (fn [x] (vswap! examples conj x) true)
+              result   (tc/quick-check smoke-trials
+                                       (prop/for-all* [generator] record)
+                                       :seed seed)
+              _        (when-not (:pass? result)
+                         (throw (ex-info "Corpus generation failed" result)))]
+        [i example] (map-indexed vector @examples)]
+    (assoc example :id (str (name family) "/" seed "/" (inc (long i))))))
+
+(defn answers-agree? [query expected actual]
   (if (#{:relation :collection} (ref/result-shape query))
     (and (coll? actual)
          (= (frequencies expected) (frequencies actual)))
@@ -266,27 +310,44 @@
 (defn check!
   "Replay one case. Compare unordered relations as bags so duplicate output
   rows cannot disappear. Return true or throw with both answers."
-  [{:keys [schema datoms query args chunks threshold]}]
-  (let [expected (apply ref/q query datoms args)]
-    (with-open [^Closeable conn
-                (d/create-conn nil schema {:wal? false :cache-limit 0})]
-      (when (seq datoms)
-        (d/transact! conn (mapv #(into [:db/add] %) datoms)))
-      (binding [q/*cache?* false
-                c/init-exec-size-threshold
-                (or threshold c/init-exec-size-threshold)
-                scan/*ave-scan-participants* (when chunks (constantly chunks))]
-        (letfn [(verify [actual estimates decisions]
-                  (when-not (answers-agree? query expected actual)
-                    (throw (ex-info "Datalog result mismatch"
-                                    {:expected expected :actual actual
-                                     :estimates estimates
-                                     :decisions decisions}))))]
-          (verify (apply d/q query @conn args) nil nil)
-          (doseq [n [1 20000]]
-            (plans/visit-plans!
-              {:cardinality-estimates n :max-plans 8} query @conn args
-              #(verify (:result %) n (:decisions %))))))))
+  [{:keys [schema datoms query args chunks threshold runs estimates]
+    :or   {runs 1 estimates [1 20000]}}]
+  (with-open [^Closeable conn
+              (d/create-conn nil schema {:wal? false :cache-limit 0})]
+    (when (seq datoms)
+      (d/transact! conn (mapv #(into [:db/add] %) datoms)))
+    (binding [q/*cache?* false
+              c/init-exec-size-threshold
+              (or threshold c/init-exec-size-threshold)
+              scan/*ave-scan-participants* (when chunks (constantly chunks))]
+      (let [db       @conn
+            ;; Keep the first execution cold even after inspecting the plan.
+            plan     (binding [pc/*plan-cache* (LRUCache. 16)]
+                       (apply d/explain {:run? false :clause-schedule? true}
+                              query db args))
+            _        (invariants/check-plan! query args schema plan)
+            expected (apply ref/q query datoms args)
+            verify   (fn [actual estimates decisions]
+                       (when-not (answers-agree? query expected actual)
+                         (throw (ex-info "Datalog result mismatch"
+                                         {:expected expected :actual actual
+                                          :estimates estimates
+                                          :decisions decisions}))))]
+        (dotimes [_ runs]
+          (verify (apply d/q query db args) nil nil))
+        (let [report (apply d/explain {:run? true :clause-schedule? true
+                                      :intermediate-counts? true}
+                            query db args)]
+          (invariants/check-schedule! report)
+          (verify (:result report) nil nil)
+          (invariants/check-peak! query datoms report))
+        (doseq [n estimates]
+          (plans/visit-plans!
+            {:cardinality-estimates n :max-plans 8 :clause-schedule? true}
+            query db args
+            (fn [report]
+              (invariants/check-schedule! report)
+              (verify (:result report) n (:decisions report))))))))
   true)
 
 (defn failure

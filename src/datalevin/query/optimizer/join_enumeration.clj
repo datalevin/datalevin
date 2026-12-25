@@ -18,7 +18,7 @@
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
-            estimate-round group-completion]]
+            group-completion posting-filter-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
@@ -186,12 +186,15 @@
 
 (defn- membership? [previous link base]
   (when-let [access (::scan/posting-filter base)]
-    (let [bound (join/plan-bindings previous)
-          value (second (:vars (first (:steps base))))]
-      (and (= :_ref (:type link))
-           (= (:attr link) (:ref access))
-           (not (contains? bound (:tgt link)))
-           (not (contains? bound value))))))
+    (if-let [ref (:ref access)]
+      (let [bound (join/plan-bindings previous)
+            value (second (:vars (first (:steps base))))]
+        (and (= :_ref (:type link))
+             (= (:attr link) ref)
+             (not (contains? bound (:tgt link)))
+             (not (contains? bound value))))
+      (and (= :ref (:type link))
+           (<= (long c/hash-join-min-input-size) (long (:size previous)))))))
 
 (defn- generate [demand ^Extension facts]
   (let [choices (candidates demand facts)
@@ -224,19 +227,14 @@
                                                        target-cols)))))
 
 (defn- membership-cost
-  "Pay once for the point seeks and the set build, then one membership
-  probe per expanded row. The reverse lookup is common to both plans."
-  [previous base ^long visits]
-  (let [{:keys [values entries]} (::scan/posting-filter base)
-        build
-        (estimate-link-cost (count values) entries)
-        work
-        (estimate-round
-          (+ (* (long entries) (double c/magic-cost-init-scan-e))
-             (* visits (double c/magic-cost-link-probe))))]
-    (add-plan-cost (:cost previous)
-                   (estimate-link-cost (:size previous) visits)
-                   (add-plan-cost build work))))
+  [previous base visits]
+  (let [access (::scan/posting-filter base)
+        size   (:size previous)]
+    (if (:ref access)
+      (add-plan-cost (:cost previous)
+                     (estimate-link-cost size visits)
+                     (posting-filter-cost access visits))
+      (add-plan-cost (:cost previous) (posting-filter-cost access size)))))
 
 (defn- scan-key
   "A leaf can test membership in the independent target scan when the
@@ -339,7 +337,8 @@
                       (if (= kernel :posting-membership)
                         (-> p
                             (assoc :cost (.-cost choice))
-                            (assoc-in [:steps 1 :posting-filter]
+                            (assoc-in [:steps (if (= :ref (:type link)) 0 1)
+                                       :posting-filter]
                                       (::scan/posting-filter base)))
                         p)))
             after (:cols (peek (:steps plan)))]

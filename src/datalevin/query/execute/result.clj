@@ -324,6 +324,12 @@
            pat              (double (/ parsing-time 1000000))
            ppt
            (double (/ (+ parsing-time building-time planning-time) 1000000))]
+       (when (and run?
+                  qplan/*intermediate-counts?*
+                  (:intermediates context))
+         (vswap! qplan/*explain* update :max-intermediate-size
+                 (fnil max 0) (:max-intermediate-size
+                                @(:intermediates context) 0)))
        (vswap! qplan/*explain* assoc
                :actual-result-size (or explain-actual-result-size
                                        (count result-set))

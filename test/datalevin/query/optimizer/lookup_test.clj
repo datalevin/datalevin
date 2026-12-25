@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.bound-domain :as domain]
@@ -11,8 +12,10 @@
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.tuple-pipeline :as pipeline]
+   [datalevin.query.plan :as plan]
    [datalevin.query.resolve.pattern :as pattern]
    [datalevin.relation :as r]
+   [datalevin.storage.columns :as columns]
    [datalevin.test.core :refer [db-fixture]])
   (:import
    [java.io Closeable]))
@@ -38,6 +41,47 @@
         (is (= #{[3 3]} (d/q reject view))))
       (is (= #{[2 2] [3 3]} (d/q reject @conn))))))
 
+(deftest literal-negation-checks-the-whole-giant-value
+  (let [schema {:value {:db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/many}}
+        prefix (.repeat "shared" 200)
+        x      (str prefix "a")
+        y      (str prefix "b")
+        query  (conj '[:find ?e :in $ [?e ...] :where]
+                     (list 'not-join '[?e] ['?e :value x]))]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn [{:db/id 1 :value [y x]}
+                         {:db/id 2 :value y}
+                         {:db/id 3 :value x}
+                         {:db/id 4 :value x}])
+      (doseq [v [x y]]
+        (is (db/-populated? @conn :eav 1 :value v))
+        (is (db/-populated? @conn :ave :value v 1)))
+      (is (not (db/-populated? @conn :eav 2 :value x)))
+      (is (not (db/-populated? @conn :ave :value x 2)))
+      (doseq [[limit winner] [[0 :probe] [100 :posting]]]
+        (binding [allowance/*limits* {:positions limit}]
+          (let [info (d/explain {:run? true :evidence? true}
+                                query @conn [1 2 3 4])
+                work (get-in info [:evidence :allowance])]
+            (is (= #{[2]} (set (:result info))))
+            (is (= 1 (get-in work [:decisions :literal-witness winner])))))))))
+
+(defn- run-priced-lookup
+  "Keep real chunk boundaries and reads. Fix the observed EAV rate at
+  200 ns per row so the admission tests are independent of JVM warmup."
+  [db scan]
+  (joins/execute
+    [db]
+    (fn []
+      (let [policy  columns/*lookup-policy*
+            observe (fn [pool]
+                      (when-let [record! ((:observe policy) pool)]
+                        (fn [attrs rows key _]
+                          (record! attrs rows key (* 200 (count rows))))))]
+        (binding [columns/*lookup-policy* (assoc policy :observe observe)]
+          (scan))))))
+
 (deftest dense-lookups-retain-short-immutable-values
   (let [schema {:kind {:db/valueType :db.type/keyword}
                 :name {:db/valueType :db.type/string}}
@@ -50,7 +94,7 @@
       (let [store      (:store @conn)
             pool       (.-column-pool ^datalevin.storage.Store store)
             batch      #(i/eav-scan-v-list store rows 0 attrs)
-            run        #(joins/execute [@conn] batch)
+            run        #(run-priced-lookup @conn batch)
             first-pass (mapv vec (run))]
         (run)
         (is (some :lookup? (:entries @pool)))
@@ -99,16 +143,71 @@
         chain  [{} lookup lookup]]
     (binding [c/query-pipe-batch-size 1000
               allowance/*account*     (account 0)]
-      (is (= :serial (pipeline/schedule chain 500)))
-      (is (= :pipeline (pipeline/schedule chain nil)))
+      (is (= :serial (pipeline/schedule [{} lookup] nil 2)))
+      (is (= :pipeline (pipeline/schedule [{} lookup] nil 5)))
+      (is (= :serial (pipeline/schedule chain 500 3)))
+      (is (= :pipeline (pipeline/schedule chain nil 3)))
       (when (< 1 (.availableProcessors (Runtime/getRuntime)))
-        (is (= :pipeline (pipeline/schedule chain 20000)))
+        (is (= :pipeline (pipeline/schedule chain 20000 3)))
         (is (= :pipeline (get-in (allowance/report)
                                  [:prices :tuple-schedule :winner])))
         ;; Raising the transfer cost removes the benefit of overlap.
         (binding [c/magic-cost-link-retrieval 10.0]
-          (is (= :serial (pipeline/schedule chain 20000)))))
+          (is (= :serial (pipeline/schedule chain 20000 3)))))
       (is (empty? (:charges (allowance/report)))))))
+
+(deftest partition-a-fused-lookup-with-fanout
+  (let [schema {:seed {:db/valueType :db.type/long}
+                :tags {:db/valueType :db.type/long
+                       :db/cardinality :db.cardinality/many}}
+        cols   '[?e ?seed ?v]
+        pred   #(plan/map->TuplePredicateStep {:clause % :cols cols})
+        steps  [(plan/map->InitStep
+                  '{:attr :seed :vars [?e ?seed] :cols [?e ?seed]})
+                (plan/map->MergeScanStep
+                  {:index 0 :attrs-v [[:tags {:skip? false}]] :cols cols})
+                (pred '[(> ?v 1)])
+                (pred '[(< ?v 4)])
+                (plan/map->ProjectDistinctStep
+                  {:in-cols cols :variables '[?v] :cols '[?v]})]
+        trace  (volatile! {})]
+    (with-open [^Closeable conn (d/create-conn nil schema)]
+      (d/transact! conn (mapv #(hash-map :seed % :tags [1 2 3 4]) (range 8)))
+      (binding [c/query-partitioned-execution?   true
+                c/query-partition-min-step-count 3
+                c/query-partition-target-size    1
+                c/query-partition-min-input-size 1
+                plan/*explain*                   trace
+                plan/*intermediate-counts?*      false]
+        (let [ctx (plan/make-context nil true)
+              rel (plan/execute-steps ctx @conn steps)]
+          (is (= {[2] 1 [3] 1} (frequencies (map vec (:tuples rel)))))
+          (is (= [[1 5]] (get-in @trace [:tuple-pipelines 0 :fused])))
+          (when (< 1 (.availableProcessors (Runtime/getRuntime)))
+            (is (some :global-distinct? (:partitioned-execution @trace)))))))))
+
+(deftest column-forecast-charges-every-chunk
+  (let [attrs  [:v]
+        sample {:lo 1 :hi 300 :age 0 :visits 2 :rows 2560 :nanos 128000}
+        whole  (assoc sample :chunks 2)
+        split  (assoc sample :chunks 20)
+        prices #(#'joins/forecast attrs %)]
+    (is (= 128000.0 (:eav (prices whole)) (:eav (prices split))))
+    (is (< (:reuse (prices whole)) (:reuse (prices split))))
+    (is (some? (#'joins/candidate [attrs whole])))
+    (is (nil? (#'joins/candidate [attrs split])))
+    (let [stats (atom {})
+          rows  (vec (repeat 128 (object-array [1])))]
+      (dotimes [_ 10]
+        (#'joins/observe! stats attrs rows 0 6400))
+      (let [visit #(#'joins/history % @stats)
+            total (get (visit (visit nil)) attrs)
+            cold  (assoc-in @stats [attrs :nanos] 6400000)
+            warm  (visit (#'joins/history nil cold))]
+        (is (= 2 (:visits total)))
+        (is (= 20 (:chunks total)))
+        (is (= (prices total) (prices (get warm attrs))))
+        (is (= (prices split) (prices total)))))))
 
 (deftest dense-lookup-admission-and-reuse
   (with-open [^Closeable conn
@@ -119,8 +218,8 @@
           pool    (.-column-pool ^datalevin.storage.Store store)
           rows    (vec (repeat 4096 (object-array [1])))
           run     (fn [source batch]
-                    (joins/execute
-                      [source]
+                    (run-priced-lookup
+                      source
                       #(i/eav-scan-v-list store batch 0 [[:v {:skip? false}]])))
           initial (mapv vec (run db rows))]
       (doseq [[source limits] [[(decline db :column-build) {}]

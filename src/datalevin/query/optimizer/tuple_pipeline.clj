@@ -29,9 +29,9 @@
   "Only a non-expanding chain can use the initial population throughout.
   Fill the first batch serially, then charge the bottleneck stage and
   one tuple transfer per boundary. Retain streaming on unknown fanout."
-  [steps rows]
+  [steps rows logical-count]
   (cond
-    (<= (count steps) 2) :serial
+    (or (<= (long logical-count) 2) (= 1 (count steps))) :serial
     (not (pos? (long (or rows 0)))) :pipeline
     (< (long workers/*max-workers*) 2) :serial
     :else

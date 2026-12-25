@@ -106,6 +106,7 @@
    'odd? odd? 'even? even? 'pos? pos? 'zero? zero?
    'true? true? 'false? false? 'nil? nil? 'some? some?
    'identity identity 'ground identity 'str str 'tuple vector
+   're-pattern re-pattern 're-find re-find
    'clojure.string/includes? str/includes?
    'in (fn [x xs] (contains? (set xs) x))
    'not-in (fn [x xs] (not (contains? (set xs) x)))
@@ -151,7 +152,19 @@
     (call env clause)
 
     (vector? clause)
-    (let [terms (if (= '$ (first clause)) (subvec clause 1) clause)]
+    (let [terms (if (= '$ (first clause)) (subvec clause 1) clause)
+          ;; Resolve a literal lookup ref only in the entity position.
+          ;; A vector passed to equality stays a vector.
+          terms (if (vector? (first terms))
+                  (let [[a v] (first terms)
+                        ids   (for [[e k x] (:facts ctx)
+                                    :when (and (= a k)
+                                               (= v x))]
+                                e)]
+                    (when-not (= 1 (count ids))
+                      (invalid "Expected a unique lookup ref" terms))
+                    (assoc terms 0 (first ids)))
+                  terms)]
       (when-not (<= 1 (count terms) 3)
         (invalid "Bad data pattern" clause))
       (keep #(match-row env terms %) (:facts ctx)))

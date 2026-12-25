@@ -66,23 +66,34 @@
   "Calls multiply their argument relations before evaluation. An already
   bound output serves as an equijoin key after the call."
   [groups clause]
-  (and (next groups)
-       (shape/call-clause? clause)
-       (let [args (shape/collect-fn-arg-vars (next (first clause)))]
-         (some? (next (filter #(some args %) groups))))))
+  (let [form (shape/pattern-form clause)]
+    (and (shape/call-clause? form)
+         (let [args (shape/collect-fn-arg-vars (next (first form)))]
+           (some? (next (filter #(some args %) groups)))))))
 
 (defn- best-ready-late-clause
   "Prefer local filters, bindings and constrained lookups. Within a rule class,
   prefer more bound arguments. Source order breaks any remaining tie."
   [bound rules todo ready groups]
-  (let [choices
+  ;; A computed key may take several local bindings to join two groups.
+  ;; Defer products at candidate generation so replay cannot choose one
+  ;; before the key. Readiness already excludes calls behind source guards.
+  ;; If every choice needs a product, keep the first ready clause in
+  ;; source order so a later filter cannot hide an earlier call's error.
+  (let [eligible
+        (if (and (next groups)
+                 (next ready))
+          (or (seq (remove #(product-call? groups (:clause (nth todo %)))
+                           ready))
+              [(first ready)])
+          ready)
+        choices
         (mapv (fn [idx]
                 (let [{:keys [clause provides]} (nth todo idx)
                       form                      (shape/pattern-form clause)
                       rule?                     (late-rule-call? rules clause)
                       n     (if rule? (bound-rule-arg-count bound clause) 0)
                       rank  (cond
-                              (product-call? groups form) 6
                               (every? bound provides)
                               (if (shape/predicate-clause? form) 0 1)
                               rule? (if (pos? n) 3 5)
@@ -91,14 +102,14 @@
                                    (not-any? bound provides)) 4
                               :else 2)]
                   {:idx idx :clause clause :rank rank :bound n}))
-              ready)
+              eligible)
         ;; Reserve enough room between classes for any rule arity.
         stride (inc (long (reduce max 0 (map :bound choices))))
         price  (fn [{:keys [rank bound]}]
                  {:cost (- (* stride (long rank)) (long bound)) :size 1})]
     (or (:idx (schedule/next-clause :resolve-clause (mapv :clause todo)
                                     choices price))
-        (first ready))))
+        (first eligible))))
 
 (defn sort-late-clauses
   ([initial-bound rules clauses]

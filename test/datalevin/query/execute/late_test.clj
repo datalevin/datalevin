@@ -31,7 +31,17 @@
               query (into '[:find ?x ?y :in $ ?keep :where] body)
               calls (atom 0)
               keep? (fn [p q] (swap! calls inc) (not= p q))]
-          (is (= expect (d/q (conj plain '[(not= ?p ?q)]) @conn)))
+          (let [pred  '[(not= ?p ?q)]
+                early (into '[:find ?x ?y :where
+                              [?x :t ?a] [?x :p ?p] [?y :t2 ?b] [?y :q ?q]
+                              [(not= ?p ?q)]]
+                            link)]
+            (doseq [[q order] [[(conj plain pred) (conj link pred)]
+                               [early (into [pred] link)]]]
+              (let [planned (d/explain {:run? false} q @conn)
+                    run     (d/explain {:run? true} q @conn)]
+                (is (= expect (:result run)))
+                (is (= order (:late-clauses planned) (:late-clauses run))))))
           (is (= expect (d/q (conj query '[(?keep ?p ?q)]) @conn keep?)))
           (is (<= 1 (long @calls) (count pairs)) (pr-str link))
           (reset! calls 0)
@@ -44,6 +54,44 @@
                   (is (= expect result))
                   (is (<= 1 (long @calls) (count pairs)))
                   (reset! calls 0))))))))))
+
+(deftest cross-relation-filter-can-guard-a-computed-join
+  (let [schema (zipmap [:t :p :t2 :q] (repeat {:db/valueType :db.type/long}))
+        body   '[:find ?x ?y :where
+                 [?x :t ?a] [?x :p ?p] [?y :t2 ?b] [?y :q ?q]]
+        guard  '[(not= ?p ?q)]
+        link   '[(+ ?a 1) ?b]
+        query  (conj body guard link)]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn [{:db/id 1 :t Long/MAX_VALUE :p 1}
+                         {:db/id 2 :t 9 :p 2}
+                         {:db/id 3 :t2 10 :q 1}])
+      (testing "only the preceding guard can hide overflow"
+        (is (= #{[2 3]} (d/q query @conn)))
+        (let [unguarded (conj body link guard)]
+          (is (= [link guard] (:late-clauses (d/explain {} unguarded @conn))))
+          (is (thrown? ArithmeticException (d/q unguarded @conn)))
+          (doseq [n [1 20000]]
+            (is (thrown? ArithmeticException
+                         (plans/visit-plans! {:cardinality-estimates n}
+                                             unguarded @conn [] identity))))))
+      (testing "a user binding runs only on rows surviving the filter"
+        (let [calls (atom [])
+              f     (fn [a] (swap! calls conj a) (inc (long a)))
+              q     (into '[:find ?x ?y :in $ ?f :where] (subvec body 4))]
+          (is (= #{[2 3]} (d/q (conj q guard '[(?f ?a) ?b]) @conn f)))
+          (is (= [9] @calls))))
+      (testing "a surviving input still throws even without a matching key"
+        (d/transact! conn [{:db/id 4 :t2 11 :q 2}])
+        (is (thrown? ArithmeticException (d/q query @conn)))))))
+
+(deftest unavoidable-products-keep-source-order
+  (let [call   '[(+ ?a ?b) ?sum]
+        pred   '[(not= ?p ?q)]
+        groups '[#{?a ?p} #{?b ?q}]]
+    (doseq [order [[call pred] [pred call]]]
+      (is (= order (late/sort-late-clauses (reduce into #{} groups)
+                                           {} order {} groups))))))
 
 (deftest negation-waits-for-outer-bindings
   (let [bind-x   '[(str "Ann") ?x]

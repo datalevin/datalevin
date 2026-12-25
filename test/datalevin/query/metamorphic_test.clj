@@ -79,8 +79,8 @@
     (reduce min (repeatedly 3 run))))
 
 (deftest computed-join-cost-survives-reordering
-  ;; #406. Check answers and elapsed time for every order, including orders
-  ;; that place the comparison before the computed join.
+  ;; #406. Every order has the same answers on these safe inputs. The
+  ;; linear work bound applies when the call precedes its potential guard.
   (let [n      512
         schema (zipmap [:a :p :b :q] (repeat {:db/valueType :db.type/long}))
         body   '[[?x :a ?a] [?x :p ?p] [(inc ?a) ?b]
@@ -94,23 +94,31 @@
                             :b (inc i) :q (mod i 5)})
                          (range n)))
       (binding [q/*cache?* false]
-        (let [db       @conn
-              expected (m/rows db query)
-              baseline (long (best-time db query expected))]
+        (let [db          @conn
+              expected    (m/rows db query)
+              baseline    (long (best-time db query expected))
+              link        '[(inc ?a) ?b]
+              link-first? (fn [^java.util.List order pred]
+                            (< (.indexOf order link) (.indexOf order pred)))]
           (is (seq expected))
           (doseq [order (rest (m/orders (:where query) 406))]
             (testing (pr-str order)
-              (let [q       (assoc query :where order)
-                    elapsed (long (best-time db q expected))]
-                (is (<= elapsed (max 500000000 (* 20 baseline)))
-                    (pr-str {:base-ns baseline :elapsed-ns elapsed})))))
-          ;; A preceding user predicate can guard a partial call like inc.
-          ;; With the predicate last, no such dependency permits a product.
-          (doseq [order (m/orders body 406)]
+              (let [q    (assoc query :where order)
+                    pred '[(not= ?p ?q)]]
+                (if (link-first? order pred)
+                  (let [elapsed (long (best-time db q expected))]
+                    (is (<= elapsed (max 500000000 (* 20 baseline)))
+                        (pr-str {:base-ns baseline :elapsed-ns elapsed})))
+                  (let [plan (d/explain {:run? true} q db)]
+                    (m/same! expected (:result plan))
+                    (is (= [pred link] (:late-clauses plan))))))))
+          ;; Keep the predicate in the shuffle. Counting calls detects a
+          ;; product even on machines where it beats the timing threshold.
+          (doseq [order (m/orders (conj body '[(?keep ?p ?q)]) 406)]
             (testing (pr-str order)
               (let [calls (AtomicLong.)
                     keep? (fn [p q] (.incrementAndGet calls) (not= p q))
-                    q     (assoc query :in '[$ ?keep]
-                                 :where (conj order '[(?keep ?p ?q)]))]
+                    q     (assoc query :in '[$ ?keep] :where order)]
                 (m/same! expected (m/rows db q keep?))
-                (is (<= 1 (.get calls) n))))))))))
+                (when (link-first? order '[(?keep ?p ?q)])
+                  (is (<= 1 (.get calls) n)))))))))))

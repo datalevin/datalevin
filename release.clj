@@ -153,6 +153,9 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
     "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
   (sh "clojure" "-T:build" "compile-java")
 
+  (println "\n\n[ Comparing query answers with" baseline "]\n")
+  (sh "clojure" "-M:test" "script/release_queries.clj" baseline)
+
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
   (run-postgres-tests "benchmarks/tpcc-bench" "TPCC_TEST_PG_URL")
 

@@ -1,6 +1,7 @@
 (ns datalevin.query.reference-test
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.query.corpus :as corpus]
    [datalevin.query.reference :as ref]
    [datalevin.query.reference-cases :as cases]
    [datalevin.test.core :refer [db-fixture]]))
@@ -113,7 +114,17 @@
       (verify #{[1] [4] [5]} {:a {:db/valueType :db.type/long}}
               facts (conj query '[(not-in ?v [3])])))))
 
+(deftest issue-seeds
+  (let [ids (map :id corpus/seeds)]
+    (is (apply distinct? ids))
+    (is (= (set (range 1 13))
+           (into #{} (keep #(some-> (re-find #"^402\.(\d+)/" %)
+                                    second parse-long)) ids))))
+  (doseq [{:keys [id] :as example} corpus/seeds]
+    (testing id (is (cases/check! example)))))
+
 (deftest generated-query-smoke
-  (doseq [[family generator] cases/families]
-    (testing (name family)
-      (is (nil? (cases/failure generator 10 402))))))
+  (doseq [seed cases/smoke-seeds
+          [family generator] cases/families]
+    (testing (str family " seed " seed)
+      (is (nil? (cases/failure generator cases/smoke-trials seed))))))

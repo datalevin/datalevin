@@ -24,8 +24,11 @@
     (is (= 4096 (probe/input-limit (dissoc target :bitmap?))))
     (is (= 4096 (probe/input-limit (assoc target :initial-rows 256))))
     (is (= 8192 (probe/input-limit target)))
+    (is (= 32768 (probe/input-limit target true)))
+    (is (= 4096 (probe/input-limit (dissoc target :bitmap?) true)))
     (binding [c/hash-join-max-probe-keys 6000]
-      (is (= 6000 (probe/input-limit target))))))
+      (is (= 6000 (probe/input-limit target)))
+      (is (= 6000 (probe/input-limit target true))))))
 
 (deftest posting-bitmap-competes-only-on-a-complete-domain
   (with-open [^Closeable conn (d/create-conn nil {} {:wal? false})]

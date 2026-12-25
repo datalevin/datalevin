@@ -107,6 +107,27 @@
         (is (= #{[3] [4]} (d/q query @conn)
                ((d/prepare-q @conn query) [])))))))
 
+(deftest point-set-intersections
+  ;; #405. One interval can cover several points, including its endpoints.
+  (doseq [[type encode] [[:db.type/long identity] [:db.type/string str]]]
+    (with-open [^Closeable conn (d/create-conn nil {:n {:db/valueType type}})]
+      (d/transact! conn (mapv #(hash-map :n (encode %)) (range 6)))
+      (let [db     @conn
+            base   '[:find ?v :where [?e :n ?v]]
+            points [(list 'in '?v (mapv encode [1 3 4 5]))]
+            pair   [(list 'in '?v (mapv encode [1 3]))]]
+        (doseq [[left right values]
+                [[points [(list '>= '?v (encode 3))] [3 4 5]]
+                 [points [(list '<= '?v (encode 4))] [1 3 4]]
+                 [points [(list 'in '?v (mapv encode [3 4 5]))] [3 4 5]]
+                 [points [(list 'not-in '?v [(encode 3)])] [1 4 5]]
+                 [pair [(list '>= '?v (encode 0))] [1 3]]]
+                query [(conj base left right) (conj base right left)]]
+          (is (= (set (map #(vector (encode %)) values))
+                 (d/q query db)
+                 ((d/prepare-q db query) []))
+              (pr-str query)))))))
+
 (deftest scan-predicates-preserve-arguments-and-empty-intervals
   (let [rows   [[1 :n 5] [2 :n 6] [1 :s "a"] [2 :s "b"]]
         schema {:n {:db/valueType :db.type/long}

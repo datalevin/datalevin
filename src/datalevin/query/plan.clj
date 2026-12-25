@@ -591,7 +591,11 @@
           (when (pos? (.size input))
             (sip-execute-pipe db link link-e in-cols tgt-steps input sink)))
         (if-let [target (batched-hash-target db this)]
-          (batched-hash-join-execute-into db this target (FastList.) src sink)
+          (if (instance? datalevin.pipe.ListTuplePipe src)
+            (batched-hash-join-execute-into
+              db this target (p/materialize src) sink)
+            (batched-hash-join-execute-into
+              db this target (FastList.) src sink))
           (normal-hash-join-execute-pipe db in-cols tgt-steps src sink)))))
 
   (-explain [this _]
@@ -922,17 +926,19 @@
   [context db steps]
   (binding [*sip-domains* (or *sip-domains* (ConcurrentHashMap.))]
     (let [steps  (executable-steps steps)
+          n      (count steps)
           attrs  (cols->attrs (:cols (peek steps)))
           key    (entity-scan-key db steps)
           rows   (when key (:mcount (first steps)))
           steps  (prepare-pipeline db steps {:op :tuples} nil)
           segment
-          (when (< 2 (count steps))
+          ;; A fused tail still counts toward the partition threshold.
+          (when (< 2 n)
             (partition/first-plan-segment context db steps -type))
           rel    (cond
                    segment
                    (segmented-execution context db attrs steps segment nil)
-                   (= :serial (tuple-opt/schedule steps rows))
+                   (= :serial (tuple-opt/schedule steps rows n))
                    (execute-serial context db attrs steps)
                    :else
                    (pipelining context db attrs steps (count steps)))]

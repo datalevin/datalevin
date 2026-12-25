@@ -748,6 +748,11 @@
          executed          []
          candidate-values  nil
          candidates-ready? false]
+    (when (and qplan/*explain*
+               qplan/*intermediate-counts?*)
+      (doseq [rel (:rels context)]
+        (vswap! qplan/*explain* update :max-intermediate-size
+                (fnil max 0) (count (:tuples rel)))))
     (if (empty? pending)
       (assoc context :late-clauses executed)
       (let [plan-candidates?
@@ -810,6 +815,24 @@
               (- ^long (System/nanoTime)
                  (+ ^long qplan/*start-time* parsing-time building-time))))))
 
+(defn- schedule-step [step]
+  ;; Preserve data needed to inspect dependencies without exposing closures,
+  ;; sources, samples or materialized rows.
+  (cond-> (assoc (select-keys step [:clause :attr :range :index :cols])
+                 :op (qplan/step-type step))
+    (:attrs-v step) (assoc :attributes (mapv first (:attrs-v step)))
+    (:tgt-steps step) (assoc :target (mapv schedule-step (:tgt-steps step)))
+    (:join-steps step) (assoc :target (mapv schedule-step (:join-steps step)))))
+
+(defn- explain-schedule! [{:keys [plan rels parsed-q]}]
+  (let [components (for [[_ components] plan
+                         stages components]
+                     (mapv schedule-step (mapcat :steps stages)))]
+    (vswap! qplan/*explain* update :clause-schedule assoc
+            :where (:qorig-where parsed-q)
+            :relations (mapv #(set (keys (:attrs %))) rels)
+            :components (vec components))))
+
 (defn -q [context run?]
   (binding [qu/*implicit-source* (get (:sources context) '$)
             witness/*explain*    qplan/*explain*]
@@ -848,6 +871,9 @@
                         (select-root planned
                                      (root/plan planned demand specialize?)))]
       (plan-explain)
+      (when (and qplan/*explain*
+                 (:clause-schedule @qplan/*explain*))
+        (explain-schedule! context))
       (if (and run?
                (not= #{} (:result-set context)))
         (resolve-pre-top-k-late-clauses (execute-plan context))
@@ -1495,6 +1521,18 @@
     (binding [built-ins/*udf-db* udf-db]
       (finish-query parsed-q (run-planned-context context)))))
 
+(defn- prepare-patterns [context]
+  (let [prepared (-> context
+                     (qo/materialize-input-bound-patterns)
+                     (rewrite/resolve-redudants))]
+    (when (and qplan/*explain*
+               (:clause-schedule @qplan/*explain*))
+      (vswap! qplan/*explain* update :clause-schedule assoc
+              :before (get-in context [:parsed-q :qorig-where])
+              :empty-preparation? (boolean (some r/rel-empty (:rels prepared)))
+              :after (get-in prepared [:parsed-q :qorig-where])))
+    prepared))
+
 (defn- prepare-context
   "Run the shared context preparation pipeline. `execute?` selects execution
    vs planning mode for `make-context` and `-q`."
@@ -1502,6 +1540,11 @@
   ;; Access clauses address the query before input substitution and
   ;; rule rewriting. Retain that scope independently of the paths.
   (let [context (-> (qplan/make-context parsed-q execute?)
+                    (cond-> (and execute?
+                                 qplan/*explain*
+                                 qplan/*intermediate-counts?*)
+                      (assoc :datalevin.query.resolve.context/report
+                             qplan/*explain*))
                     (cond-> (seq access-plans)
                       (assoc :access-query access-query))
                     (attach-access-plans access-plans)
@@ -1533,8 +1576,7 @@
       (-> context
           (rewrite/share-independent-relations)
           (rewrite/materialize-independent-subqueries)
-          (qo/materialize-input-bound-patterns)
-          (rewrite/resolve-redudants)
+          (prepare-patterns)
           (rules/rewrite)
           (enrichment/plan-aggregate-enrichment)
           (qo/push-down-equality-disjunctions)

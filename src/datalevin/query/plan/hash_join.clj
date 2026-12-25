@@ -286,7 +286,7 @@
      step-execute execute-steps explain))
   ([database in-cols tgt-steps target ^List input src sink
     step-execute execute-steps explain]
-   (let [limit (probe/input-limit target)]
+   (let [limit (probe/input-limit target (nil? src))]
      (when src
        (if limit
          (loop []

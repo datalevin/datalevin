@@ -1,0 +1,18 @@
+{:paths ["src"]
+ :deps  {org.clojure/clojure     {:mvn/version "1.12.5"}
+         datalevin/datalevin     {:local/root "../.."}
+         org.replikativ/datahike {:mvn/version "0.8.2066"}}
+ :aliases
+ {:bench
+  {:jvm-opts  ["--add-opens=java.base/java.lang=ALL-UNNAMED"
+               "--add-opens=java.base/java.nio=ALL-UNNAMED"
+               "--add-opens=java.base/java.util=ALL-UNNAMED"
+               "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
+               "--enable-native-access=ALL-UNNAMED"
+               "-Dclojure.compiler.direct-linking=true"
+               "-Xms1g"
+               "-Xmx5g"]
+   :main-opts ["-m" "datahike-bench.core"]}
+  :test
+  {:extra-paths ["test"]
+   :main-opts   ["-m" "datahike-bench.core-test"]}}}

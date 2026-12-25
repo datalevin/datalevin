@@ -14,27 +14,44 @@
   ;; depend on this choice and must be discovered again on the next run.
   (loop [ds decisions]
     (when-let [{:keys [index choices]} (peek ds)]
-      (if (< (inc index) choices)
-        (conj (mapv :index (pop ds)) (inc index))
+      (if (< (inc (long index)) (long choices))
+        (update-in ds [(dec (count ds)) :index] inc)
         (recur (pop ds))))))
 
+(defn- record-choice! [decisions path key n]
+  ;; Independent nodes may be priced on workers in a different order.
+  ;; Reserve the prefix's slots by decision key before appending new ones.
+  (locking decisions
+    (let [used   @decisions
+          slot   (or (first (keep-indexed
+                              (fn [i prior]
+                                (when (and (= key (:key prior))
+                                           (nil? (used i)))
+                                  i))
+                              path))
+                     (count used))
+          prior  (get path slot)
+          choice {:key key :choices n :index (:index prior 0)}]
+      (when (and prior
+                 (not= prior choice))
+        (throw (ex-info "Plan choices changed during replay"
+                        {:prior prior :choice choice})))
+      (vswap! decisions assoc slot choice)
+      (:index choice))))
+
 (defn- run-path [opts query database args path]
-  (let [decisions (atom [])
+  (let [decisions (volatile! (vec (repeat (count path) nil)))
         select
         (fn [key winner rivals]
           (if-let [others (seq rivals)]
-            (let [plans (into [winner] others)
-                  slot  (count (first (swap-vals! decisions conj
-                                        {:key key :choices (count plans)})))
-                  index (get path slot 0)]
-              (swap! decisions assoc-in [slot :index] index)
-              (plans index))
+            (let [plans (into [winner] others)]
+              (plans (record-choice! decisions path key (count plans))))
             winner))]
     (binding [memo/*select-plan* select
               pc/*plan-cache*    (LRUCache. 16)]
       (let [report (apply q/explain (assoc opts :run? true)
                           query database args)]
-        (when (< (count @decisions) (count path))
+        (when (some nil? @decisions)
           (throw (ex-info "Plan replay missed a decision" {:path path})))
         (assoc report :decisions @decisions)))))
 
@@ -46,13 +63,13 @@
   {:pre [(or (nil? max-plans) (pos-int? max-plans))]}
   (db/with-read-view database
     (fn []
-      (binding [q/*cache?*                false
+      (binding [q/*cache?*                  false
                 u/*reservoir-sampling-seed* 404]
         (loop [path []
                run  1]
           (let [report (run-path (dissoc opts :max-plans)
                                  query database args path)]
             (visit! report)
-            (when (or (nil? max-plans) (< run max-plans))
+            (when (or (nil? max-plans) (< run (long max-plans)))
               (when-let [path (next-path (:decisions report))]
                 (recur path (inc run))))))))))

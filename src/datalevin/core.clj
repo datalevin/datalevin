@@ -733,7 +733,13 @@ Only usable for debug output.
         so only query plan is produced.
       * `:intermediate-counts?` controls collection of intermediate result sizes
         when the query is run. Default is `true`. Set it to `false` when timing
-        execution without per-tuple counting overhead.
+        execution without per-tuple counting overhead. For native queries
+        `:max-intermediate-size` reports the largest observed pipeline output,
+        late relation or predicate input product, in rows.
+      * `:clause-schedule?` includes the native planner's clause forms before
+        and after pattern preparation, rewritten clauses, input relations'
+        columns and component steps under `:clause-schedule`. Default is
+        `false`. Direct lookups describe their checks in the physical plan.
       * `:cardinality-estimates` replans a native query in a private cache.
         Supply a nonnegative integer for all scan and unexecuted star row
         estimates, or an attribute map such as `{:age 1 :name 20000}` for

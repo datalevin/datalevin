@@ -853,6 +853,25 @@
     :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
     [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
+(defn- reference-posting
+  "A forward reference already supplies the entity. A single constant
+  clause needs only membership in the corresponding AVE posting."
+  [db [{:keys [attr val mcount know-e? pred range vars]} :as steps]]
+  (when (and (= 1 (count steps))
+             (= 1 (count vars))
+             (string? val)
+             (not know-e?)
+             (not pred)
+             (not range)
+             (<= 1 (long (or mcount 0)) (long c/posting-membership-limit))
+             (instance? Store (:store db))
+             (evidence/revision db))
+    (let [props (get (db/-schema db) attr)]
+      (when (and (= :db.type/string (:db/valueType props))
+                 (not (:db/noindex props))
+                 (not= :db.cardinality/many (:db/cardinality props)))
+        {:attr attr :entries mcount :values [val]}))))
+
 (defn- posting-filter
   "A reverse lookup supplies the reference. The only remaining work must
   be an exact point union on a scalar value that no consumer needs."
@@ -911,7 +930,8 @@
       (evidence/trace-native-star! db e node steps size origin))
     (let [plan (qplan/->Plan steps (estimate-base-cost node steps) size 0)]
       (evidence/with-price-origin
-        (if-let [access (posting-filter db steps)]
+        (if-let [access (or (posting-filter db steps)
+                            (reference-posting db steps))]
           (assoc plan ::posting-filter access)
           plan)
         origin))))

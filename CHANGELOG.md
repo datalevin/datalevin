@@ -29,7 +29,9 @@
 ### Improved
 - [Datalog] avoid slow down when transacting values containing
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
-- [Datalog] Port applicable fixes from Datascript up to 1.8.1.
+- [Datalog] port applicable fixes from Datascript up to 1.8.1.
+- [Datalog] invariants and property based test suites to generalize regression
+  tests for query bug fixes.
 - [Bench] add datahike benchmark.
 
 ## 1.2.13 (2026-12-16)

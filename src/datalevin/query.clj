@@ -102,15 +102,33 @@
       (qexec/mark-parsing-finished!)
       (qcache/run-query parsed-q inputs #(qexec/count-plan* parsed-q %)))))
 
+(defn- explain-inputs [inputs estimates]
+  (if (some? estimates)
+    (let [predict (evidence/cardinality-estimator estimates)]
+      (mapv #(if (db/-searchable? %)
+               (evidence/with-estimator % :explain predict)
+               %)
+            inputs))
+    inputs))
+
 (defn- explain-plan
-  [{:keys [run? intermediate-counts?]
+  [{:keys [run? intermediate-counts? cardinality-estimates evidence?
+           clause-schedule?]
     :or   {run? false intermediate-counts? true}} query & inputs]
-  (binding [qplan/*explain*              (volatile! {})
+  (binding [qplan/*explain*              (volatile! (if clause-schedule?
+                                                     {:clause-schedule {}}
+                                                     {}))
             qplan/*intermediate-counts?* intermediate-counts?
             qcache/*cache?*              false
             qcache/*query-cache*         *query-cache*
+            ;; Keep experimental plans out of the application cache.
+            pc/*plan-cache*              (if (or evidence?
+                                                 (some? cardinality-estimates))
+                                           (LRUCache. 16)
+                                           pc/*plan-cache*)
             qplan/*start-time*           (System/nanoTime)]
-    (let [parsed (qcache/parsed-q query)
+    (let [inputs (explain-inputs inputs cardinality-estimates)
+          parsed (qcache/parsed-q query)
           root   (qexec/resolve-window parsed inputs)]
       (qexec/mark-parsing-finished!)
       (qcache/run-query root inputs (when-not run? #(qexec/plan* root %)))
@@ -120,7 +138,7 @@
                       #(population/describe (merge (req/result root) %)))
         (not run?) (dissoc :actual-result-size :execution-time)))))
 
-(defn- explain-native
+(defn- explain*
   [opts & args]
   (if (:evidence? opts)
     (binding [allowance/*account* (allowance/account true)
@@ -131,21 +149,6 @@
              :evidence (assoc @evidence/*trace* :allowance (allowance/report))
              :producer-search @producers/*trace*))
     (apply explain-plan opts args)))
-
-(defn- explain*
-  [opts query & inputs]
-  (let [estimates (:cardinality-estimates opts)]
-    (if (or (:evidence? opts) (some? estimates))
-      ;; Never read or publish an application plan during an experiment.
-      (binding [pc/*plan-cache* (LRUCache. 16)]
-        (if (some? estimates)
-          (let [predict (evidence/cardinality-estimator estimates)
-                view    #(if (db/-searchable? %)
-                           (evidence/with-estimator % :explain predict)
-                           %)]
-            (apply explain-native opts query (mapv view inputs)))
-          (apply explain-native opts query inputs)))
-      (apply explain-plan opts query inputs))))
 
 (defn- only-remote-db
   "Return [remote-db [updated-inputs]] if the inputs contain only one db

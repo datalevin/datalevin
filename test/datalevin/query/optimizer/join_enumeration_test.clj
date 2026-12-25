@@ -370,6 +370,40 @@
             (is (empty? (:posting-memberships info)))
             (is (= #{["x"] ["y"]} (set (:result info))))))))))
 
+(deftest forward-reference-posting-membership
+  (let [schema {:area  {:db/valueType :db.type/string}
+                :batch {:db/valueType :db.type/long}
+                :owner {:db/valueType :db.type/ref}}
+        form   '[:find ?item ?owner
+                 :where [?item :batch 1]
+                 [?item :owner ?owner]
+                 [?owner :area "a"]]
+        rows   (for [i (range 2048)]
+                 {:db/id (+ 10 i) :owner (inc (mod i 2))
+                  :batch (if (< i 64) 1 2)})
+        hits   (fn [owner]
+                 (set (for [i (range 64)
+                            :when (= owner (inc (mod i 2)))]
+                        [(+ 10 i) owner])))]
+    (with-open [^Closeable conn (d/create-conn nil schema {:wal? false})]
+      (d/transact! conn (into [{:db/id 1 :area "a"} {:db/id 2 :area "b"}]
+                              rows))
+      (binding [q/*cache?*                false
+                c/hash-join-min-input-size 32
+                pc/*plan-cache*            (LRUCache. 8)]
+        (let [info (d/explain {:run? true} form @conn)
+              join (get-in info [:plan '$ 0 1 :join-ir])]
+          (is (= :posting-membership (:kernel (ir/analyze join))))
+          (is (= [:area] (:posting-memberships info)))
+          (is (= (hits 1) (set (:result info)))))
+        (d/transact! conn [{:db/id 1 :area "b"} {:db/id 2 :area "a"}])
+        (is (= (hits 2) (set (d/q form @conn))))
+        (d/transact! conn [{:db/id 1 :area "a"}])
+        (binding [c/posting-membership-limit 1]
+          (let [info (d/explain {:run? true} form @conn)]
+            (is (empty? (:posting-memberships info)))
+            (is (= (into (hits 1) (hits 2)) (set (:result info))))))))))
+
 (deftest contiguous-groups-and-order-are-different-properties
   (let [grouped '{:grouping #{?a ?b}}
         ordered '{:ordering [?b :desc ?a :asc ?c :asc]}]

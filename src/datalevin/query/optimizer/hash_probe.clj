@@ -21,15 +21,16 @@
 (set! *unchecked-math* :warn-on-boxed)
 
 (defn input-limit
-  "Bound how long a secondary lookup can hold back a piped target scan."
-  [{:keys [lookup bitmap? initial-rows]}]
-  (when lookup
-    ;; A bitmap can avoid decoding a large point union. Allow one buffered
-    ;; row per 64 scan entries, bounded by the existing probe key budget.
-    (if bitmap?
-      (max 4096 (min (long c/hash-join-max-probe-keys)
-                     (quot (long initial-rows) 64)))
-      4096)))
+  "Bound how long a secondary lookup can hold back a piped target scan.
+  Materialized input can spend more on collapsing repeated bitmap keys
+  because the target scan cannot overlap production of those rows."
+  ([target] (input-limit target false))
+  ([{:keys [lookup bitmap? initial-rows]} materialized?]
+   (when lookup
+     (if bitmap?
+       (max 4096 (min (long c/hash-join-max-probe-keys)
+                      (quot (long initial-rows) (if materialized? 16 64))))
+       4096))))
 
 (defn- above-sip-threshold?
   "Compare nonnegative row estimates without overflowing the cutoff."

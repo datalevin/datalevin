@@ -17,7 +17,7 @@
    [datalevin.pipe :as p]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout]
-   [datalevin.util :as u :refer [raise]])
+   [datalevin.util :refer [raise]])
   (:import
    [java.util ArrayList Collection List]
    [java.util.concurrent Callable ExecutionException ExecutorCompletionService
@@ -45,20 +45,31 @@
       (reset! pipe-thread-pool-atom nil)))
   nil)
 
+(defn- save-count [m step n]
+  ;; A filter may reuse its input's output key. Keep both the final size
+  ;; at that key and the peak before filtering.
+  (assoc m (:out step) {:tuples-count n}
+         :max-intermediate-size (max (long (:max-intermediate-size m 0))
+                                     (long n))))
+
+(defn save-intermediate-counts
+  [res steps counts]
+  (when res
+    (locking res
+      (vswap! res #(reduce (fn [m [step n]] (save-count m step n))
+                           % (map vector steps counts))))))
+
 (defn save-intermediates
   [res steps ^objects sinks ^Collection tuples]
   (when res
-    (vswap! res merge
-            (u/reduce-indexed
-              (fn [m step i]
-                (assoc m (:out step)
-                       {:tuples-count
-                        (let [sink (aget sinks i)]
-                          (if (p/pipe? sink)
-                            (p/total sink)
-                            (.size ^Collection (p/remove-end-scan sink))))}))
-              {(:out (peek steps)) {:tuples-count (.size tuples)}}
-              (butlast steps)))))
+    (let [counts (map-indexed
+                   (fn [i _]
+                     (let [sink (aget sinks i)]
+                       (if (p/pipe? sink)
+                         (p/total sink)
+                         (.size ^Collection (p/remove-end-scan sink)))))
+                   (butlast steps))]
+      (save-intermediate-counts res steps (concat counts [(.size tuples)])))))
 
 (defn- run-stages! [tasks]
   ;; A failed consumer can strand a producer on a full pipe. Observe
@@ -140,15 +151,6 @@
                                   step-execute-pipe)))
       (serial-pipeline! db steps pipes input sink step-execute-pipe))
     pipes))
-
-(defn save-intermediate-counts
-  [res steps counts]
-  (when res
-    (vswap! res merge
-            (into {}
-                  (map (fn [step count]
-                         [(:out step) {:tuples-count count}])
-                       steps counts)))))
 
 (defn execute-into
   [db steps n sink counting? step-execute-pipe]

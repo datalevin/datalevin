@@ -704,7 +704,7 @@
                          incumbent
                          (if memo/*select-plan*
                            (memo/*select-plan*
-                             :join-order incumbent
+                             [:join-order component] incumbent
                              (->> finals
                                   (mapcat memo/prefixes)
                                   (sort-by :cost)

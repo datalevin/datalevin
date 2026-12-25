@@ -73,6 +73,11 @@
                          (filter #(rel-contains-attrs? % attrs))
                          (:rels context))
         production (reduce r/prod-rel rels)]
+    ;; A selective predicate can hide the full size of its input product.
+    (when (next rels)
+      (when-let [report (::report context)]
+        (vswap! report update :max-intermediate-size
+                (fnil max 0) (count (:tuples production)))))
     [(update context :rels #(remove rels %)) production]))
 
 (defn limit-rel

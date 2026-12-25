@@ -354,6 +354,15 @@
        (* outer-size ^double c/magic-cost-link-probe)
        (* result-size ^double c/magic-cost-link-retrieval))))
 
+(defn posting-filter-cost
+  "Pay once to read the postings and build a set, then probe it per row."
+  ^long [{:keys [values entries]} ^long rows]
+  (add-plan-cost
+    (estimate-link-cost (count values) entries)
+    (estimate-round
+      (+ (* (long entries) (double c/magic-cost-init-scan-e))
+         (* rows (double c/magic-cost-link-probe))))))
+
 (defn estimate-hash-join-cost
   "Price a hash join by its dominating input or output work. The legacy input
   coefficient is a monolithic operator estimate, so adding ordinary output

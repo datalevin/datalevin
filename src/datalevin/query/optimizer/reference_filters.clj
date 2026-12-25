@@ -15,7 +15,8 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.estimates
+    :refer [estimate-round posting-filter-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.posting-sample :as posting]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
@@ -112,7 +113,9 @@
         old-filter   (nth trace index)
         old-before   (nth trace (dec index))
         size         (long (:size prefix))
-        filter-cost  (estimate-round (estimate-scan-v-cost step size))
+        filter-cost  (if-let [access (:posting-filter step)]
+                       (posting-filter-cost access size)
+                       (estimate-round (estimate-scan-v-cost step size)))
         crossed-cost (- (long (:cost old-before)) (long (:cost prefix)))
         ;; Charge the whole fused lookup to its late payload. A split must
         ;; pay for the extra check from savings in the crossed stages.
