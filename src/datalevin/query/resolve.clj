@@ -237,7 +237,8 @@
 
               (and (instance? BindScalar binding)
                    (instance? RulesVar (:variable binding)))
-              (let [parsed (rules/parse-rules value)]
+              (let [parsed (rules/parse-rules
+                             value (get-in context [:parsed-q :qwhere]))]
                 (assoc context
                        :rules parsed
                        :rules-deps (rules/dependency-graph parsed)))

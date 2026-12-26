@@ -44,6 +44,23 @@
       (is (= :retained-bytes (:category error)))
       (is (= 1 @calls)))))
 
+(deftest rule-calls-check-arity
+  (let [store   (fake/source (fake/row-info :long)
+                             (fake/row-facts [[1 5] [2 6] [4 1]]))
+        program '[[(p ?id ?v) [$s ?id :row/value ?v]]
+                  [(q ?id) (p ?id 1)]]
+        run     (fn [clause program]
+                  (try (set (d/q (conj '[:find ?id :in $s % :where] clause)
+                                 store program))
+                       (catch clojure.lang.ExceptionInfo e
+                         (:error (ex-data e)))))]
+    (is (= #{[4]} (run '(p ?id 1) program)))
+    (is (= #{[4]} (run '(q ?id) program)))
+    (is (= :query-source/invalid (run '(p ?id) program)))
+    (is (= :query-source/invalid (run '(p ?id ?v ?extra) program)))
+    (is (= :query-source/invalid
+           (run '(q ?id) (conj program '[(q ?id) (p ?id)]))))))
+
 (deftest aggregate-expansion-checks-single-and-multiple-bodies
   (let [info    {:logical-schema {:attributes {:key {:cardinality :one}}}}
         sources {'$s info}

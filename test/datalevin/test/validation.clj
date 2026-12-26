@@ -72,6 +72,47 @@
     (d/close-db db)
     (u/delete-files dir)))
 
+(deftest rule-call-arity-test
+  (let [data  [[1 :color "red"] [1 :size 1] [1 :next 2]
+               [2 :color "blue"] [2 :size 2] [2 :next 3]]
+        rules '[[(item ?e ?color ?size) [?e :color ?color] [?e :size ?size]]
+                [(reach ?a ?b) [?a :next ?b]]
+                [(reach ?a ?b) [?a :next ?c] (reach ?c ?b)]
+                [(larger [?min] ?e) [?e :size ?size] [(> ?size ?min)]]
+                [(total ?color (sum ?size) :with ?e)
+                 [?e :color ?color] [?e :size ?size]]]
+        query (fn [clause]
+                (d/q (conj '[:find ?e :in $ % :where [?e :size]] clause)
+                     data rules))]
+    (are [clause result] (= result (query clause))
+      '(item ?e ?color ?size)                #{[1] [2]}
+      '($ item ?e _ 1)                       #{[1]}
+      '(not (item ?e "red" 1))               #{[2]}
+      '(or (item ?e "red" 1) (larger 1 ?e))  #{[1] [2]}
+      '(reach ?e 3)                          #{[1] [2]}
+      '(total ?color ?e)                     #{[1] [2]})
+    (are [clause message] (thrown-with-msg? Throwable message (query clause))
+      '(item ?e)
+      #"rule 'item': expected 3 arguments, got 1"
+      '(item ?e ?color ?size ?extra)
+      #"rule 'item': expected 3 arguments, got 4"
+      '($ item ?e _)
+      #"rule 'item': expected 3 arguments, got 2"
+      '(not (item ?e "red"))
+      #"rule 'item': expected 3 arguments, got 2"
+      '(or (item ?e "red") [?e :size 2])
+      #"rule 'item': expected 3 arguments, got 2"
+      '(reach ?e ?b ?extra)
+      #"rule 'reach': expected 2 arguments, got 3"
+      '(larger ?e)
+      #"rule 'larger': expected 2 arguments, got 1"
+      '(total ?e)
+      #"rule 'total': expected 2 arguments, got 1")
+    (is (thrown-with-msg?
+          Throwable #"rule 'item': expected 3 arguments, got 2"
+          (d/q '[:find ?e :in $ % :where (red ?e)]
+               data (conj rules '[(red ?e) (item ?e "red")]))))))
+
 (deftest empty-homogeneous-tuple-error-test
   (let [dir  (u/tmp-dir (str "empty-homogeneous-tuple-" (UUID/randomUUID)))
         conn (d/create-conn
