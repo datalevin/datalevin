@@ -118,7 +118,7 @@ WAL supports three durability profiles in WAL:
   single write, using batched syncs for a higher throughput. This is an
   explicit opt-in.
 * `:extra`: each transaction waits for stricter durability than `:strict`,
-  on macOS, that is `fcntl(F_FULLSYNC)`.
+  on macOS, that is `fcntl(F_FULLFSYNC)`.
 
 Embedded Datalog writes use the same admission collector as embedded KV writes,
 for both WAL and durable non-WAL stores. Idle writes take the direct fast path;
