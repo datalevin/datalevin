@@ -672,7 +672,31 @@
           (update :late-clauses #(into [] (remove linked) %)))
         (assoc :optimizable-or-joins []))))
 
-(defn build-graph
+(defn prepare-patterns
+  "Prepare the links of a plain default-source conjunction. Leave entity
+  resolution and any schema-dependent decisions to the current reader."
+  [deps {:keys [qorig-where] :as parsed}]
+  (if (every? (fn [[_ _ v :as form]]
+                (and (shape/entity-var-eav-pattern? form)
+                     (or (shape/free-var? v) (string? v) (int? v))))
+              qorig-where)
+    (let [base (distinct-scan-bindings
+                 {:parsed-q parsed :opt-clauses qorig-where :late-clauses []})
+          node (make-nodes deps ['$ (:opt-clauses base)])]
+      (vary-meta parsed assoc ::template
+                 (assoc base :graph {(first node) (second node)}
+                        :optimizable-or-joins [] :optimizable-not-joins [])))
+    parsed))
+
+(defn- prepared-graph [{:keys [parsed-q sources rels] :as context}]
+  (when-let [base (::template (meta parsed-q))]
+    (when (and (= parsed-q (:parsed-q base))
+               (every? (partial optimizable? sources
+                                (into #{} (mapcat (comp keys :attrs)) rels))
+                       (:qwhere parsed-q)))
+      (merge context (dissoc base :parsed-q)))))
+
+(defn- build-graph*
   [deps context]
   (let [helpers {:make-call    (fn [f] (make-call deps f))
                  :prepare-call (:prepare-call deps)
@@ -689,3 +713,6 @@
         distinct-scan-bindings
         ((fn [ctx] (init-graph deps ctx)))
         ((fn [ctx] (qor/pushdown-predicates ctx helpers))))))
+
+(defn build-graph [deps context]
+  (or (prepared-graph context) (build-graph* deps context)))

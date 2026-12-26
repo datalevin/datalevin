@@ -613,6 +613,35 @@
         (when trace/*trace*
           (trace/skip! kind candidate :budget))))))
 
+(defn- covered-anchors?
+  "A domain needs a producer, expansion and later anchor. With fewer
+  stages we can rule out all trials if each lookup is already covered
+  or even a free seed cannot clear the existing cost margin."
+  [{:keys [plan] :as planned} values]
+  (when (= 1 (count plan))
+    (let [[src components] (first plan)
+          stages           (first components)
+          start            (first stages)]
+      (when (and (= 1 (count components))
+                 (<= 1 (count stages) 2)
+                 (every? #(and (= src (:source-sym %))
+                               (plan-binds-var? start (:entity-sym %)))
+                         values))
+        (let [[_ entity] (standalone-entity-scan planned)
+              reason
+              (cond
+                (and entity
+                     (every? #(= entity (:entity-sym %)) values))
+                :standalone-scan
+                (let [initial   (plan-entry-cost start)
+                      remaining (- (final-plan-cost stages) initial)]
+                  (<= initial (* selective-anchor-dominance-margin remaining)))
+                :insufficient-margin)]
+          (when (and reason
+                     trace/*trace*)
+            (doseq [v values] (trace/skip! :value-trial v reason)))
+          reason)))))
+
 (defn- trial-round [context planned values rules]
   (let [size (estimated-plan-size planned)
         cost (estimated-context-work planned)]
@@ -641,8 +670,11 @@
           rules  (selective-rule-anchor-candidates context)]
       (if (or prior (seq values) (seq rules))
         (let [planned       (or prior (planned-context-for-cost context))
-              [seed result] (when-not (= #{} (:result-set planned))
-                              (trial-round context planned values rules))]
+              [seed result]
+              (when-not (or (= #{} (:result-set planned))
+                            (and (empty? rules)
+                                 (covered-anchors? planned values)))
+                (trial-round context planned values rules))]
           (if seed
             (recur seed result)
             (assoc (or result planned)

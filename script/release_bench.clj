@@ -54,6 +54,25 @@
                           (clear!)
                           (d/q (forms id) @conn))))))
 
+(defn datahike []
+  ;; The separate correctness check runs both engines. Here each version
+  ;; of Datalevin runs the same fixtures with setup outside the timer.
+  (let [fixtures
+        (var-get (requiring-resolve 'datahike-bench.workloads/fixtures))
+        opts {:wal? false :kv-opts {:inmemory? true :wal? false}}]
+    (reduce
+      (fn [metrics {:keys [schema data cases]}]
+        (with-open [conn (d/create-conn nil schema opts)]
+          (d/transact! conn (data))
+          (let [db    @conn
+                ids   (mapv (comp name :id) cases)
+                by-id (zipmap ids cases)
+                run   (fn [id]
+                        (let [{:keys [query args]} (by-id id)]
+                          (apply d/q query db args)))]
+            (into metrics (measured-queries ids run)))))
+      {} fixtures)))
+
 (defn ldbc [scratch db-dir]
   (let [run    (requiring-resolve 'ldbc-snb-bench.core/run-benchmark)
         report (run {:db-path db-dir :warmup 1 :iterations 1
@@ -215,7 +234,10 @@
                 u/*reservoir-sampling-seed* 396]
         (case suite
           "math" (math scratch)
+          ("watdiv" "wdbench")
+          ((requiring-resolve 'rdf-bench.core/release!) suite db-dir)
           "job" (job db-dir)
+          "datahike" (datahike)
           "ldbc" (ldbc scratch db-dir)
           "openrulebench" (openrules)
           "pokec" (pokec scratch db-dir data-dir)

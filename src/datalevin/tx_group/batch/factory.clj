@@ -35,7 +35,7 @@
   - `:execution-profile` selects :blind (default without RMW), :raw-rmw,
     :kv-rmw or :datalog-rmw. Profiles own the strategy flags.
   - `:rmw-opts` supplies callbacks for the selected RMW profile. See
-    `doc/wal-executor.md` for required callbacks, signatures and ownership.
+    `../dtlvtest/doc/wal-executor.md` for callbacks, signatures and ownership.
     Invalid configurations fail before control binding or worker startup.
   - `:worker-opts` is forwarded to `worker/for-wal` (`:name`, `:daemon?`,
     `:close-timeout-ms`).

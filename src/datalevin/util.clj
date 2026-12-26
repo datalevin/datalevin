@@ -584,6 +584,22 @@
 (defn non-blank-string? [x] (and (string? x)
                                  (not (s/blank? x))))
 
+(defn parse-endpoint
+  "Split an endpoint at the last colon, preserving the host as supplied.
+  Return {:host ... :port ...} or nil. Validators can supply an error handler
+  that receives the failure reason and offending port, if available."
+  ([endpoint] (parse-endpoint endpoint (constantly nil)))
+  ([endpoint invalid]
+   (let [[_ host digits] (when (string? endpoint)
+                           (re-matches #"^(.+):([0-9]+)$" endpoint))]
+     (if (s/blank? host)
+       (invalid :format nil)
+       (if-some [port (parse-long digits)]
+         (if (<= 1 (long port) 65535)
+           {:host host :port port}
+           (invalid :range port))
+         (invalid :overflow digits))))))
+
 (defn positive-int? [x] (and (integer? x)
                              (pos? ^long x)))
 

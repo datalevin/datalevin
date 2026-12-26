@@ -22,13 +22,15 @@
   (cond
     (shape/call-clause? clause) (variables (second clause))
     (#{'not 'not-join} (first clause)) #{}
+    (= 'and (first clause)) (reduce into #{} (map supplies (next clause)))
+    (= 'or (first clause)) (apply set/intersection (map supplies (next clause)))
     (= 'or-join (first clause)) (variables (second clause))
     :else (variables clause)))
 
 (defn- dependencies
   "Determine correlation in source order, before reordering. A local in
   plain not becomes a constraint only if it was already in scope."
-  [initial clauses]
+  [initial clauses rules]
   (loop [bound initial
          todo  (seq clauses)
          needs {}]
@@ -38,11 +40,32 @@
                    (= 'not-join (first clause)) (variables (second clause))
                    (#{'not 'or} (first clause)) (variables clause)
                    (= 'or-join (first clause)) (variables (second clause))
-                   :else #{})
-            req  (if (#{'not 'or 'or-join} (first clause))
-                   (set/intersection bound args)
-                   args)]
-        (recur (into bound (supplies clause)) (next todo)
+                   :else
+                   (let [required (second (ffirst (rules (first clause))))]
+                     (if (vector? required)
+                       (variables (take (count required) (rest clause)))
+                       #{})))
+            req  (cond
+                   (= 'not (first clause))
+                   (let [body    (next clause)
+                         reads   (for [c body :when (shape/call-clause? c)]
+                                   (variables (first c)))
+                         written (reduce into #{} (map supplies body))]
+                     (into (set/intersection bound args)
+                           (remove written (mapcat seq reads))))
+                   ;; An earlier predicate may consume an output produced
+                   ;; by every arm. It need not supply that output.
+                   (= 'or (first clause))
+                   (set/difference (set/intersection bound args)
+                                   (supplies clause))
+                   (= 'or-join (first clause))
+                   (let [[_ [head] & arms] clause
+                         common (apply set/intersection (map supplies arms))]
+                     (into (set/difference args common)
+                           (when (vector? head) head)))
+                   :else args)]
+        ;; A forward reference in an earlier call is already in scope.
+        (recur (into (into bound req) (supplies clause)) (next todo)
                (assoc needs clause req)))
       needs)))
 
@@ -141,10 +164,11 @@
 (defn- check-union [rules call [op exports & arms]]
   ;; Each branch of an inlined rule substitutes its own private wildcard.
   (let [vars (variables call)
-        arm  (fn [[head body]]
+        arm  (fn [[head & body]]
                (let [form (walk/postwalk-replace
-                            (zipmap (next head) (next call)) body)]
-                 (first (inline-call rules form))))
+                            (zipmap (next head) (next call)) body)
+                     forms (mapcat #(inline-call rules %) form)]
+                 (if (next forms) (cons 'and forms) (first forms))))
         hide #(if (and (shape/binding-var? %)
                        (not (vars %))) '_ %)]
     (check (and (= op 'or-join)
@@ -153,8 +177,19 @@
     (same-clauses :rule-arms (map arm (rules (first call)))
                   (walk/postwalk hide arms))))
 
-(defn- source-coverage [query args schema schedule]
-  (let [{:keys [before after where]} schedule
+(defn- materialized-patterns [decisions]
+  ;; A chosen lookup can also consume a group of bound patterns. Rejected
+  ;; trials leave their clauses in the residual query.
+  (for [{:keys [strategy materialization-stages]} decisions
+        :when (= :pre-materialized-value-lookup strategy)
+        {:keys [pattern patterns]} materialization-stages
+        clause (or patterns [pattern])]
+    clause))
+
+(defn- source-coverage [query args schema report]
+  (let [schedule (:clause-schedule report)
+        {:keys [before after where]} schedule
+        consumed (materialized-patterns (:pre-materialization-decisions report))
         inputs (zipmap (next (:in query)) args)
         rules  (group-by ffirst (get inputs '%))
         plug   (into {} (filter (fn [[k _]]
@@ -162,7 +197,7 @@
                                        (not ((variables before) k)))))
                      inputs)
         source (walk/postwalk-replace plug (distinct (:where query)))
-        needs  (dependencies (variables (:in query)) source)
+        needs  (dependencies (variables (:in query)) source rules)
         counts (frequencies (tree-seq coll? seq after))
         used   (variables [(:find query) (:with query) (:in query)])
         unused (fn [v] (and (shape/binding-var? v)
@@ -177,18 +212,23 @@
     (same-clauses :input (map #(keyed needs %) source)
                   (map #(keyed needs %) before))
     (prepared-clauses schema schedule)
-    (if (and (= 1 (count after) (count where))
-             (rules (ffirst after))
-             (= 'or-join (ffirst where)))
-      (check-union rules (first after) (first where))
+    (let [expand
+          (fn [i clause]
+            (let [form (nth where i nil)]
+              (cond
+                ;; Required inputs and constrained outputs can keep a
+                ;; rule boundary. Account for the call itself in that case.
+                (= clause form) [clause]
+                (and (rules (first clause))
+                     (= 'or-join (first form)))
+                (do (check-union rules clause form) [form])
+                :else (inline-call rules clause))))]
       (same-clauses :rewrite
-                    (walk/postwalk canon (mapcat #(inline-call rules %) after))
-                    (walk/postwalk canon where)))))
+                    (walk/postwalk canon (mapcat expand (range) after))
+                    (walk/postwalk canon (concat consumed where))))))
 
-(defn- step-clauses [steps]
-  (mapcat (fn [{:keys [clause target]}]
-            (cond-> (step-clauses target) clause (conj clause)))
-          steps))
+(defn- component-steps [components]
+  (mapcat #(tree-seq :target :target %) (mapcat identity components)))
 
 (defn- check-component [needs initial steps]
   (reduce
@@ -214,7 +254,7 @@
 
 (defn- scheduled-clauses [{:keys [opt-clauses late-clauses clause-schedule]}]
   (let [{:keys [components where]} clause-schedule
-        filters (mapcat step-clauses components)
+        filters (keep :clause (component-steps components))
         all     (concat opt-clauses filters late-clauses)
         ;; Two scans assigning the same logical column may use an internal
         ;; alias, but only if an equality joins it back to the original.
@@ -260,7 +300,7 @@
           :empty-range
           [[(or lo [:closed c/v0]) (or hi [:closed c/vmax])]])))))
 
-(defn- check-bounds [schema entries predicates components]
+(defn- check-bounds [schema entries predicates steps]
   (doseq [{:keys [attr var range pred]} entries
           :let [tests (filterv #(and ((variables %) var)
                                      (not (some #{(first %)} pred)))
@@ -271,22 +311,19 @@
       (when-let [expected (expected-range var tests)]
         (check (= expected range) :scan-bounds
                {:variable var :expected expected :range range})))
-    (doseq [step (mapcat identity components)
+    (doseq [step steps
             :when (and (= :init (:op step))
                        (= attr (:attr step))
                        ((variables (:cols step)) var))]
       (check (= range (:range step)) :physical-bounds
              {:step step :expected range}))))
 
-(defn- check-attributes [components scans]
-  (when (seq components)
-    (let [steps (mapcat #(tree-seq :target :target %)
-                        (mapcat identity components))
-          reads (frequencies (mapcat #(if (:attr %) [(:attr %)] (:attributes %))
-                                     steps))]
-      (doseq [[a n] (frequencies (map second scans))]
-        (check (<= (long n) (long (get reads a 0)))
-               :missing-scan {:attribute a :required n :observed reads})))))
+(defn- check-attributes [steps scans]
+  (let [reads (frequencies (mapcat #(if (:attr %) [(:attr %)] (:attributes %))
+                                   steps))]
+    (doseq [[a n] (frequencies (map second scans))]
+      (check (<= (long n) (long (get reads a 0)))
+             :missing-scan {:attribute a :required n :observed reads}))))
 
 (defn- bound-projection? [report]
   (= :bound-projection
@@ -295,20 +332,24 @@
 (defn check-schedule!
   "Validate the clauses in this report against its own input relations.
   Replayed plans may have already materialized some source patterns."
-  [{:keys [clause-schedule opt-clauses late-clauses] :as report}]
-  (when-not (and (bound-projection? report)
-                 (empty? late-clauses))
-    (let [{:keys [relations components where]} clause-schedule
-          needs   (dependencies (reduce into #{} relations) where)
-          outputs (if (seq components)
-                    (map #(variables (check-component needs [] %)) components)
-                    ;; A proved empty scan has no executable steps.
-                    (map variables (filter shape/eav-pattern? opt-clauses)))]
-      (check (some? where) :missing-schedule {:late-clauses late-clauses})
-      (scheduled-clauses report)
-      (check-late (reduce connect [] (concat relations outputs))
-                  needs where late-clauses)))
-  true)
+  ([report] (check-schedule! report {} []))
+  ([{:keys [clause-schedule late-clauses] :as report} query args]
+   (when-not (and (bound-projection? report)
+                  (empty? late-clauses))
+     (let [{:keys [relations components where]} clause-schedule
+           inputs (zipmap (next (:in (query-map query))) args)
+           rules  (group-by ffirst (get inputs '%))
+           needs  (dependencies (reduce into #{} relations) where rules)]
+       (check (some? where) :missing-schedule {:late-clauses late-clauses})
+       (scheduled-clauses report)
+       ;; A proved empty root never executes its residual clauses. The
+       ;; explain report retains them in source order for coverage.
+       (when-not (:proved-empty? clause-schedule)
+         (let [outputs (map #(variables (check-component needs [] %))
+                            components)]
+           (check-late (reduce connect [] (concat relations outputs))
+                       needs where late-clauses)))))
+   true))
 
 (defn- conventional!
   [query args schema
@@ -320,8 +361,8 @@
                   (assoc field :entity e))
         preds   (filter shape/predicate-clause? opt-clauses)]
     (check (some? where) :missing-schedule {:query query})
-    (source-coverage query args schema clause-schedule)
-    (check-schedule! report)
+    (source-coverage query args schema report)
+    (check-schedule! report query args)
     (let [normalize (fn [[e a v]]
                       [(if (shape/lookup-ref? e) :literal
                            (if (int? e) :literal e))
@@ -344,8 +385,10 @@
     (when (and (seq scans)
                (seq (:plan report)))
       (check (seq components) :missing-scan {:scans scans}))
-    (check-attributes components scans)
-    (check-bounds schema fields preds components)
+    (let [steps (component-steps components)]
+      (when (seq components)
+        (check-attributes steps scans))
+      (check-bounds schema fields preds steps))
     true))
 
 (defn check-plan!
@@ -366,19 +409,31 @@
         true)
       (conventional! query args schema report))))
 
+(defn- connected-before-guards? [clauses]
+  ;; Patterns can move ahead of a filter. A function written after the
+  ;; filter may need its protection, so it cannot establish a linear bound.
+  (let [groups (reduce connect-clause [] (remove shape/call-clause? clauses))]
+    (loop [groups groups
+           calls  (seq (filter shape/call-clause? clauses))]
+      (if-let [call (first calls)]
+        (and (not (and (shape/predicate-clause? call)
+                       (product? groups (variables (first call)))))
+             (recur (connect-clause groups call) (next calls)))
+        (= 1 (count groups))))))
+
 (defn check-peak!
   "A regression budget for these small generated graphs. A connected
   many-to-many join in general need not have linear intermediates."
   [query datoms report]
-  (let [groups (reduce connect-clause [] (:where (query-map query)))
-        peak   (or (:max-intermediate-size report)
+  (check (contains? report :result) :missing-result {:query query})
+  (let [peak   (or (:max-intermediate-size report)
                    (get-in report [:point-lookup-projection :output-tuples]))
         result (:result report)
         rows   (long (cond (nil? result) 0
                            (coll? result) (count result)
                            :else 1))
         limit  (* 8 (+ 1 (count datoms) rows))]
-    (when (= 1 (count groups))
+    (when (connected-before-guards? (:where (query-map query)))
       (check (and (nat-int? peak)
                   (<= (long peak) limit))
              :intermediate-size {:peak peak :limit limit :rows rows}))

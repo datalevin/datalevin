@@ -1342,9 +1342,10 @@
 
 (defn- recursive?
   [deps rule-name]
-  (let [sccs    (dependency-sccs deps)
-        scc-map (into {} (mapcat (fn [scc] (map #(vector % scc) scc))) sccs)]
-    (recursive-stratum? (scc-map rule-name) deps rule-name)))
+  (or (contains? (get deps rule-name) rule-name)
+      (some #(and (< 1 (count %))
+                  (contains? % rule-name))
+            (dependency-sccs deps))))
 
 (defn- rule-needs-set-boundary?
   "A nested rule needs its predicate boundary when evaluating a branch can
@@ -1409,6 +1410,20 @@
     (first clauses)
     (cons 'and clauses)))
 
+(defn- bound-function-output?
+  "A literal constrains an output but cannot replace a binding pattern.
+  Keep the rule boundary so the caller unifies with the resulting rows."
+  [branches args]
+  (let [literal? #(not (or (shape/free-var? %) (= '_ %)))]
+    (when (some literal? args)
+      (some (fn [[head & body]]
+              (let [bound (set (keep (fn [[v x]] (when (literal? x) v))
+                                     (map vector (rest head) args)))]
+                (some #(and (shape/function-clause? %)
+                            (some bound (shape/collect-vars (second %))))
+                      (tree-seq seq? rest (cons 'and body)))))
+            branches))))
+
 (defn- expand-rule
   [context rules deps src head args]
   (let [branches (rules head)
@@ -1440,6 +1455,7 @@
           head (shape/clause-head clause)
           args (shape/clause-args clause)]
       (when-not (or (recursive? deps head)
+                    (bound-function-output? (rules head) args)
                     (clause/aggregate-plan (rules head)))
         (expand-rule context rules deps src head args)))))
 
@@ -1464,6 +1480,7 @@
                ;; body may produce a required variable, which cannot satisfy
                ;; the caller's obligation to supply that argument.
                (not (required-heads-rule? rules head))
+               (not (bound-function-output? (rules head) args))
                (not (and (rule-needs-set-boundary? rules head)
                          (or nested-rule?
                              (rule-depends-on-derived-relation?
@@ -1667,9 +1684,11 @@
           old-where (get-in context [:parsed-q :qorig-where])
           new-where (expand-clauses
                       context rules deps old-where false)]
-      (-> context
-          ;; Expansion changes clauses, not rule definitions. Reuse their
-          ;; graph together with its already computed stratification state.
-          (assoc :rules-deps deps)
-          (assoc-in [:parsed-q :qorig-where] new-where)
-          (assoc-in [:parsed-q :qwhere] (dp/parse-where new-where))))))
+      ;; Retained calls already have parsed clauses. Compare by identity
+      ;; because lists and vectors can be equal but parse differently.
+      (cond-> (assoc context :rules-deps deps)
+        (not (and (get-in context [:parsed-q :qwhere])
+                  (= (count old-where) (count new-where))
+                  (every? true? (map identical? old-where new-where))))
+        (update :parsed-q assoc :qorig-where new-where
+                :qwhere (dp/parse-where new-where))))))

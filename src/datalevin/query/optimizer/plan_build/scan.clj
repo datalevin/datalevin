@@ -289,6 +289,22 @@
                (and (= v y)
                     (string? x)))))))
 
+(defn- literal-like?
+  [var form]
+  (and (seq? form)
+       (#{'like 'not-like} (first form))
+       (= var (second form))
+       (= 3 (count form))
+       (string? (nth form 2))))
+
+(defn- literal-string-filter?
+  ([clause] (literal-string-filter? (:var clause) clause))
+  ([var {:keys [pred range]}]
+   (let [forms (::qor/residuals (meta pred))]
+     (and (nil? range)
+          (seq forms)
+          (every? #(literal-like? var %) forms)))))
+
 (defn merge-pred-options
   [v {:keys [range] :as clause}]
   (let [pred (add-back-range v clause)]
@@ -296,6 +312,11 @@
       (and (:pred clause)
            (simple-range-pred? clause))
       (assoc :comparison-range? true)
+
+      (and pred
+           (shape/binding-var? v)
+           (literal-string-filter? v clause))
+      (assoc :literal-like? true)
 
       (and pred
            (nil? (:pred clause))
@@ -552,21 +573,6 @@
           request (acquire-sample db steps node request)
           :else (native-base-steps steps db node))))))
 
-(defn- literal-like?
-  [var form]
-  (and (seq? form)
-       (#{'like 'not-like} (first form))
-       (= var (second form))
-       (= 3 (count form))
-       (string? (nth form 2))))
-
-(defn- literal-string-filter?
-  [{:keys [pred var range]}]
-  (let [forms (::qor/residuals (meta pred))]
-    (and (nil? range)
-         (seq forms)
-         (every? #(literal-like? var %) forms))))
-
 (defn- filtered-scalar-projection?
   [db init clauses skips]
   (when (and (some? (:val init))
@@ -604,7 +610,7 @@
 (def ^:const min-reference-sample 16)
 
 (defn- value-scan-keys
-  [db node {:keys [attr] :as clause} population]
+  [db node {:keys [attr] :as clause} population order-fixed?]
   (when (and (instance? DB db)
              (instance? Store (:store db))
              (evidence/domain-population? population)
@@ -620,22 +626,47 @@
     (let [forms (::qor/residuals (meta (:pred clause)))
           hits  (long (or (:sample-hit-count clause) 0))
           rows  (when (and (empty? (:bound node))
-                           (or (not (next forms))
+                           (or order-fixed?
+                               (not (next forms))
                                (<= min-reference-sample hits)))
                   population)
-          keys  (long (or (evidence/value-scan-domain db attr rows) 0))]
+          keys  (long (or (evidence/value-scan-domain db attr rows) 0))
+          ;; For the same AVE scan both implementations test the same
+          ;; predicates in the same order. Compare visits only.
+          tests (if order-fixed? 1 (max 1 (count forms)))]
       (when (and (pos? keys)
-                 (<= (* 8.0 keys (max 1 (count forms))) (double population)))
+                 (<= (* 8.0 keys tests) (double population)))
         keys))))
 
-(defn- compound-value-scan [steps db node]
+(defn- compound-value-scan [steps db node order-fixed?]
   (let [init (first steps)]
-    (if-let [keys (value-scan-keys db node init (:mcount init))]
+    (if-let [keys (value-scan-keys db node init (:mcount init) order-fixed?)]
       (assoc steps 0
              (-> init
                  (assoc :value-scan-keys keys)
                  (update :pred vary-meta assoc ::qpred/value-scan true)))
       steps)))
+
+(defn select-initial-scan
+  "Once the join order is fixed, fanout can price the same scan over AVE
+  keys without using a sparse sample to choose downstream joins."
+  [db nodes plan]
+  (let [init (first (:steps (first plan)))
+        e    (first (:vars init))
+        hits (:sample-hit-count init)]
+    (if (and hits
+             (< (long hits) min-reference-sample)
+             (nil? (:value-scan-keys init))
+             (nil? (:result init))
+             (= :init (qplan/step-type init))
+             (nil? (:val init))
+             (not (:know-e? init))
+             (next (::qor/residuals (meta (:pred init))))
+             (literal-string-filter? (second (:vars init)) init)
+             (contains? nodes e)
+             (empty? (:bound (get nodes e))))
+      (update-in plan [0 :steps] compound-value-scan db (get nodes e) true)
+      plan)))
 
 (defn- init-steps
   [db e node single? sample? materialized-vars]
@@ -662,10 +693,11 @@
                            sample?
                            (seq (:links node))
                            (next (::qor/residuals (meta pred))))
-        value-keys    (when (and whole?
-                                 (not compound?))
-                        (or (:value-scan-keys clause)
-                            (value-scan-keys db node clause population)))
+        value-keys
+        (when (and whole?
+                   (not compound?))
+          (or (:value-scan-keys clause)
+              (value-scan-keys db node clause population false)))
         pred          (if (and know-e?
                                var)
                         (add-back-range var clause)
@@ -741,7 +773,7 @@
             (assoc :filtered-scalar-projection? true))))
       (and (not single?)
            sample?) (sample-base-steps db node)
-      compound? (compound-value-scan db node))))
+      compound? (compound-value-scan db node false))))
 
 (defn- point-filter?
   "Moving a point lookup into EAV requires the same equality test."
@@ -944,7 +976,7 @@
             clause (-> clause
                        (assoc :count n)
                        (dissoc ::count-kind ::population ::prediction))
-            keys   (value-scan-keys db node clause n)]
+            keys   (value-scan-keys db node clause n false)]
         (when (and keys
                    (< (long keys) (long (:mcount node))))
           (assoc (scan-choice e clauses i)
@@ -1081,7 +1113,7 @@
         ip-options       (cond-> (assoc ip-options :pred ip)
                            (some? val1)
                            (dissoc :range-pred? :disjoint-range-pred?
-                                   :comparison-range?)
+                                   :comparison-range? :literal-like?)
                            (and (some? val1)
                                 (nil? (:pred s1))
                                 (nil? (:range s1)))
@@ -1111,7 +1143,8 @@
                                    (select-keys
                                      attr-options
                                      [:pred :range-pred? :disjoint-range-pred?
-                                      :comparison-range? :predicate-only?])
+                                      :comparison-range? :literal-like?
+                                      :predicate-only?])
                                    {:pred nil})
                       predicate? (boolean (:predicate-only? options))]
                   (if-let [f (find-index v lcols)]

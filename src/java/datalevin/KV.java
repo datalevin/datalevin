@@ -1821,13 +1821,6 @@ public class KV extends HandleResource {
         return DatalevinForms.typeInput(type);
     }
 
-    private static Object rangeArg(Object range) {
-        if (range instanceof RangeSpec spec) {
-            return DatalevinForms.rangeInput(spec.build());
-        }
-        return DatalevinForms.rangeInput((List<?>) range);
-    }
-
     private static Object typedRangeArg(Object range, Object type) {
         if (range instanceof RangeSpec spec) {
             return DatalevinForms.rangeInput(spec.build(), type);
@@ -1926,10 +1919,10 @@ public class KV extends HandleResource {
         if (limit != null && limit <= 0) {
             return List.of();
         }
-        Object normalizedKRange = rangeArg(kRange);
         Object normalizedKType = typeArg(kType);
-        Object normalizedVRange = rangeArg(vRange);
+        Object normalizedKRange = typedRangeArg(kRange, normalizedKType);
         Object normalizedVType = typeArg(vType);
+        Object normalizedVRange = typedRangeArg(vRange, normalizedVType);
         if (useBoundedPage(limit, offset)) {
             ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
             runListRangeFnOp("visit-list-range",
@@ -1954,11 +1947,9 @@ public class KV extends HandleResource {
     }
 
     private long listRangeCountInternal(String listName, Object kRange, Object kType) {
-        return ClojureCodec.javaLong(ClojureRuntime.core("list-range-count",
-                                                         resource(),
-                                                         listName,
-                                                         rangeArg(kRange),
-                                                         typeArg(kType)));
+        return ClojureCodec.javaLong(ClojureRuntime.core(
+                "list-range-count", resource(), listName,
+                typedRangeArg(kRange, kType), typeArg(kType)));
     }
 
     private List<?> listRangeFilterInternal(String listName,
@@ -1971,9 +1962,9 @@ public class KV extends HandleResource {
                                             Integer offset) {
         return runListRangeFilter(listName,
                                   predicate,
-                                  rangeArg(kRange),
+                                  typedRangeArg(kRange, kType),
                                   typeArg(kType),
-                                  rangeArg(vRange),
+                                  typedRangeArg(vRange, vType),
                                   typeArg(vType),
                                   limit,
                                   offset);
@@ -1987,15 +1978,12 @@ public class KV extends HandleResource {
                                                Object vType,
                                                Integer limit,
                                                Integer offset) {
-        return page(ResultSupport.sequence(runListRangeRawFnOp("list-range-filter",
-                                                               listName,
-                                                               ClojureFns.rawKvPredicate(predicate),
-                                                               rangeArg(kRange),
-                                                               typeArg(kType),
-                                                               rangeArg(vRange),
-                                                               typeArg(vType))),
-                    limit,
-                    offset);
+        Object rows = runListRangeRawFnOp(
+                "list-range-filter", listName,
+                ClojureFns.rawKvPredicate(predicate),
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType));
+        return page(ResultSupport.sequence(rows), limit, offset);
     }
 
     private List<?> listRangeKeepInternal(String listName,
@@ -2008,9 +1996,9 @@ public class KV extends HandleResource {
                                           Integer offset) {
         return runListRangeKeep(listName,
                                 fn,
-                                rangeArg(kRange),
+                                typedRangeArg(kRange, kType),
                                 typeArg(kType),
-                                rangeArg(vRange),
+                                typedRangeArg(vRange, vType),
                                 typeArg(vType),
                                 limit,
                                 offset);
@@ -2024,15 +2012,11 @@ public class KV extends HandleResource {
                                              Object vType,
                                              Integer limit,
                                              Integer offset) {
-        return page(ResultSupport.sequence(runListRangeRawFnOp("list-range-keep",
-                                                               listName,
-                                                               ClojureFns.rawKvFunction(fn),
-                                                               rangeArg(kRange),
-                                                               typeArg(kType),
-                                                               rangeArg(vRange),
-                                                               typeArg(vType))),
-                    limit,
-                    offset);
+        Object rows = runListRangeRawFnOp(
+                "list-range-keep", listName, ClojureFns.rawKvFunction(fn),
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType));
+        return page(ResultSupport.sequence(rows), limit, offset);
     }
 
     private Object listRangeSomeInternal(String listName,
@@ -2044,9 +2028,9 @@ public class KV extends HandleResource {
         return runListRangeFnOp("list-range-some",
                                 listName,
                                 ClojureFns.biFunction(fn),
-                                rangeArg(kRange),
+                                typedRangeArg(kRange, kType),
                                 typeArg(kType),
-                                rangeArg(vRange),
+                                typedRangeArg(vRange, vType),
                                 typeArg(vType));
     }
 
@@ -2059,9 +2043,9 @@ public class KV extends HandleResource {
         return runListRangeRawFnOp("list-range-some",
                                    listName,
                                    ClojureFns.rawKvFunction(fn),
-                                   rangeArg(kRange),
+                                   typedRangeArg(kRange, kType),
                                    typeArg(kType),
-                                   rangeArg(vRange),
+                                   typedRangeArg(vRange, vType),
                                    typeArg(vType));
     }
 
@@ -2071,13 +2055,11 @@ public class KV extends HandleResource {
                                               Object kType,
                                               Object vRange,
                                               Object vType) {
-        return ClojureCodec.javaLong(runListRangeFnOp("list-range-filter-count",
-                                                      listName,
-                                                      ClojureFns.biPredicate(predicate),
-                                                      rangeArg(kRange),
-                                                      typeArg(kType),
-                                                      rangeArg(vRange),
-                                                      typeArg(vType)));
+        return ClojureCodec.javaLong(runListRangeFnOp(
+                "list-range-filter-count", listName,
+                ClojureFns.biPredicate(predicate),
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType)));
     }
 
     private long listRangeFilterCountRawInternal(String listName,
@@ -2086,13 +2068,11 @@ public class KV extends HandleResource {
                                                  Object kType,
                                                  Object vRange,
                                                  Object vType) {
-        return ClojureCodec.javaLong(runListRangeRawFnOp("list-range-filter-count",
-                                                         listName,
-                                                         ClojureFns.rawKvPredicate(predicate),
-                                                         rangeArg(kRange),
-                                                         typeArg(kType),
-                                                         rangeArg(vRange),
-                                                         typeArg(vType)));
+        return ClojureCodec.javaLong(runListRangeRawFnOp(
+                "list-range-filter-count", listName,
+                ClojureFns.rawKvPredicate(predicate),
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType)));
     }
 
     private void visitListRangeInternal(String listName,
@@ -2104,9 +2084,9 @@ public class KV extends HandleResource {
         runListRangeFnOp("visit-list-range",
                          listName,
                          ClojureFns.biConsumer(visitor),
-                         rangeArg(kRange),
+                         typedRangeArg(kRange, kType),
                          typeArg(kType),
-                         rangeArg(vRange),
+                         typedRangeArg(vRange, vType),
                          typeArg(vType));
     }
 
@@ -2119,9 +2099,9 @@ public class KV extends HandleResource {
         runListRangeRawFnOp("visit-list-range",
                             listName,
                             ClojureFns.rawKvConsumer(visitor),
-                            rangeArg(kRange),
+                            typedRangeArg(kRange, kType),
                             typeArg(kType),
-                            rangeArg(vRange),
+                            typedRangeArg(vRange, vType),
                             typeArg(vType));
     }
 
@@ -2132,7 +2112,7 @@ public class KV extends HandleResource {
                                Object vType) {
         runVisitRange(dbi,
                       ClojureFns.biConsumer(visitor),
-                      rangeArg(kRange),
+                      typedRangeArg(kRange, kType),
                       typeArg(kType),
                       typeArg(vType));
     }
@@ -2146,7 +2126,7 @@ public class KV extends HandleResource {
                             resource(),
                             dbi,
                             ClojureFns.rawKvConsumer(visitor),
-                            rangeArg(kRange),
+                            typedRangeArg(kRange, kType),
                             typeArg(kType),
                             typeArg(vType),
                             true);
@@ -2158,7 +2138,7 @@ public class KV extends HandleResource {
                                        Object kType) {
         runVisitKeyRange(dbi,
                          ClojureFns.consumer(visitor),
-                         rangeArg(kRange),
+                         typedRangeArg(kRange, kType),
                          typeArg(kType));
     }
 
@@ -2170,7 +2150,7 @@ public class KV extends HandleResource {
                             resource(),
                             dbi,
                             ClojureFns.rawBufferConsumer(visitor),
-                            rangeArg(kRange),
+                            typedRangeArg(kRange, kType),
                             typeArg(kType),
                             true);
     }
@@ -2182,9 +2162,9 @@ public class KV extends HandleResource {
                                           Object vType) {
         return runListRangeOp("list-range-first",
                               listName,
-                              rangeArg(kRange),
+                              typedRangeArg(kRange, kType),
                               typeArg(kType),
-                              rangeArg(vRange),
+                              typedRangeArg(vRange, vType),
                               typeArg(vType));
     }
 
@@ -2194,20 +2174,16 @@ public class KV extends HandleResource {
                                             Object kType,
                                             Object vRange,
                                             Object vType) {
-        return ResultSupport.sequence(runListRangeFirstN(listName,
-                                                         n,
-                                                         rangeArg(kRange),
-                                                         typeArg(kType),
-                                                         rangeArg(vRange),
-                                                         typeArg(vType)));
+        return ResultSupport.sequence(runListRangeFirstN(
+                listName, n,
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType)));
     }
 
     private long keyRangeListCountInternal(String listName, Object kRange, Object kType) {
-        return ClojureCodec.javaLong(ClojureRuntime.core("key-range-list-count",
-                                                         resource(),
-                                                         listName,
-                                                         rangeArg(kRange),
-                                                         typeArg(kType)));
+        return ClojureCodec.javaLong(ClojureRuntime.core(
+                "key-range-list-count", resource(), listName,
+                typedRangeArg(kRange, kType), typeArg(kType)));
     }
 
     private Object transactInternal(String dbiName, Object txs, Object kType, Object vType) {
@@ -2303,8 +2279,8 @@ public class KV extends HandleResource {
         if (limit != null && limit <= 0) {
             return List.of();
         }
-        Object normalizedKRange = rangeArg(kRange);
         Object normalizedKType = typeArg(kType);
+        Object normalizedKRange = typedRangeArg(kRange, normalizedKType);
         if (useBoundedPage(limit, offset)) {
             ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
             runVisitKeyRange(dbi,
@@ -2323,33 +2299,21 @@ public class KV extends HandleResource {
     }
 
     private long keyRangeCountInternal(String dbi, Object kRange, Object kType) {
-        Object normalizedKType = typeArg(kType);
-        if (normalizedKType == null) {
-            return ClojureCodec.javaLong(ClojureRuntime.core("key-range-count",
-                                                             resource(),
-                                                             dbi,
-                                                             rangeArg(kRange)));
-        }
-        return ClojureCodec.javaLong(ClojureRuntime.core("key-range-count",
-                                                         resource(),
-                                                         dbi,
-                                                         rangeArg(kRange),
-                                                         normalizedKType));
+        return countRange("key-range-count", dbi, kRange, kType);
     }
 
     private long rangeCountInternal(String dbi, Object kRange, Object kType) {
-        Object normalizedKType = typeArg(kType);
-        if (normalizedKType == null) {
-            return ClojureCodec.javaLong(ClojureRuntime.core("range-count",
-                                                             resource(),
-                                                             dbi,
-                                                             rangeArg(kRange)));
-        }
-        return ClojureCodec.javaLong(ClojureRuntime.core("range-count",
-                                                         resource(),
-                                                         dbi,
-                                                         rangeArg(kRange),
-                                                         normalizedKType));
+        return countRange("range-count", dbi, kRange, kType);
+    }
+
+    private long countRange(String op, String dbi, Object range, Object type) {
+        Object normalizedType = typeArg(type);
+        Object bounds = typedRangeArg(range, normalizedType);
+        Object count = normalizedType == null
+                ? ClojureRuntime.core(op, resource(), dbi, bounds)
+                : ClojureRuntime.core(op, resource(), dbi, bounds,
+                                      normalizedType);
+        return ClojureCodec.javaLong(count);
     }
 
     private List<?> page(List<?> items, Integer limit, Integer offset) {

@@ -24,8 +24,8 @@
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
-    :refer [cap-output-count estimate-hash-join-cost estimate-link-cost
-            materialize-pattern-with-cost
+    :refer [bound-scan-cost cap-output-count estimate-hash-join-cost
+            estimate-link-cost materialize-pattern-with-cost
             materialized-output-cost projected-pattern-materialization-cost
             relation-size]]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
@@ -631,6 +631,14 @@
                (* (double sample-sum)
                   (/ (double value-count) (double sample-size)))))))))
 
+(defn- single-output?
+  [source attr value]
+  (or (= value '_)
+      (shape/placeholder? value)
+      (not (shape/binding-var? value))
+      (not= :db.cardinality/many
+            (get-in (db/-schema source) [attr :db/cardinality]))))
+
 (defn- bounded-pattern-output-count
   ^long [context source pattern ^long cap]
   (let [pattern    (qresolve/resolve-pattern-lookup-refs source pattern)
@@ -639,24 +647,16 @@
         v-rel      (rel-for-var context v)]
     (cond
       e-rel
-      (let [value-var? (shape/binding-var? v)
-            existence? (or (= v '_) (shape/placeholder? v))
-            cardinality-many?
-            (= :db.cardinality/many
-               (get-in (db/-schema source) [attr :db/cardinality]))]
-        ;; A cardinality-one attribute, an existence lookup, or a concrete
-        ;; value can emit at most one row per bound entity. Apart from being
-        ;; cheaper, this avoids treating stale per-entity count metadata as an
-        ;; expansion signal.
-        (if (or existence? (not value-var?) (not cardinality-many?))
-          (qu/relation-distinct-count e-rel e)
-          (capped-count-sum
-            [source attr] (qu/relation-distinct-values e-rel e)
-            (fn [entity]
-              (if-let [entity (resolved-bound-entity source entity)]
-                (db/-count source [entity attr nil])
-                0))
-            cap)))
+      ;; At most one row per distinct entity. Avoid stale entity counts.
+      (if (single-output? source attr v)
+        (qu/relation-distinct-count e-rel e)
+        (capped-count-sum
+          [source attr] (qu/relation-distinct-values e-rel e)
+          (fn [entity]
+            (if-let [entity (resolved-bound-entity source entity)]
+              (db/-count source [entity attr nil])
+              0))
+          cap))
 
       v-rel
       (let [values (qu/relation-distinct-values v-rel v)]
@@ -752,31 +752,20 @@
       (map vector (:qwhere parsed-q)
            (:qorig-where parsed-q)))))
 
-(defn project-seed-propagation-with-cost
-  "Reject a proposed entity seed when even the first follow-up's zero-output
-  probe cost exhausts its propagation budget. Uses counts, never seed tuples."
-  [context entity ^long rows ^double budget]
-  (let [groups     (abstract-bound-groups context)
-        seed-index (count groups)
-        groups     (conj groups {:vars #{entity} :rows rows :exact? false})
-        follow     (abstract-materializable-bound-pattern context groups #{})]
-    (if (and (:entity-bound? follow)
-             (= seed-index (:group-idx follow)))
-      (let [{:keys [source pattern]} follow
-            cost                     (projected-pattern-materialization-cost
-                                       source (second pattern) rows 0)]
-        (if (<= budget cost)
-          {:eligible? false
-           :guardrail {:phase :seed-propagation-preflight
-                       :pattern pattern
-                       :probes rows
-                       :projected-rows 0
-                       :projected-cost cost
-                       :lower-bound? true
-                       :accumulated-cost 0.0
-                       :budget budget}}
-          {:eligible? true}))
-      {:eligible? true})))
+(defn- propagation-ratio
+  "Use the mean posting size only for reverse lookups without bound keys."
+  ^double [source [entity attr value] entity-bound?]
+  (cond
+    (and (not entity-bound?)
+         (shape/binding-var? entity)
+         (instance? DB source))
+    (evidence/fanout-prior source nil attr)
+
+    (and entity-bound?
+         (single-output? source attr value))
+    1.0
+
+    :else (double c/magic-link-ratio)))
 
 (defn- abstract-pattern-output-count
   [context source pattern group entity-bound? cap]
@@ -785,27 +774,59 @@
       (bounded-pattern-output-count context source pattern cap)
       (if (evidence/admit-positions?
             source :bound-population (second pattern) 1)
-        (let [[_ attr value] pattern
-              input-rows     (long (:rows group))
-              scan-rows      (long (db/-count source [nil attr nil]))
-              cardinality-many?
-              (= :db.cardinality/many
-                 (get-in (db/-schema source) [attr :db/cardinality]))
-              value-var?     (shape/binding-var? value)
-              existence?     (or (= value '_) (shape/placeholder? value))
-              estimated
-              (if (and entity-bound?
-                       (or existence?
-                           (not value-var?)
-                           (not cardinality-many?)))
-                (min input-rows scan-rows)
-                (long
-                  (min (double scan-rows)
-                       (Math/ceil (* (double input-rows)
-                                     (double c/magic-link-ratio))))))]
+        (let [input-rows (long (:rows group))
+              scan-rows  (long (db/-count source [nil (second pattern) nil]))
+              ratio      (propagation-ratio source pattern entity-bound?)
+              estimated  (long (min (double scan-rows)
+                                    (Math/ceil (* input-rows ratio))))]
           (cap-output-count estimated cap))
         ;; The missing input bound cannot certify an affordable expansion.
         (unchecked-inc cap)))))
+
+(defn project-seed-propagation-with-cost
+  "Price the first lookup before allocating a seed. For large reverse
+  lookups the bounded fanout prior costs less than loading the seed.
+  Smaller seeds can use their actual keys for exact posting counts."
+  [context entity ^long rows ^double budget]
+  (let [groups     (abstract-bound-groups context)
+        seed-index (count groups)
+        groups     (conj groups {:vars #{entity} :rows rows :exact? false})
+        follow     (abstract-materializable-bound-pattern context groups #{})]
+    (if (= seed-index (:group-idx follow))
+      (let [{:keys [source pattern entity-bound?]} follow
+            [_ attr value] pattern
+            scan           (bound-scan-cost source attr rows)
+            floor          (projected-pattern-materialization-cost scan rows 0)
+            lower-bound?   (<= budget floor)
+            output
+            (cond
+              lower-bound? 0
+              entity-bound? (if (single-output? source attr value) rows 0)
+              (and (> rows (long allowance/prior-positions))
+                   (shape/binding-var? (first pattern))
+                   (instance? DB source)
+                   (= :db.type/ref (get-in (db/-schema source)
+                                           [attr :db/valueType])))
+              (long (abstract-pattern-output-count
+                      context source pattern (peek groups) false
+                      (affordable-output-cap budget)))
+              :else 0)
+            cost
+            (if (pos? output)
+              (projected-pattern-materialization-cost scan rows output)
+              floor)]
+        (if (<= budget cost)
+          {:eligible? false
+           :guardrail {:phase :seed-propagation-preflight
+                       :pattern pattern
+                       :probes rows
+                       :projected-rows output
+                       :projected-cost cost
+                       :lower-bound? lower-bound?
+                       :accumulated-cost 0.0
+                       :budget budget}}
+          {:eligible? true}))
+      {:eligible? true})))
 
 (defn project-bound-patterns-with-cost
   "Project a complete propagation chain without reading its output tuples.

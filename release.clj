@@ -156,6 +156,9 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (println "\n\n[ Comparing query answers with" baseline "]\n")
   (sh "clojure" "-M:test" "script/release_queries.clj" baseline)
 
+  (println "\n\n[ Checking query answers against Datahike ]\n")
+  (sh "clojure" "-M:bench" "--check" :dir "benchmarks/datahike-bench")
+
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
   (run-postgres-tests "benchmarks/tpcc-bench" "TPCC_TEST_PG_URL")
 
@@ -169,8 +172,8 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (run-postgres-tests federation-dir "POSTGRES_TEST_URL")
 
   (println "\n\n[ Checking benchmark performance against" baseline "]\n")
-  (doseq [suite ["math" "job" "ldbc" "openrulebench" "pokec" "temporel"
-                 "idoc" "write" "ycsb" "tpcc" "tpch"]]
+  (doseq [suite ["math" "job" "datahike" "ldbc" "openrulebench" "pokec"
+                 "temporel" "idoc" "write" "ycsb" "tpcc" "tpch"]]
     (sh "python3" "script/release-perf.py" baseline suite))
 
   ;; These checks also time each binding using their freshly verified fixtures.

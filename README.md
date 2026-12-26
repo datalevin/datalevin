@@ -388,13 +388,15 @@ diverse workloads and use cases.
 * 1.2.x Rule-head aggregation, federation, and query performance. Keep
   upgrades in place. Client/server TLS and opt-in views can ship independently
   when compatible.
-* 1.2.x candidate — [opt-in local sharding](roadmap.md#local-sharding)
+* This 1.2.x cycle includes [benchmark phases 1–3](doc/benchmark-plan.md)
+  for graph queries, web analytics and time series. Each suite will compare
+  Datalevin with a competing engine on the same inputs.
+* 1.2.x candidate — Opt-in local sharding
   for new databases. Existing databases keep their layout.
-* 1.2.x experiment — [route independent tenants](roadmap.md#distributed-routing)
+* 1.2.x experiment — Route independent tenants
   across existing HA databases with different leaders.
 * 1.3 is reserved for a justified storage transition. Candidates include
-  native encryption at rest and the DLMDB page layout. See the
-  [upgrade criteria](roadmap.md#upgrade-criteria).
+  native encryption at rest and the DLMDB page layout.
 * 2.0.0 Compression and KV TTL
 * 2.1.0 Entity-level security
 * 2.2.0 Provenance annotations

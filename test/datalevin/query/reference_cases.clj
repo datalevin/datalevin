@@ -14,7 +14,9 @@
    [datalevin.query.plan-cases :as plans]
    [datalevin.query.plan-invariants :as invariants]
    [datalevin.query.reference :as ref]
-   [datalevin.storage.scan :as scan])
+   [datalevin.query.replay :as replay]
+   [datalevin.storage.scan :as scan]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl LRUCache]
    [java.io Closeable]))
@@ -260,27 +262,47 @@
        :args      []})))
 
 (def issue-variants
-  ;; Preserve correlations and clause order while varying variable names
-  ;; and insertion order. Keep the original ID in shrunk counterexamples.
+  ;; Rename both the query and its independent work probe. Keep the
+  ;; original ID in shrunk counterexamples.
   (gen/let [seed   (gen/elements corpus/seeds)
             facts  (gen/shuffle (:datoms seed))
             suffix (gen/choose 0 99)]
-    (update (assoc seed :datoms facts) :query
-            #(walk/postwalk
-               (fn [x]
-                 (if (and (symbol? x)
-                          (.startsWith (name x) "?"))
-                   (symbol (str x "-" suffix))
-                   x))
-               %))))
+    (let [rename (fn [x]
+                   (if (and (symbol? x)
+                            (.startsWith (name x) "?"))
+                     (symbol (str x "-" suffix))
+                     x))]
+      (merge (assoc seed :datoms facts)
+             (walk/postwalk rename (select-keys seed [:query :probe-query]))))))
+
+(def bound-rules
+  (gen/let [n     number-gen
+            input (gen/elements '[[?e :a ?x] [(ground 2) ?x]])
+            rules (gen/elements
+                    '[[[(shift [?x] ?y) [(inc ?x) ?y]]]
+                      [[(shift ?x ?y) [(inc ?x) ?y]]]
+                      [[(shift [?x] ?y) (add ?m ?y) (add ?x ?m)]
+                       [(add [?x] ?y) [(inc ?x) ?y]]]])]
+    (example {:a (attr :db.type/long true)}
+             {:find '[?x ?y] :in '[$ %]
+              :where [input '(shift ?x ?y) [(list '> '?y n)]]}
+             [rules])))
+
+(defn- shuffled [generator]
+  (gen/let [{:keys [query] :as sample} generator
+            q (gen/return (ref/query-map query))
+            clauses (gen/shuffle (:where q))]
+    (assoc sample :query (assoc q :where (ref/shuffle-clauses q clauses)))))
 
 (def families
-  [[:repeated repeated-attributes] [:inputs bound-inputs]
-   [:intersection intersections] [:correlation correlations]
-   [:function functions-and-negation] [:join reference-joins]
-   [:rule recursive-rules] [:aggregate aggregates] [:mixed mixed-clauses]
-   [:skewed-range skewed-ranges] [:threshold-join threshold-joins]
-   [:issue issue-variants]])
+  (mapv (fn [[family generator]] [family (shuffled generator)])
+        [[:repeated repeated-attributes] [:inputs bound-inputs]
+         [:intersection intersections] [:correlation correlations]
+         [:function functions-and-negation] [:join reference-joins]
+         [:rule recursive-rules] [:bound-rule bound-rules]
+         [:aggregate aggregates] [:mixed mixed-clauses]
+         [:skewed-range skewed-ranges] [:threshold-join threshold-joins]
+         [:issue issue-variants]]))
 
 (def smoke-seeds [402 406])
 (def smoke-trials 10)
@@ -307,16 +329,71 @@
          (= (frequencies expected) (frequencies actual)))
     (= expected actual)))
 
+(defn- probe-verdict
+  [{:keys [query pair-limit]} expected
+   {:keys [calls probe-answer] :as result}]
+  (cond
+    (nil? pair-limit) :ok
+    (or (not (contains? result :probe-answer))
+        (not (nat-int? calls))) :incomplete
+    (not (answers-agree? query expected probe-answer)) :wrong-probe-answer
+    (not (<= 1 (long calls) (long pair-limit))) :excess-work
+    :else :ok))
+
+(defn verdict
+  "Check the portable worker's answers and any instrumented join."
+  [{:keys [query runs] :or {runs 1} :as example} expected
+   {:keys [answers error] :as result}]
+  (replay/validate! example)
+  (let [probe (probe-verdict example expected result)]
+    (cond
+      error :exception
+      (or (= :incomplete probe)
+          (not (vector? answers))
+          (not= runs (count answers))) :incomplete
+      (not-every? #(answers-agree? query expected %) answers) :wrong-answer
+      :else probe)))
+
+(defn- triage [{:keys [id query datoms args] :as example} old new]
+  (let [expected (apply ref/q query datoms args)
+        before   (verdict example expected old)
+        after    (verdict example expected new)]
+    (when-not (= :ok before after)
+      {:id id :before before :after after
+       :status (cond (or (= before :incomplete)
+                         (= after :incomplete)) :incomplete
+                     (= after :ok) :fixed
+                     (= before :ok) :regression
+                     :else :unresolved)
+       :expected expected :baseline old :candidate new})))
+
+(defn compare-replays
+  "Require a complete ordered replay on both sides before comparing answers."
+  [examples baseline candidate]
+  (let [ids (mapv :id examples)]
+    (when-not (and (seq ids)
+                   (every? some? ids)
+                   (= (count ids) (count (set ids)))
+                   (= ids (mapv :id baseline) (mapv :id candidate)))
+      (throw (ex-info "Missing, duplicate or out-of-order query results"
+                      {:expected (count ids) :baseline (count baseline)
+                       :candidate (count candidate)})))
+    (into [] (keep identity) (map triage examples baseline candidate))))
+
 (defn check!
   "Replay one case. Compare unordered relations as bags so duplicate output
   rows cannot disappear. Return true or throw with both answers."
-  [{:keys [schema datoms query args chunks threshold runs estimates]
-    :or   {runs 1 estimates [1 20000]}}]
+  [{:keys [schema datoms query args chunks threshold runs estimates pair-limit]
+    :or   {runs 1 estimates [1 20000]}
+    :as   example}]
+  (replay/validate! example)
   (with-open [^Closeable conn
               (d/create-conn nil schema {:wal? false :cache-limit 0})]
     (when (seq datoms)
       (d/transact! conn (mapv #(into [:db/add] %) datoms)))
-    (binding [q/*cache?* false
+    (binding [q/*cache?*                  false
+              pc/*plan-cache*             (LRUCache. 16)
+              u/*reservoir-sampling-seed* 404
               c/init-exec-size-threshold
               (or threshold c/init-exec-size-threshold)
               scan/*ave-scan-participants* (when chunks (constantly chunks))]
@@ -332,22 +409,31 @@
                          (throw (ex-info "Datalog result mismatch"
                                          {:expected expected :actual actual
                                           :estimates estimates
-                                          :decisions decisions}))))]
+                                          :decisions decisions}))))
+            verify-report
+            (fn [report estimate]
+              (invariants/check-schedule! report query args)
+              (verify (:result report) estimate (:decisions report))
+              (invariants/check-peak! query datoms report))]
         (dotimes [_ runs]
           (verify (apply d/q query db args) nil nil))
+        (when pair-limit
+          (let [probe   (replay/probe db example)
+                outcome (probe-verdict example expected probe)]
+            (when-not (= :ok outcome)
+              (throw (ex-info "Join work probe failed"
+                              (assoc probe :outcome outcome
+                                     :expected expected :limit pair-limit))))))
         (let [report (apply d/explain {:run? true :clause-schedule? true
                                       :intermediate-counts? true}
                             query db args)]
-          (invariants/check-schedule! report)
-          (verify (:result report) nil nil)
-          (invariants/check-peak! query datoms report))
+          (verify-report report nil))
         (doseq [n estimates]
           (plans/visit-plans!
-            {:cardinality-estimates n :max-plans 8 :clause-schedule? true}
+            {:cardinality-estimates n :max-plans 8 :clause-schedule? true
+             :intermediate-counts? true}
             query db args
-            (fn [report]
-              (invariants/check-schedule! report)
-              (verify (:result report) n (:decisions report))))))))
+            #(verify-report % n))))))
   true)
 
 (defn failure

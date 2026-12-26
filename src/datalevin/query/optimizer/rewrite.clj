@@ -580,25 +580,43 @@
                               (qu/placeholder-sym sym))]))))
            counts))))
 
-(defn rewrite-unused-vars
-  [{:keys [parsed-q] :as context}]
-  (let [rel-vars     (mapcat (comp keys :attrs) (:rels context))
-        replacements (unused-var-replacements parsed-q rel-vars)]
-    (if (empty? replacements)
-      context
-      (cond-> (assoc context :parsed-q (substitute-where parsed-q replacements))
-        qplan/*explain* (assoc ::req/original-vars
-                               (set/map-invert replacements))))))
+(def ^:private graph-deps
+  {:resolve-pattern-lookup-refs qresolve/resolve-pattern-lookup-refs
+   :make-call qresolve/make-call
+   :prepare-call qresolve/prepare-call
+   :resolve-pred qresolve/resolve-pred
+   :map->Clause qresolve/map->Clause
+   :map->Node qplan/map->Node
+   :link qplan/->Link
+   :or-join-link qresolve/->OrJoinLink})
 
-(defn build-graph
-  [context]
-  (qog/build-graph
-    {:resolve-pattern-lookup-refs qresolve/resolve-pattern-lookup-refs
-     :make-call qresolve/make-call
-     :prepare-call qresolve/prepare-call
-     :resolve-pred qresolve/resolve-pred
-     :map->Clause qresolve/map->Clause
-     :map->Node qplan/map->Node
-     :link qplan/->Link
-     :or-join-link qresolve/->OrJoinLink}
-    context))
+(defn prepare-patterns
+  "Prepare the immutable part of a conjunction after scalar elision."
+  [parsed bound]
+  (let [replacements (unused-var-replacements parsed bound)
+        rewritten    (substitute-where parsed replacements)
+        prepared     (qog/prepare-patterns graph-deps rewritten)]
+    (vary-meta parsed assoc ::prepared
+               {:query parsed :bound bound :replacements replacements
+                :rewritten prepared})))
+
+(defn rewrite-unused-vars
+  [{:keys [parsed-q rels] :as context}]
+  (let [bound    (into #{} (mapcat (comp keys :attrs)) rels)
+        prepared (::prepared (meta parsed-q))
+        reuse?   (and prepared
+                      (= bound (:bound prepared))
+                      (= parsed-q (:query prepared)))
+        replacements
+        (if reuse? (:replacements prepared)
+            (unused-var-replacements parsed-q bound))
+        rewritten
+        (if reuse? (:rewritten prepared)
+            (substitute-where parsed-q replacements))]
+    (cond-> (assoc context :parsed-q rewritten)
+      (and qplan/*explain*
+           (seq replacements))
+      (assoc ::req/original-vars (set/map-invert replacements)))))
+
+(defn build-graph [context]
+  (qog/build-graph graph-deps context))

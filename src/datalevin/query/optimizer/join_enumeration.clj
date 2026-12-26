@@ -297,6 +297,18 @@
                           (= (scan/col-var a) (scan/col-var b)))
                       (recur (inc i)))))))))
 
+(defn- extend-bindings
+  "The verified prefix keeps its variables even when a step adds aliases.
+  Check delivery and price the next extensions using the same set."
+  [previous before after]
+  (let [n (count after)]
+    (loop [i     (count before)
+           bound (join/plan-bindings previous)]
+      (if (< i n)
+        (let [v (scan/col-var (nth after i))]
+          (recur (inc i) (if (nil? v) bound (conj bound v))))
+        bound))))
+
 (defn- bind-join
   [^JoinBinding input {:keys [kernel key]}]
   (let [db          (.-db input)
@@ -343,9 +355,11 @@
                         p)))
             after (:cols (peek (:steps plan)))]
         (when (and plan
-                   (preserves-prefix? before after)
-                   (join/prefix-supplies-vars? after (.-required-vars choice)))
-          (assoc plan :join-ir (.-physical-ir input)))))))
+                   (preserves-prefix? before after))
+          (let [bound (extend-bindings previous before after)]
+            (when (every? bound (.-required-vars choice))
+              (assoc plan :join-ir (.-physical-ir input)
+                     ::join/bindings bound))))))))
 
 (def ^:private family
   {:generate generate :price price :lower ir/join :bind bind-join})

@@ -19,8 +19,7 @@ The public namespace is [`datalevin.query.source`](../src/datalevin/query/source
 For mapping compilation, provider packaging, and implementation examples, see
 [Developing federation adapters](../../federation/doc/adapter-development.md)
 in the `datalevin-federation` project. Links to that project assume sibling
-checkouts. Historical envelopes and core development reports are preserved in
-[design and implementation notes](query-source-design-notes.md).
+checkouts.
 
 - [Version compatibility](#version-compatibility)
 - [Implementation order](#implementation-order)

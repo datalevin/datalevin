@@ -94,7 +94,11 @@
          execute-query execute-planned-query)
 
 (defn prepare-query [parsed]
-  (-> parsed point-lookup/prepare-query minimum-plan/prepare-query))
+  (-> parsed
+      point-lookup/prepare-query
+      minimum-plan/prepare-query
+      or-branches/prepare-query
+      rewrite/prepare-query))
 
 (def ^:private function-access-method
   (qfunction/access-method {:fulltext qfulltext/access-method
@@ -824,12 +828,13 @@
     (:tgt-steps step) (assoc :target (mapv schedule-step (:tgt-steps step)))
     (:join-steps step) (assoc :target (mapv schedule-step (:join-steps step)))))
 
-(defn- explain-schedule! [{:keys [plan rels parsed-q]}]
+(defn- explain-schedule! [{:keys [plan rels parsed-q result-set]}]
   (let [components (for [[_ components] plan
                          stages components]
                      (mapv schedule-step (mapcat :steps stages)))]
     (vswap! qplan/*explain* update :clause-schedule assoc
             :where (:qorig-where parsed-q)
+            :proved-empty? (= #{} result-set)
             :relations (mapv #(set (keys (:attrs %))) rels)
             :components (vec components))))
 
@@ -840,13 +845,14 @@
                            (nil? (::result-policy context))
                            (= *access-methods* default-access-methods))
           demand      (req/terminal (:parsed-q context))
-          filtered    (when (and specialize?
+          initial     (when (and specialize?
                                  (nil? (:result-set context)))
-                        (root/filtered-product context demand))
-          context     (if filtered
+                        (or (root/standalone-rule context demand)
+                            (root/filtered-product context demand)))
+          context     (if initial
                         context
                         (qo/materialize-selective-value-lookups context))
-          early       (or filtered
+          early       (or initial
                           (when (and specialize?
                                      (nil? (:result-set context)))
                             (root/indexed-graph context demand)))

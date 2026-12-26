@@ -532,7 +532,7 @@
                (when (every? some? values) (into [] cat values))))
         nil))))
 
-(defn- exact-equality-value?
+(defn exact-equality-value?
   [value-type value]
   (case value-type
     (:db.type/long :db.type/ref) (exact-inequality-bound? value-type value)

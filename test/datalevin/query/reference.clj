@@ -6,6 +6,7 @@
   The test language uses a single source, finite positive recursive rules
   and unordered results. Unsupported constructs should fail loudly."
   (:require
+   [clojure.set :as set]
    [clojure.string :as str])
   (:import
    [java.util.regex Pattern]))
@@ -140,10 +141,59 @@
           (reduce (fn [out v] (assoc out v (value result v))) env exports)
           result)))))
 
-(defn- invoke-rule [{:keys [tables arities]} env [op & args :as clause]]
-  (when-not (= (arities op) (count args))
-    (invalid "Unknown rule or incorrect arity" clause))
-  (keep #(match-row env args %) (tables op)))
+(defn- variables [form]
+  (into #{} (filter variable?) (tree-seq sequential? seq form)))
+
+(declare clause-io)
+
+(defn- body-io [inputs clauses]
+  (let [parts (map #(clause-io inputs %) clauses)
+        outs  (reduce into #{} (map second parts))]
+    [(set/difference (reduce into #{} (map first parts)) outs) outs]))
+
+(defn- clause-io
+  "External inputs and possible outputs, independent of clause order."
+  [inputs [op & args :as clause]]
+  (cond
+    (vector? clause)
+    (if (seq? op)
+      ;; Collection literals in expressions are data.
+      [(into #{} (filter variable?) (tree-seq seq? rest op))
+       (variables (first args))]
+      [#{} (variables clause)])
+
+    (= op 'and) (body-io inputs args)
+    (= op 'not) [(first (body-io inputs args)) #{}]
+    (= op 'not-join) [(variables (first args)) #{}]
+    (#{'or 'or-join} op)
+    (let [join  (when (= op 'or-join) (first args))
+          parts (map #(clause-io inputs %) (if join (rest args) args))
+          needs (reduce into #{} (map first parts))
+          outs  (apply set/intersection (map second parts))]
+      (if join
+        (let [exports (variables join)
+              req     (when (vector? (first join)) (first join))]
+          [(into (set/difference exports outs) (concat req needs)) exports])
+        [needs outs]))
+    :else
+    (let [terms (vec args)
+          idxs  (get inputs op #{})]
+      [(variables (map terms idxs))
+       (variables (keep-indexed #(when-not (idxs %1) %2) terms))])))
+
+(defn- invoke-rule [{:keys [tables requests inputs definitions]}
+                    env [op & args :as clause]]
+  (let [terms (vec args)
+        head  (:args (first (get definitions op)))]
+    (when-not (and head (= (count head) (count terms)))
+      (invalid "Unknown rule or incorrect arity" clause))
+    (let [seed (into {} (for [i (inputs op)]
+                          (do (when (= '_ (terms i))
+                                (invalid "Wildcard rule input" clause))
+                              [i (value env (terms i))])))
+          key  [op seed]]
+      (vswap! requests conj key)
+      (keep #(match-row env terms %) (tables key)))))
 
 (defn- clause-rows [ctx env clause]
   (cond
@@ -191,47 +241,114 @@
 
     :else (invalid "Unsupported clause" clause)))
 
-(defn- conjunction [ctx envs clauses]
-  (reduce (fn [rows clause]
-            (mapcat #(clause-rows ctx % clause) rows))
-          envs clauses))
+(declare scoped)
 
-(defn- rule-arities [rules]
-  (reduce (fn [arities [[op & args :as head]]]
-            (when-not (every? variable? args)
-              (invalid "Expected a plain rule head" head))
-            (when-not (= (get arities op (count args)) (count args))
-              (invalid "Inconsistent rule arity" head))
-            (assoc arities op (count args)))
-          {} rules))
+(defn- scoped-form [inputs scope [op & args :as clause]]
+  ;; Freeze correlations before moving producers, including those outside
+  ;; a disjunction. Each arm gets its own lexical scope.
+  (case op
+    not (let [[reads] (body-io inputs args)
+              shared  (into reads (filter scope (variables clause)))]
+          (list* 'not-join (vec (sort shared)) args))
+    and (cons 'and (map second (scoped inputs scope args)))
+    or (cons 'or (map #(scoped-form inputs scope %) args))
+    or-join (let [[join & arms] args
+                  local         (set/intersection scope (variables join))]
+              (list* op join (map #(scoped-form inputs local %) arms)))
+    clause))
 
-(defn- derive-rule [ctx tables [[op & args] & body]]
-  ;; Start each rule with a fresh scope. Every call in the body reads the
-  ;; entire preceding round, including both calls in non-linear recursion.
-  (let [rows (conjunction ctx [{}] body)]
-    (update tables op into (map (fn [env] (mapv #(value env %) args)) rows))))
+(defn- scoped [inputs initial clauses]
+  (loop [scope initial
+         todo  (seq clauses)
+         out   []]
+    (if-let [clause (first todo)]
+      (let [form          (scoped-form inputs scope clause)
+            [needs gives] (clause-io inputs form)]
+        (recur (into (into scope needs) gives) (next todo)
+               (conj out [needs form])))
+      out)))
 
-(defn- fixpoint [{:keys [rules] :as ctx}]
-  (let [arities (rule-arities rules)
-        ctx     (assoc ctx :arities arities)]
-    ;; Negation over base facts is fine. Negated derived relations need
-    ;; stratification, which is outside this finite positive rule fragment.
+(defn shuffle-clauses
+  "Preserve plain not's correlations when a permutation changes scope."
+  [{:keys [in where]} order]
+  (let [forms    #(map second (scoped {} (variables in) %))
+        original (zipmap where (forms where))]
+    (mapv (fn [clause form]
+            (if (= form (original clause)) clause (original clause)))
+          order (forms order))))
+
+(defn- conjunction [{:keys [inputs] :as ctx} envs clauses]
+  (loop [rows envs
+         todo (scoped inputs (set (keys (first envs))) clauses)]
+    (if (and (seq todo) (seq rows))
+      (let [bound (first rows)
+            ready (fn [[needs]] (every? #(contains? bound %) needs))
+            [before [[_ clause] & after]] (split-with (complement ready) todo)]
+        (when-not clause
+          (invalid "Unbound variable in remaining clauses" (mapv second todo)))
+        (recur (mapcat #(clause-rows ctx % clause) rows)
+               (concat before after)))
+      rows)))
+
+(defn- definition [[[op & terms :as head] & body]]
+  (let [required (when (vector? (first terms)) (first terms))
+        args     (if required (into required (next terms)) (vec terms))]
+    (when-not (every? variable? args)
+      (invalid "Invalid rule head" head))
+    {:op op :args args :required (count required) :body body}))
+
+(defn- rule-inputs [definitions]
+  ;; A plain head can also consume an argument that its body never
+  ;; produces. Propagate those requirements through nested calls.
+  (let [declared
+        (into {} (for [[op [branch & more]] definitions]
+                   (do
+                     (when-not (every? #(and (= (:required branch)
+                                                (:required %))
+                                             (= (count (:args branch))
+                                                (count (:args %)))) more)
+                       (invalid "Inconsistent rule head" op))
+                     [op (set (range (:required branch)))])))]
+    (loop [inputs declared]
+      (let [more
+            (reduce (fn [m {:keys [op args body]}]
+                      (let [[needs] (body-io inputs body)]
+                        (update m op into (keep-indexed #(when (needs %2) %1)
+                                                        args))))
+                    inputs (mapcat val definitions))]
+        (if (= inputs more) inputs (recur more))))))
+
+(defn- derive-rule [{:keys [definitions] :as ctx} [op seed]]
+  (set (for [{:keys [args body]} (definitions op)
+             :let [env (into {} (for [[i v] seed] [(args i) v]))]
+             row (conjunction ctx [env] body)]
+         (mapv #(value row %) args))))
+
+(defn- fixpoint [{:keys [rules envs] :as ctx} where]
+  (let [defs (group-by :op (map definition rules))
+        ctx  (assoc ctx :definitions defs :inputs (rule-inputs defs)
+                    :requests (volatile! #{}))]
     (doseq [[_ & body] rules
             form (tree-seq sequential? seq body)
             :when (and (seq? form)
                        (#{'not 'not-join} (first form)))]
       (when (some #(and (seq? %)
-                        (contains? arities (first %)))
+                        (contains? defs (first %)))
                   (tree-seq sequential? seq form))
         (invalid "Negated rule dependency" form)))
-    (loop [tables (zipmap (keys arities) (repeat #{}))
+    ;; Calls discover input tuples. Each round reads only the previous
+    ;; tables, including both calls in non-linear recursion.
+    (loop [tables {}
            round  0]
       (when (= 128 round)
         (invalid "Reference rule iteration limit exceeded" rules))
       (let [snapshot (assoc ctx :tables tables)
-            more     (reduce (partial derive-rule snapshot) tables rules)]
-        (if (= more tables)
-          snapshot
+            rows     (vec (conjunction snapshot envs where))
+            requests @(:requests ctx)
+            more     (into {} (for [key requests]
+                                [key (derive-rule snapshot key)]))]
+        (if (and (= tables more) (= requests @(:requests ctx)))
+          rows
           (recur more (inc round)))))))
 
 (defn- aggregate [rows [op arg :as form]]
@@ -261,7 +378,7 @@
               columns))
       (map (fn [row] (mapv #(value row %) columns)) rows))))
 
-(defn- sections [query]
+(defn query-map [query]
   (if (map? query)
     query
     (loop [parts {}
@@ -278,7 +395,7 @@
   "Tuple and scalar results have fixed positions. Collections and relations
   can arrive in any order."
   [query]
-  (let [[head tail] (:find (sections query))]
+  (let [[head tail] (:find (query-map query))]
     (cond
       (= '. tail) :scalar
       (vector? head) (if (= '... (second head)) :collection :tuple)
@@ -304,9 +421,11 @@
   "Evaluate a query with the same argument order as d/q. Pass a vector of
   triples in place of $ and a vector of rule definitions in place of %."
   [query & args]
-  (let [{:keys [in where] :as parts} (sections query)]
+  (let [{:keys [in where] :as parts} (query-map query)]
     (when-not (and (seq (:find parts))
                    (every? #{:find :in :where :with} (keys parts)))
       (invalid "Unsupported query" query))
-    (let [ctx (fixpoint (inputs (or in '[$]) args))]
-      (results parts (conjunction ctx (:envs ctx) where)))))
+    (let [ctx (inputs (or in '[$]) args)]
+      (results parts (if (seq (:rules ctx))
+                       (fixpoint ctx where)
+                       (conjunction ctx (:envs ctx) where))))))

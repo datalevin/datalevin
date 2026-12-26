@@ -183,14 +183,16 @@
         '[:find ?e :where [?e :n ?v] [(>= ?v 0)] [(not= ?v 0)]]]])))
 
 (defn computed-joins [n]
-  (let [base '[:find ?x ?y :where [?x :t ?a] [?x :p ?p]
-               [(+ ?a 1) ?b] [?y :t2 ?b] [?y :q ?q]]]
+  (let [body  '[[?x :t ?a] [?x :p ?p] [(+ ?a 1) ?b] [?y :t2 ?b] [?y :q ?q]]
+        base  (into '[:find ?x ?y :where] body)
+        probe (into '[:find ?x ?y :in $ ?keep :where] body)]
     (examples
       (zipmap [:t :t2 :p :q] (repeat number-attr))
       (concat (for [i (range n)] {:t i :p (mod i 7)})
               (for [i (range n)] {:t2 i :q (mod i 5)}))
       [["406/linked" base]
-       ["406/filtered" (conj base '[(not= ?p ?q)]) [] {:pair-limit n}]])))
+       ["406/filtered" (conj base '[(not= ?p ?q)]) []
+        {:pair-limit n :probe-query (conj probe '[(?keep ?p ?q)])}]])))
 
 (def seeds
   (vec
@@ -258,4 +260,16 @@
                 ["superset" [[(in ?v [1 3])] [(>= ?v 0)]]]
                 ["range" [[(>= ?v 1)] [(<= ?v 4)]]]]]
           [(str "405/" id) (into '[:find ?v :where [?e :n ?v]] filters)]))
-      (computed-joins 40))))
+      (computed-joins 40)
+      (let [rules '[[(kind ?e ?k) [?e :a _] [(ground "A") ?k]]
+                    [(kind ?e ?k) [?e :b _] [(ground "B") ?k]]]]
+        (examples
+          {} [{:a 1} {:b 1}]
+          [["408/variable" '[:find ?e ?k :in $ % :where (kind ?e ?k)]
+            [rules]]
+           ["408/constant" '[:find ?e :in $ % :where (kind ?e "A")] [rules]]
+           ["408/input" '[:find ?e :in $ % ?k :where (kind ?e ?k)] [rules "A"]]
+           ["408/filter" '[:find ?e :in $ % :where (kind ?e ?k) [(= ?k "A")]]
+            [rules]]
+           ["408/single" '[:find ?e :in $ % :where (kind ?e "A")]
+            [[(first rules)]]]])))))

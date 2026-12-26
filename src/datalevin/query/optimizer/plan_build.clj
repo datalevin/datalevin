@@ -779,7 +779,9 @@
                                     (map #(:plan (prepare {:plan %})) orders)
                                     checks)))
         selected        (if choice [choice] alternatives)
-        plans           (mapv #(join/annotate-sip-targets db (vec (:plan %)))
+        plans           (mapv #(->> (vec (:plan %))
+                                    (scan/select-initial-scan db nodes)
+                                    (join/annotate-sip-targets db))
                               selected)
         finish          (when hint (peek (first plans)))]
     (when evidence/*trace*

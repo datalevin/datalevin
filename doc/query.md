@@ -540,8 +540,7 @@ Each list of observations or decisions holds up to 256 entries. Check
 `:omitted` in its parent map for the number left out. Some queries bypass
 these planning steps and produce empty lists.
 
-See [how DEO chooses a plan](query-optimization.md#how-deo-chooses-a-plan)
-for more on the native optimizer. Queries over external sources have a
+Queries over external sources have a
 [separate explain report](query-source-spi.md#errors-caching-and-explanation).
 
 ### Setting a deadline

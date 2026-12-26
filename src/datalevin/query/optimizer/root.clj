@@ -34,6 +34,7 @@
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.root-ir :as ir])
   (:import
+   [datalevin.parser RuleExpr]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- candidates [_ {:keys [context choices incumbent]}]
@@ -222,6 +223,20 @@
         (filter #(#{:triangle-join :generic-join}
                    (get-in % [:summary :operator]))
                 choices)))))
+
+(defn standalone-rule
+  "After expansion a lone rule has no join partner, scan or alternate
+  placement. Price and lower the ordinary root with the rule left late."
+  [{:keys [parsed-q rels access-plans rules] :as context} demand]
+  (when (and (seq rules)
+             (= 1 (count (:qwhere parsed-q)))
+             (instance? RuleExpr (first (:qwhere parsed-q)))
+             (empty? rels)
+             (empty? access-plans)
+             (nil? (:reduction demand)))
+    (let [planned (assoc context :graph {} :opt-clauses []
+                         :late-clauses (:qorig-where parsed-q))]
+      (optimize planned demand nil nil nil))))
 
 (defn filtered-product
   "Consider independent products before a selective lookup replaces the

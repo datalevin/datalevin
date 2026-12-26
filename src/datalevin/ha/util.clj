@@ -23,21 +23,7 @@
     (throw (ex-info (str label " must be a non-blank string")
                     {:error error :where where :value x}))))
 
-(defn parse-endpoint
-  "Split an HA endpoint at the last colon, preserving the host as supplied.
-  Return {:host ... :port ...} or nil. Validators can supply an error handler
-  that receives the failure reason and offending port, if available."
-  ([endpoint] (parse-endpoint endpoint (constantly nil)))
-  ([endpoint invalid]
-   (let [[_ host digits] (when (string? endpoint)
-                           (re-matches #"^(.+):([0-9]+)$" endpoint))]
-     (if (s/blank? host)
-       (invalid :format nil)
-       (if-some [port (parse-long digits)]
-         (if (<= 1 (long port) 65535)
-           {:host host :port port}
-           (invalid :range port))
-         (invalid :overflow digits))))))
+(def parse-endpoint u/parse-endpoint)
 
 (defn- run-command-with-timeout
   "Run a fencing or clock-skew hook and capture its combined output."

@@ -8,30 +8,44 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]))
 
-(defn- probe [db query]
-  ;; #406 also needs a work comparison when the answers are identical.
+(defn- answer [query db args]
+  ;; Materialize lazy results while the reader is open. A scalar distinct
+  ;; aggregate returns a set, whose order must remain immaterial.
+  (let [result (apply d/q query db args)]
+    (cond
+      (set? result) (into #{} result)
+      (sequential? result) (vec result)
+      :else result)))
+
+(defn validate! [{:keys [id probe-query pair-limit runs] :or {runs 1}}]
+  (when-not (pos-int? runs)
+    (throw (ex-info "Expected a positive run count" {:id id :runs runs})))
+  (when (some? pair-limit)
+    (when-not (pos-int? pair-limit)
+      (throw (ex-info "Expected a positive pair limit" {:id id})))
+    (when (empty? probe-query)
+      (throw (ex-info "A pair limit requires a probe query" {:id id})))))
+
+(defn probe [db {:keys [probe-query args]}]
   (let [calls (atom 0)
         keep? (fn [a b] (swap! calls inc) (not= a b))
-        [_ p q] (first (peek query))
-        form (into (into (subvec query 0 3) '[:in $ ?keep])
-                   (subvec (pop query) 3))]
-    (d/q (conj form [(list '?keep p q)]) db keep?)
-    @calls))
+        rows  (answer probe-query db (conj (vec args) keep?))]
+    {:probe-answer rows :calls @calls}))
 
-(defn- run-case [{:keys [id schema datoms query args runs pair-limit]
-                  :or   {runs 1}}]
-  (with-open [conn (d/create-conn nil schema {:wal? false :cache-limit 0})]
+(defn- run-case
+  [{:keys [id schema datoms query args runs pair-limit]
+    :or   {runs 1}
+    :as   example}]
+  (validate! example)
+  (with-open [^java.io.Closeable conn
+              (d/create-conn nil schema {:wal? false :cache-limit 0})]
     (when (seq datoms)
       (d/transact! conn (mapv #(into [:db/add] %) datoms)))
     (let [db @conn]
       (try
         (cond-> {:id id
-                 :answers
-                 (mapv (fn [_]
-                         (let [answer (apply d/q query db args)]
-                           (if (coll? answer) (vec answer) answer)))
-                       (range runs))}
-          pair-limit (assoc :calls (probe db query)))
+                 :answers (vec (repeatedly runs #(answer query db args)))}
+          pair-limit (merge (probe db example)))
         (catch Exception e
           {:id id :error (.getName (class e)) :message (ex-message e)})))))
 
@@ -41,15 +55,15 @@
     (doseq [line (line-seq reader)]
       (.write writer (prn-str (run-case (edn/read-string line)))))))
 
-(defn jar! [version]
+(defn jar! [version role]
   (let [origin (str (io/resource "datalevin/core.clj"))]
     (when-not (and (= version c/version)
                    (str/starts-with? origin "jar:")
                    (str/ends-with? origin
                                    (str "/datalevin-" version
                                         ".jar!/datalevin/core.clj")))
-      (throw (ex-info "Unexpected baseline on classpath"
+      (throw (ex-info "Unexpected release on classpath"
                       {:expected version :actual c/version :origin origin})))
     (println "Replaying" origin)
-    (replay! "cases.edn" (str version ".edn"))
+    (replay! "cases.edn" (str role ".edn"))
     (shutdown-agents)))

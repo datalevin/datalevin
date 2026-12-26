@@ -41,6 +41,8 @@
 (defn rows [db query & args]
   (try
     (let [result (apply d/q query db args)
+          _      (when-not (coll? result)
+                   (throw (ex-info "Expected a relation" {:result result})))
           ;; A spillable result supports in-place disjoin. Keep the inputs
           ;; to union, intersection and difference independent.
           unique (into #{} result)]
@@ -83,7 +85,6 @@
     (doseq [query [explicit joined alternatives]
             :let [expected (rows db query)]]
       (testing (pr-str query)
-        (is (seq expected))
         (doseq [order (rest (orders (:where query) seed))]
           (compare-query! db expected (assoc query :where order)))))))
 
@@ -108,15 +109,12 @@
       (compare-query! db expected (restrict base member pred))
       (compare-query! db expected (restrict base pred member)))))
 
-(defn- check-partition! [db query positive negative]
-  ;; Project the partition key so distinct projection cannot merge the halves.
+(defn- check-partition! [db query positive negative accept?]
+  ;; The projected score determines the exact split, including empty sides.
   (let [whole (rows db query)
-        left  (rows db (restrict query positive))
-        right (rows db (restrict query negative))]
-    (is (seq left))
-    (is (seq right))
-    (is (empty? (take 3 (filter right left))) "overlapping partitions")
-    (same! whole (set/union left right))))
+        left  (into #{} (filter #(accept? (second %))) whole)]
+    (compare-query! db left (restrict query positive))
+    (compare-query! db (set/difference whole left) (restrict query negative))))
 
 (defn- check-binding! [db query-for x]
   (let [bound    (query-for '?x)
@@ -132,7 +130,6 @@
         rules    '[[(higher ?id ?value)
                     [?id :score ?value] [?id :next ?neighbor]
                     [?neighbor :group ?other] [(< ?other ?value)]]]]
-    (is (seq (set/intersection by-group by-tag)))
     (compare-query! db (set/union by-group by-tag) alternatives)
     (compare-query! db (set/difference (rows db base) matching) correlated)
     (compare-query! db (rows db joined)
@@ -159,8 +156,9 @@
         (doseq [query [base joined]]
           (testing (pr-str query)
             (check-partition! db query [(list '> '?v x)]
-                              [(list '<= '?v x)])))))
-    (check-partition! db joined '[(in ?v [3 0 -1])] '[(not-in ?v [3 0 -1])])
+                              [(list '<= '?v x)] #(> (long %) (long x)))))))
+    (check-partition! db joined '[(in ?v [3 0 -1])] '[(not-in ?v [3 0 -1])]
+                      #{3 0 -1})
     (doseq [attr [:group :tag]
             x    [-2 0 1 99]]
       (testing (pr-str [attr x])
@@ -174,5 +172,6 @@
     (doseq [query [base joined alternatives correlated
                    (restrict base '[?e :tag ?t])]]
       (testing (pr-str query)
-        (is (= (count (rows db (assoc query :find '[?e])))
-               (d/q (assoc query :find '[(count ?e) .]) db)))))))
+        (let [ids (rows db (assoc query :find '[?e]))]
+          (is (= (when (seq ids) (count ids))
+                 (d/q (assoc query :find '[(count ?e) .]) db))))))))

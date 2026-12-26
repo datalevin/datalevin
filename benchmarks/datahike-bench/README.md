@@ -1,134 +1,169 @@
-# Datahike read benchmark
+# Datalevin vs. Datahike read benchmark
 
-This suite compares the local Datalevin checkout with Datahike 0.8.2066 on
-the 33 read cases adapted from [Datahike's DataScript benchmark][source]
-([EPL 1.0][license]). It keeps the upstream case names, queries, and rules.
-The comparison covers embedded reads with Datahike's persistent sorted set
-index. It excludes writes, Datomic, and the optional Stratum aggregate engine.
+This suite measures how long Datalevin and Datahike take to answer 33
+Datalog queries on the same in-memory data. Both databases run inside
+the application. The timings cover repeated reads and exclude writes,
+database startup and network access.
 
-## Run
+## Results
 
-Use the Clojure CLI and JDK 21. From the Datalevin repository root, compile
-the Java classes once and again after changing Java sources. The benchmark
-has its own dependencies and generates all fixtures in memory.
+In a default run on 25 December 2026, both engines returned matching
+answers for all 33 cases. Datalevin had lower latency in every case.
+The **median speedup was 3.24×** across the 33 queries.
+
+| Group | Cases | What it measures | Median speedup |
+| --- | ---: | --- | ---: |
+| `queries` | 15 | Lookups, filters, joins, negation and disjunction | 2.33× |
+| `aggregates` | 6 | Salary statistics and grouping by sex and name | 3.80× |
+| `joins` | 5 | People, departments and divisions | 2.07× |
+| `rules` | 7 | Recursive traversal of trees and chains | 5.03× |
+
+Speedup is Datahike time divided by Datalevin time for each case.
+A value of 2× means Datalevin took half as long. Each case counts equally
+in the median. For an application that runs some queries more often than
+others, compare the individual timings below.
+
+<details>
+<summary>View all 33 cases and timings</summary>
+
+Times are milliseconds per query. Lower is faster.
+
+| Case | Rows | Datalevin (ms) | Datahike (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `q1` | 2,450 | 0.044 | 0.083 | 1.87× |
+| `q2` | 2,450 | 0.267 | 0.382 | 1.43× |
+| `q2-switch` | 2,450 | 0.186 | 0.290 | 1.56× |
+| `q3` | 1,190 | 0.176 | 0.261 | 1.49× |
+| `q4` | 1,190 | 0.189 | 0.283 | 1.50× |
+| `q5` | 20,000 | 2.422 | 5.636 | 2.33× |
+| `qpred1` | 9,906 | 0.283 | 0.925 | 3.26× |
+| `qpred2` | 9,906 | 0.264 | 0.855 | 3.24× |
+| `q-or` | 4,895 | 0.974 | 1.488 | 1.53× |
+| `q-not` | 9,923 | 1.049 | 3.842 | 3.66× |
+| `q-or-join` | 4,895 | 0.253 | 3.223 | 12.76× |
+| `q-not-join` | 9,923 | 0.818 | 1.710 | 2.09× |
+| `q-pred-range` | 5,938 | 0.152 | 0.601 | 3.94× |
+| `q-5-merge` | 10,077 | 0.440 | 1.563 | 3.55× |
+| `q-rule` | 10,069 | 1.366 | 4.893 | 3.58× |
+| `q-agg-avg` | 1 | 2.392 | 8.726 | 3.65× |
+| `q-agg-group` | 2 | 5.213 | 16.251 | 3.12× |
+| `q-agg-filter` | 1 | 1.646 | 7.342 | 4.46× |
+| `q-agg-pred` | 2 | 2.639 | 10.409 | 3.94× |
+| `q-agg-multi` | 16 | 6.524 | 20.522 | 3.15× |
+| `q-agg-stats` | 1 | 3.074 | 19.206 | 6.25× |
+| `q-join-ref-1` | 200 | 0.074 | 0.106 | 1.44× |
+| `q-join-ref-10` | 1,800 | 0.359 | 0.745 | 2.07× |
+| `q-join-pred` | 3,800 | 0.670 | 1.192 | 1.78× |
+| `q-join-chain` | 20,000 | 3.076 | 12.535 | 4.07× |
+| `q-join-selective` | 2,875 | 0.865 | 2.036 | 2.35× |
+| `rules-wide-3x3` | 102 | 0.051 | 0.256 | 5.03× |
+| `rules-wide-5x3` | 1,641 | 0.149 | 0.683 | 4.58× |
+| `rules-wide-7x3` | 21,324 | 4.188 | 6.508 | 1.55× |
+| `rules-wide-4x6` | 5,910 | 0.601 | 1.889 | 3.14× |
+| `rules-long-10x3` | 165 | 0.053 | 0.286 | 5.35× |
+| `rules-long-30x3` | 1,395 | 0.102 | 0.644 | 6.31× |
+| `rules-long-30x5` | 2,325 | 0.149 | 0.942 | 6.30× |
+
+</details>
+
+Download the [full results as CSV][csv] for unrounded timings.
+
+The run used the Datalevin development checkout labeled 1.2.13,
+Datahike 0.8.2066, Clojure 1.12.5 and OpenJDK 21.0.13 on a 12-core
+Apple M3 Pro with 36 GiB of memory. Hardware, JVM warmup, system load
+and query order can affect the results.
+
+## How the query planners differ
+
+[Datahike’s 2026 planner][dh-planner] appears to borrow from the
+[optimizer architecture Datalevin documented in 2024][dl-original].
+Both group patterns by entity, fetch multiple attributes in one scan
+and use index counts to choose a join order.
+
+Datalevin has since moved beyond that architecture. The version measured
+here uses Demand–Evidence Optimization (DEO, to be published as an academic
+paper).
+
+## Run the benchmark
+
+Install the Clojure CLI and JDK 21. From the Datalevin repository root,
+compile the Java classes and run the suite. The runner generates its
+data locally and checks each answer before timing the query.
 
 ```sh
 clojure -T:build compile-java
 cd benchmarks/datahike-bench
-clojure -M:bench --check
 clojure -M:bench > /tmp/datahike-read.csv
 ```
 
-With no selectors, the runner executes all cases. Combine group and case
-names to run a subset in suite order. Overlapping selections run once.
+The CSV contains one row per case. The `group`, `case` and `rows` columns
+identify the workload, query and result count. The `datalevin_ms` and
+`datahike_ms` columns give each engine’s time per call in milliseconds.
+
+### Run a subset
+
+From `benchmarks/datahike-bench`, pass any combination of group names
+and case names. The runner executes each selected case once in suite
+order. With no names, it runs all 33 cases.
 
 ```sh
-clojure -M:bench queries aggregates
-clojure -M:bench --check joins rules
-clojure -M:bench q5 q-join-chain rules-wide-7x3
+# Run all joins and one recursive query
+clojure -M:bench joins rules-wide-7x3
+
+# Compare two queries that differ only in clause order
 clojure -M:bench --long q2 q2-switch
-clojure -M:bench:test
+
+# Check answers without collecting timings
+clojure -M:bench --check
 ```
 
-`--check` runs both engines and prints group, case, and row count as CSV.
-Timed runs also check answers and append `datalevin_ms` and `datahike_ms`.
-An empty answer, mismatch, or unknown selector fails the run. The last
-command runs the fixture, selection, and comparison tests.
+An unknown name, empty result or mismatch fails the run. To test the
+benchmark runner itself, use `clojure -M:bench:test`.
 
 ## Workloads
 
-| Group | Cases | Data and operations |
-| --- | ---: | --- |
-| `queries` | 15 | Lookups, predicates, joins, negation, disjunction, and a rule |
-| `aggregates` | 6 | Salary statistics and grouping by sex and name |
-| `joins` | 5 | 20,000 people in 100 departments and 10 divisions |
-| `rules` | 7 | Transitive closure over four trees and three sets of chains |
+The [query definitions and data generators][workloads] adapt
+[Datahike’s DataScript benchmark][source] ([EPL 1.0][license]).
+The case names follow the upstream suite.
 
-Both engines load the same transaction data. The first two groups share
-20,000 people. About half follow a randomly selected person, possibly
-themselves. The people generator and the organization salary generator
-each use a Java random number generator seeded with 42.
-In `q5`, each person named Ivan joins everyone of the same age. Projection
-removes duplicate matches. In the organization fixture, person `i` belongs
-to department `i mod 100`, and department `j` belongs to division `j mod 10`.
-Explicit temporary IDs keep these links independent of query result order.
-The upstream name `q-join-ref-10` is preserved even though the strict budget
-cutoff above 450,000 selects nine departments. Rule names give depth first,
-then branching factor or number of independent chains.
+- **Queries and aggregates** share 20,000 people. For example, `q5`
+  returns everyone who shares an age with someone named Ivan. The
+  result contains each matching person once.
+- **Joins** connect 20,000 people to 100 departments and 10 divisions.
+  `q-join-ref-1` selects one department. Despite its name, `q-join-ref-10`
+  selects nine because the budget must be strictly above 450,000.
+- **Rules** find every reachable pair of nodes. In `rules-wide-7x3`,
+  the tree has depth seven and three children per internal node.
+  `rules-long-30x5` uses five independent chains of 30 edges each.
 
-The runner maps entity IDs back to the original temporary IDs before
-comparing unordered rows. It compares aggregate group keys exactly and
-allows numeric error up to `1e-12 × max(1, |a|, |b|)` for rounding.
+## Timing and correctness
 
-## Timing
+Both engines run in one JVM with a 1–5 GiB heap and direct linking.
+Query result caching is off. Plans and indexes can warm up. The runner
+loads each dataset once per engine and excludes setup, snapshot
+acquisition and answer checks from the timings.
 
-Both engines run in one JVM with direct linking and a 1–5 GiB heap. The
-runner uses in-memory databases, disables Datalevin WAL, and enables the
-Datahike planner with history and search caching disabled. Datahike uses
-attribute references except in the join fixture, matching the source.
-Query result caching is off in both engines. Plans and indexes can warm up.
+For each case, each engine warms up for 600 ms. Five rounds follow,
+alternating which engine runs first. Each engine runs batches of ten
+calls for at least 350 ms per round. The reported latency is the median
+of the five per-round averages. `--long` increases both the warmup and
+each timing window to two seconds per engine.
 
-Each fixture loads once per engine. Setup, snapshot acquisition, and answer
-checks are outside the timer. Each engine warms up for 600 ms per case.
-Five paired rounds follow, alternating which engine goes first. Each window
-runs batches of ten calls for at least 350 ms. The reported time is the
-median of the five window means in milliseconds per call. Lower is faster.
-`--long` uses the upstream durations of two seconds for both warmup and
-each measurement window. The seeded inputs, shared snapshots, matched
-storage, and alternating order can affect comparisons with [upstream
-results][results].
+The [runner][runner] compares unordered results after mapping entity IDs
+back to the input IDs. To allow for rounding, two aggregate values
+`a` and `b` can differ by up to `1e-12 × max(1, |a|, |b|)`.
 
-## Results
+Datalevin runs with the write-ahead log disabled. Datahike uses its
+persistent sorted set index and query planner, with history and search
+caching disabled. Datahike uses attribute references except for joins.
+These settings, seeded data and alternating execution order can affect
+comparisons with the [upstream results][results].
 
-One default run on 25 December 2026 used the local Datalevin development
-tree (version label 1.2.13), Datahike 0.8.2066, Clojure 1.12.5, and OpenJDK
-21.0.13 on a 12-core Apple M3 Pro with 36 GiB of memory. All 33 cases
-passed the answer checks. Timings are sensitive to JVM warmup and case
-order, especially for short queries.
-
-Datalevin had lower latency in 32 of 33 cases. The one-department join
-(`q-join-ref-1`) took 107 µs for Datalevin and 105 µs for Datahike.
-The order reversed in a [longer run][measurements], where both engines
-took about 105 µs.
-
-| Case | Rows | Datalevin (ms) | Datahike (ms) |
-| --- | ---: | ---: | ---: |
-| `q1` | 2450 | 0.041 | 0.076 |
-| `q2` | 2450 | 0.197 | 0.285 |
-| `q2-switch` | 2450 | 0.167 | 0.274 |
-| `q3` | 1190 | 0.171 | 0.250 |
-| `q4` | 1190 | 0.195 | 0.284 |
-| `q5` | 20000 | 1.757 | 4.630 |
-| `qpred1` | 9906 | 0.224 | 0.774 |
-| `qpred2` | 9906 | 0.230 | 0.786 |
-| `q-or` | 4895 | 0.869 | 1.292 |
-| `q-not` | 9923 | 0.799 | 2.449 |
-| `q-or-join` | 4895 | 2.737 | 3.386 |
-| `q-not-join` | 9923 | 0.783 | 2.049 |
-| `q-pred-range` | 5938 | 0.152 | 0.628 |
-| `q-5-merge` | 10077 | 0.459 | 1.494 |
-| `q-rule` | 10069 | 1.481 | 5.261 |
-| `q-agg-avg` | 1 | 2.287 | 8.759 |
-| `q-agg-group` | 2 | 5.217 | 15.969 |
-| `q-agg-filter` | 1 | 1.692 | 7.168 |
-| `q-agg-pred` | 2 | 2.619 | 10.756 |
-| `q-agg-multi` | 16 | 6.265 | 19.595 |
-| `q-agg-stats` | 1 | 3.029 | 18.955 |
-| `q-join-ref-1` | 200 | 0.107 | 0.105 |
-| `q-join-ref-10` | 1800 | 0.356 | 0.657 |
-| `q-join-pred` | 3800 | 0.647 | 1.112 |
-| `q-join-chain` | 20000 | 3.122 | 12.197 |
-| `q-join-selective` | 2875 | 0.934 | 2.047 |
-| `rules-wide-3x3` | 102 | 0.050 | 0.272 |
-| `rules-wide-5x3` | 1641 | 0.157 | 0.677 |
-| `rules-wide-7x3` | 21324 | 4.159 | 6.219 |
-| `rules-wide-4x6` | 5910 | 0.643 | 1.869 |
-| `rules-long-10x3` | 165 | 0.054 | 0.291 |
-| `rules-long-30x3` | 1395 | 0.110 | 0.638 |
-| `rules-long-30x5` | 2325 | 0.171 | 0.984 |
-
-[measurements]: ../../doc/measurements/datahike-read-2026-12-25.md
-
+[csv]: ../../doc/measurements/datahike-read-2026-12-25.csv
+[dh-planner]: https://github.com/replikativ/datahike/pull/795
+[dl-original]: https://github.com/datalevin/datalevin/blob/0.9.0/doc/query.md
+[workloads]: src/datahike_bench/workloads.clj
+[runner]: src/datahike_bench/core.clj
 [source]: https://github.com/replikativ/datahike/blob/3e2808cc67adf37936411e432ee7a1af536a7386/benchmark/src/benchmark/datascript_bench.clj
 [license]: https://github.com/replikativ/datahike/blob/3e2808cc67adf37936411e432ee7a1af536a7386/LICENSE
 [results]: https://github.com/replikativ/datahike/blob/3e2808cc67adf37936411e432ee7a1af536a7386/doc/query-engine.md#performance

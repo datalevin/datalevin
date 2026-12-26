@@ -194,15 +194,48 @@
                                     (= var (:tgt %))) links)
                         (recur var (disj remaining var)))))))))))
 
+(defn- small-star-center [nodes component]
+  ;; All keys of this starting scan will be available for degree probes.
+  (when (< 2 (count component))
+    (some (fn [e]
+            (let [{:keys [links] :as node} (nodes e)]
+              (when (and (= (count links) (dec (count component)))
+                         (every? #(= :_ref (:type %)) links)
+                         (<= 1 (long (or (exact-root-count node) 0))
+                             (long c/init-exec-size-threshold)))
+                e)))
+          component)))
+
+(defn- broad-star-leaf?
+  "Global samples of a large leaf say little about the center's keys.
+  Keep sampling if another filter or join could shrink the scan."
+  [center {:keys [links free mpath] :as node}]
+  (and center
+       (seq links)
+       (every? (fn [{:keys [type tgt var]}]
+                 (case type
+                   :ref (= center tgt)
+                   :val-eq (= center var)
+                   false))
+               links)
+       (<= (* 16 (long c/init-exec-size-threshold))
+           (long (or (exact-root-count node) 0)))
+       (every? #(or (identical? % (get-in node mpath))
+                    (and (nil? (:range %))
+                         (nil? (:pred %))))
+               free)))
+
 (defn deferred-base-sample-entities
   "Defer global samples for broad projections behind an exact singleton,
   unfiltered reference bridges with a small root, or broad scans on a
-  short anchored path. All scans still compete in join enumeration."
+  short anchored path or star. All scans still compete in join enumeration."
   [db nodes component projected-vars]
   (let [path?   (small-anchored-path? nodes component)
+        center  (small-star-center nodes component)
         bridge? (some #(small-reference-root? (get nodes %)) component)
         anchor? (some #(selective-anchor-node? (get nodes %)) component)]
     (if (or path?
+            center
             bridge?
             anchor?)
       (let [connection-vars (when anchor?
@@ -216,6 +249,7 @@
                             (long (or (exact-root-count node) 0)))
                          (seq free)
                          (or path?
+                             (broad-star-leaf? center node)
                              (and bridge?
                                   (reference-bridge? db free))
                              (and anchor?

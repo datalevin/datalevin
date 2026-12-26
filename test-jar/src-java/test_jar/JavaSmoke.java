@@ -237,6 +237,7 @@ public final class JavaSmoke {
                     throw new IllegalStateException("Unexpected :nosync env flag after clear: " + kv.getEnvFlags());
                 }
 
+                typedRangeBounds(kv);
                 kv.openListDbi("list");
                 kv.putListItems("list", "a", List.of(1L, 2L, 3L), KVType.STRING, KVType.LONG);
                 kv.putListItems("list", "b", List.of(4L, 5L), KVType.STRING, KVType.LONG);
@@ -449,6 +450,51 @@ public final class JavaSmoke {
             System.out.println("Java jar test succeeded!");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void typedRangeBounds(KV kv) {
+        String dbi = "byte-keys";
+        kv.openDbi(dbi);
+        kv.transact(dbi, List.of(
+                List.of(":put", new byte[]{1}, 10L),
+                List.of(":put", new byte[]{2}, 20L)),
+                KVType.BYTES, KVType.LONG);
+        List<?> lower = List.of(":at-least", List.of(2));
+        RangeSpec upper = RangeSpec.atMost(List.of(1));
+        List<Object> seen = new ArrayList<>();
+        kv.visit(dbi, (k, v) -> seen.add(v), lower, ":bytes", ":long");
+        kv.visitKeyRange(dbi, k -> seen.add(((byte[]) k)[0]),
+                upper, KVType.BYTES);
+        kv.visitRaw(dbi, raw -> seen.add(raw.readValue(KVType.LONG)),
+                upper, KVType.BYTES, KVType.LONG);
+        if (!seen.equals(List.of(20L, (byte) 1, 10L))
+                || kv.keyRangeCount(dbi, lower, ":bytes") != 1
+                || kv.rangeCount(dbi, upper, KVType.BYTES) != 1
+                || kv.keyRange(dbi, lower, ":bytes", 2, 0).size() != 1) {
+            throw new AssertionError("Unexpected byte key range " + seen);
+        }
+
+        String list = "tuple-values";
+        KVType pair = KVType.tuple(KVType.LONG, KVType.BYTES);
+        kv.openListDbi(list);
+        List<?> values = List.of(List.of(7L, new byte[]{3}),
+                                 List.of(7L, new byte[]{4}));
+        kv.putListItems(list, new byte[]{1}, values, KVType.BYTES, pair);
+        kv.putListItems(list, new byte[]{2}, values, KVType.BYTES, pair);
+        RangeSpec from = RangeSpec.atLeast(List.of(7L, List.of(4)));
+        if (kv.listRange(list, upper, KVType.BYTES, from, pair,
+                         null, null).size() != 1
+                || kv.listRangeFirstN(list, 2, upper, KVType.BYTES,
+                        from, pair).size() != 1
+                || kv.listRangeSome(list, (k, v) -> v, upper, KVType.BYTES,
+                        RangeSpec.greaterThan(List.of(7L, List.of(4))),
+                        pair) != null
+                || kv.listRangeFilterCountRaw(list, raw -> true,
+                        upper, KVType.BYTES, from, pair) != 1
+                || kv.listRangeKeep(list, (k, v) -> v,
+                        upper, KVType.BYTES, from, pair, 2, 0).size() != 1) {
+            throw new AssertionError("Unexpected tuple value range");
         }
     }
 

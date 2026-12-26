@@ -74,9 +74,7 @@ break ordering.
 
 Automatic training and safe dictionary replacement are not yet a supported
 lifecycle. Storage work remains, including auditing native Datalog access paths
-and validating a complete staged rebuild before activation. See
-[the compression plan](../compression-plan.md) for the evaluation and remaining
-work.
+and validating a complete staged rebuild before activation.
 
 ## Value Compression
 

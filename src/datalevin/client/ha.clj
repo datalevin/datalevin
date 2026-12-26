@@ -15,8 +15,8 @@
    [datalevin.client.response :as response]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
-   [datalevin.ha.util :as hu]
-   [datalevin.native-value :as nv])
+   [datalevin.native-value :as nv]
+   [datalevin.util :as u])
   (:import
    [java.util.concurrent.atomic AtomicBoolean]))
 
@@ -78,7 +78,7 @@
 
 (defn parse-ha-endpoint
   [endpoint]
-  (when-let [parsed (hu/parse-endpoint endpoint)]
+  (when-let [parsed (u/parse-endpoint endpoint)]
     (assoc parsed :endpoint endpoint)))
 
 (defn collect-ha-retry-endpoints

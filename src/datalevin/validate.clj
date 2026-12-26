@@ -14,7 +14,6 @@
    [clojure.string :as s]
    [datalevin.interface :as i
     :refer [schema opts populated? visit-list-range]]
-   [datalevin.ha.util :as hu]
    [datalevin.index :as idx]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
@@ -270,7 +269,7 @@
   (let [data {:error :ha/validation :where where :peer-id peer-id}]
     (when-not (u/non-blank-string? peer-id)
       (raise "HA peer-id must be a non-blank host:port string" data))
-    (hu/parse-endpoint
+    (u/parse-endpoint
       peer-id
       (fn [reason port]
         (case reason
@@ -297,7 +296,7 @@
               :where  :ha-members
               :index  idx
               :member m}))
-    (when-not (hu/parse-endpoint endpoint)
+    (when-not (u/parse-endpoint endpoint)
       (let [data {:error :ha/validation :where :ha-members
                   :index idx :member m}]
         (if (u/non-blank-string? endpoint)

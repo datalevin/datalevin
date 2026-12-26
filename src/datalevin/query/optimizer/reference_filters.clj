@@ -45,15 +45,21 @@
                              t))))))
 
 (defn- safe-merge?
-  [schema step scalar?]
+  "Crossing a literal string match leaves its evaluation to execution."
+  [schema step mode]
   (and (= :merge (p/step-type step))
-       (every? (fn [[attr opts]]
-                 (let [props (schema attr)]
-                   (and (safe-check? props opts)
-                        (or (not scalar?)
-                            (not= :db.cardinality/many
-                                  (:db/cardinality props))))))
-               (:attrs-v step))))
+       (every?
+         (fn [[attr opts]]
+           (let [props (schema attr)]
+             (case mode
+               :sample
+               (and (not= :db.cardinality/many (:db/cardinality props))
+                    (safe-check? props opts))
+               :cross
+               (or (safe-check? props opts)
+                   (and (:literal-like? opts)
+                        (= :db.type/string (:db/valueType props)))))))
+         (:attrs-v step))))
 
 (defn- binding-vars
   [col]
@@ -83,7 +89,7 @@
     (when (and (= :init (p/step-type initial))
                input
                (pos? (.size input))
-               (every? #(or (safe-merge? schema % true)
+               (every? #(or (safe-merge? schema % :sample)
                             (= :link (p/step-type %)))
                        (next steps))
                ;; The proposed check runs once more on the sampled prefix.
@@ -188,7 +194,7 @@
     (when (and (nil? (:result step))
                (nil? (:sample step))
                (some (comp :skip? second) attrs)
-               (safe-merge? schema step true))
+               (safe-merge? schema step :sample))
       (if (empty? (:vars step))
         (when (every? (comp :skip? second) attrs) [step nil])
         (let [{checks true payload false} (group-by (comp boolean :skip? second)
@@ -220,7 +226,7 @@
        (not (:sample step))
        (if (= :link (p/step-type step))
          (contains? native-types (get-in schema [(:attr step) :db/valueType]))
-         (safe-merge? schema step false))))
+         (safe-merge? schema step :cross))))
 
 (defn- place-filter
   [db schema trace index]
@@ -324,7 +330,7 @@
                    (not= (:attr link) (:attr probe)))
                (dependencies-ready? probe (peek (:steps previous)))
                (every? #(and (nil? (:result %))
-                             (safe-merge? schema % true))
+                             (safe-merge? schema % :sample))
                        checks)
                (evidence/admit-sample? db :posting-guard
                                        [(:attr link) (:attr probe)])

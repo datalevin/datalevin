@@ -3,7 +3,7 @@
 `src/roaring` is the published crates.io `roaring` 0.11.5 source (MIT or
 Apache-2.0; see `LICENSE-MIT` and `LICENSE-APACHE` at the crate root),
 folded into `datalevin-codec` so the crate can be published without a path
-dependency (see `doc/rust-core-plan.md` section 4). The crate archive has
+dependency (see `../dtlvtest/doc/rust-core-plan.md` section 4). The archive has
 SHA-256
 `18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1`.
 

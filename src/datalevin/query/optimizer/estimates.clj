@@ -107,21 +107,24 @@
                :output-cost  output-cost
                :join-cost    join-cost}}))
 
-(defn- projected-bound-lookup-cost
-  ^double [source attr ^long probe-count ^long output-count]
-  (if (= 1 probe-count)
-    (double (estimate-link-cost probe-count output-count))
-    (let [multi (lookup/probe-cost probe-count output-count)]
-      (if-some [n (lookup/scan-size source [nil attr nil] probe-count)]
-        (min multi (lookup/scan-cost probe-count (long n)))
-        multi))))
+(defn bound-scan-cost
+  "Price the scan once when comparing several probe output estimates."
+  ^double [source attr ^long probes]
+  (if-some [n (when (not= 1 probes)
+                (lookup/scan-size source [nil attr nil] probes))]
+    (lookup/scan-cost probes (long n))
+    Double/POSITIVE_INFINITY))
 
 (defn projected-pattern-materialization-cost
-  ^double [source attr ^long probe-count ^long output-count]
-  (+ (projected-bound-lookup-cost
-       source attr probe-count output-count)
-     ;; At least the newly produced entity/value column must be allocated.
-     (materialized-output-cost output-count 1)))
+  (^double [source attr ^long probes ^long rows]
+   (projected-pattern-materialization-cost
+     (bound-scan-cost source attr probes) probes rows))
+  (^double [^double scan-cost ^long probes ^long rows]
+   (+ (if (= 1 probes)
+        (double (estimate-link-cost probes rows))
+        (min scan-cost (lookup/probe-cost probes rows)))
+      ;; At least the newly produced entity/value column must be allocated.
+      (materialized-output-cost rows 1))))
 
 (defn cap-output-count
   ^long [^long count ^long cap]

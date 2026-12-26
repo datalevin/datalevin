@@ -231,7 +231,10 @@
   []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
-      (when (and (mutation? message)
+      ;; Copy-in batches are sequences. The opening request already tracks
+      ;; the write until the final response.
+      (when (and (instance? java.util.Map message)
+                 (mutation? message)
                  (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 

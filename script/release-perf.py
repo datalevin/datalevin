@@ -21,7 +21,10 @@ DRIVER = ROOT / "script" / "release_bench.clj"
 # Benchmark project and minimum number of per-case measurements.
 SUITES = {
     "math": ("math-bench", 4),
+    "watdiv": ("rdf-bench", 34),
+    "wdbench": ("rdf-bench", 90),
     "job": ("JOB-bench", 113),
+    "datahike": ("datahike-bench", 33),
     "ldbc": ("LDBC-SNB-bench", 21),
     "openrulebench": ("openrulebench", 5),
     "pokec": ("Pokec-bench", 24),
@@ -176,7 +179,14 @@ def main():
         base_dir.mkdir()
         next_dir.mkdir()
         base_inputs = next_inputs = inputs
-        if args.suite == "pokec":
+        if args.suite in ("watdiv", "wdbench"):
+            dataset = root / args.suite
+            cache = os.environ.get("RDF_BENCH_CACHE", ".cache")
+            subprocess.run([sys.executable, "-B", "prepare.py", args.suite,
+                            dataset, "--cache", cache], check=True,
+                           cwd=ROOT / "benchmarks" / "rdf-bench", timeout=900)
+            base_inputs = next_inputs = [dataset]
+        elif args.suite == "pokec":
             base_inputs = next_inputs = pokec_inputs(root, args.baseline)
         elif args.suite == "temporel":
             mode = rule_mode(args.baseline)
