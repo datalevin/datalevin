@@ -1026,10 +1026,7 @@
                          bound-idx free-vars nil))
   ([^IdentityHashMap cache sources rules tuples clause bound-var bound-idx
     free-vars report!]
-   (let [^HashMap builds (or (.get cache tuples)
-                             (let [m (HashMap.)]
-                               (.put cache tuples m)
-                               m))
+   (let [^HashMap builds (u/get-or-put! cache tuples (HashMap.))
          build-key       [clause bound-var bound-idx free-vars]
          reuse?          (.containsKey builds build-key)]
      (when report! (report! (if reuse? :or-reuse :or-build) 1))

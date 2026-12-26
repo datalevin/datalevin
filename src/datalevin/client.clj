@@ -426,10 +426,7 @@
     (if (instance? IClientInternals client)
       (.clientState ^IClientInternals client)
       (locking fallback-client-states
-        (or (.get fallback-client-states client)
-            (let [state (new-client-state)]
-              (.put fallback-client-states client state)
-              state))))))
+        (u/get-or-put! fallback-client-states client (new-client-state))))))
 
 (defn- native-reader-cache ^ConcurrentHashMap
   [client]

@@ -371,11 +371,9 @@
   identity of both maps so unchanged writes do not rescan the schema."
   [schema opts]
   (let [^java.util.Map per-schema
-        (or (.get idoc-domains-cache schema)
-            (let [m (java.util.Collections/synchronizedMap
-                      (java.util.IdentityHashMap.))]
-              (.put idoc-domains-cache schema m)
-              m))]
+        (u/get-or-put! idoc-domains-cache schema
+          (java.util.Collections/synchronizedMap
+            (java.util.IdentityHashMap.)))]
     (if-some [cached (.get per-schema opts)]
       cached
       (let [domains (compute-idoc-domains schema opts)]

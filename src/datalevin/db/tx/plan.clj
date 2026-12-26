@@ -12,7 +12,8 @@
   options snapshot. TxPlans carry one request's operands and dependency proofs.
   The writer checks the snapshot and resolves outstanding identities."
   (:require
-   [datalevin.datom :as datom])
+   [datalevin.datom :as datom]
+   [datalevin.util :as u])
   (:import
    [java.util HashMap]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -142,9 +143,7 @@
     (dotimes [i (count entries)]
       (let [entry (nth entries i)
             key   [(nth entry 0) (nth entry 1)]
-            slot  (or (.get positions key)
-                      (let [slot (.size positions)]
-                        (.put positions key slot) slot))]
+            slot  (u/get-or-put! positions key (.size positions))]
         (aset slots i (int slot))))
     (ScalarSequence. entries slots (.size positions))))
 

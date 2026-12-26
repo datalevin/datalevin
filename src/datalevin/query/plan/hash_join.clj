@@ -179,7 +179,7 @@
   "Count a bounded slice of the distinct keys. Scalar reads cover short
   tails and stores where the packed native operation is unavailable."
   ^long [store attr ^List keys]
-  (if-let [degrees (storage/long-key-batch-counts store attr keys 0)]
+  (if-let [^longs degrees (storage/long-key-batch-counts store attr keys 0)]
     (areduce degrees i n 0 (+ n (aget degrees i)))
     (loop [i 0
            n 0]

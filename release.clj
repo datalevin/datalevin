@@ -168,12 +168,18 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (println "\n\n[ Running DSB query tests ]\n")
   (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
 
+  (println "\n\n[ Checking RDF benchmarks ]\n")
+  (sh "python3" "-B" "-m" "unittest" "test_prepare"
+      :dir "benchmarks/rdf-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/rdf-bench")
+
   (println "\n\n[ Running federation tests ]\n")
   (run-postgres-tests federation-dir "POSTGRES_TEST_URL")
 
   (println "\n\n[ Checking benchmark performance against" baseline "]\n")
   (doseq [suite ["math" "job" "datahike" "ldbc" "openrulebench" "pokec"
-                 "temporel" "idoc" "write" "ycsb" "tpcc" "tpch"]]
+                 "temporel" "idoc" "write" "ycsb" "tpcc" "tpch"
+                 "watdiv" "wdbench"]]
     (sh "python3" "script/release-perf.py" baseline suite))
 
   ;; These checks also time each binding using their freshly verified fixtures.

@@ -254,7 +254,7 @@
 
 (deftype ^:private ScanCount [^long value kind source])
 
-(defn- probe [db clause]
+(defn- probe ^ScanCount [db clause]
   (if (present? db clause)
     (ScanCount. 1 :lower-bound :existence-probe)
     (ScanCount. 0 :exact :existence-probe)))

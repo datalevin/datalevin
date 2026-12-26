@@ -11,7 +11,8 @@
   "Count witnesses for a self-join of a supplied edge relation."
   (:require
    [datalevin.query.optimizer.shared-neighbor :as neighbor]
-   [datalevin.query.parallel :as parallel])
+   [datalevin.query.parallel :as parallel]
+   [datalevin.util :as u])
   (:import
    [org.eclipse.collections.api.tuple.primitive LongLongPair]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
@@ -66,10 +67,7 @@
               friend (long (row edge-col))
               other  (.getIfAbsent positions friend -1)
               ^IntHashSet neighbors
-              (or (.get by-neighbor friend)
-                  (let [neighbors (IntHashSet.)]
-                    (.put by-neighbor friend neighbors)
-                    neighbors))]
+              (u/get-or-put! by-neighbor friend (IntHashSet.))]
           (.add neighbors person)
           (when-not (neg? other) (.add direct (pair-key person other))))
         (recur (next remaining) (inc n))))

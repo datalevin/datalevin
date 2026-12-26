@@ -171,12 +171,8 @@
 (defn- reopen-store-options!
   [{:keys [sys-conn get-store apply-assoc-opts!]} server db-name
    permissions store opts]
-  (let [visible-opts (fn [opts]
-                       (cond-> (-> opts store-opts/store-visible-opts
-                                   c/canonicalize-wal-opts)
-                         (map? (:ha-control-plane opts))
-                         (update :ha-control-plane dissoc :local-peer-id
-                                 :raft-dir)))
+  (let [visible-opts (comp c/canonicalize-wal-opts
+                           store-opts/store-visible-opts)
         current      (visible-opts (i/opts store))
         mutations    (into {}
                            (remove (fn [[k v]]

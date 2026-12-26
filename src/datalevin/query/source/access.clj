@@ -26,6 +26,7 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value
     :refer [ensure! fail! nonnegative-long? unsupported!]]))
 
@@ -358,7 +359,7 @@
     (when (and (= :many (:opens p))
                (= :identical (get-in alternative [:properties :replay])))
       (when-some [rows (fresh-rows plan (System/currentTimeMillis)
-                                   (get planning :estimate-max-age-ms 300000))]
+                                   (:estimate-max-age-ms planning))]
         (let [limit (long (:binding-rows (control/limits (:control runtime))))]
           {:rows rows :estimate (:advisory-estimate plan)
            :dependent? (boolean (seq (:requires o)))
@@ -367,11 +368,18 @@
                                      [:constraints :max-binding-rows]
                                      limit)))})))))
 
+(defn- elapsed-model [ctl planning now]
+  (when (not= :cardinality (:cost-model planning))
+    (let [max-age (:estimate-max-age-ms planning)]
+      {:access-cost     #(elapsed-cost %1 %2 (control/limits ctl) now max-age)
+       :local-row-ns    (:local-row-ns planning)
+       :local-column-ns (:local-column-ns planning)})))
+
 (defn price-schedule
   "Price a previously validated schedule without provider callbacks or rows."
   [runtime schedule planning]
   (let [now     (System/currentTimeMillis)
-        max-age (get planning :estimate-max-age-ms 300000)
+        max-age (:estimate-max-age-ms planning)
         choices
         (mapv
           (fn [{:keys [kind value] :as choice}]
@@ -381,11 +389,7 @@
     (join-cost/price
       choices (:input-columns schedule)
       #(fresh-rows % now max-age)
-      (when (not= :cardinality (:cost-model planning))
-        {:access-cost
-         #(elapsed-cost %1 %2 (control/limits (:control runtime)) now max-age)
-         :local-row-ns    (get planning :local-row-ns 1000)
-         :local-column-ns (get planning :local-column-ns 250)}))))
+      (elapsed-model (:control runtime) planning now))))
 
 (defrecord ^:private CoreOperator [owner region-id id requires columns after
                                    step])
@@ -984,13 +988,7 @@
             (count-key plan)]
         (when (zero? (long unknown))
           rows)))
-    (when (not= :cardinality (:cost-model planning))
-      {:access-cost
-       #(elapsed-cost
-          %1 %2 (control/limits ctl) now
-          (get planning :estimate-max-age-ms 300000))
-       :local-row-ns    (get planning :local-row-ns 1000)
-       :local-column-ns (get planning :local-column-ns 250)})))
+    (elapsed-model ctl planning now)))
 
 (defn- retain-schedule!
   [runtime region-id operators started count-key ctl candidates result
@@ -1125,8 +1123,8 @@
   [runtime region-id input-columns requests plans operators planning indexes]
   (let [started      (System/nanoTime)
         now          (System/currentTimeMillis)
-        count-key    #(cardinality-key
-                        % now (get planning :estimate-max-age-ms 300000))
+        max-age      (:estimate-max-age-ms planning)
+        count-key    #(cardinality-key % now max-age)
         ctl          (:control runtime)
         check!       #(control/check-active! ctl)
         charges      (volatile! [])
@@ -1212,7 +1210,7 @@
    (schedule! runtime region-id input-columns requests plans operators {}))
   ([runtime region-id input-columns requests plans operators planning]
    (schedule-region! runtime region-id input-columns requests plans operators
-                     planning nil)))
+                     (session/with-planning-defaults planning) nil)))
 
 (defn schedule-work!
   "Reuse captured request indexes for every schedule of this region."

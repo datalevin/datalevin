@@ -21,7 +21,8 @@
    [datalevin.query.source.native :as native]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [ensure! fail!]]
-   [datalevin.relation :as relation])
+   [datalevin.relation :as relation]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser BindColl BindIgnore BindScalar BindTuple Constant Function
     Predicate RulesVar SrcVar Variable]
@@ -207,10 +208,7 @@
 
     (collection/collection? input)
     {:symbol symbol
-     :native (or (.get sources input)
-                 (let [captured (collection/capture! runtime input)]
-                   (.put sources input captured)
-                   captured))}
+     :native (u/get-or-put! sources input (collection/capture! runtime input))}
 
     :else (fail! :query-source/unsupported :inputs)))
 

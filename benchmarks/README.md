@@ -30,6 +30,10 @@ The current benchmark suite includes:
   complex graph queries over a synthetic social-network data set.
 * [LDBC SNB BI](LDBC-SNB-bench#ldbc-snb-bi-sf1) runs 75 analytical query
   bindings at SF1 and checks the answers against the reference SQL.
+* [WatDiv](rdf-bench#watdiv) compares Datalog with Apache Jena TDB2 on
+  star, linear, snowflake and complex RDF query templates.
+* [WDBench](rdf-bench#wdbench) compares Datalevin with Virtuoso and checks
+  Wikidata query patterns against Jena. The default fixture is synthetic.
 * [Pokec](Pokec-bench) compares Datalevin and Cozo on social graph reads
   and exercises Datalevin rules for friends of friends, aggregation and
   PageRank.

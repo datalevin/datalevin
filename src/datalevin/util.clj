@@ -178,6 +178,17 @@
        ~@body
        (finally (.unlock lock#)))))
 
+(defmacro get-or-put!
+  "Return the truthy value at k, or evaluate init, store it and return it.
+  Evaluates m and k once. Callers provide any required synchronization."
+  [m k init]
+  `(let [m# ~m
+         k# ~k]
+     (or (.get m# k#)
+         (let [v# ~init]
+           (.put m# k# v#)
+           v#))))
+
 (defmacro some-of
   ([] nil)
   ([x] x)
@@ -930,25 +941,23 @@
     (throw (IllegalArgumentException. "Invalid population or sample size")))
   (let [seed      *reservoir-sampling-seed*
         cache-key [::uniform-sample m n seed]]
-    (or (.get ^LRUCache sample-cache cache-key)
-        (let [res (cond
-                    (< n m)
-                    (let [chosen (LongHashSet. (int n))
-                          r      (if (some? seed)
-                                    (Random.
-                                      (mix-sampling-seed
-                                        (long seed) m n))
-                                    (Random.))]
-                      (loop [i (- m n)]
-                        (when (< i m)
-                          (when-not (.add chosen (.nextLong r (inc i)))
-                            (.add chosen i))
-                          (recur (inc i))))
-                      (doto (.toArray chosen) Arrays/sort))
-                    (= n m) (long-array (range n))
-                    :else   nil)]
-          (.put ^LRUCache sample-cache cache-key res)
-          res))))
+    (get-or-put! ^LRUCache sample-cache cache-key
+      (cond
+        (< n m)
+        (let [chosen (LongHashSet. (int n))
+              r      (if (some? seed)
+                        (Random.
+                          (mix-sampling-seed
+                            (long seed) m n))
+                        (Random.))]
+          (loop [i (- m n)]
+            (when (< i m)
+              (when-not (.add chosen (.nextLong r (inc i)))
+                (.add chosen i))
+              (recur (inc i))))
+          (doto (.toArray chosen) Arrays/sort))
+        (= n m) (long-array (range n))
+        :else   nil))))
 
 (defn map+
   "parallel map using worker-thread-pool"

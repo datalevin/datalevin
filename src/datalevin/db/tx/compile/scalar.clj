@@ -19,7 +19,8 @@
             value-conversion]]
    [datalevin.db.tx.plan :as plan]
    [datalevin.prepare
-    :refer [canonical-scalar-value? inert-scalar-value?]])
+    :refer [canonical-scalar-value? inert-scalar-value?]]
+   [datalevin.util :as u])
   (:import
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo ScalarEntityRead]
@@ -48,9 +49,7 @@
                               (.add (.longValue ^Long e))))
             true)))
     (let [^HashSet aliases
-          (or (.get seen scalar-aliases-marker)
-              (let [aliases (HashSet.)]
-                (.put seen scalar-aliases-marker aliases) aliases))]
+          (u/get-or-put! seen scalar-aliases-marker (HashSet.))]
       (.add aliases [e attr]))))
 
 (defn- scalar-distinct-count

@@ -3,7 +3,7 @@
   (:require
    [clojure.set :as set]
    [clojure.string :as str]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util HashMap]))
 
@@ -187,10 +187,7 @@
 
 (defn- phrase-tokens
   [query-analyzer ^HashMap cache ^String phrase]
-  (or (.get cache phrase)
-      (let [tokens (to-tokens query-analyzer phrase)]
-        (.put cache phrase tokens)
-        tokens)))
+  (u/get-or-put! cache phrase (to-tokens query-analyzer phrase)))
 
 (defn- analyze-phrase-query
   [query-analyzer ^HashMap phrase-cache pos? query protected?]

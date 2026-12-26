@@ -19,7 +19,7 @@
     :refer [embedding-index-lookup embedding-provider has-embedding-indices?]]
    [datalevin.storage.domains
     :refer [attr-index-domains ensure-embedding-vector!]]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util HashMap IdentityHashMap]
    [java.util.concurrent ConcurrentHashMap]
@@ -255,10 +255,7 @@
                          :vectors (count vectors)}))
              (doseq [[item vec-data] (map vector items vectors)]
                (let [datom      (:datom item)
-                     domain-map (or (.get plan datom)
-                                    (let [m (HashMap.)]
-                                      (.put plan datom m)
-                                      m))]
+                     domain-map (u/get-or-put! plan datom (HashMap.))]
                  (.put ^HashMap domain-map domain
                        (ensure-embedding-vector! domain dimensions vec-data)))))
            plan))))))

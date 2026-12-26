@@ -242,7 +242,7 @@
                    (* rows (double (:row-bytes estimate))))]
       (+ (* rtt (+ (* 3.0 (double opens)) pages))
          (* (double (get planning :transfer-ns-per-byte 1)) bytes)
-         (* rows (double (get planning :local-row-ns 1000)))))))
+         (* rows (double (:local-row-ns planning)))))))
 
 (defn- batch-cap ^long [p type]
   (if (= type :string) 256

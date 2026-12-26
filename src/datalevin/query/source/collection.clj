@@ -82,9 +82,7 @@
         (if (and (contains? entry :native)
                  (not (db/db? (:native entry))))
           (let [input    (:native entry)
-                captured (or (.get seen input)
-                             (let [source (capture! runtime input)]
-                               (.put seen input source) source))]
+                captured (u/get-or-put! seen input (capture! runtime input))]
             (assoc entry :native captured)) entry))
       entries)))
 

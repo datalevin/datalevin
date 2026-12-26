@@ -44,8 +44,9 @@
   [^DB db tuples attr index report!]
   (let [store      (.-store db)
         ^List rows (p/remove-end-scan tuples)]
-    (if-let [degrees (when (instance? Store store)
-                       (storage/long-key-batch-counts store attr rows index))]
+    (if-let [^longs degrees
+             (when (instance? Store store)
+               (storage/long-key-batch-counts store attr rows index))]
       (do (when report! (report! :batch (.size rows)))
           (areduce degrees i total 0 (+ total (aget degrees i))))
       ;; Both pinned readers and write transactions belong to this thread.

@@ -553,16 +553,6 @@
   (let [payload (pr-str (canonical-ha-membership-payload opts))]
     (u/sha256-hex (.getBytes payload StandardCharsets/UTF_8))))
 
-(def ^:private non-persistable-ha-option-keys
-  #{:ha-node-id
-    :ha-client-credentials
-    :ha-fencing-hook
-    :ha-clock-skew-hook})
-
-(def ^:private non-persistable-ha-control-plane-option-keys
-  #{:local-peer-id
-    :raft-dir})
-
 (defn- invalid-ha-node-id!
   [node-id]
   (raise "Option :ha-node-id must be a positive integer in consensus mode"
@@ -766,7 +756,7 @@
       (when-not (false? v)
         (raise "Shared-WAL mode is no longer supported" {:option k :value v}))
 
-      (contains? non-persistable-ha-option-keys k)
+      (contains? c/ha-local-option-keys k)
       (raise (str "Option " k " is node-local HA runtime config and cannot "
                   "be persisted via assoc-opt")
              {:option k :value v})
@@ -787,7 +777,7 @@
                      (sort
                        (filter
                          #(contains? v %)
-                         non-persistable-ha-control-plane-option-keys)))]
+                         c/ha-local-control-plane-option-keys)))]
           (raise "Option :ha-control-plane cannot persist node-local fields "
                  "via assoc-opt"
                  {:option       k

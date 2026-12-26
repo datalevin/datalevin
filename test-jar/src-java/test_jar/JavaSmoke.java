@@ -238,6 +238,11 @@ public final class JavaSmoke {
                 }
 
                 typedRangeBounds(kv);
+                List<Object> marker = new ArrayList<>();
+                if (kv.withTransaction(tx -> marker) != marker
+                        || kv.withTransaction(null, tx -> marker) != marker) {
+                    throw new AssertionError("KV transaction copied result");
+                }
                 kv.openListDbi("list");
                 kv.putListItems("list", "a", List.of(1L, 2L, 3L), KVType.STRING, KVType.LONG);
                 kv.putListItems("list", "b", List.of(4L, 5L), KVType.STRING, KVType.LONG);
@@ -473,6 +478,23 @@ public final class JavaSmoke {
                 || kv.rangeCount(dbi, upper, KVType.BYTES) != 1
                 || kv.keyRange(dbi, lower, ":bytes", 2, 0).size() != 1) {
             throw new AssertionError("Unexpected byte key range " + seen);
+        }
+
+        String bytes = "byte-values";
+        kv.openListDbi(bytes);
+        kv.putListItems(bytes, "x",
+                List.of(new byte[]{1}, new byte[]{2}, new byte[]{3}),
+                KVType.STRING, KVType.BYTES);
+        List<?> all = List.of(":all");
+        List<?> middle = List.of(":closed", List.of(2), List.of(2));
+        List<?> kept = kv.listRangeKeep(bytes, (k, v) -> (long) ((byte[]) v)[0],
+                all, ":string", middle, ":bytes", null, null);
+        List<?> bridged = DatalevinInterop.kvListRangeKeep(kv.handle(),
+                bytes, (k, v) -> (long) ((byte[]) v)[0],
+                all, ":string", middle, ":bytes");
+        if (!List.of(2L).equals(kept) || !List.of(2L).equals(bridged)) {
+            throw new AssertionError("Byte value ranges " + kept + " / "
+                    + bridged);
         }
 
         String list = "tuple-values";

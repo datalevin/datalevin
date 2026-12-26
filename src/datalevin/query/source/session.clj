@@ -37,6 +37,9 @@
    :estimate-max-requests 8 :local-row-ns 1000 :local-column-ns 250
    :cost-model :elapsed})
 
+(defn with-planning-defaults [planning]
+  (merge planning-defaults planning))
+
 (def ^:private planning-keys
   (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte
                                         :source-ns-per-cost-unit
@@ -94,7 +97,7 @@
                                 [alias (get-in overrides [alias :consistency]
                                                default)])) aliases)
      :authorization (get options :authorization {:principal-id :application})
-     :planning (merge planning-defaults (select-keys planning planning-keys))}))
+     :planning (with-planning-defaults (select-keys planning planning-keys))}))
 
 (deftype ^:private InvocationOptions [control normalized])
 

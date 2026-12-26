@@ -293,10 +293,7 @@
     :else
     (do
       (when (indexed-path? path-filter path)
-        (let [^HashSet s (or (.get acc path)
-                             (let [s (HashSet.)]
-                               (.put acc path s)
-                               s))]
+        (let [^HashSet s (u/get-or-put! acc path (HashSet.))]
           (.add s node)))
       acc)))
 
@@ -312,10 +309,7 @@
   ([old new path0 path-filter]
    (letfn [(add-leaf [^HashMap acc ^String path v]
              (when (indexed-path? path-filter path)
-               (let [^HashSet s (or (.get acc path)
-                                    (let [s (HashSet.)]
-                                      (.put acc path s)
-                                      s))]
+               (let [^HashSet s (u/get-or-put! acc path (HashSet.))]
                  (.add s v)))
              acc)
            (collect! [^HashMap acc node ^String path]

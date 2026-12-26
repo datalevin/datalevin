@@ -13,7 +13,8 @@
    [datalevin.idoc :as idoc]
    [datalevin.interface :refer [add-doc remove-doc add-vec remove-vec]]
    [datalevin.search :as s]
-   [datalevin.vector :as v])
+   [datalevin.vector :as v]
+   [datalevin.util :as u])
   (:import
    [java.util HashMap IdentityHashMap]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -133,18 +134,12 @@
 
 (defn- engine-state
   [^IdentityHashMap engines engine]
-  (or (.get engines engine)
-      (let [state (HashMap.)]
-        (.put engines engine state)
-        state)))
+  (u/get-or-put! engines engine (HashMap.)))
 
 (defn- add-engine-entry!
   [^IdentityHashMap batches engine entry]
   (let [^FastList entries
-        (or (.get batches engine)
-            (let [entries (FastList.)]
-              (.put batches engine entries)
-              entries))]
+        (u/get-or-put! batches engine (FastList.))]
     (.add entries entry)))
 
 (defn- fulltext-batches
@@ -259,10 +254,7 @@
                domain domains
                :let   [index (vector-indices domain)
                        ^FastList entries
-                       (or (.get batches index)
-                           (let [entries (FastList.)]
-                             (.put batches index entries)
-                             entries))]]
+                       (u/get-or-put! batches index (FastList.))]]
          (.add entries (index-entry ref value)))
        (doseq [[index entries] batches]
          (v/add-vecs index entries)))
@@ -347,15 +339,9 @@
             path-plans (IdentityHashMap.)
             doc-plans  (IdentityHashMap.)
             path-plan  (fn [index]
-                         (or (.get path-plans index)
-                             (let [m (HashMap.)]
-                               (.put path-plans index m)
-                               m)))
+                         (u/get-or-put! path-plans index (HashMap.)))
             doc-plan   (fn [index]
-                         (or (.get doc-plans index)
-                             (let [m (HashMap.)]
-                               (.put doc-plans index m)
-                               m)))]
+                         (u/get-or-put! doc-plans index (HashMap.)))]
         (doseq [res  id-ds
                 :let [op     (peek res)
                       d      (nth op 1)

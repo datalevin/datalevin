@@ -150,7 +150,7 @@
 (defn- point-union
   "Expose same-attribute alternatives to normal scan competition. The
   private value cannot escape into the result basis."
-  [parsed forms i]
+  [parsed forms ^long i]
   (let [[op & args] (nth forms i)
         arms        (if (= op 'or-join) (next args) args)]
     (when (and (#{'or 'or-join} op)

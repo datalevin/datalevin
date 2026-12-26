@@ -12,7 +12,8 @@
   (:require
    [datalevin.db.tx.compile.shared
     :refer [literal-tempid-key]]
-   [datalevin.db.tx.plan :as plan])
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.util :as u])
   (:import
    [java.util ArrayList HashMap HashSet]))
 
@@ -146,10 +147,7 @@
           (if (< i (.size declarations))
             (let [subject         (.get declarations i)
                   attr            (.get declarations (inc i))
-                  ^HashSet values (or (.get by-attr attr)
-                                      (let [values (HashSet.)]
-                                        (.put by-attr attr values)
-                                        values))]
+                  ^HashSet values (u/get-or-put! by-attr attr (HashSet.))]
               (when (and (or (identical? implicit-upsert-subject subject)
                              (.add declared subject))
                          (.add values (.get declarations (+ i 2))))

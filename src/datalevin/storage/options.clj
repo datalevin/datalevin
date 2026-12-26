@@ -57,12 +57,6 @@
    :ha-clock-skew-hook
    :ha-membership-hash])
 
-(def ^:private non-persistable-ha-option-keys
-  [:ha-node-id
-   :ha-client-credentials
-   :ha-fencing-hook
-   :ha-clock-skew-hook])
-
 (def raw-persist-open-opts-key
   :datalevin.storage/raw-persist-open-opts?)
 
@@ -102,14 +96,16 @@
       (contains? opts :kv-opts)
       (assoc :kv-opts compact-kv-opts))))
 
-(defn- persistable-ha-control-plane-opts
+(defn persistable-ha-control-plane-opts
+  "Remove node-local fields before storing shared control-plane options."
   [cp]
-  (cond-> (or cp {})
-    (map? cp) (dissoc :local-peer-id :raft-dir)))
+  (if (map? cp)
+    (reduce dissoc cp c/ha-local-control-plane-option-keys)
+    (or cp {})))
 
 (defn- persistable-ha-opts
   [opts]
-  (let [opts (apply dissoc (or opts {}) non-persistable-ha-option-keys)]
+  (let [opts (reduce dissoc (or opts {}) c/ha-local-option-keys)]
     (cond-> opts
       (contains? opts :ha-control-plane)
       (update :ha-control-plane persistable-ha-control-plane-opts))))

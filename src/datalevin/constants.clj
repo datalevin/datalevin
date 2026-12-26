@@ -822,6 +822,14 @@ Set to 0 to validate every cached read against the server."}
 
 ;; HA control plane (consensus lease)
 
+(def ^:no-doc ha-local-option-keys
+  "Top-level HA options supplied by each node and excluded from storage."
+  #{:ha-node-id :ha-client-credentials :ha-fencing-hook :ha-clock-skew-hook})
+
+(def ^:no-doc ha-local-control-plane-option-keys
+  "Node-local fields within :ha-control-plane, excluded from storage."
+  #{:local-peer-id :raft-dir})
+
 (def ^{:dynamic true
        :doc
          "Default HA mode. Nil keeps HA disabled unless explicitly configured."}

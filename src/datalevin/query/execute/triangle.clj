@@ -36,10 +36,7 @@
 (defn- add-edge!
   [^LongObjectHashMap graph ^long from ^long to]
   (let [^LongHashSet neighbors
-        (or (.get graph from)
-            (let [s (LongHashSet. 2)]
-              (.put graph from s)
-              s))]
+        (u/get-or-put! graph from (LongHashSet. 2))]
     (.add neighbors to)))
 
 (defn- index-edges!

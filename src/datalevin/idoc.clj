@@ -25,7 +25,7 @@
    [datalevin.query.snapshot :as snapshot :refer [map+]]
    [datalevin.secondary-index :as si]
    [datalevin.spill :as sp]
-   [datalevin.util :refer [raise with-lock]])
+   [datalevin.util :as u :refer [raise with-lock]])
   (:import
    [java.util IdentityHashMap HashMap Collections List Map$Entry Set]
    [java.util.concurrent ConcurrentHashMap]
@@ -303,11 +303,8 @@
   ([^IdocIndex index path ^long pid segs]
    (let [^ConcurrentHashMap path-cache (.-path-cache index)
          ^ConcurrentHashMap seg-cache  (.-path-seg-cache index)
-         segs'                         (or segs
-                                            (.get seg-cache pid)
-                                            (let [s (path/decode-path path)]
-                                              (.put seg-cache pid s)
-                                              s))
+         segs'
+         (or segs (u/get-or-put! seg-cache pid (path/decode-path path)))
          ^PathTrieNode root            (.-path-trie index)]
      (.put path-cache path pid)
      (when segs'
@@ -340,10 +337,8 @@
                    (fn [kv]
                      (let [p    (b/read-buffer (l/k kv) :string)
                            pid  (b/read-buffer (l/v kv) :int)
-                           segs (or (.get seg-cache pid)
-                                    (let [s (path/decode-path p)]
-                                      (.put seg-cache pid s)
-                                      s))]
+                           segs
+                           (u/get-or-put! seg-cache pid (path/decode-path p))]
                        ;; Retained legacy string paths can decode to the same
                        ;; segments as a new escaped path. Only canonical paths
                        ;; may populate the trie used by positional queries.
@@ -376,10 +371,7 @@
     (let [^IdentityHashMap by-index (IdentityHashMap.)]
       (doseq [action state-actions]
         (let [^IdocIndex index  (nth action 0)
-              ^FastList actions (or (.get by-index index)
-                                     (let [actions (FastList.)]
-                                       (.put by-index index actions)
-                                       actions))]
+              ^FastList actions (u/get-or-put! by-index index (FastList.))]
           (.add actions action)))
       (doseq [^Map$Entry entry (.entrySet by-index)]
         (let [^IdocIndex index  (.getKey entry)
@@ -499,10 +491,7 @@
 
 (defn- group-doc-id!
   [^HashMap idx->ids idx doc-id]
-  (let [^List ids (or (.get idx->ids idx)
-                      (let [ids (FastList.)]
-                        (.put idx->ids idx ids)
-                        ids))]
+  (let [^List ids (u/get-or-put! idx->ids idx (FastList.))]
     (.add ids doc-id)))
 
 (defn- plan-new-doc!
@@ -817,11 +806,8 @@
                       acc                   (transient [])]
                   (letfn [(mark! [^PathTrieNode node ^long idx]
                             (let [^booleans visited
-                                  (or (.get seen node)
-                                      (let [arr (boolean-array
-                                                  (int (inc plen)))]
-                                        (.put seen node arr)
-                                        arr))]
+                                  (u/get-or-put! seen node
+                                    (boolean-array (int (inc plen))))]
                               (if (aget visited idx)
                                 false
                                 (do (aset visited idx true) true))))

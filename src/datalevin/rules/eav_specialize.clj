@@ -19,7 +19,7 @@
     :refer [add-adjacency-value! build-eav-adjacency distinct-vars?
             eav-link-plan]]
    [datalevin.rules.relation :refer [map-rule-result]]
-   [datalevin.util :refer [concatv]])
+   [datalevin.util :as u :refer [concatv]])
   (:import
    [datalevin.db DB]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -224,10 +224,7 @@
 (defn- cached-long-eav-adjacency
   [^HashMap cache ^DB db attr bound-side]
   (let [k [attr bound-side]]
-    (or (.get cache k)
-        (let [adjacency (build-long-eav-adjacency db attr bound-side)]
-          (.put cache k adjacency)
-          adjacency))))
+    (u/get-or-put! cache k (build-long-eav-adjacency db attr bound-side))))
 
 (defn- advance-bound-linear-frontier
   [^DB db ^HashMap adjacency-cache ^longs frontier
@@ -598,12 +595,9 @@
   [^DB db base links]
   (let [tuple-cache        (HashMap.)
         tuples-for         (fn [attr]
-                             (or (.get tuple-cache attr)
-                                 (let [tuples (or (db/-search-tuples
-                                                   db [nil attr nil])
-                                                  (FastList.))]
-                                   (.put tuple-cache attr tuples)
-                                   tuples)))
+                             (u/get-or-put! tuple-cache attr
+                               (or (db/-search-tuples db [nil attr nil])
+                                   (FastList.))))
         ^List base-tuples  (tuples-for (:attr base))
         ^List left-tuples  (tuples-for (:attr (nth links 0)))
         ^List right-tuples (tuples-for (:attr (nth links 1)))
@@ -665,10 +659,7 @@
 (defn- local-eav-adjacency
   [^HashMap cache ^DB db attr side]
   (let [k [attr side]]
-    (or (.get cache k)
-        (let [adjacency (build-eav-adjacency db attr side)]
-          (.put cache k adjacency)
-          adjacency))))
+    (u/get-or-put! cache k (build-eav-adjacency db attr side))))
 
 (defn- add-pending-values!
   [^HashMap pending ^HashSet queued ^ArrayDeque queue node ^List values
@@ -762,10 +753,7 @@
                        callers)
               (dotimes [i (.size callers)]
                 (let [caller     (.get callers i)
-                      seen       (or (.get results caller)
-                                     (let [seen (HashSet.)]
-                                       (.put results caller seen)
-                                       seen))
+                      seen       (u/get-or-put! results caller (HashSet.))
                       existing   ^FastList (.get pending caller)
                       next-delta (or existing (FastList.))
                       before     (.size next-delta)]

@@ -28,7 +28,7 @@
 (def *last-auto-tempid
   (volatile! 0))
 
-(declare resolve-attr-pred-udf)
+(declare resolve-predicate-udf)
 
 (deftype AutoTempid [id]
   Object
@@ -156,6 +156,12 @@
         [] (map vector types v))
       v)))
 
+(defn validate-attr-preds!
+  [db e a value props]
+  (txcommon/flush-batch-prepare!)
+  (vld/validate-attr-preds e a value props
+                           #(resolve-predicate-udf db % :db.attr/preds)))
+
 (defn- resolve-upsert-value
   [db entity ctx a v]
   (vld/validate-val v entity)
@@ -169,9 +175,7 @@
     (when (some? value)
       (when-some [eid (txcommon/av-first-e db a value)]
         (when (:db.attr/preds props)
-          (txcommon/flush-batch-prepare!)
-          (vld/validate-attr-preds (:db/id entity) a value props
-                                   #(resolve-attr-pred-udf db %)))
+          (validate-attr-preds! db (:db/id entity) a value props))
         eid))))
 
 (defn- remaining-identity-values
@@ -304,9 +308,9 @@
   (ea-first-v store ident :db/fn))
 
 (defn- tx-udf-context
-  [db]
+  [db kind]
   {:db        db
-   :kind      :tx-fn
+   :kind      kind
    :embedded? true
    :store     (:store db)})
 
@@ -323,28 +327,23 @@
            (udf/ensure-kind descriptor allowed)
            descriptor))))))
 
-(defn- attr-pred-udf-context
-  [db]
-  {:db        db
-   :kind      :predicate
-   :embedded? true
-   :store     (:store db)
-   :use       :db.attr/preds})
-
-(defn resolve-attr-pred-udf
-  [db pred]
+(defn resolve-predicate-udf
+  "Resolve an installed or registered predicate. Omit :use for :db/ensure."
+  [db pred use]
   (let [registry   (txcommon/udf-registry db)
         descriptor (or (installed-udf-descriptor db :predicate pred)
                        (udf/descriptor-or-registered
-                         registry :predicate pred))]
-    (udf/materialize registry (attr-pred-udf-context db) descriptor)))
+                         registry :predicate pred))
+        context    (cond-> (tx-udf-context db :predicate)
+                     use (assoc :use use))]
+    (udf/materialize registry context descriptor)))
 
 (defn- wrap-tx-udf
   [db descriptor]
   (let [registry   (txcommon/udf-registry db)
         descriptor (udf/ensure-kind descriptor :tx-fn)]
     (fn [db* & args]
-      (let [callable (udf/materialize registry (tx-udf-context db*)
+      (let [callable (udf/materialize registry (tx-udf-context db* :tx-fn)
                                       descriptor)]
         (apply callable db* args)))))
 

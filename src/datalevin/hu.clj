@@ -172,7 +172,7 @@
                 r-seq ^SeqNode (right-seq t)
                 r     (if r-seq (.-r r-seq) n)
                 o-seq ^SeqNode (if (identical? m l-seq) r-seq l-seq)
-                o-hpq ^LeftistHeap (when o-seq (.-heap o-seq))]
+                ^LeftistHeap o-hpq (when o-seq (.-heap o-seq))]
             (when o-hpq (.deleteElement o-hpq t))
             (doto mpq (.deleteMin) (.deleteElement o-seq))
             (rebuild! (doto hpq (.deleteMin) (.deleteMin) (.merge o-hpq))

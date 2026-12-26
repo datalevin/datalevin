@@ -183,10 +183,7 @@
      ;; Scalar preparation has cardinality-one E/A keys. The latest datom,
      ;; including a retraction, replaces its entire pending attribute state.
      (let [e              (.-e datom)
-           ^HashMap attrs (or (.get pending e)
-                              (let [attrs (HashMap. 4)]
-                                (.put pending e attrs)
-                                attrs))]
+           ^HashMap attrs (u/get-or-put! pending e (HashMap. 4))]
        (.put attrs (.-a datom) datom)
        (when (:db/unique props)
          (.put ^HashMap (pending-unique-index preparation)

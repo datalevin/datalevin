@@ -502,11 +502,9 @@
     (dotimes [i (.size hash-tuples)]
       (let [^objects tuple  (.get hash-tuples i)
             join-key        (hash-key-fn tuple)
-            values          (or (.get adjacency join-key)
-                                (let [values (composition-bitmap
-                                               roaring? domain-size)]
-                                  (.put adjacency join-key values)
-                                  values))
+            values
+            (u/get-or-put! adjacency join-key
+              (composition-bitmap roaring? domain-size))
             ^Number ordinal (.get value-ordinals (aget tuple value-idx))]
         (composition-bitmap-add! roaring? values (.intValue ordinal))))
     adjacency))

@@ -1123,25 +1123,11 @@
   [pred]
   (or (udf/descriptor? pred) (keyword? pred)))
 
-(defn- ensure-udf-context
-  [db]
-  {:db        db
-   :kind      :predicate
-   :embedded? true
-   :store     (:store db)})
-
-(defn- resolve-ensure-udf
-  [db pred]
-  (let [registry   (udf-registry db)
-        descriptor (or (txprep/installed-udf-descriptor db :predicate pred)
-                       (udf/descriptor-or-registered registry :predicate pred))]
-    (udf/materialize registry (ensure-udf-context db) descriptor)))
-
 (defn- resolve-ensure-pred
   [db pred entity]
   (vld/validate-ensure-predicate pred entity)
   (if (ensure-udf-reference? pred)
-    (resolve-ensure-udf db pred)
+    (txprep/resolve-predicate-udf db pred nil)
     (let [callable (if (symbol? pred)
                      (requiring-resolve pred)
                      pred)

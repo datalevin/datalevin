@@ -651,10 +651,14 @@ public final class DatalevinInterop {
      * Copies the database backing a raw connection handle.
      */
     public static void connectionCopy(Object conn, String dest, Boolean compact) {
+        storeCopy(connectionDb(conn), dest, compact);
+    }
+
+    static void storeCopy(Object store, String dest, Boolean compact) {
         if (compact == null) {
-            ClojureRuntime.core("copy", connectionDb(conn), dest);
+            ClojureRuntime.core("copy", store, dest);
         } else {
-            ClojureRuntime.core("copy", connectionDb(conn), dest, compact);
+            ClojureRuntime.core("copy", store, dest, compact);
         }
     }
 
@@ -662,41 +666,60 @@ public final class DatalevinInterop {
      * Returns WAL watermarks for the database backing a raw connection handle.
      */
     public static Object connectionTxLogWatermarks(Object conn) {
-        return ClojureRuntime.core("txlog-watermarks", connectionStore(conn));
+        return storeTxLogWatermarks(connectionStore(conn));
+    }
+
+    static Object storeTxLogWatermarks(Object store) {
+        return ClojureRuntime.core("txlog-watermarks", store);
     }
 
     /**
      * Opens WAL records for the database backing a raw connection handle.
      */
     public static Object connectionOpenTxLog(Object conn, long fromLsn, Long uptoLsn) {
-        if (uptoLsn == null) {
-            return ClojureRuntime.core("open-tx-log", connectionStore(conn), fromLsn);
-        }
-        return ClojureRuntime.core("open-tx-log", connectionStore(conn), fromLsn, uptoLsn);
+        return storeOpenTxLog(connectionStore(conn), fromLsn, uptoLsn);
+    }
+
+    static Object storeOpenTxLog(Object store, long fromLsn, Long uptoLsn) {
+        return uptoLsn == null
+                ? ClojureRuntime.core("open-tx-log", store, fromLsn)
+                : ClojureRuntime.core("open-tx-log", store, fromLsn, uptoLsn);
     }
 
     /**
      * Creates an LMDB snapshot for the database backing a raw connection handle.
      */
     public static Object connectionCreateSnapshot(Object conn) {
-        return ClojureRuntime.core("create-snapshot!", connectionStore(conn));
+        return storeCreateSnapshot(connectionStore(conn));
+    }
+
+    static Object storeCreateSnapshot(Object store) {
+        return ClojureRuntime.core("create-snapshot!", store);
     }
 
     /**
      * Lists LMDB snapshots for the database backing a raw connection handle.
      */
     public static Object connectionListSnapshots(Object conn) {
-        return ClojureRuntime.core("list-snapshots", connectionStore(conn));
+        return storeListSnapshots(connectionStore(conn));
+    }
+
+    static Object storeListSnapshots(Object store) {
+        return ClojureRuntime.core("list-snapshots", store);
     }
 
     /**
      * Runs WAL segment GC for the database backing a raw connection handle.
      */
     public static Object connectionGcTxLogSegments(Object conn, Long retainFloorLsn) {
-        if (retainFloorLsn == null) {
-            return ClojureRuntime.core("gc-txlog-segments!", connectionStore(conn));
-        }
-        return ClojureRuntime.core("gc-txlog-segments!", connectionStore(conn), retainFloorLsn);
+        return storeGcTxLogSegments(connectionStore(conn), retainFloorLsn);
+    }
+
+    static Object storeGcTxLogSegments(Object store, Long retainFloorLsn) {
+        return retainFloorLsn == null
+                ? ClojureRuntime.core("gc-txlog-segments!", store)
+                : ClojureRuntime.core("gc-txlog-segments!", store,
+                                      retainFloorLsn);
     }
 
     /**
@@ -759,10 +782,15 @@ public final class DatalevinInterop {
      * Runs a function inside a single KV write transaction.
      */
     public static Object keyValueWithTransaction(Object kv, Function<Object, Object> fn) {
-        Function<Object, Object> wrapped = rawKv -> fn.apply(new KV(rawKv, false));
-        return ClojureCodec.bridgeOutput(ClojureRuntime.core("with-transaction-kv-fn",
-                                                             rawResource(kv),
-                                                             wrapped));
+        return ClojureCodec.bridgeOutput(runKVTransaction(kv, fn));
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> T runKVTransaction(Object kv,
+                                  Function<? super KV, T> fn) {
+        Function<Object, T> wrapped = raw -> fn.apply(new KV(raw, false));
+        return (T) ClojureRuntime.core("with-transaction-kv-fn",
+                                       rawResource(kv), wrapped);
     }
 
     /**
@@ -772,11 +800,15 @@ public final class DatalevinInterop {
     public static Object keyValueWithTransaction(Object kv,
                                                  Long timeoutMs,
                                                  Function<Object, Object> fn) {
-        Function<Object, Object> wrapped = rawKv -> fn.apply(new KV(rawKv, false));
-        return ClojureCodec.bridgeOutput(ClojureRuntime.core("with-transaction-kv-fn",
-                                                             rawResource(kv),
-                                                             timeoutMs,
-                                                             wrapped));
+        return ClojureCodec.bridgeOutput(runKVTransaction(kv, timeoutMs, fn));
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> T runKVTransaction(Object kv, Long timeoutMs,
+                                  Function<? super KV, T> fn) {
+        Function<Object, T> wrapped = raw -> fn.apply(new KV(raw, false));
+        return (T) ClojureRuntime.core("with-transaction-kv-fn",
+                                       rawResource(kv), timeoutMs, wrapped);
     }
 
     /**
@@ -840,13 +872,11 @@ public final class DatalevinInterop {
      * Creates a raw full-text search engine handle.
      */
     public static Object newSearchEngine(Object kv, Map<?, ?> opts) {
-        Object rawKv = rawResource(kv);
-        if (opts == null) {
-            Object optsForm = DatalevinForms.optionsInput(Map.of());
-            return new SearchEngine(ClojureRuntime.core("new-search-engine", rawKv, optsForm), optsForm);
-        }
-        Object optsForm = DatalevinForms.optionsInput(opts);
-        return new SearchEngine(ClojureRuntime.core("new-search-engine", rawKv, optsForm), optsForm);
+        Object form = DatalevinForms.optionsInput(
+                opts == null ? Map.of() : opts);
+        Object engine = ClojureRuntime.core("new-search-engine",
+                                             rawResource(kv), form);
+        return new SearchEngine(engine, form);
     }
 
     /**
@@ -1371,6 +1401,10 @@ public final class DatalevinInterop {
         return DatalevinForms.typeInput(value);
     }
 
+    static Object kvGetByRank(Object kv, String dbi, long rank) {
+        return ClojureRuntime.core("get-by-rank", runtimeArg(kv), dbi, rank);
+    }
+
     public static Object kvGetByRank(Object kv,
                                      String dbiName,
                                      long rank,
@@ -1381,8 +1415,8 @@ public final class DatalevinInterop {
                                    runtimeArg(kv),
                                    dbiName,
                                    rank,
-                                   typeInput(kType),
-                                   typeInput(vType),
+                                   kvType(kType),
+                                   kvType(vType),
                                    ignoreKey);
     }
 
@@ -1404,9 +1438,42 @@ public final class DatalevinInterop {
                                                           runtimeArg(kv),
                                                           dbiName,
                                                           n,
-                                                          typeInput(kType),
-                                                          typeInput(vType),
+                                                          kvType(kType),
+                                                          kvType(vType),
                                                           ignoreKey));
+    }
+
+    // Paged visitors return a stop signal that a Java Consumer would discard.
+    static void visitEntries(Object kv, String dbi, Object visitor,
+                             Object kRange, Object kType, Object vType,
+                             boolean raw) {
+        ClojureRuntime.core("visit", runtimeArg(kv), dbi, visitor,
+                            typedRangeArg(kRange, kType), kvType(kType),
+                            kvType(vType), raw);
+    }
+
+    static void visitKeys(Object kv, String dbi, Object visitor,
+                          Object kRange, Object kType, boolean raw) {
+        ClojureRuntime.core("visit-key-range", runtimeArg(kv), dbi, visitor,
+                            typedRangeArg(kRange, kType), kvType(kType), raw);
+    }
+
+    static void visitListEntries(Object kv, String listName, Object visitor,
+                                 Object kRange, Object kType,
+                                 Object vRange, Object vType, boolean raw) {
+        listRangeFn("visit-list-range", kv, listName, visitor,
+                    kRange, kType, vRange, vType, raw);
+    }
+
+    private static Object listRangeFn(String op, Object kv, String listName,
+                                      Object fn,
+                                      Object kRange, Object kType,
+                                      Object vRange, Object vType,
+                                      boolean raw) {
+        return ClojureRuntime.core(op, runtimeArg(kv), listName, fn,
+                                   typedRangeArg(kRange, kType), kvType(kType),
+                                   typedRangeArg(vRange, vType), kvType(vType),
+                                   raw);
     }
 
     public static void kvVisit(Object kv,
@@ -1415,14 +1482,8 @@ public final class DatalevinInterop {
                                Object kRange,
                                Object kType,
                                Object vType) {
-        ClojureRuntime.core("visit",
-                            runtimeArg(kv),
-                            dbiName,
-                            ClojureFns.biConsumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            typeInput(vType),
-                            false);
+        visitEntries(kv, dbiName, ClojureFns.biConsumer(visitor),
+                kRange, kType, vType, false);
     }
 
     public static void kvVisitRaw(Object kv,
@@ -1431,14 +1492,8 @@ public final class DatalevinInterop {
                                   Object kRange,
                                   Object kType,
                                   Object vType) {
-        ClojureRuntime.core("visit",
-                            runtimeArg(kv),
-                            dbiName,
-                            ClojureFns.rawKvConsumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            typeInput(vType),
-                            true);
+        visitEntries(kv, dbiName, ClojureFns.rawKvConsumer(visitor),
+                kRange, kType, vType, true);
     }
 
     public static void kvVisitKeyRange(Object kv,
@@ -1446,13 +1501,8 @@ public final class DatalevinInterop {
                                        Consumer<Object> visitor,
                                        Object kRange,
                                        Object kType) {
-        ClojureRuntime.core("visit-key-range",
-                            runtimeArg(kv),
-                            dbiName,
-                            ClojureFns.consumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            false);
+        visitKeys(kv, dbiName, ClojureFns.consumer(visitor),
+                kRange, kType, false);
     }
 
     public static void kvVisitKeyRangeRaw(Object kv,
@@ -1460,13 +1510,8 @@ public final class DatalevinInterop {
                                           Consumer<RawBuffer> visitor,
                                           Object kRange,
                                           Object kType) {
-        ClojureRuntime.core("visit-key-range",
-                            runtimeArg(kv),
-                            dbiName,
-                            ClojureFns.rawBufferConsumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            true);
+        visitKeys(kv, dbiName, ClojureFns.rawBufferConsumer(visitor),
+                kRange, kType, true);
     }
 
     public static void kvVisitList(Object kv,
@@ -1480,8 +1525,8 @@ public final class DatalevinInterop {
                             listName,
                             ClojureFns.consumer(visitor),
                             ClojureCodec.runtimeInput(key),
-                            typeInput(kType),
-                            typeInput(vType),
+                            kvType(kType),
+                            kvType(vType),
                             false);
     }
 
@@ -1495,7 +1540,7 @@ public final class DatalevinInterop {
                             listName,
                             ClojureFns.rawBufferConsumer(visitor),
                             ClojureCodec.runtimeInput(key),
-                            typeInput(kType),
+                            kvType(kType),
                             null,
                             true);
     }
@@ -1507,15 +1552,8 @@ public final class DatalevinInterop {
                                         Object kType,
                                         Object vRange,
                                         Object vType) {
-        ClojureRuntime.core("visit-list-range",
-                            runtimeArg(kv),
-                            listName,
-                            ClojureFns.biConsumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            rangeInput(vRange, vType),
-                            typeInput(vType),
-                            false);
+        visitListEntries(kv, listName, ClojureFns.biConsumer(visitor),
+                kRange, kType, vRange, vType, false);
     }
 
     public static void kvVisitListRangeRaw(Object kv,
@@ -1525,15 +1563,8 @@ public final class DatalevinInterop {
                                            Object kType,
                                            Object vRange,
                                            Object vType) {
-        ClojureRuntime.core("visit-list-range",
-                            runtimeArg(kv),
-                            listName,
-                            ClojureFns.rawKvConsumer(visitor),
-                            rangeInput(kRange, kType),
-                            typeInput(kType),
-                            rangeInput(vRange, vType),
-                            typeInput(vType),
-                            true);
+        visitListEntries(kv, listName, ClojureFns.rawKvConsumer(visitor),
+                kRange, kType, vRange, vType, true);
     }
 
     public static List<?> kvListRangeFilter(Object kv,
@@ -1543,15 +1574,10 @@ public final class DatalevinInterop {
                                             Object kType,
                                             Object vRange,
                                             Object vType) {
-        return ResultSupport.sequence(ClojureRuntime.core("list-range-filter",
-                                                          runtimeArg(kv),
-                                                          listName,
-                                                          ClojureFns.biPredicate(predicate),
-                                                          rangeInput(kRange, kType),
-                                                          typeInput(kType),
-                                                          rangeInput(vRange, vType),
-                                                          typeInput(vType),
-                                                          false));
+        return ResultSupport.sequence(listRangeFn(
+                "list-range-filter", kv, listName,
+                ClojureFns.biPredicate(predicate),
+                kRange, kType, vRange, vType, false));
     }
 
     public static List<?> kvListRangeFilterRaw(Object kv,
@@ -1561,15 +1587,10 @@ public final class DatalevinInterop {
                                                Object kType,
                                                Object vRange,
                                                Object vType) {
-        return ResultSupport.sequence(ClojureRuntime.core("list-range-filter",
-                                                          runtimeArg(kv),
-                                                          listName,
-                                                          ClojureFns.rawKvPredicate(predicate),
-                                                          rangeInput(kRange, kType),
-                                                          typeInput(kType),
-                                                          rangeInput(vRange, vType),
-                                                          typeInput(vType),
-                                                          true));
+        return ResultSupport.sequence(listRangeFn(
+                "list-range-filter", kv, listName,
+                ClojureFns.rawKvPredicate(predicate),
+                kRange, kType, vRange, vType, true));
     }
 
     public static long kvListRangeFilterCount(Object kv,
@@ -1579,15 +1600,10 @@ public final class DatalevinInterop {
                                               Object kType,
                                               Object vRange,
                                               Object vType) {
-        return ClojureCodec.javaLong(ClojureRuntime.core("list-range-filter-count",
-                                                         runtimeArg(kv),
-                                                         listName,
-                                                         ClojureFns.biPredicate(predicate),
-                                                         rangeInput(kRange, kType),
-                                                         typeInput(kType),
-                                                         rangeInput(vRange, vType),
-                                                         typeInput(vType),
-                                                         false));
+        return ClojureCodec.javaLong(listRangeFn(
+                "list-range-filter-count", kv, listName,
+                ClojureFns.biPredicate(predicate),
+                kRange, kType, vRange, vType, false));
     }
 
     public static long kvListRangeFilterCountRaw(Object kv,
@@ -1597,15 +1613,10 @@ public final class DatalevinInterop {
                                                  Object kType,
                                                  Object vRange,
                                                  Object vType) {
-        return ClojureCodec.javaLong(ClojureRuntime.core("list-range-filter-count",
-                                                         runtimeArg(kv),
-                                                         listName,
-                                                         ClojureFns.rawKvPredicate(predicate),
-                                                         rangeInput(kRange, kType),
-                                                         typeInput(kType),
-                                                         rangeInput(vRange, vType),
-                                                         typeInput(vType),
-                                                         true));
+        return ClojureCodec.javaLong(listRangeFn(
+                "list-range-filter-count", kv, listName,
+                ClojureFns.rawKvPredicate(predicate),
+                kRange, kType, vRange, vType, true));
     }
 
     public static List<?> kvListRangeKeep(Object kv,
@@ -1615,15 +1626,10 @@ public final class DatalevinInterop {
                                           Object kType,
                                           Object vRange,
                                           Object vType) {
-        return ResultSupport.sequence(ClojureRuntime.core("list-range-keep",
-                                                          runtimeArg(kv),
-                                                          listName,
-                                                          ClojureFns.biFunction(fn),
-                                                          rangeInput(kRange, kType),
-                                                          typeInput(kType),
-                                                          rangeInput(vRange, vType),
-                                                          typeInput(vType),
-                                                          false));
+        return ResultSupport.sequence(listRangeFn(
+                "list-range-keep", kv, listName,
+                ClojureFns.biFunction(fn),
+                kRange, kType, vRange, vType, false));
     }
 
     public static List<?> kvListRangeKeepRaw(Object kv,
@@ -1633,15 +1639,10 @@ public final class DatalevinInterop {
                                              Object kType,
                                              Object vRange,
                                              Object vType) {
-        return ResultSupport.sequence(ClojureRuntime.core("list-range-keep",
-                                                          runtimeArg(kv),
-                                                          listName,
-                                                          ClojureFns.rawKvFunction(fn),
-                                                          rangeInput(kRange, kType),
-                                                          typeInput(kType),
-                                                          rangeInput(vRange, vType),
-                                                          typeInput(vType),
-                                                          true));
+        return ResultSupport.sequence(listRangeFn(
+                "list-range-keep", kv, listName,
+                ClojureFns.rawKvFunction(fn),
+                kRange, kType, vRange, vType, true));
     }
 
     public static Object kvListRangeSome(Object kv,
@@ -1651,15 +1652,10 @@ public final class DatalevinInterop {
                                          Object kType,
                                          Object vRange,
                                          Object vType) {
-        return ClojureRuntime.core("list-range-some",
-                                   runtimeArg(kv),
-                                   listName,
-                                   ClojureFns.biFunction(fn),
-                                   rangeInput(kRange, kType),
-                                   typeInput(kType),
-                                   rangeInput(vRange, vType),
-                                   typeInput(vType),
-                                   false);
+        return listRangeFn(
+                "list-range-some", kv, listName,
+                ClojureFns.biFunction(fn),
+                kRange, kType, vRange, vType, false);
     }
 
     public static Object kvListRangeSomeRaw(Object kv,
@@ -1669,15 +1665,10 @@ public final class DatalevinInterop {
                                             Object kType,
                                             Object vRange,
                                             Object vType) {
-        return ClojureRuntime.core("list-range-some",
-                                   runtimeArg(kv),
-                                   listName,
-                                   ClojureFns.rawKvFunction(fn),
-                                   rangeInput(kRange, kType),
-                                   typeInput(kType),
-                                   rangeInput(vRange, vType),
-                                   typeInput(vType),
-                                   true);
+        return listRangeFn(
+                "list-range-some", kv, listName,
+                ClojureFns.rawKvFunction(fn),
+                kRange, kType, vRange, vType, true);
     }
 
     public static LlamaEmbedder newLlamaEmbedder(String modelPath,
@@ -1855,16 +1846,10 @@ public final class DatalevinInterop {
         return ClojureCodec.runtimeInput(arg);
     }
 
-    private static Object typeInput(Object type) {
-        return DatalevinForms.typeInput(type);
-    }
-
-    private static Object rangeInput(Object range, Object type) {
-        Object normalizedType = typeInput(type);
-        if (range instanceof RangeSpec spec) {
-            return DatalevinForms.rangeInput(spec.build(), normalizedType);
-        }
-        return DatalevinForms.rangeInput((List<?>) range, normalizedType);
+    static Object typedRangeArg(Object range, Object type) {
+        List<?> bounds = range instanceof RangeSpec spec
+                ? spec.build() : (List<?>) range;
+        return kvRange(bounds, type);
     }
 
     private static List<Double> floatArrayAsList(float[] values) {

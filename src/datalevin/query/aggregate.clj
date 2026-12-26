@@ -155,10 +155,8 @@
       (let [^objects tuple (.get outer-ts i)
             outer-key      (tuple-values tuple outer-key-i)
             group-key      (tuple-values tuple group-i)
-            groups         (or (.get outer-groups outer-key)
-                               (let [groups (QueryKey$KeySet.)]
-                                 (.put outer-groups outer-key groups)
-                                 groups))]
+            groups
+            (u/get-or-put! outer-groups outer-key (QueryKey$KeySet.))]
         (when (.add ^Set groups group-key)
           (when (< 1 (.size ^Set groups))
             (vreset! injective? false))

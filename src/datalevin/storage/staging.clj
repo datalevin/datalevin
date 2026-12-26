@@ -23,7 +23,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.storage.access :refer [store-lmdb]]
    [datalevin.storage.metadata :as metadata]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util HashMap LinkedHashMap HashSet Objects]
    [java.nio ByteBuffer]
@@ -107,10 +107,7 @@
 
 (defn group-storage-attr-info!
   [^HashMap attrs store-schema attr]
-  (or (.get attrs attr)
-      (let [info (group-storage-attr-info store-schema attr)]
-        (.put attrs attr info)
-        info)))
+  (u/get-or-put! attrs attr (group-storage-attr-info store-schema attr)))
 
 (defn group-storage-attrs!
   "Give each region a mutable table. Reuse read-only entries until schema

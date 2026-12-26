@@ -112,7 +112,13 @@ def measure(suite, version, scratch, inputs):
     subprocess.run(cmd + ["-M:release-perf", str(driver), suite, str(scratch),
                           *map(str, inputs)], cwd=cwd, check=True, timeout=7200)
     metrics = json.loads((scratch / "metrics.json").read_text())
-    if len(metrics) < SUITES[suite][1]:
+    if suite in ("watdiv", "wdbench"):
+        n = SUITES[suite][1]
+        if suite == "wdbench" and inputs[1] == "1.2.13":
+            n -= 2  # Self-loops are correctness-only against this jar.
+        if len(metrics) != n:
+            raise ValueError(f"{suite}: expected {n} comparable results")
+    elif len(metrics) < SUITES[suite][1]:
         raise ValueError(f"{suite}: incomplete report ({len(metrics)} metrics)")
     return metrics
 
@@ -185,7 +191,7 @@ def main():
             subprocess.run([sys.executable, "-B", "prepare.py", args.suite,
                             dataset, "--cache", cache], check=True,
                            cwd=ROOT / "benchmarks" / "rdf-bench", timeout=900)
-            base_inputs = next_inputs = [dataset]
+            base_inputs = next_inputs = [dataset, args.baseline]
         elif args.suite == "pokec":
             base_inputs = next_inputs = pokec_inputs(root, args.baseline)
         elif args.suite == "temporel":

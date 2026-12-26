@@ -381,9 +381,7 @@
          preds     (:db.attr/preds props)
          report    (if preds
                      (do
-                       (txcommon/flush-batch-prepare!)
-                       (vld/validate-attr-preds
-                         e a value props #(txprep/resolve-attr-pred-udf db %))
+                       (txprep/validate-attr-preds! db e a value props)
                        (after-value-callbacks report props v context))
                      report)
          props     (if (and preds
@@ -418,9 +416,7 @@
                     (get (:schema @context) a))
         report    (if (:db.attr/preds props)
                     (do
-                      (txcommon/flush-batch-prepare!)
-                      (vld/validate-attr-preds
-                        e a nv' props #(txprep/resolve-attr-pred-udf db %))
+                      (txprep/validate-attr-preds! db e a nv' props)
                       (after-value-callbacks report props nv context))
                     report)
         meta*     (meta entity)

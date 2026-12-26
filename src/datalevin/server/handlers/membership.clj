@@ -17,6 +17,7 @@
    [datalevin.server.handlers.common
     :refer [db-alter-permission! db-state dt-store wire-safe-diagnostic
             with-direct-db-transaction-slot with-permission!]]
+   [datalevin.storage.options :as store-opts]
    [datalevin.util :as u :refer [raise]]
    [datalevin.validate :as vld]
    [taoensso.timbre :as log]))
@@ -76,10 +77,6 @@
     :else
     (:voters old-control-plane)))
 
-(defn- persistable-ha-control-plane
-  [cp]
-  (apply dissoc cp [:local-peer-id :raft-dir]))
-
 (defn- ha-voter-peer-ids
   [voters]
   (mapv :peer-id voters))
@@ -108,7 +105,7 @@
                           (:ha-members old-opts))
         new-voters      (ha-update-voters old-control spec)
         validation-cp   (assoc runtime-control :voters new-voters)
-        persist-cp      (persistable-ha-control-plane
+        persist-cp      (store-opts/persistable-ha-control-plane-opts
                          (assoc old-control :voters new-voters))
         validation-opts (-> base-opts
                             (assoc :ha-members new-members

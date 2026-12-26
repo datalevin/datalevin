@@ -34,7 +34,7 @@
     :refer [server-write-control server-write-group with-idempotent-client-op]]
    [datalevin.server.prepared :as prepared]
    [datalevin.tx-group.compat :as group]
-   [datalevin.util :refer [raise]]
+   [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
    [java.nio.channels SelectionKey]
@@ -130,10 +130,7 @@
   [deps server skey {:keys [args]}]
   (let [kv       (kv/raw-lmdb (kv-store deps server skey (first args) false))
         store-id (locking read-cache-store-ids
-                   (or (.get read-cache-store-ids kv)
-                       (let [id (UUID/randomUUID)]
-                         (.put read-cache-store-ids kv id)
-                         id)))]
+                   (u/get-or-put! read-cache-store-ids kv (UUID/randomUUID)))]
     (write-result! deps skey
                    [store-id (or (snapshot/revision kv)
                                  (cpp/committed-txn-id kv))

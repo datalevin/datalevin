@@ -1,5 +1,7 @@
 package datalevin;
 
+import static datalevin.DatalevinInterop.typedRangeArg;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -26,19 +28,15 @@ public class KV extends HandleResource {
     }
 
     KV(Object kv, boolean owned) {
-        super(kv,
-              owned ? resource -> ClojureRuntime.core("close-kv", resource)
-                      : resource -> {
-                      },
-              "kv",
-              "kv");
+        super(kv, owned ? DatalevinInterop::closeKeyValue : ignored -> {},
+              "kv", "kv");
     }
 
     /**
      * Returns whether this handle has been closed.
      */
     public boolean closed() {
-        return isReleased() || ClojureCodec.javaBoolean(ClojureRuntime.core("closed-kv?", resource()));
+        return isReleased() || DatalevinInterop.keyValueClosed(resource());
     }
 
     /**
@@ -143,18 +141,15 @@ public class KV extends HandleResource {
     /**
      * Runs {@code fn} inside a single KV write transaction.
      */
-    @SuppressWarnings("unchecked")
     public <T> T withTransaction(Function<KV, T> fn) {
         Objects.requireNonNull(fn, "fn");
-        Function<Object, Object> wrapped = rawKv -> fn.apply(new KV(rawKv, false));
-        return (T) ClojureRuntime.core("with-transaction-kv-fn", resource(), wrapped);
+        return DatalevinInterop.runKVTransaction(resource(), fn);
     }
 
     /**
      * Runs {@code fn} inside a single KV write transaction with a timeout in
      * milliseconds.
      */
-    @SuppressWarnings("unchecked")
     public <T> T withTransaction(long timeoutMs, Function<KV, T> fn) {
         return withTransaction(Long.valueOf(timeoutMs), fn);
     }
@@ -164,95 +159,69 @@ public class KV extends HandleResource {
      * timeout in milliseconds. {@code null} disables the default timeout for
      * this call.
      */
-    @SuppressWarnings("unchecked")
     public <T> T withTransaction(Long timeoutMs, Function<KV, T> fn) {
         Objects.requireNonNull(fn, "fn");
-        Function<Object, Object> wrapped = rawKv -> fn.apply(new KV(rawKv, false));
-        return (T) ClojureRuntime.core("with-transaction-kv-fn",
-                                       resource(),
-                                       timeoutMs,
-                                       wrapped);
+        return DatalevinInterop.runKVTransaction(resource(), timeoutMs, fn);
     }
 
     /**
      * Creates a full-text search engine over this KV store.
      */
     public SearchEngine newSearchEngine() {
-        Object opts = DatalevinForms.optionsInput(Map.of());
-        return new SearchEngine(ClojureRuntime.core("new-search-engine", resource(), opts), opts);
+        return newSearchEngine((Map<?, ?>) null);
     }
 
     /**
      * Creates a full-text search engine with raw options.
      */
     public SearchEngine newSearchEngine(Map<?, ?> opts) {
-        if (opts == null) {
-            return newSearchEngine();
-        }
-        Object optsForm = DatalevinForms.optionsInput(opts);
-        return new SearchEngine(ClojureRuntime.core("new-search-engine",
-                                                    resource(),
-                                                    optsForm),
-                                optsForm);
+        return (SearchEngine) DatalevinInterop.newSearchEngine(
+                resource(), opts);
     }
 
     /**
      * Creates a full-text search engine with typed options.
      */
     public SearchEngine newSearchEngine(RetrievalOptions opts) {
-        if (opts == null) {
-            return newSearchEngine();
-        }
-        Object optsForm = opts.buildForm();
-        return new SearchEngine(ClojureRuntime.core("new-search-engine", resource(), optsForm), optsForm);
+        return newSearchEngine(opts == null ? null : opts.build());
     }
 
     /**
      * Creates a standalone vector index over this KV store with raw options.
      */
     public VectorIndex newVectorIndex(Map<?, ?> opts) {
-        Object optsForm = DatalevinForms.optionsInput(Objects.requireNonNull(opts, "opts"));
-        return new VectorIndex(ClojureRuntime.core("new-vector-index", resource(), optsForm), optsForm);
+        Objects.requireNonNull(opts, "opts");
+        return (VectorIndex) DatalevinInterop.newVectorIndex(
+                resource(), opts);
     }
 
     /**
      * Creates a standalone vector index over this KV store with typed options.
      */
     public VectorIndex newVectorIndex(RetrievalOptions opts) {
-        Objects.requireNonNull(opts, "opts");
-        Object optsForm = opts.buildForm();
-        return new VectorIndex(ClojureRuntime.core("new-vector-index", resource(), optsForm), optsForm);
+        return newVectorIndex(Objects.requireNonNull(opts, "opts").build());
     }
 
     /**
      * Creates a batched full-text search index writer over this KV store.
      */
     public SearchIndexWriter searchIndexWriter() {
-        return new SearchIndexWriter(ClojureRuntime.core("search-index-writer", resource()));
+        return searchIndexWriter((Map<?, ?>) null);
     }
 
     /**
      * Creates a batched full-text search index writer with raw options.
      */
     public SearchIndexWriter searchIndexWriter(Map<?, ?> opts) {
-        if (opts == null) {
-            return searchIndexWriter();
-        }
-        return new SearchIndexWriter(ClojureRuntime.core("search-index-writer",
-                                                        resource(),
-                                                        DatalevinForms.optionsInput(opts)));
+        return (SearchIndexWriter) DatalevinInterop.searchIndexWriter(
+                resource(), opts);
     }
 
     /**
      * Creates a batched full-text search index writer with typed options.
      */
     public SearchIndexWriter searchIndexWriter(RetrievalOptions opts) {
-        if (opts == null) {
-            return searchIndexWriter();
-        }
-        return new SearchIndexWriter(ClojureRuntime.core("search-index-writer",
-                                                        resource(),
-                                                        opts.buildForm()));
+        return searchIndexWriter(opts == null ? null : opts.build());
     }
 
     /**
@@ -1204,14 +1173,14 @@ public class KV extends HandleResource {
      * Copies this KV store to {@code dest}.
      */
     public void copy(String dest) {
-        ClojureRuntime.core("copy", resource(), dest);
+        DatalevinInterop.storeCopy(resource(), dest, null);
     }
 
     /**
      * Copies this KV store to {@code dest}, optionally compacting pages.
      */
     public void copy(String dest, boolean compact) {
-        ClojureRuntime.core("copy", resource(), dest, compact);
+        DatalevinInterop.storeCopy(resource(), dest, compact);
     }
 
     /**
@@ -1340,7 +1309,7 @@ public class KV extends HandleResource {
      * Returns the entry at the given rank.
      */
     public Object getByRank(String dbi, long rank) {
-        return ClojureRuntime.core("get-by-rank", resource(), dbi, rank);
+        return DatalevinInterop.kvGetByRank(resource(), dbi, rank);
     }
 
     /**
@@ -1361,17 +1330,14 @@ public class KV extends HandleResource {
      * Returns entries in the given key range.
      */
     public List<?> getRange(String dbi, List<?> kRange) {
-        return ResultSupport.sequence(ClojureRuntime.core("get-range",
-                                                         resource(),
-                                                         dbi,
-                                                         DatalevinForms.rangeInput(kRange)));
+        return getRangeInternal(dbi, kRange, null, null, null, null);
     }
 
     /**
      * Returns entries in the given key range.
      */
     public List<?> getRange(String dbi, RangeSpec kRange) {
-        return getRange(dbi, buildRange(kRange));
+        return getRangeInternal(dbi, kRange, null, null, null, null);
     }
 
     /**
@@ -1743,49 +1709,54 @@ public class KV extends HandleResource {
      * Returns WAL watermarks for this KV store.
      */
     public Map<?, ?> txLogWatermarks() {
-        return (Map<?, ?>) ClojureRuntime.core("txlog-watermarks", resource());
+        return (Map<?, ?>) DatalevinInterop.storeTxLogWatermarks(resource());
     }
 
     /**
      * Reads committed WAL records from {@code fromLsn}, inclusive.
      */
     public List<?> openTxLog(long fromLsn) {
-        return ResultSupport.sequence(ClojureRuntime.core("open-tx-log", resource(), fromLsn));
+        return ResultSupport.sequence(
+                DatalevinInterop.storeOpenTxLog(resource(), fromLsn, null));
     }
 
     /**
      * Reads committed WAL records in the inclusive LSN range.
      */
     public List<?> openTxLog(long fromLsn, long uptoLsn) {
-        return ResultSupport.sequence(ClojureRuntime.core("open-tx-log", resource(), fromLsn, uptoLsn));
+        return ResultSupport.sequence(
+                DatalevinInterop.storeOpenTxLog(resource(), fromLsn, uptoLsn));
     }
 
     /**
      * Creates or rotates the LMDB snapshot for this KV store.
      */
     public Map<?, ?> createSnapshot() {
-        return (Map<?, ?>) ClojureRuntime.core("create-snapshot!", resource());
+        return (Map<?, ?>) DatalevinInterop.storeCreateSnapshot(resource());
     }
 
     /**
      * Lists available LMDB snapshots for this KV store.
      */
     public List<?> listSnapshots() {
-        return ResultSupport.sequence(ClojureRuntime.core("list-snapshots", resource()));
+        return ResultSupport.sequence(
+                DatalevinInterop.storeListSnapshots(resource()));
     }
 
     /**
      * Runs WAL segment GC for this KV store.
      */
     public Map<?, ?> gcTxLogSegments() {
-        return (Map<?, ?>) ClojureRuntime.core("gc-txlog-segments!", resource());
+        return (Map<?, ?>) DatalevinInterop.storeGcTxLogSegments(
+                resource(), null);
     }
 
     /**
      * Runs WAL segment GC while retaining records from {@code retainFloorLsn}.
      */
     public Map<?, ?> gcTxLogSegments(long retainFloorLsn) {
-        return (Map<?, ?>) ClojureRuntime.core("gc-txlog-segments!", resource(), retainFloorLsn);
+        return (Map<?, ?>) DatalevinInterop.storeGcTxLogSegments(
+                resource(), retainFloorLsn);
     }
 
     /**
@@ -1799,10 +1770,7 @@ public class KV extends HandleResource {
      * Rebuilds this KV store index with options and returns this handle.
      */
     public KV reIndex(Map<?, ?> opts) {
-        Object next = ClojureRuntime.core("re-index",
-                                          resource(),
-                                          DatalevinForms.optionsInput(opts == null ? Map.of() : opts));
-        replaceResource(next);
+        DatalevinInterop.keyValueReIndex(this, opts);
         return this;
     }
 
@@ -1813,19 +1781,8 @@ public class KV extends HandleResource {
         return execJson(op, args);
     }
 
-    private static List<?> buildRange(RangeSpec range) {
-        return range == null ? null : range.build();
-    }
-
     private static Object typeArg(Object type) {
-        return DatalevinForms.typeInput(type);
-    }
-
-    private static Object typedRangeArg(Object range, Object type) {
-        if (range instanceof RangeSpec spec) {
-            return DatalevinForms.rangeInput(spec.build(), type);
-        }
-        return DatalevinForms.rangeInput((List<?>) range, type);
+        return DatalevinInterop.kvType(type);
     }
 
     private void putListItemsInternal(String listName, Object key, Object values, Object kType, Object vType) {
@@ -1870,25 +1827,16 @@ public class KV extends HandleResource {
                                    Object key,
                                    Object kType,
                                    Object vType) {
-        runVisitList(listName,
-                     ClojureFns.consumer(visitor),
-                     ClojureCodec.runtimeInput(key),
-                     typeArg(kType),
-                     typeArg(vType));
+        DatalevinInterop.kvVisitList(
+                resource(), listName, visitor, key, kType, vType);
     }
 
     private void visitListRawInternal(String listName,
                                       Consumer<RawBuffer> visitor,
                                       Object key,
                                       Object kType) {
-        ClojureRuntime.core("visit-list",
-                            resource(),
-                            listName,
-                            ClojureFns.rawBufferConsumer(visitor),
-                            ClojureCodec.runtimeInput(key),
-                            typeArg(kType),
-                            null,
-                            true);
+        DatalevinInterop.kvVisitListRaw(
+                resource(), listName, visitor, key, kType);
     }
 
     private long listCountInternal(String listName, Object key, Object kType) {
@@ -1919,31 +1867,19 @@ public class KV extends HandleResource {
         if (limit != null && limit <= 0) {
             return List.of();
         }
-        Object normalizedKType = typeArg(kType);
-        Object normalizedKRange = typedRangeArg(kRange, normalizedKType);
-        Object normalizedVType = typeArg(vType);
-        Object normalizedVRange = typedRangeArg(vRange, normalizedVType);
         if (useBoundedPage(limit, offset)) {
-            ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
-            runListRangeFnOp("visit-list-range",
-                             listName,
-                             ClojureFns.pagedEntries(normalizedOffset(offset),
-                                                     normalizedLimit(limit),
-                                                     results),
-                             normalizedKRange,
-                             normalizedKType,
-                             normalizedVRange,
-                             normalizedVType);
+            ArrayList<Object> results =
+                    new ArrayList<>(initialPageCapacity(limit));
+            Object visitor = ClojureFns.pagedEntries(
+                    normalizedOffset(offset), normalizedLimit(limit), results);
+            DatalevinInterop.visitListEntries(resource(), listName, visitor,
+                    kRange, kType, vRange, vType, false);
             return results;
         }
-        return page(ResultSupport.sequence(runListRangeOp("list-range",
-                                                         listName,
-                                                         normalizedKRange,
-                                                         normalizedKType,
-                                                         normalizedVRange,
-                                                         normalizedVType)),
-                    limit,
-                    offset);
+        return ResultSupport.sequence(runListRangeOp(
+                "list-range", listName,
+                typedRangeArg(kRange, kType), typeArg(kType),
+                typedRangeArg(vRange, vType), typeArg(vType)));
     }
 
     private long listRangeCountInternal(String listName, Object kRange, Object kType) {
@@ -1960,14 +1896,21 @@ public class KV extends HandleResource {
                                             Object vType,
                                             Integer limit,
                                             Integer offset) {
-        return runListRangeFilter(listName,
-                                  predicate,
-                                  typedRangeArg(kRange, kType),
-                                  typeArg(kType),
-                                  typedRangeArg(vRange, vType),
-                                  typeArg(vType),
-                                  limit,
-                                  offset);
+        if (limit != null && limit <= 0) {
+            return List.of();
+        }
+        if (!useBoundedPage(limit, offset)) {
+            return DatalevinInterop.kvListRangeFilter(
+                    resource(), listName, predicate,
+                    kRange, kType, vRange, vType);
+        }
+        ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
+        Object visitor = ClojureFns.pagedFilter(
+                predicate, normalizedOffset(offset), normalizedLimit(limit),
+                results);
+        DatalevinInterop.visitListEntries(resource(), listName, visitor,
+                kRange, kType, vRange, vType, false);
+        return results;
     }
 
     private List<?> listRangeFilterRawInternal(String listName,
@@ -1978,12 +1921,9 @@ public class KV extends HandleResource {
                                                Object vType,
                                                Integer limit,
                                                Integer offset) {
-        Object rows = runListRangeRawFnOp(
-                "list-range-filter", listName,
-                ClojureFns.rawKvPredicate(predicate),
-                typedRangeArg(kRange, kType), typeArg(kType),
-                typedRangeArg(vRange, vType), typeArg(vType));
-        return page(ResultSupport.sequence(rows), limit, offset);
+        List<?> rows = DatalevinInterop.kvListRangeFilterRaw(
+                resource(), listName, predicate, kRange, kType, vRange, vType);
+        return page(rows, limit, offset);
     }
 
     private List<?> listRangeKeepInternal(String listName,
@@ -1994,14 +1934,20 @@ public class KV extends HandleResource {
                                           Object vType,
                                           Integer limit,
                                           Integer offset) {
-        return runListRangeKeep(listName,
-                                fn,
-                                typedRangeArg(kRange, kType),
-                                typeArg(kType),
-                                typedRangeArg(vRange, vType),
-                                typeArg(vType),
-                                limit,
-                                offset);
+        if (limit != null && limit <= 0) {
+            return List.of();
+        }
+        if (!useBoundedPage(limit, offset)) {
+            return DatalevinInterop.kvListRangeKeep(
+                    resource(), listName, fn,
+                    kRange, kType, vRange, vType);
+        }
+        ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
+        Object visitor = ClojureFns.pagedKeep(
+                fn, normalizedOffset(offset), normalizedLimit(limit), results);
+        DatalevinInterop.visitListEntries(resource(), listName, visitor,
+                kRange, kType, vRange, vType, false);
+        return results;
     }
 
     private List<?> listRangeKeepRawInternal(String listName,
@@ -2012,11 +1958,9 @@ public class KV extends HandleResource {
                                              Object vType,
                                              Integer limit,
                                              Integer offset) {
-        Object rows = runListRangeRawFnOp(
-                "list-range-keep", listName, ClojureFns.rawKvFunction(fn),
-                typedRangeArg(kRange, kType), typeArg(kType),
-                typedRangeArg(vRange, vType), typeArg(vType));
-        return page(ResultSupport.sequence(rows), limit, offset);
+        List<?> rows = DatalevinInterop.kvListRangeKeepRaw(
+                resource(), listName, fn, kRange, kType, vRange, vType);
+        return page(rows, limit, offset);
     }
 
     private Object listRangeSomeInternal(String listName,
@@ -2025,13 +1969,8 @@ public class KV extends HandleResource {
                                          Object kType,
                                          Object vRange,
                                          Object vType) {
-        return runListRangeFnOp("list-range-some",
-                                listName,
-                                ClojureFns.biFunction(fn),
-                                typedRangeArg(kRange, kType),
-                                typeArg(kType),
-                                typedRangeArg(vRange, vType),
-                                typeArg(vType));
+        return DatalevinInterop.kvListRangeSome(
+                resource(), listName, fn, kRange, kType, vRange, vType);
     }
 
     private Object listRangeSomeRawInternal(String listName,
@@ -2040,13 +1979,8 @@ public class KV extends HandleResource {
                                             Object kType,
                                             Object vRange,
                                             Object vType) {
-        return runListRangeRawFnOp("list-range-some",
-                                   listName,
-                                   ClojureFns.rawKvFunction(fn),
-                                   typedRangeArg(kRange, kType),
-                                   typeArg(kType),
-                                   typedRangeArg(vRange, vType),
-                                   typeArg(vType));
+        return DatalevinInterop.kvListRangeSomeRaw(
+                resource(), listName, fn, kRange, kType, vRange, vType);
     }
 
     private long listRangeFilterCountInternal(String listName,
@@ -2055,11 +1989,8 @@ public class KV extends HandleResource {
                                               Object kType,
                                               Object vRange,
                                               Object vType) {
-        return ClojureCodec.javaLong(runListRangeFnOp(
-                "list-range-filter-count", listName,
-                ClojureFns.biPredicate(predicate),
-                typedRangeArg(kRange, kType), typeArg(kType),
-                typedRangeArg(vRange, vType), typeArg(vType)));
+        return DatalevinInterop.kvListRangeFilterCount(
+                resource(), listName, predicate, kRange, kType, vRange, vType);
     }
 
     private long listRangeFilterCountRawInternal(String listName,
@@ -2068,11 +1999,8 @@ public class KV extends HandleResource {
                                                  Object kType,
                                                  Object vRange,
                                                  Object vType) {
-        return ClojureCodec.javaLong(runListRangeRawFnOp(
-                "list-range-filter-count", listName,
-                ClojureFns.rawKvPredicate(predicate),
-                typedRangeArg(kRange, kType), typeArg(kType),
-                typedRangeArg(vRange, vType), typeArg(vType)));
+        return DatalevinInterop.kvListRangeFilterCountRaw(
+                resource(), listName, predicate, kRange, kType, vRange, vType);
     }
 
     private void visitListRangeInternal(String listName,
@@ -2081,13 +2009,8 @@ public class KV extends HandleResource {
                                         Object kType,
                                         Object vRange,
                                         Object vType) {
-        runListRangeFnOp("visit-list-range",
-                         listName,
-                         ClojureFns.biConsumer(visitor),
-                         typedRangeArg(kRange, kType),
-                         typeArg(kType),
-                         typedRangeArg(vRange, vType),
-                         typeArg(vType));
+        DatalevinInterop.kvVisitListRange(
+                resource(), listName, visitor, kRange, kType, vRange, vType);
     }
 
     private void visitListRangeRawInternal(String listName,
@@ -2096,13 +2019,8 @@ public class KV extends HandleResource {
                                            Object kType,
                                            Object vRange,
                                            Object vType) {
-        runListRangeRawFnOp("visit-list-range",
-                            listName,
-                            ClojureFns.rawKvConsumer(visitor),
-                            typedRangeArg(kRange, kType),
-                            typeArg(kType),
-                            typedRangeArg(vRange, vType),
-                            typeArg(vType));
+        DatalevinInterop.kvVisitListRangeRaw(
+                resource(), listName, visitor, kRange, kType, vRange, vType);
     }
 
     private void visitInternal(String dbi,
@@ -2110,11 +2028,8 @@ public class KV extends HandleResource {
                                Object kRange,
                                Object kType,
                                Object vType) {
-        runVisitRange(dbi,
-                      ClojureFns.biConsumer(visitor),
-                      typedRangeArg(kRange, kType),
-                      typeArg(kType),
-                      typeArg(vType));
+        DatalevinInterop.kvVisit(
+                resource(), dbi, visitor, kRange, kType, vType);
     }
 
     private void visitRawInternal(String dbi,
@@ -2122,37 +2037,24 @@ public class KV extends HandleResource {
                                   Object kRange,
                                   Object kType,
                                   Object vType) {
-        ClojureRuntime.core("visit",
-                            resource(),
-                            dbi,
-                            ClojureFns.rawKvConsumer(visitor),
-                            typedRangeArg(kRange, kType),
-                            typeArg(kType),
-                            typeArg(vType),
-                            true);
+        DatalevinInterop.kvVisitRaw(
+                resource(), dbi, visitor, kRange, kType, vType);
     }
 
     private void visitKeyRangeInternal(String dbi,
                                        Consumer<Object> visitor,
                                        Object kRange,
                                        Object kType) {
-        runVisitKeyRange(dbi,
-                         ClojureFns.consumer(visitor),
-                         typedRangeArg(kRange, kType),
-                         typeArg(kType));
+        DatalevinInterop.kvVisitKeyRange(
+                resource(), dbi, visitor, kRange, kType);
     }
 
     private void visitKeyRangeRawInternal(String dbi,
                                           Consumer<RawBuffer> visitor,
                                           Object kRange,
                                           Object kType) {
-        ClojureRuntime.core("visit-key-range",
-                            resource(),
-                            dbi,
-                            ClojureFns.rawBufferConsumer(visitor),
-                            typedRangeArg(kRange, kType),
-                            typeArg(kType),
-                            true);
+        DatalevinInterop.kvVisitKeyRangeRaw(
+                resource(), dbi, visitor, kRange, kType);
     }
 
     private Object listRangeFirstInternal(String listName,
@@ -2231,13 +2133,8 @@ public class KV extends HandleResource {
     }
 
     private Object getByRankInternal(String dbi, long rank, Object kType, Object vType, boolean ignoreKey) {
-        return ClojureRuntime.core("get-by-rank",
-                                  resource(),
-                                  dbi,
-                                  rank,
-                                  typeArg(kType),
-                                  typeArg(vType),
-                                  ignoreKey);
+        return DatalevinInterop.kvGetByRank(
+                resource(), dbi, rank, kType, vType, ignoreKey);
     }
 
     private List<?> getRangeInternal(String dbi,
@@ -2249,53 +2146,40 @@ public class KV extends HandleResource {
         if (limit != null && limit <= 0) {
             return List.of();
         }
-        Object normalizedKType = typeArg(kType);
-        Object normalizedVType = typeArg(vType);
-        Object normalizedKRange = typedRangeArg(kRange, normalizedKType);
         if (useBoundedPage(limit, offset)) {
-            ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
-            runVisitRange(dbi,
-                          ClojureFns.pagedEntries(normalizedOffset(offset),
-                                                  normalizedLimit(limit),
-                                                  results),
-                          normalizedKRange,
-                          normalizedKType,
-                          normalizedVType);
+            ArrayList<Object> results =
+                    new ArrayList<>(initialPageCapacity(limit));
+            Object visitor = ClojureFns.pagedEntries(
+                    normalizedOffset(offset), normalizedLimit(limit), results);
+            DatalevinInterop.visitEntries(resource(), dbi, visitor,
+                    kRange, kType, vType, false);
             return results;
         }
-        return page(ResultSupport.sequence(runGetRange(dbi,
-                                                       normalizedKRange,
-                                                       normalizedKType,
-                                                       normalizedVType)),
-                    limit,
-                    offset);
+        return ResultSupport.sequence(runGetRange(
+                dbi, typedRangeArg(kRange, kType), typeArg(kType),
+                typeArg(vType)));
     }
 
     private Object getEntryByRankInternal(String dbi, long rank, Object kType, Object vType) {
-        return getByRankInternal(dbi, rank, kType, vType, false);
+        return DatalevinInterop.kvGetEntryByRank(
+                resource(), dbi, rank, kType, vType);
     }
 
     private List<?> keyRangeInternal(String dbi, Object kRange, Object kType, Integer limit, Integer offset) {
         if (limit != null && limit <= 0) {
             return List.of();
         }
-        Object normalizedKType = typeArg(kType);
-        Object normalizedKRange = typedRangeArg(kRange, normalizedKType);
         if (useBoundedPage(limit, offset)) {
-            ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
-            runVisitKeyRange(dbi,
-                             ClojureFns.pagedValues(normalizedOffset(offset),
-                                                    normalizedLimit(limit),
-                                                    results),
-                             normalizedKRange,
-                             normalizedKType);
+            ArrayList<Object> results =
+                    new ArrayList<>(initialPageCapacity(limit));
+            Object visitor = ClojureFns.pagedValues(
+                    normalizedOffset(offset), normalizedLimit(limit), results);
+            DatalevinInterop.visitKeys(resource(), dbi, visitor,
+                    kRange, kType, false);
             return results;
         }
-        return page(ResultSupport.sequence(runKeyRange(dbi,
-                                                       normalizedKRange,
-                                                       normalizedKType)),
-                    limit,
-                    offset);
+        return ResultSupport.sequence(runKeyRange(
+                dbi, typedRangeArg(kRange, kType), typeArg(kType)));
     }
 
     private long keyRangeCountInternal(String dbi, Object kRange, Object kType) {
@@ -2331,25 +2215,6 @@ public class KV extends HandleResource {
         return new PagedListView(items, start, end - start);
     }
 
-    private void runVisitList(String listName, Object visitor, Object key, Object kType, Object vType) {
-        ClojureRuntime.core("visit-list", resource(), listName, visitor, key, kType, vType, false);
-    }
-
-    private void runVisitRange(String dbi,
-                               Object visitor,
-                               Object kRange,
-                               Object kType,
-                               Object vType) {
-        ClojureRuntime.core("visit", resource(), dbi, visitor, kRange, kType, vType, false);
-    }
-
-    private void runVisitKeyRange(String dbi,
-                                  Object visitor,
-                                  Object kRange,
-                                  Object kType) {
-        ClojureRuntime.core("visit-key-range", resource(), dbi, visitor, kRange, kType, false);
-    }
-
     private Object runListRangeOp(String op,
                                   String listName,
                                   Object kRange,
@@ -2357,98 +2222,6 @@ public class KV extends HandleResource {
                                   Object vRange,
                                   Object vType) {
         return ClojureRuntime.core(op, resource(), listName, kRange, kType, vRange, vType);
-    }
-
-    private Object runListRangeFnOp(String op,
-                                    String listName,
-                                    Object fn,
-                                    Object kRange,
-                                    Object kType,
-                                    Object vRange,
-                                    Object vType) {
-        return ClojureRuntime.core(op, resource(), listName, fn, kRange, kType, vRange, vType, false);
-    }
-
-    private Object runListRangeRawFnOp(String op,
-                                       String listName,
-                                       Object fn,
-                                       Object kRange,
-                                       Object kType,
-                                       Object vRange,
-                                       Object vType) {
-        return ClojureRuntime.core(op, resource(), listName, fn, kRange, kType, vRange, vType, true);
-    }
-
-    private List<?> runListRangeFilter(String listName,
-                                       BiPredicate<Object, Object> predicate,
-                                       Object kRange,
-                                       Object kType,
-                                       Object vRange,
-                                       Object vType,
-                                       Integer limit,
-                                       Integer offset) {
-        if (limit != null && limit <= 0) {
-            return List.of();
-        }
-        if (!useBoundedPage(limit, offset)) {
-            return page(ResultSupport.sequence(runListRangeFnOp("list-range-filter",
-                                                                listName,
-                                                                ClojureFns.biPredicate(predicate),
-                                                                kRange,
-                                                                kType,
-                                                                vRange,
-                                                                vType)),
-                        limit,
-                        offset);
-        }
-        ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
-        runListRangeFnOp("visit-list-range",
-                         listName,
-                         ClojureFns.pagedFilter(predicate,
-                                                normalizedOffset(offset),
-                                                normalizedLimit(limit),
-                                                results),
-                         kRange,
-                         kType,
-                         vRange,
-                         vType);
-        return results;
-    }
-
-    private List<?> runListRangeKeep(String listName,
-                                     BiFunction<Object, Object, ?> fn,
-                                     Object kRange,
-                                     Object kType,
-                                     Object vRange,
-                                     Object vType,
-                                     Integer limit,
-                                     Integer offset) {
-        if (limit != null && limit <= 0) {
-            return List.of();
-        }
-        if (!useBoundedPage(limit, offset)) {
-            return page(ResultSupport.sequence(runListRangeFnOp("list-range-keep",
-                                                                listName,
-                                                                ClojureFns.biFunction(fn),
-                                                                kRange,
-                                                                kType,
-                                                                vRange,
-                                                                vType)),
-                        limit,
-                        offset);
-        }
-        ArrayList<Object> results = new ArrayList<>(initialPageCapacity(limit));
-        runListRangeFnOp("visit-list-range",
-                         listName,
-                         ClojureFns.pagedKeep(fn,
-                                              normalizedOffset(offset),
-                                              normalizedLimit(limit),
-                                              results),
-                         kRange,
-                         kType,
-                         vRange,
-                         vType);
-        return results;
     }
 
     private static boolean useBoundedPage(Integer limit, Integer offset) {

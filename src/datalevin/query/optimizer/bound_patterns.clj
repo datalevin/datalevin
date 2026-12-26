@@ -812,7 +812,7 @@
                       (affordable-output-cap budget)))
               :else 0)
             cost
-            (if (pos? output)
+            (if (pos? (long output))
               (projected-pattern-materialization-cost scan rows output)
               floor)]
         (if (<= budget cost)

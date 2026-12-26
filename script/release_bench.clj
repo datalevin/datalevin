@@ -235,7 +235,7 @@
         (case suite
           "math" (math scratch)
           ("watdiv" "wdbench")
-          ((requiring-resolve 'rdf-bench.core/release!) suite db-dir)
+          ((requiring-resolve 'rdf-bench.core/release!) suite db-dir data-dir)
           "job" (job db-dir)
           "datahike" (datahike)
           "ldbc" (ldbc scratch db-dir)

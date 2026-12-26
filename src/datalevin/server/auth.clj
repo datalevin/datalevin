@@ -93,21 +93,18 @@
 (def privileged-server-option-keys
   "Server option keys that may only be set or mutated with the `::control`
   permission. Shared by the server option filter and the message handlers."
-  #{:ha-mode
-    :ha-control-plane
-    :ha-members
-    :ha-membership-hash
-    :ha-node-id
-    :ha-client-credentials
-    :ha-fencing-hook
-    :ha-clock-skew-hook
-    :runtime-opts
-    :snapshot-dir
-    :spill-opts
-    :embedding-opts
-    :embedding-domains
-    :embedding-providers
-    :embedding-domain-providers})
+  (into c/ha-local-option-keys
+        #{:ha-mode
+          :ha-control-plane
+          :ha-members
+          :ha-membership-hash
+          :runtime-opts
+          :snapshot-dir
+          :spill-opts
+          :embedding-opts
+          :embedding-domains
+          :embedding-providers
+          :embedding-domain-providers}))
 
 (defn salt
   "Generate a 16 byte salt."

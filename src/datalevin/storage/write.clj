@@ -580,7 +580,7 @@
       (if metadata
         (when (and spent?
                    (not enforce-unique?))
-          (aset metadata 0 tx-id)
+          (aset metadata 0 (long tx-id))
           (aset metadata 1 modified-ms))
         (do
           (when spent?

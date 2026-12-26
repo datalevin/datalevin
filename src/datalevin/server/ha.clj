@@ -241,26 +241,23 @@
   (dha/consensus-ha-opts store))
 
 (def ha-runtime-option-keys
-  [:ha-mode
-   :db-identity
-   :ha-node-id
-   :ha-members
-   :ha-lease-renew-ms
-   :ha-lease-timeout-ms
-   :ha-write-admission-lease-margin-ms
-   :ha-promotion-base-delay-ms
-   :ha-promotion-rank-delay-ms
-   :ha-max-promotion-lag-lsn
-   :ha-follower-max-batch-records
-   :ha-follower-target-batch-bytes
-   :ha-follower-persist-every-batches
-   :ha-follower-persist-interval-ms
-   :ha-client-credentials
-   :ha-demotion-drain-ms
-   :ha-fencing-hook
-   :ha-clock-skew-budget-ms
-   :ha-clock-skew-hook
-   :ha-control-plane])
+  (into [:ha-mode
+         :db-identity
+         :ha-members
+         :ha-lease-renew-ms
+         :ha-lease-timeout-ms
+         :ha-write-admission-lease-margin-ms
+         :ha-promotion-base-delay-ms
+         :ha-promotion-rank-delay-ms
+         :ha-max-promotion-lag-lsn
+         :ha-follower-max-batch-records
+         :ha-follower-target-batch-bytes
+         :ha-follower-persist-every-batches
+         :ha-follower-persist-interval-ms
+         :ha-demotion-drain-ms
+         :ha-clock-skew-budget-ms
+         :ha-control-plane]
+        c/ha-local-option-keys))
 
 (defn sanitize-ha-path-segment
   [x]

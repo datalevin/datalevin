@@ -18,7 +18,7 @@
    [datalevin.constants :as c]
    [datalevin.native-value :as nv]
    [datalevin.prepared]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.prepared Request]
    [java.util Collections Set WeakHashMap]
@@ -36,10 +36,7 @@
 (defn- known-ha-db-endpoint-cache
   ^ConcurrentHashMap [client]
   (locking ha-known-db-endpoints
-    (or (.get ha-known-db-endpoints client)
-        (let [cache (ConcurrentHashMap.)]
-          (.put ha-known-db-endpoints client cache)
-          cache))))
+    (u/get-or-put! ha-known-db-endpoints client (ConcurrentHashMap.))))
 
 (defn known-ha-db-endpoints
   [client db-name]
@@ -82,10 +79,8 @@
 (defn- retry-client-open-target-set
   ^Set [retry-client]
   (locking ha-retry-open-targets
-    (or (.get ha-retry-open-targets retry-client)
-        (let [targets (Collections/newSetFromMap (ConcurrentHashMap.))]
-          (.put ha-retry-open-targets retry-client targets)
-          targets))))
+    (u/get-or-put! ha-retry-open-targets retry-client
+      (Collections/newSetFromMap (ConcurrentHashMap.)))))
 
 (defn- clear-retry-client-open-targets!
   [retry-client]
@@ -110,10 +105,7 @@
   (locking client
     (check-retry-parent-open! client)
     (locking ha-retry-clients
-      (or (.get ha-retry-clients client)
-          (let [cache (ConcurrentHashMap.)]
-            (.put ha-retry-clients client cache)
-            cache)))))
+      (u/get-or-put! ha-retry-clients client (ConcurrentHashMap.)))))
 
 (defn cached-retry-client
   [client endpoint]

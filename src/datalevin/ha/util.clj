@@ -100,25 +100,13 @@
         b (long b)]
     (if (> a b) (- a b) 0)))
 
-(def ^:private ha-runtime-local-option-keys
-  [:ha-node-id
-   :ha-client-credentials
-   :ha-fencing-hook
-   :ha-clock-skew-hook])
-
-(def ^:private ha-runtime-local-control-plane-option-keys
-  [:local-peer-id
-   :raft-dir])
-
 (defn select-ha-runtime-local-opts
   "Select the node-local HA runtime config from a full HA opts map."
   [ha-opts]
-  (let [ha-opts               (or ha-opts {})
-        local-opts            (select-keys ha-opts ha-runtime-local-option-keys)
-        runtime-control-plane (some->
-                                (:ha-control-plane ha-opts)
-                                (select-keys
-                                  ha-runtime-local-control-plane-option-keys))]
+  (let [local-opts (select-keys ha-opts c/ha-local-option-keys)
+        runtime-control-plane
+        (select-keys (:ha-control-plane ha-opts)
+                     c/ha-local-control-plane-option-keys)]
     (cond-> local-opts
       (seq runtime-control-plane)
       (assoc :ha-control-plane runtime-control-plane))))
@@ -128,10 +116,8 @@
   changing the shared persisted HA configuration."
   [store-opts runtime-opts]
   (let [store-opts            (or store-opts {})
-        runtime-opts          (or runtime-opts {})
         local-runtime-opts    (select-ha-runtime-local-opts runtime-opts)
-        local-opts            (select-keys local-runtime-opts
-                                           ha-runtime-local-option-keys)
+        local-opts            (dissoc local-runtime-opts :ha-control-plane)
         runtime-control-plane (:ha-control-plane local-runtime-opts)
         store-control-plane   (:ha-control-plane store-opts)]
     (cond-> (merge store-opts local-opts)

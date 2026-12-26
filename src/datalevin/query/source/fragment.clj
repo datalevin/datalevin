@@ -30,7 +30,8 @@
    [datalevin.query.source.session :as session]
    [datalevin.query.source.site-join :as site-join]
    [datalevin.query.source.value :as value :refer [ensure!]]
-   [datalevin.spill :as spill])
+   [datalevin.spill :as spill]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
     Predicate Variable]
@@ -554,12 +555,10 @@
                              :witnesses (QueryKey$KeyMap.)
                              :bindings  (atom [])}]
                       (.put groups key g) (swap! order conj g) g))
-                witnesses (:witnesses group)
-                witness   (mapv row native-with)
+                ^QueryKey$KeyMap witnesses (:witnesses group)
+                witness                    (mapv row native-with)
                 witness-id
-                (or (.get ^QueryKey$KeyMap witnesses witness)
-                    (let [id (long (.size ^QueryKey$KeyMap witnesses))]
-                      (.put ^QueryKey$KeyMap witnesses witness id) id))
+                (u/get-or-put! witnesses witness (long (.size witnesses)))
                 values
                 (mapv
                   (fn [{:keys [variable]}]
