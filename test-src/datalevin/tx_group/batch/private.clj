@@ -214,9 +214,7 @@
                     db       (l/open-kv dir (recovery/native-options opts))
                     raw      (kv/raw-lmdb db)
                     native-lifetime
-                    (lifetime/create)
-                    _        (vswap! (i/kv-info raw) assoc :native-lifetime
-                                     native-lifetime)]
+                    (:native-lifetime @(i/kv-info raw))]
                 (try
                   (doseq [[name dbi-opts] (recovery/dbis opts)]
                     (i/open-dbi raw name dbi-opts))

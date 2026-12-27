@@ -24,6 +24,7 @@
    [datalevin.migrate :as m]
    [datalevin.tx-group.phase :as phase]
    [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.txlog.writer-lock :as writer]
    [datalevin.util :as u :refer [raise]]
@@ -483,7 +484,10 @@
                                                 :temp? temp?})
                              key-compress (assoc :key-compress key-compress)
                              val-compress (assoc :val-compress val-compress))
-            runtime        {:compat-open-lease compat-open-lease
+            ;; Every view and the shutdown hook must drain the same native
+            ;; borrowers, including on environments opened without a WAL.
+            runtime        {:native-lifetime (lifetime/create)
+                            :compat-open-lease compat-open-lease
                             :local-handle-key local-handle-key}
             info-ref       (volatile! (merge info runtime))
             scheduled-sync (volatile! nil)

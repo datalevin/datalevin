@@ -493,7 +493,10 @@
                 (if (and (seq? method)
                          (guarded (first method)))
                   (let [[method args & body] method]
-                    `(~method ~args (native-call ~'info ~@body)))
+                    ;; Preserve the public closed-handle error after teardown.
+                    `(~method ~args
+                       (i/check-ready ~(first args))
+                       (native-call ~'info ~@body)))
                   method)) methods))))
 
 (defn- assert-write-view-valid!
@@ -557,7 +560,7 @@
   (dissoc @info :compression :dbis :custom-dbis :types :custom-types-revision
           :custom-value-id
           :custom-type-cache :custom-payload-dbi-open? :runtime-opts
-          :write-groups :catalog-lock :native-lifetime :close-independent!
+          :write-groups :catalog-lock :native-lifetime
           :independent-control :local-handle-key
           :compat-open-lease :wal-writer-lock :manual-writer-lock
           :unpublished-reader-lsn :await-native-publication!))
@@ -974,8 +977,11 @@
         (assert-native-write-owner! old)
         (vreset! write-txn nil)
         (.close ^AutoCloseable old))
+      ;; The teardown owner may persist vector indexes after draining users.
+      ;; It already has exclusive use until the native environment closes.
       (let [lease (when-let [guard (:native-lifetime @info)]
-                    (lifetime/enter! guard))]
+                    (when-not (lifetime/teardown-owner? guard)
+                      (lifetime/enter! guard)))]
         (try
           (.clear kp-w)
           (.clear vp-w)
@@ -1021,10 +1027,10 @@
     (let [guard (:native-lifetime @info)]
       (if (and guard
                (not (lifetime/teardown-owner? guard)))
-        (if-let [close! (:close-independent! @info)]
-          (close!)
-          (lifetime/close! guard (or (:wal-close-timeout-ms @info) 30000)
-                           #(.close-kv this)))
+        ;; The KV wrapper drains its collector before closing the raw
+        ;; environment. Calling the collector here would re-enter this close.
+        (lifetime/close! guard (or (:wal-close-timeout-ms @info) 30000)
+                         #(.close-kv this))
         (let [dir         (env-dir this)
               dir-key     (:local-handle-key @info)
               close-error (volatile! nil)]

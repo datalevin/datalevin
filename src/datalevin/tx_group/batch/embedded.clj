@@ -445,7 +445,7 @@
         close!    #(close-collector! raw state scratch closing runtime c)
         control   (embedded-control raw state c runtime metadata hooks
                                     check! close!)]
-    (vswap! info assoc :independent-control control :close-independent! close!)
+    (vswap! info assoc :independent-control control)
     (lifecycle/register-shutdown-close! raw #(i/close-kv db))))
 
 (defn attach!
