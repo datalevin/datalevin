@@ -679,15 +679,29 @@
   [^DB db]
   (l/writing? (.-lmdb ^Store (.-store db))))
 
+(defn ^:no-doc local-db?
+  "True for a DB backed by a local store, including simulated DBs."
+  [source]
+  (and (instance? DB source)
+       (instance? Store (.-store ^DB source))))
+
 (defn ^:no-doc native-tuples?
   "Native tuple scans need a local store with no simulated datoms to merge."
-  [^DB db]
-  (and (instance? Store (.-store db))
+  [db]
+  (and (local-db? db)
        (not (pending-tx-cache? db))))
 
-(defn ^:no-doc local-ref-attr-adjacency?
-  [^DB db]
-  (instance? Store (.-store db)))
+(defn ^:no-doc indexed-attr?
+  "Allow index lookups on searchable sources unless explicitly disabled."
+  [source attr]
+  (and (-searchable? source)
+       (not (:db/noindex (get (-schema source) attr)))))
+
+(defn ^:no-doc indexed-scalar-string?
+  [props]
+  (and (= :db.type/string (:db/valueType props))
+       (not (:db/noindex props))
+       (not= :db.cardinality/many (:db/cardinality props))))
 
 (defn ^:no-doc standalone-local-kv
   "Return the KV handle when this DB is outside a local write transaction."
@@ -700,7 +714,7 @@
 
 (defn ^:no-doc ref-attr-adjacency
   [^DB db attr bound-side]
-  (when (local-ref-attr-adjacency? db)
+  (when (local-db? db)
     (s/ref-attr-adjacency (.-store db) attr bound-side)))
 
 ;; (defmethod print-method DB [^DB db, ^java.io.Writer w]

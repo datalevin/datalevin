@@ -103,9 +103,7 @@
 
 (defn validate-runtime-config!
   [info]
-  (when (:wal-shared? info)
-    (raise "Shared-WAL mode is no longer supported"
-           {:option :wal-shared? :value true}))
+  (c/validate-wal-shared! (boolean (:wal-shared? info)))
   (let [profile (durability-profile info)
         allowed #{:strict :relaxed :extra}]
     (when-not (allowed profile)

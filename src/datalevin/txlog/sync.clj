@@ -592,6 +592,16 @@
       (when (or force? @(:sync-requested? manager))
         (begin-sync-under-monitor! manager lsn)))))
 
+(defn raise-commit-timeout!
+  "Report an expired durability wait with its target LSN and timeout."
+  [lsn timeout-ms]
+  (raise "Timed out waiting for durable LSN"
+         {:type :txlog/commit-timeout :lsn lsn :timeout-ms timeout-ms}))
+
+(defn- commit-timeout?
+  [e]
+  (= :txlog/commit-timeout (:type (ex-data e))))
+
 (defn await-durable-lsn!
   ([manager lsn timeout-ms]
    (await-durable-lsn! manager lsn timeout-ms (now-ms)))
@@ -618,14 +628,7 @@
                (do
                  (.wait monitor remaining)
                  (recur deadline))
-               (raise "Timed out waiting for durable LSN"
-                             {:type :txlog/commit-timeout
-                              :lsn lsn
-                              :timeout-ms timeout-ms})))))))))
-
-(defn- commit-timeout?
-  [e]
-  (= :txlog/commit-timeout (:type (ex-data e))))
+               (raise-commit-timeout! lsn timeout-ms)))))))))
 
 (defn await-durable-or-sync-available!
   [{:keys [monitor] :as manager} lsn timeout-ms deadline-ns]
@@ -654,10 +657,7 @@
               (do
                 (.wait monitor (max 1 (quot remaining 1000000)))
                 (recur))
-              (raise "Timed out waiting for durable LSN"
-                              {:type :txlog/commit-timeout
-                               :lsn lsn
-                               :timeout-ms timeout-ms}))))))))
+              (raise-commit-timeout! lsn timeout-ms))))))))
 
 (defn await-durable-retry-window!
   [sync-manager lsn wait-ms]

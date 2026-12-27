@@ -23,7 +23,6 @@
    [datalevin.storage :as storage])
   (:import
    [datalevin.db DB]
-   [datalevin.storage Store]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
@@ -568,9 +567,7 @@
   [{:keys [database] :as component} steps estimates step-type]
   (when (and (seq estimates)
              (< 1 (count steps))
-             (instance? DB database)
-             (instance? Store (.-store ^DB database))
-             (not (db/pending-tx-cache? database)))
+             (db/native-tuples? database))
     (let [last-step (peek steps)
           hash?     (= :hash-join (step-type last-step))
           terminal  (if hash?
@@ -613,8 +610,7 @@
 (defn alternatives
   "Enumerate suffixes without any other component consumers."
   [database steps estimates step-type]
-  (when (and (instance? DB database)
-             (instance? Store (.-store ^DB database)))
+  (when (db/local-db? database)
     (db/with-read-view
       database
       #(component-alternatives {:database database :rows (volatile! {})}

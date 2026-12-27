@@ -12,6 +12,7 @@
   (:require
    [datalevin.util :refer [raise]]
    [datalevin.built-ins :as built-ins]
+   [datalevin.db :as db]
    [datalevin.constants :as c]
    [datalevin.interface :refer [doc-count]]
    [datalevin.query.access :as access]
@@ -19,8 +20,7 @@
    [datalevin.query.access.ranked :as ranked]
    [datalevin.search :as search])
   (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]))
+   [datalevin.db DB]))
 
 (defn- display-width
   [display]
@@ -71,8 +71,7 @@
     (let [source (:source-value spec)
           request
           (when (and (empty? (:requires spec))
-                     (instance? DB source)
-                     (instance? Store (.-store ^DB source)))
+                     (db/local-db? source))
             (some-> (ranked/request source spec built-ins/fulltext-request)
                     (update :domains vec)))]
       (if (and request

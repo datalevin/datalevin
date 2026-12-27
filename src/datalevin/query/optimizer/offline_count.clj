@@ -16,14 +16,12 @@
    [datalevin.query.optimizer.count-anchor :as anchor]
    [datalevin.query.optimizer.count-bitmap :as bitmap]
    [datalevin.query.optimizer.count-bridge :as bridge]
-   [datalevin.query.view :as view]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as plan]
-   [datalevin.query.plan.terminal :as terminal])
-  (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]))
+   [datalevin.query.plan.terminal :as terminal]
+   [datalevin.query.shape :as shape]
+   [datalevin.query.view :as view]))
 
 (defn assignment-query
   "Count the named assignments produced by :where. A narrower projection
@@ -58,8 +56,7 @@
                              [e (anchor/scalar-node-vars schema e node)]))
                    nodes)]
     (when (every? some? (vals vars))
-      (let [shared (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v)))
-                         (frequencies (mapcat val vars)))]
+      (let [shared (shape/shared-vars (frequencies (mapcat val vars)))]
         ;; The bitmap chain needs two entity keys and leaves just one
         ;; fact. A bridge needs both endpoints plus the connector. Neither
         ;; can be an anchor with at least two independent scalar leaves.
@@ -142,10 +139,8 @@
   ([database graph steps estimates]
    (plan database graph steps estimates nil))
   ([database graph steps estimates scans]
-   (if (and (instance? DB database)
-            (instance? Store (.-store ^DB database))
-            (not (db/writing? database))
-            (not (db/pending-tx-cache? database)))
+   (if (and (db/native-tuples? database)
+            (not (db/writing? database)))
      (db/with-read-view
        database #(compare-plans database graph steps estimates scans true))
      (compare-plans database graph steps estimates nil false))))

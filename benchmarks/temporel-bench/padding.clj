@@ -1,4 +1,4 @@
-;; clojure -J-Xmx8g -J-Dclojure.compiler.direct-linking=true -M padding.clj
+;; clojure -M:padding
 (require
  '[datalevin.core :as d]
  '[datalevin.query :as q]

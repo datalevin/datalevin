@@ -190,21 +190,10 @@
   (in->rel
     ([binding coll] (in->rel binding coll timeout/*deadline*))
     ([binding coll deadline]
-     (cond
-       (not (u/seqable? coll))
-       (raise "Cannot bind value " coll " to tuple " (dp/source binding)
-              {:error :query/binding, :value coll,
-               :binding (dp/source binding)})
-
-       (< (count coll) (count (:bindings binding)))
-       (raise "Not enough elements in a collection " coll " to bind tuple "
-              (dp/source binding)
-              {:error :query/binding, :value coll,
-               :binding (dp/source binding)})
-
-       :else
+     (let [bindings (:bindings binding)]
+       (binding/check-tuple-value! binding coll (count bindings))
        (reduce #(j/hash-join %1 %2 deadline)
-               (map #(in->rel %1 %2 deadline) (:bindings binding) coll))))))
+               (map #(in->rel %1 %2 deadline) bindings coll))))))
 
 (defn- refresh-query-schemas
   [{:keys [sources] :as context}]

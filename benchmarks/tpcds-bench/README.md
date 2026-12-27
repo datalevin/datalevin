@@ -73,10 +73,10 @@ minima have the same ordering in all three engines.
 
 ```sh
 createdb --template=template0 --locale=C dsb
-clojure -J-Xmx5g -X:dev:load :engine :datalevin
-clojure -J-Xmx5g -X:dev:load :engine :sqlite
-clojure -X:dev:load :engine :postgres
-clojure -J-Xmx5g -X:dev:verify
+clojure -J-Xmx5g -X:load :engine :datalevin
+clojure -J-Xmx5g -X:load :engine :sqlite
+clojure -X:load :engine :postgres
+clojure -J-Xmx5g -X:verify
 ```
 
 Datalevin and SQLite default to `db/sf1/datalevin` and `db/sf1/sqlite.db`.
@@ -100,9 +100,9 @@ scripts/verify-regression.sh
 ## Measure
 
 ```sh
-clojure -J-Xmx5g -X:dev:bench :engine :datalevin > datalevin.csv
-clojure -J-Xmx5g -X:dev:bench :engine :sqlite > sqlite.csv
-clojure -X:dev:bench :engine :postgres > postgres.csv
+clojure -J-Xmx5g -X:bench :engine :datalevin > datalevin.csv
+clojure -J-Xmx5g -X:bench :engine :sqlite > sqlite.csv
+clojure -X:bench :engine :postgres > postgres.csv
 ```
 
 Each command runs one complete warmup pass and one measured pass by default.

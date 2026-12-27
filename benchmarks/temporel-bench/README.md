@@ -105,7 +105,7 @@ aggregate rule heads.
 ## Fixed window count
 
 ```sh
-clojure -J-Xmx8g -J-Dclojure.compiler.direct-linking=true -M padding.clj
+clojure -M:padding
 ```
 
 The control runs WIN-SUM on the same first 512 positions in three stores

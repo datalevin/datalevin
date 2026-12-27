@@ -18,8 +18,6 @@
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout])
   (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -57,8 +55,7 @@
   depend on the matched entity. Its bag cardinality does not need joined rows."
   [db steps step-type]
   (when (and (< 2 (count steps))
-             (instance? DB db)
-             (instance? Store (.-store ^DB db)))
+             (db/local-db? db))
     (let [merge-step (peek steps)
           link       (peek (pop steps))
           attrs-v    (:attrs-v merge-step)

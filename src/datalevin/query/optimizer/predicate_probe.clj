@@ -20,8 +20,6 @@
    [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.query.predicate :as qpred])
   (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]
    [java.nio.charset StandardCharsets]))
 
 (defn- entity-merge-on?
@@ -67,8 +65,7 @@
 
 (defn- posting-lookup
   [database tgt-steps attr]
-  (when (and (instance? DB database)
-             (instance? Store (:store database))
+  (when (and (db/local-db? database)
              (= 2 (count tgt-steps)))
     (let [[init merge-step] tgt-steps]
       (when (and (not= attr (:attr init))

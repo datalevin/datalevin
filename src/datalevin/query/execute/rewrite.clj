@@ -337,9 +337,10 @@
                     select (qresolve/-call-fn ctx (r/prod-rel)
                                               (first call) (rest call))
                     rows   (vec (select (object-array 0)))
-                    where  (reduce (fn [forms {:keys [index columns]}]
-                                     (assoc forms index (into [source] columns)))
-                                   (get-in ctx [:parsed-q :qorig-where]) group)]
+                    where
+                    (reduce (fn [forms {:keys [index columns]}]
+                              (assoc forms index (into [source] columns)))
+                            (get-in ctx [:parsed-q :qorig-where]) group)]
                 (when qe/*explain*
                   (vswap! qe/*explain* update :shared-independent-relations
                           (fnil conj []) {:rows (count rows)

@@ -38,11 +38,6 @@
   [captured current]
   (plan/current? captured (:schema current) (:opts current)))
 
-(defn- literal-vector?
-  [value]
-  (or (identical? clojure.lang.PersistentVector (class value))
-      (identical? clojure.lang.APersistentVector$SubVector (class value))))
-
 (defn- literal-list?
   [value]
   (or (identical? clojure.lang.PersistentList (class value))
@@ -61,7 +56,7 @@
                       (metadata-literal? child))
                true (reduced false)))
            true value))
-    (or (literal-vector? value) (literal-list? value)
+    (or (plan/literal-vector? value) (literal-list? value)
         (identical? clojure.lang.PersistentHashSet (class value)))
     (and (metadata-literal? (meta value))
          (every? metadata-literal? value))
@@ -134,7 +129,7 @@
                      {:error :prepared/parameter-container}))))
       nil)
 
-    (or (plan/plain-map? value) (literal-vector? value))
+    (or (plan/plain-map? value) (plan/literal-vector? value))
     (when-let [children (substitutions value parameters)]
       (substitute value children))
 
@@ -175,7 +170,7 @@
   (let [source          (if (instance? WriteOp source) (:source source) source)
 
         _
-        (when-not (or (plan/plain-map? source) (literal-vector? source))
+        (when-not (or (plan/plain-map? source) (plan/literal-vector? source))
           (throw
             (ex-info
               "A prepared transaction operation must be a map or vector"
@@ -407,7 +402,7 @@
   "Compose immutable operations. A batch repeats this program for every input
   row; its length is independent of the number of execution rows."
   [ctx operations {:keys [batch?]}]
-  (when-not (and (literal-vector? operations)
+  (when-not (and (plan/literal-vector? operations)
                  (seq operations))
     (throw
       (ex-info "A prepared transaction requires a nonempty operation vector"
@@ -850,7 +845,7 @@
 (defn- automatic-container?
   [forms]
   (or (identical? FastList (class forms))
-      (and (identical? clojure.lang.PersistentVector (class forms))
+      (and (plan/plain-vector? forms)
            (nil? (meta forms)))))
 
 (defn- automatic-first
@@ -870,12 +865,6 @@
                                    (neg? id) :blind))
         (string? e)        :blind))))
 
-(defn- automatic-add? [row]
-  (and (identical? clojure.lang.PersistentVector (class row))
-       (nil? (meta row))
-       (= 4 (count row))
-       (identical? :db/add (nth row 0))))
-
 (defn automatic-key
   "Describe only an eager first row's operation/attribute layout. Values are
   excluded from hashing, and the binder proves the remaining rows match."
@@ -889,7 +878,7 @@
         (when (> (count row) (if (contains? row :db/id) 1 0))
           [:map kind (vec (keys row))]))
 
-      (automatic-add? row)
+      (plan/plain-add-form? row)
       (let [attr   (nth row 2)
             entity (nth row 1)]
         (when (and (keyword? attr)
@@ -897,7 +886,7 @@
                    (pos? (.longValue ^Long entity))
                    (or (= 1 (count forms))
                        (let [second-row (nth forms 1)]
-                         (and (automatic-add? second-row)
+                         (and (plan/plain-add-form? second-row)
                               (= attr (nth second-row 2))))))
           [:add attr])))))
 
@@ -921,10 +910,7 @@
                      (= kind (automatic-map-kind row)))))
     (let [attr (nth key 1)]
       (fn [row]
-        (and (identical? clojure.lang.PersistentVector (class row))
-             (nil? (meta row))
-             (= 4 (count row))
-             (identical? :db/add (nth row 0))
+        (and (plan/plain-add-form? row)
              (= attr (nth row 2)))))))
 
 ;; Constructed only for eligible schema fields. The cached descriptors and

@@ -738,15 +738,19 @@
              {:option k})
     k))
 
+(defn ^:no-doc validate-wal-shared!
+  "Accept only false for the retired :wal-shared? option."
+  [value]
+  (when-not (false? value)
+    (raise "Shared-WAL mode is no longer supported"
+           {:option :wal-shared? :value value})))
+
 (defn ^:no-doc canonicalize-wal-opts
   [opts]
   (reduce-kv
    (fn [m k v]
      (if (= k :wal-shared?)
-       (if (false? v)
-         m
-         (raise "Shared-WAL mode is no longer supported"
-                {:option k :value v}))
+       (do (validate-wal-shared! v) m)
        (assoc m (canonical-wal-option-key k) v)))
    {}
    (or opts {})))

@@ -1368,9 +1368,9 @@
       (catch Throwable e
         (when @handle
           (try (.closePrepared ^Env (.-env lmdb) @handle)
-               (catch Throwable cleanup (.addSuppressed e cleanup))))
-        (when lease (.close ^java.lang.AutoCloseable lease))
-        (throw e)))))
+               (catch Throwable cleanup (u/suppress! e cleanup))))
+        (u/close-on-failure
+          e #(when lease (.close ^java.lang.AutoCloseable lease)))))))
 
 (defn copy-prepared!
   "Write payload bytes from exactly the prepared snapshot. Does not close it."

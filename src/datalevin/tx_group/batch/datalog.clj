@@ -13,7 +13,8 @@
    [datalevin.lmdb :as l]
    [datalevin.storage :as s]
    [datalevin.tx-group.batch :as batch]
-   [datalevin.tx-group.batch.embedded :as embedded])
+   [datalevin.tx-group.batch.embedded :as embedded]
+   [datalevin.util :as u])
   (:import
    [datalevin.db DB TxReport]
    [datalevin.datom Datom]
@@ -418,8 +419,7 @@
         ;; state for the next inner request. Rebuild from accepted datoms.
         (try (txcommon/restore-preparation! txcommon/*batch-prepare* tx-db)
              (catch Throwable restore-error
-               (when-not (identical? t restore-error)
-                 (.addSuppressed t restore-error))))
+               (u/suppress! t restore-error)))
         (reset! conn before)
         (throw t))
       (finally

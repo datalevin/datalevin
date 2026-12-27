@@ -73,15 +73,15 @@ data/graphs/csv/raw/composite-merged-fk/
 Load and audit it:
 
 ```bash
-clj -M -m ldbc-snb-bench.core load data/
-clj -M -m ldbc-snb-bench.audit
+clj -M:load data/
+clj -M:audit
 ```
 
 Use an alternate database location for loading and benchmarking with
 `--db PATH`:
 
 ```bash
-clj -M -m ldbc-snb-bench.core load --db /tmp/ldbc-sf1 data/
+clj -M:load --db /tmp/ldbc-sf1 data/
 clj -M:bench --db /tmp/ldbc-sf1 IS1
 ```
 

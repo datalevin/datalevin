@@ -1337,6 +1337,20 @@
       :remaining        (when tuples? (seq initial-es))
       :root-boundaries? (boolean tuples?)})))
 
+(defmacro ^:private continue-tx-step
+  "Return a retry or final report, otherwise recur on the live cursor."
+  [step remaining prefix]
+  `(let [result# ~step]
+     (cond
+       (instance? TxRetry result#) result#
+       (instance? TxStep result#)
+       (recur (.-report ^TxStep result#) (.-entities ^TxStep result#)
+              ~remaining ~prefix)
+       (map? result#) result#
+       :else
+       (let [[report# entities#] result#]
+         (recur report# entities# ~remaining ~prefix)))))
+
 (defn resume-tx-attempt
   "Resume the exact live cursor and owned state within the same writer attempt.
   Restart report/input are separate anchors. Handoff does not initialize
@@ -1417,19 +1431,10 @@
                      remaining prefix)))
 
           (sequential? entity)
-          (let [result (execute-operation-form
-                         initial-report report entity entities initial-es
-                         tx-time
-                         context ordinary?)]
-            (cond
-              (instance? TxRetry result) result
-              (instance? TxStep result)
-              (recur (.-report ^TxStep result)
-                     (.-entities ^TxStep result) remaining prefix)
-              (map? result)              result
-              :else
-              (let [[report' es'] result]
-                (recur report' es' remaining prefix))))
+          (continue-tx-step
+            (execute-operation-form initial-report report entity entities
+                                    initial-es tx-time context ordinary?)
+            remaining prefix)
 
           (instance? ResolvedTuple entity)
           (recur (transact-resolved-tuple report schema store-opts entity
@@ -1460,18 +1465,10 @@
               (recur result entities remaining prefix)))
 
           (instance? BoundOperation entity)
-          (let [result (execute-bound-operation
-                         initial-report report entity entities initial-es
-                         tx-time context)]
-            (cond
-              (instance? TxRetry result) result
-              (instance? TxStep result)
-              (recur (.-report ^TxStep result) (.-entities ^TxStep result)
-                     remaining prefix)
-              (map? result)              result
-              :else
-              (let [[report' es'] result]
-                (recur report' es' remaining prefix))))
+          (continue-tx-step
+            (execute-bound-operation initial-report report entity entities
+                                     initial-es tx-time context)
+            remaining prefix)
 
           (instance? BoundMap entity)
           (let [^BoundMap entity entity
@@ -1486,15 +1483,7 @@
                     initial-report report db (.-data entity) entities initial-es
                     tx-time (.-resolution entity) context
                     (.-syntax-checked? entity)))]
-            (cond
-              (instance? TxRetry result) result
-              (instance? TxStep result)
-              (recur (.-report ^TxStep result)
-                     (.-entities ^TxStep result) remaining prefix)
-              (map? result)              result
-              :else
-              (let [[report' es'] result] (recur report' es' remaining
-                                                 prefix))))
+            (continue-tx-step result remaining prefix))
 
           :else
           (vld/validate-tx-entity-type entity))))))
@@ -1511,9 +1500,8 @@
 
 (defn- ordinary-form-flags
   [ctx infos entity implicit-ids?]
-  (let [t      (class entity)
-        plain? (plan/plain-map? entity)]
-    (if (or plain? (identical? t clojure.lang.PersistentVector))
+  (let [plain? (plan/plain-map? entity)]
+    (if (or plain? (plan/plain-vector? entity))
       (shared/ordinary-addition-flags
         ctx infos entity implicit-ids?
         (and plain?
@@ -1929,7 +1917,7 @@
    (prepare-and-transact-tx-data initial-report initial-es tx-time ctx false))
   ([initial-report initial-es tx-time ctx program]
    (let [preflight?
-         (and (identical? clojure.lang.PersistentVector (class initial-es))
+         (and (plan/plain-vector? initial-es)
               (not (::runtime/value-tempids initial-report)))
          ordinary
          (when (and preflight?

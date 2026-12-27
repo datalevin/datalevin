@@ -44,6 +44,34 @@
      (or (identical? clojure.lang.PersistentArrayMap class#)
          (identical? clojure.lang.PersistentHashMap class#))))
 
+(definline plain-vector?
+  "Recognize the exact PersistentVector class, regardless of metadata."
+  [value]
+  `(identical? clojure.lang.PersistentVector (class ~value)))
+
+(defn literal-vector?
+  "Literal data and prepared definitions also admit built-in subvectors."
+  [value]
+  (or (plain-vector? value)
+      (identical? clojure.lang.APersistentVector$SubVector (class value))))
+
+(definline plain-forms?
+  "Recognize a nonempty, unannotated vector without inspecting its elements."
+  [forms]
+  `(let [forms# ~forms]
+     (and (plain-vector? forms#)
+          (nil? (meta forms#))
+          (pos? (count forms#)))))
+
+(definline plain-add-form?
+  "Recognize an unannotated four-element :db/add before checking operands."
+  [form]
+  `(let [form# ~form]
+     (and (plain-vector? form#)
+          (nil? (meta form#))
+          (= 4 (count form#))
+          (identical? :db/add (nth form# 0)))))
+
 (definline current?
   "Compare a captured preparation context with the current schema and options."
   [captured schema opts]

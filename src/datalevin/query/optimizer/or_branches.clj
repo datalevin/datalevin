@@ -45,7 +45,6 @@
                   (filterv #(and (not= entity %)
                                  (not (bound %))) vars))]
     (when (and (= 'or-join op)
-               (instance? DB database)
                (db/native-tuples? database)
                (= :db.type/ref (get-in (db/-schema database)
                                        [attr :db/valueType]))
@@ -167,8 +166,7 @@
                    (not-any? #(and (= e (first %))
                                    (= a (second %))) others))
           (let [taken  (shape/collect-vars parsed)
-                v      (first (remove taken (map #(symbol (str "?__point" %))
-                                                 (range))))
+                v      (shape/fresh-var taken "?__point")
                 values (vec (distinct (map #(nth % 2) arms)))
                 where  (conj (assoc forms i [e a v]) [(list 'in v values)])]
             {:attr a :values values :original parsed

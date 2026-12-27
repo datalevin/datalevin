@@ -90,9 +90,7 @@
                     (let [source-sym (dp/source-symbol
                                        (:source parsed-clause))]
                       (when-let [source (get sources source-sym)]
-                        (when (and (db/-searchable? source)
-                                   (not (get-in (db/-schema source)
-                                                [(:value attr) :db/noindex])))
+                        (when (db/indexed-attr? source (:value attr))
                           (let [pattern (qresolve/resolve-pattern-lookup-refs
                                           source
                                           (shape/pattern-form orig-clause))]

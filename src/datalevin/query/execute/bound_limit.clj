@@ -122,9 +122,7 @@
   [parsed inputs run? planned!]
   (when (and *enabled?* (:qlimit parsed))
     (when-let [{:keys [db steps] :as shape} (planner/shape parsed inputs)]
-      (when (and (instance? DB db)
-                 (instance? Store (.-store ^DB db))
-                 (not (db/pending-tx-cache? db)))
+      (when (db/native-tuples? db)
         (let [kv (.-lmdb ^Store (.-store ^DB db))]
           (when-not (l/writing? kv)
             (l/with-read-txn [rtx kv :reader]

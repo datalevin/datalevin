@@ -522,9 +522,7 @@
 (defn compile-blind-candidate
   [ctx forms {:keys [allow-small-unique? check-unique-avs?]
               :or   {check-unique-avs? true}} binding?]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
-             (nil? (meta forms))
-             (pos? (count forms)))
+  (when (plan/plain-forms? forms)
     (let [literal-proof (when binding? (volatile! true))]
       (if-let [^BlindTemplate template
                (compile-blind-template ctx forms

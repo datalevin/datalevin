@@ -277,4 +277,13 @@
            ["408/filter" '[:find ?e :in $ % :where (kind ?e ?k) [(= ?k "A")]]
             [rules]]
            ["408/single" '[:find ?e :in $ % :where (kind ?e "A")]
-            [[(first rules)]]]])))))
+            [[(first rules)]]]]))
+      (examples
+        {:n {:db/valueType :db.type/bigint}}
+        [{:n 1} {:n 5} {:n 9223372036854775808N}]
+        [["409/literal" '[:find ?e :where [?e :n 5]] [] {:answer #{[2]}}]
+         ["409/input" '[:find ?e :in $ ?n :where [?e :n ?n]]
+          [9223372036854775808N] {:answer #{[3]}}]
+         ["409/predicates" '[:find ?e :where [?e :n ?v]
+                             [(> ?v 2N)] [(in ?v [1 5 6])]]
+          [] {:answer #{[2]}}]]))))

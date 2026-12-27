@@ -209,6 +209,21 @@
       (walk clause)
       @vars)))
 
+(defn shared-vars
+  "Return variables owned by multiple groups, given their group counts."
+  [counts]
+  (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) counts))
+
+(defn fresh-var
+  "Choose the first unused numbered variable, starting at zero."
+  ([taken prefix] (fresh-var taken prefix ""))
+  ([taken prefix suffix]
+   (loop [i 0]
+     (let [v (symbol (str prefix i suffix))]
+       (if (contains? taken v)
+         (recur (inc i))
+         v)))))
+
 (defn collect-fn-arg-vars
   "Collect variables read by query function arguments. Collection literals
   are constants, while lists are evaluated as nested function calls."

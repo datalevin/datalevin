@@ -165,8 +165,7 @@
           (try
             (cl/close-client client)
             (catch Throwable cleanup-error
-              (when-not (identical? t cleanup-error)
-                (.addSuppressed t cleanup-error)))))
+              (u/suppress! t cleanup-error))))
         (throw t)))))
 
 (defn reset-chatty-kv-stats!

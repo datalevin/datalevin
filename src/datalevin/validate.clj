@@ -754,8 +754,7 @@
              {:option k :value v})
 
       (= k :wal-shared?)
-      (when-not (false? v)
-        (raise "Shared-WAL mode is no longer supported" {:option k :value v}))
+      (c/validate-wal-shared! v)
 
       (contains? c/ha-local-option-keys k)
       (raise (str "Option " k " is node-local HA runtime config and cannot "

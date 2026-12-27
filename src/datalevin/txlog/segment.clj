@@ -161,23 +161,20 @@
   (when-let [[_ sid] (re-matches prepared-segment-pattern file-name)]
     (Long/parseLong sid)))
 
-(defn segment-files
-  [dir]
-  (->> (or (u/list-files dir) [])
+(defn- list-segment-files
+  [dir parse-id]
+  (->> (u/list-files dir)
        (keep (fn [^File f]
-               (when-let [sid (parse-segment-id (.getName f))]
+               (when-let [sid (parse-id (.getName f))]
                  {:id sid :file f})))
        (sort-by :id)
        vec))
 
-(defn prepared-segment-files
-  [dir]
-  (->> (or (u/list-files dir) [])
-       (keep (fn [^File f]
-               (when-let [sid (parse-prepared-segment-id (.getName f))]
-                 {:id sid :file f})))
-       (sort-by :id)
-       vec))
+(defn segment-files [dir]
+  (list-segment-files dir parse-segment-id))
+
+(defn prepared-segment-files [dir]
+  (list-segment-files dir parse-prepared-segment-id))
 
 (defn write-fully!
   [^FileChannel ch ^ByteBuffer bf]

@@ -358,7 +358,7 @@
 
 (defn- admit-isolated-scalars
   [db forms]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
+  (when (and (txplan/plain-vector? forms)
              (pos? (count forms))
              (nil? (l/explicit-transaction-timeout))
              (db/standalone-local-kv db)

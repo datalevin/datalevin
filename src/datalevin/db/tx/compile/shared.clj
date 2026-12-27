@@ -332,7 +332,7 @@
    (ordinary-addition-flags ctx nil entity implicit-ids? private-tempid?))
   ([ctx infos entity implicit-ids? private-tempid?]
    (when (and (or (plan/plain-map? entity)
-                  (identical? clojure.lang.PersistentVector (class entity)))
+                  (plan/plain-vector? entity))
               (nil? (meta entity)))
      (if (map? entity)
        (let [e         (:db/id entity)
@@ -369,7 +369,7 @@
   [ctx infos form]
   (if (some? (ordinary-addition-flags ctx infos form true false))
     :ordinary
-    (when (or (identical? clojure.lang.PersistentVector (class form))
+    (when (or (plan/plain-vector? form)
               (identical? Datom (class form))
               (not (instance? clojure.lang.IMeta form))
               (and (plan/plain-map? form)
@@ -485,13 +485,8 @@
 
 (defn literal-many-values?
   [value]
-  (or (identical? clojure.lang.PersistentVector (class value))
+  (or (plan/plain-vector? value)
       (identical? clojure.lang.PersistentHashSet (class value))))
-
-(defn plain-tuple? [value]
-  (and (identical? clojure.lang.PersistentVector (class value))
-       (nil? (meta value))
-       (pos? (count value))))
 
 (defn tuple-components-ready?
   "Check arity and visit each component using the route's value proofs."
@@ -514,7 +509,7 @@
   "Prove tuple components can retain their original representation."
   [^AttrInfo info value]
   (when-let [types (.-mixed-tuple-types info)]
-    (when (plain-tuple? value)
+    (when (plan/plain-forms? value)
       (let [homogeneous? (= 1 (count types))
             unique?      (:db/unique (.-props info))]
         (try
@@ -541,7 +536,7 @@
 (defn literal-scalar-alias?
   [value]
   (or (keyword? value)
-      (and (identical? clojure.lang.PersistentVector (class value))
+      (and (plan/plain-vector? value)
            (nil? (meta value))
            (= 2 (count value))
            (keyword? (nth value 0))

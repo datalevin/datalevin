@@ -8,7 +8,9 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.server.resources
-  "Resource ownership during server initialization and cleanup.")
+  "Resource ownership during server initialization and cleanup."
+  (:require
+   [datalevin.util :as u]))
 
 (defn close-suppressing!
   "Attempt cleanup without replacing the original failure."
@@ -16,8 +18,7 @@
   (try
     (close!)
     (catch Throwable cleanup-error
-      (when-not (identical? failure cleanup-error)
-        (.addSuppressed failure cleanup-error)))))
+      (u/suppress! failure cleanup-error))))
 
 (defn with-acquired
   "Call f with (own! resource close!). On failure, close acquired resources
@@ -38,7 +39,8 @@
   [cleanups]
   (let [failure (volatile! nil)]
     (doseq [close! cleanups]
-      (if-let [t @failure]
-        (close-suppressing! t close!)
-        (try (close!) (catch Throwable t (vreset! failure t)))))
+      (try
+        (close!)
+        (catch Throwable t
+          (u/record-failure! failure t))))
     (when-let [t @failure] (throw t))))

@@ -28,7 +28,7 @@
   (try
     (i/abort-transact store)
     (catch Throwable abort-error
-      (.addSuppressed ^Throwable primary abort-error))))
+      (u/suppress! primary abort-error))))
 
 (defn- adopt-reader!
   [before final-db store]

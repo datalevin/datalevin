@@ -1,0 +1,11 @@
+{:paths ["src"]
+ :deps {datalevin/datalevin {:local/root "../.."}
+        org.apache.jena/jena-tdb2 {:mvn/version "5.4.0"}}
+ :aliases
+ {:prepare {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
+            :main-opts ["-m" "rdf-bench.prepare"]}
+  :bench {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
+          :main-opts ["-m" "rdf-bench.core"]}
+  :test  {:extra-paths ["test"]
+          :jvm-opts ["@../datalevin.jvmopts"]
+          :main-opts ["-m" "rdf-bench.core-test"]}}}

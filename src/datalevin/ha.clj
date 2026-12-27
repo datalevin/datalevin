@@ -570,7 +570,8 @@
 
 (defn ha-write-message? [{:keys [type]}] (cmd/ha-write? type))
 
-(defn- ha-write-rejection
+(defn ha-write-rejection
+  "Build a write rejection with the leader first among retry endpoints."
   [db-name m details]
   (let [owner-node-id  (:ha-authority-owner-node-id m)
         owner-endpoint (or (get-in m [:ha-authority-lease :leader-endpoint])

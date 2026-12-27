@@ -1526,11 +1526,7 @@
   Native initializations use the existing planner and the explicit controlled
   storage boundary within the caller's pinned views."
   [runtime compilation input-columns input-tuples snapshots prepared-input]
-  (ensure! (and (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id])))
-           :execution)
+  (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
   (let [runtime      (:runtime compilation)
         compiled     (:compiled compilation)
         root         (:root-region compiled)
@@ -1604,11 +1600,7 @@
   ([runtime compilation input-columns input-tuples]
    (compile! runtime compilation input-columns input-tuples {}))
   ([runtime compilation input-columns input-tuples snapshots]
-   (ensure! (and (identical? (:control runtime)
-                             (get-in compilation [:runtime :control]))
-                 (= (:query-id runtime) (get-in compilation
-                                                [:runtime :query-id])))
-            :execution)
+   (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
    (try (compile-program! runtime compilation input-columns input-tuples
                           snapshots nil)
         (catch Throwable e (fail-program! (:runtime compilation) compilation
@@ -1619,9 +1611,7 @@
   Return an owned internal Relation; public result shaping runs before cleanup."
   [runtime program]
   (ensure! (and (instance? Program program)
-                (identical? (:control runtime)
-                            (get-in program [:runtime :control]))
-                (= (:query-id runtime) (get-in program [:runtime :query-id]))
+                (rt/same-query? runtime (:runtime program))
                 (= :planned @(get-in program [:compilation :state]))
                 (compare-and-set! (:state program) :ready :running))
            :execution)
@@ -1727,9 +1717,7 @@
   sessions."
   [runtime program]
   (ensure! (and (instance? Program program)
-                (identical? (:control runtime)
-                            (get-in program [:runtime :control]))
-                (= (:query-id runtime) (get-in program [:runtime :query-id])))
+                (rt/same-query? runtime (:runtime program)))
            :execution)
   (try
    (let [rel    (execute! runtime program)
@@ -1742,11 +1730,7 @@
   "Compile and finish a captured query inside native read views pinned for the
   entire invocation. No borrowed native context may escape this callback."
   [runtime compilation input-columns input-tuples]
-  (ensure! (and (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id])))
-           :execution)
+  (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
   (try
     (native/with-views (filter db/db? (keep :native (:entries compilation)))
       (fn [snapshots]
@@ -2074,7 +2058,7 @@
         (try (close)
              (catch Throwable e
                (if-let [error @primary]
-                 (.addSuppressed ^Throwable error e)
+                 (u/suppress! error e)
                  (let [error     (rt/redacted-error child :close e)
                        cancelled (try (control/check-active! (:control child))
                                    nil

@@ -12,6 +12,7 @@
   (:require
    [datalevin.inline :as inl]
    [datalevin.kv :as kv]
+   [datalevin.kv.txlog :as kvtx]
    [datalevin.lmdb :as l]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.secondary-index :as si]
@@ -22,7 +23,6 @@
    [datalevin.bits :as b]
    [datalevin.interface :as i]
    [datalevin.txlog :as txlog]
-   [datalevin.txlog.codec :as tcodec]
    [datalevin.txlog.recovery :as trec]
    [clojure.string :as s]
    [taoensso.nippy :as nippy])
@@ -230,10 +230,7 @@
   ;; An enclosing writer has only staged these rows. Abort it even if
   ;; the caller catches the exception. Cleanup restores the shared graph.
   (when (l/writing? lmdb)
-    (try
-      (i/abort-transact-kv lmdb)
-      (catch Throwable t (.addSuppressed ^Throwable cause t)))
-    (throw cause))
+    (u/close-on-failure cause #(i/abort-transact-kv lmdb)))
   (let [ex (ex-info "Txn-log vector apply failed after LMDB commit"
                     (merge {:type :txn/commit-unknown
                             :operation operation}
@@ -247,34 +244,6 @@
   (when (and (txn-log-enabled? lmdb)
              (fn? *wal-vector-apply-failpoint*))
     (*wal-vector-apply-failpoint* operation context)))
-
-(defn- decode-marker-slot-safe
-  [slot]
-  (when (bytes? slot)
-    (try
-      (tcodec/decode-commit-marker-slot-bytes slot)
-      (catch Exception _
-        nil))))
-
-(defn- marker-applied-lsn
-  [lmdb]
-  (let [slot-a (decode-marker-slot-safe
-                (i/get-value lmdb c/kv-info c/wal-marker-a
-                             :keyword :bytes))
-        slot-b (decode-marker-slot-safe
-                (i/get-value lmdb c/kv-info c/wal-marker-b
-                             :keyword :bytes))
-        curr   (cond
-                 (and slot-a
-                      slot-b)
-                 (if (>= ^long (:revision slot-a)
-                         ^long (:revision slot-b))
-                   slot-a
-                   slot-b)
-                 slot-a slot-a
-                 slot-b slot-b
-                 :else nil)]
-    (long (or (:applied-lsn curr) 0))))
 
 (defn- txlog-state-next-lsn
   [lmdb]
@@ -290,14 +259,13 @@
 (defn- txn-log-next-lsn
   [lmdb]
   (when (txn-log-enabled? lmdb)
-    (let [state-next  (txlog-state-next-lsn lmdb)
-          marker-next (unchecked-add (long (marker-applied-lsn lmdb)) 1)]
-      (long (or state-next marker-next 1)))))
+    (or (txlog-state-next-lsn lmdb)
+        (unchecked-inc (long (kvtx/commit-marker-applied-lsn lmdb))))))
 
 (defn- txn-log-applied-lsn
   [lmdb]
   (when (txn-log-enabled? lmdb)
-    (long (marker-applied-lsn lmdb))))
+    (kvtx/commit-marker-applied-lsn lmdb)))
 
 (defn- meta-map
   [v]

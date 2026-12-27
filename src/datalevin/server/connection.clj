@@ -138,18 +138,20 @@
         (when (or (= Long/MIN_VALUE deadline) (>= (System/nanoTime) deadline))
           (timeout! key :read))))))
 
+(defn- end-deadline! [key ^AtomicLong ref kind]
+  (let [deadline (.getAndSet ref 0)]
+    (when (or (= Long/MIN_VALUE deadline)
+              (and (not (zero? deadline))
+                   (>= (System/nanoTime) deadline)))
+      (.set ref Long/MIN_VALUE)
+      (timeout! key kind))))
+
 (defn end-read!
   "Stop a frame's read deadline before running its handler. Execution time
   does not consume the next frame's read allowance."
   [key]
   (when-let [^Lease lease (lease key)]
-    (let [^AtomicLong ref (.-read-deadline lease)
-          deadline        (.getAndSet ref 0)]
-      (when (or (= Long/MIN_VALUE deadline)
-                (and (not (zero? deadline))
-                     (>= (System/nanoTime) deadline)))
-        (.set ref Long/MIN_VALUE)
-        (timeout! key :read)))))
+    (end-deadline! key (.-read-deadline lease) :read)))
 
 (defn begin-write!
   "Start one absolute response deadline. Nested writes share the outer deadline;
@@ -168,13 +170,7 @@
   "Finish a response without reviving a connection closed by the watchdog."
   [key]
   (when-let [^Lease lease (lease key)]
-    (let [^AtomicLong ref (.-write-deadline lease)
-          deadline        (.getAndSet ref 0)]
-      (when (or (= Long/MIN_VALUE deadline)
-                (and (not (zero? deadline))
-                     (>= (System/nanoTime) deadline)))
-        (.set ref Long/MIN_VALUE)
-        (timeout! key :write)))))
+    (end-deadline! key (.-write-deadline lease) :write)))
 
 (defmacro with-write
   "Bound an entire response, including buffer growth and all copy-out frames."

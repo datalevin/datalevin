@@ -441,7 +441,7 @@
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
-;; Windows also reserves aliases with extensions and superscript ¹/²/³ digits.
+;; Windows reserves aliases with extensions and superscript ¹/²/³ digits.
 ;; https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
 (def ^:private windows-device-name
   #"(?i)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\..*)?")

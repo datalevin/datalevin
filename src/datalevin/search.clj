@@ -203,11 +203,11 @@
                   (catch Throwable t#
                     ;; A standalone mutation can fail before/after its one-shot
                     ;; write; an enclosing writer restores on native cleanup.
-                    (when-not rtx#
-                      (try (l/restore-transaction-state! state# lmdb#)
-                           (catch Throwable cleanup#
-                             (.addSuppressed t# cleanup#))))
-                    (throw t#)))))))))
+                    (if rtx#
+                      (throw t#)
+                      (u/close-on-failure
+                        t# (fn [] (l/restore-transaction-state!
+                                    state# lmdb#))))))))))))
 
 (deftype SearchEngine [lmdb
                        analyzer

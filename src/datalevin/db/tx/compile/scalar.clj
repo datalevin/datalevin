@@ -222,17 +222,12 @@
   "Recognize inert materialized literal forms without schema reads or scratch.
   The caller may carry this structural proof into compile-tx."
   [forms]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
-             (nil? (meta forms))
-             (pos? (count forms)))
+  (when (plan/plain-forms? forms)
     (loop [i           0
            operations? true]
       (if (< i (count forms))
         (let [form (nth forms i)]
-          (when (or (and (identical? clojure.lang.PersistentVector (class form))
-                         (nil? (meta form))
-                         (= 4 (count form))
-                         (identical? :db/add (nth form 0))
+          (when (or (and (plan/plain-add-form? form)
                          (positive-literal-id? (nth form 1)))
                     (and (plan/plain-map? form)
                          (nil? (meta form))

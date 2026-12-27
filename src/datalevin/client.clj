@@ -153,9 +153,7 @@
             (try
               (.close ch)
               (catch Throwable t
-                (when selector
-                  (cr/cleanup-after-failure! t #(.close selector)))
-                (throw t)))
+                (u/close-on-failure t #(when selector (.close selector)))))
             (when selector (.close selector))
             (finally
               (vreset! read-selector nil)
@@ -211,11 +209,9 @@
        (->Connection ch (long receive-time-out)
                      (bf/allocate-buffer c/+buffer-size+))
        (catch Throwable t
-         (cr/cleanup-after-failure! t #(try (.close ch)
-                                         (finally
-                                           (connection/clear-wire-options!
-                                             ch))))
-         (throw t))))))
+         (u/close-on-failure
+           t #(try (.close ch)
+                   (finally (connection/clear-wire-options! ch)))))))))
 
 (defn- set-client-id
   [conn client-id wire-options]
@@ -319,8 +315,7 @@
       (set-client-id conn (.-client-id pool) (.-wire-options pool))
       conn
       (catch Throwable t
-        (cr/cleanup-after-failure! t #(close conn))
-        (throw t)))))
+        (u/close-on-failure t #(close conn))))))
 
 (defn- replace-pool-connection
   [^ConnectionPool pool ^ConnectionSlot slot conn]
@@ -701,11 +696,10 @@
     (try
       (initialize! (vreset! client (make-client)))
       (catch Throwable t
-        (cr/cleanup-after-failure!
+        (u/close-on-failure
           t #(if-let [client @client]
                (.disposeClient ^IClientInternals client)
-               (close-pool pool)))
-        (throw t)))))
+               (close-pool pool)))))))
 
 (defn- open-replacement-pool!
   [^Client client observed-pool]
@@ -1297,8 +1291,8 @@
           (catch Throwable t
             ;; Never return an unconfirmed reader to the pool.
             (cr/cleanup-after-failure! t #(close connection))
-            (if-let [^Throwable primary @failure]
-              (when-not (identical? primary t) (.addSuppressed primary t))
+            (if-let [primary @failure]
+              (u/suppress! primary t)
               (throw t)))
           (finally (release-connection pool connection)))))))
 

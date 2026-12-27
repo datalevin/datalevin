@@ -29,6 +29,27 @@
    [java.util.concurrent.atomic AtomicBoolean]
    [org.bytedeco.javacpp IntPointer]))
 
+(defn- create-dbi!
+  "Create the DBI and its metadata under the same commit guard. The writer
+  needs cleanup even when the native open fails before returning a handle."
+  [lmdb write-txn dbi-name flags opts]
+  (let [opened (volatile! nil)]
+    (i/open-transact-kv lmdb)
+    (try
+      (let [dbi (Dbi/open ^Txn (iter/rtx-txn @write-txn) dbi-name
+                          (buffer/kv-flags flags))]
+        (vreset! opened dbi)
+        (transact-kv lmdb [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
+                                    [:keyword :string])])
+        (let [status (i/close-transact-kv lmdb)]
+          (when-not (= :committed status)
+            (raise "DBI creation transaction did not commit"
+                   {:dbi dbi-name :status status})))
+        dbi)
+      (catch Throwable e
+        (when @write-txn (l/abort-open-transaction-kv! lmdb e))
+        (u/close-on-failure e #(when-let [^Dbi dbi @opened] (.close dbi)))))))
+
 (defn open-dbi!
   "Open a DBI and install its persistent and process-local metadata."
   [lmdb ^Env env info ^HashMap dbis write-txn k-comp v-comp dbi-name
@@ -110,33 +131,7 @@
               dbi      (if (and (not raw-existing?)
                                 (not raw?)
                                 (not= existing-opts opts))
-                         ;; Create the native DBI and persist its metadata in
-                         ;; one write transaction, so the HA commit guard
-                         ;; fences the catalog change and a rejection rolls
-                         ;; the DBI back out of the environment instead of
-                         ;; leaking a native handle.
-                         (do
-                           (i/open-transact-kv lmdb)
-                           (let [native-dbi (Dbi/open
-                                              ^Txn (iter/rtx-txn @write-txn)
-                                              dbi-name (buffer/kv-flags flags))]
-                             (try
-                               (transact-kv
-                                 lmdb [(l/kv-tx :put c/kv-info
-                                                [:dbis dbi-name] opts
-                                                [:keyword :string])])
-                               (let [status (i/close-transact-kv lmdb)]
-                                 (when-not (= :committed status)
-                                   (raise
-                                     "DBI creation transaction did not commit"
-                                     {:dbi dbi-name :status status}))
-                                 native-dbi)
-                               (catch Throwable e
-                                 (when (some? @write-txn)
-                                   (i/abort-transact-kv lmdb)
-                                   (i/close-transact-kv lmdb))
-                                 (.close native-dbi)
-                                 (throw e)))))
+                         (create-dbi! lmdb write-txn dbi-name flags opts)
                          (cond
                            ;; Persisted slots were registered at startup.
                            ;; Wrap the slot on the active reader. Opening a

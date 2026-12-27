@@ -155,6 +155,23 @@
     (into #{} (mapcat filter-variables) (:clauses clause))
     (contract/variables clause)))
 
+(defn root-entity-predicate
+  "Match a source and entity against root patterns. Build a lookup set
+  only when multiple sites can reuse it."
+  [patterns sites]
+  (when (seq sites)
+    (if (next sites)
+      (let [entities (into #{}
+                           (map (fn [{:keys [source-symbol terms]}]
+                                  [source-symbol (first terms)]))
+                           patterns)]
+        (fn [source entity]
+          (contains? entities [source entity])))
+      (fn [source entity]
+        (some #(and (= source (:source-symbol %))
+                    (= entity (first (:terms %))))
+              patterns)))))
+
 (defn absence-clause
   "The :absence clause for a negation site whose body is one fact on an
   entity the root region reads from the same source, or nil."
@@ -306,21 +323,7 @@
                         (:patterns root))
         root-vars (into #{} (mapcat contract/variables) patterns)
         root-entity?
-        (when (seq sites)
-          (if (next sites)
-            (let [entities (into #{}
-                                 (map
-                                   (fn
-                                     [{:keys [source-symbol
-                                              terms]}]
-                                    [source-symbol (first terms)]))
-                                 patterns)]
-              (fn [source entity]
-                (contains? entities [source entity])))
-            (fn [source entity]
-              (some #(and (= source (:source-symbol %))
-                          (= entity (first (:terms %))))
-                    patterns))))
+        (root-entity-predicate patterns sites)
         optional  (optional-projections compiled sources root-vars root-entity?)
         sites     (if (seq optional)
                     (let [consumed (into #{} (mapcat :sites) optional)]
@@ -569,7 +572,8 @@
   (let [compilation (named-entries compilation)
         provider    (get-in compilation [:entries 0 :source])]
     (when (or (inl/implements-protocol? source/IRelationalQuerySource provider)
-              (inl/implements-protocol? source/IRelationalWindowSource provider))
+              (inl/implements-protocol?
+                source/IRelationalWindowSource provider))
       (when-let [request (request compilation
                                   (cond-> input
                                     (:delegate-distinct? runtime)
@@ -966,9 +970,10 @@
   "Plan an engine-owned window in an acquired group."
   [runtime group request parsed]
   (let [provider (get-in group [:entries 0 :source])]
-    (when (and (inl/implements-protocol? source/IRelationalWindowSource provider)
-               (inl/implements-protocol? source/IRelationalQuerySession
-                                         (:session group)))
+    (when (and (inl/implements-protocol?
+                 source/IRelationalWindowSource provider)
+               (inl/implements-protocol?
+                 source/IRelationalQuerySession (:session group)))
       (scoped-plan! runtime group request parsed
                     #(source/-plan-relational-window provider request)))))
 
@@ -1029,10 +1034,10 @@
                     (>= (long @requests) needed)
                     (pos? budget)
                     (if sample?
-                      (inl/implements-protocol? source/IRelationalFanoutSession
-                                                session)
-                      (inl/implements-protocol? source/IRelationalEstimateSession
-                                                session)))
+                      (inl/implements-protocol?
+                        source/IRelationalFanoutSession session)
+                      (inl/implements-protocol?
+                        source/IRelationalEstimateSession session)))
            (let [start (System/nanoTime)]
              (vreset! requests (- (long @requests) needed))
              (try

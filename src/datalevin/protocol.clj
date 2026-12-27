@@ -199,15 +199,11 @@
 (defn read-nippy-bf
   "Read one Nippy value from the buffer, with legacy header fallback."
   [^ByteBuffer bf]
-  (let [allowlist (b/serialization-allowlist)]
-    (try
-      (if (and nv/*wire-native-value*
-               (identical? allowlist nippy/*thaw-serializable-allowlist*))
-        (thaw-nippy-bf bf)
-        (context/with-wire-bindings :thaw allowlist
-          (thaw-nippy-bf bf)))
-      (catch Exception e
-        (throw (or (nv/decoding-error e) e))))))
+  (try
+    (b/with-thaw-allowlist [nv/*wire-native-value* context/with-wire-bindings]
+      (thaw-nippy-bf bf))
+    (catch Exception e
+      (throw (or (nv/decoding-error e) e)))))
 
 (defn read-transit-bf
   "Read from a ByteBuffer containing transit+json encoded bytes,
@@ -225,14 +221,8 @@
 (defn write-nippy-bf
   "Write a Clojure value as nippy encoded bytes into a ByteBuffer"
   [^ByteBuffer bf v]
-  (when (instance? java.lang.Class v)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (b/serialization-allowlist)]
-    (if (and nv/*wire-native-value*
-             (identical? allowlist nippy/*freeze-serializable-allowlist*))
-      (freeze-nippy-bf bf v)
-      (context/with-wire-bindings :freeze allowlist
-        (freeze-nippy-bf bf v)))))
+  (b/with-freeze-allowlist v [nv/*wire-native-value* context/with-wire-bindings]
+    (freeze-nippy-bf bf v)))
 
 (defn write-transit-bf
   "Write a Clojure value as transit+json encoded bytes into a ByteBuffer"
@@ -598,7 +588,8 @@
      (loop []
        (let [^ByteBuffer buffer @buffer-v]
          (when-not (try
-                     (write-message-owned ch buffer msg wire-opts timeout-ms before-send!)
+                     (write-message-owned ch buffer msg wire-opts
+                                          timeout-ms before-send!)
                      true
                      (catch BufferOverflowException e
                        (when (= Integer/MAX_VALUE (.capacity buffer))

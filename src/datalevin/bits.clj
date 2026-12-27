@@ -101,15 +101,38 @@
     (into nippy/*thaw-serializable-allowlist* c/*data-serializable-classes*)
     nippy/*thaw-serializable-allowlist*))
 
+(defn- allowlist-form
+  [mode [wire-active? with-wire] form]
+  (let [policy    (case mode
+                    :freeze `nippy/*freeze-serializable-allowlist*
+                    :thaw   `nippy/*thaw-serializable-allowlist*)
+        allowlist (gensym "allowlist")
+        same?     `(identical? ~allowlist ~policy)]
+    `(let [~allowlist (serialization-allowlist)]
+       (if ~(if with-wire `(and ~wire-active? ~same?) same?)
+         ~form
+         ~(if with-wire
+            `(~with-wire ~mode ~allowlist ~form)
+            `(binding [~policy ~allowlist] ~form))))))
+
+(defmacro with-freeze-allowlist
+  "Reject Class values and freeze under the effective allowlist.
+  Wire callers supply [wire-active? with-wire-bindings] to bind both together."
+  ([value form] `(with-freeze-allowlist ~value nil ~form))
+  ([value wire form]
+   `(do
+      (when (instance? Class ~value)
+        (raise "Unfreezable type: java.lang.Class" {}))
+      ~(allowlist-form :freeze wire form))))
+
+(defmacro with-thaw-allowlist
+  "Thaw under the effective allowlist, optionally using the wire bindings."
+  ([form] (allowlist-form :thaw nil form))
+  ([wire form] (allowlist-form :thaw wire form)))
+
 (defn serialize ^bytes
   [x]
-  (when (instance? java.lang.Class x)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)]
-    (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-      (nippy/fast-freeze x)
-      (binding [nippy/*freeze-serializable-allowlist* allowlist]
-        (nippy/fast-freeze x)))))
+  (with-freeze-allowlist x (nippy/fast-freeze x)))
 
 (defn- native-decoding-error?
   [e]
@@ -139,11 +162,7 @@
 (defn deserialize
   "Deserialize from bytes. "
   [^bytes bs]
-  (let [allowlist (serialization-allowlist)]
-    (if (identical? allowlist nippy/*thaw-serializable-allowlist*)
-      (deserialize* bs)
-      (binding [nippy/*thaw-serializable-allowlist* allowlist]
-        (deserialize* bs)))))
+  (with-thaw-allowlist (deserialize* bs)))
 
 ;; bitmap
 
@@ -305,14 +324,8 @@
   "Serialize directly into a ByteBuffer using the same bytes as serialize.
   Preserves the caller's native-value context and isolates the value's cache."
   [^ByteBuffer bb x]
-  (when (instance? java.lang.Class x)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)]
-    (nippy/with-cache
-      (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-        (freeze-to-bb! bb x)
-        (binding [nippy/*freeze-serializable-allowlist* allowlist]
-          (freeze-to-bb! bb x))))))
+  (with-freeze-allowlist x
+    (nippy/with-cache (freeze-to-bb! bb x))))
 
 (defn- deserialize-bf*
   [^ByteBuffer bb]
@@ -330,13 +343,9 @@
   "Deserialize the remaining bytes, with legacy Nippy header fallback.
   Consumes the entire buffer before its transaction or cursor can be reused."
   [^ByteBuffer bb]
-  (let [limit     (.limit bb)
-        allowlist (serialization-allowlist)]
+  (let [limit (.limit bb)]
     (try
-      (if (identical? allowlist nippy/*thaw-serializable-allowlist*)
-        (deserialize-bf* bb)
-        (binding [nippy/*thaw-serializable-allowlist* allowlist]
-          (deserialize-bf* bb)))
+      (with-thaw-allowlist (deserialize-bf* bb))
       (finally (.position bb limit)))))
 
 (defn acquire-serialized-bf
@@ -655,9 +664,15 @@
     :db.value/sysMax c/max-bytes
     (serialize v)))
 
+(defn bigint-key
+  "Use the stored representation for integer probes. Converting a fractional
+  bound with biginteger would silently truncate it to a different key."
+  [v]
+  (if (integer? v) (biginteger v) v))
+
 (defn- bigint-bytes
   [v]
-  (wrap-extrema v c/min-bytes c/max-bytes (encode-bigint v)))
+  (wrap-extrema v c/min-bytes c/max-bytes (encode-bigint (bigint-key v))))
 
 (defn- bigdec-bytes
   [v]
@@ -1117,27 +1132,21 @@
 
 (defn- data-avg
   [aid value]
-  (when (instance? java.lang.Class value)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)
-        write     (fn [bb dout_]
-                    (nippy-io/write-typed+meta value bb dout_)
-                    true)
-        finish    (fn [^ByteBuffer bb]
-                    (let [n (.position bb)]
-                      (if (<= n c/+val-bytes-wo-hdr+)
-                        (BufOps/avgBytes (int aid) bb c/separator c/false-value)
-                        (EncodedGiant.
-                          (Arrays/copyOfRange (.array bb) (.arrayOffset bb)
-                                              (+ (.arrayOffset bb) n))))))]
+  (let [write  (fn [bb dout_]
+                 (nippy-io/write-typed+meta value bb dout_)
+                 true)
+        finish (fn [^ByteBuffer bb]
+                 (let [n (.position bb)]
+                   (if (<= n c/+val-bytes-wo-hdr+)
+                     (BufOps/avgBytes (int aid) bb c/separator c/false-value)
+                     (EncodedGiant.
+                       (Arrays/copyOfRange (.array bb) (.arrayOffset bb)
+                                           (+ (.arrayOffset bb) n))))))]
     ;; Use fast-freeze's writer, cache scope and growing buffer. Its finalizer
     ;; runs only after encoding settles, so custom writers are never replayed
     ;; merely to switch from inline framing to giant construction.
-    (nippy/with-cache
-      (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-        (nippy-io/with-bb 512 write finish)
-        (binding [nippy/*freeze-serializable-allowlist* allowlist]
-          (nippy-io/with-bb 512 write finish))))))
+    (with-freeze-allowlist value
+      (nippy/with-cache (nippy-io/with-bb 512 write finish)))))
 
 (defn- utf8-encoder
   ^BufOps$Utf8Encoder [^objects context]

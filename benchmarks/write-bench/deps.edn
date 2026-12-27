@@ -11,42 +11,24 @@
          }
 
  :aliases {:dev     {:extra-paths ["target/classes"]
-                     :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                   "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                   "--enable-native-access=ALL-UNNAMED"
-                                   "-Dclojure.compiler.direct-linking=true"]}
-           :suite   {:jvm-opts   ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"
-                                  "-Dclojure.compiler.direct-linking=true"]
+                     :jvm-opts    ["@../datalevin.jvmopts"]}
+           :suite   {:jvm-opts   ["@../datalevin.jvmopts"]
                      :ns-default datalevin-bench.core
                      :exec-fn    suite}
            :test    {:extra-paths ["test"]
                      :extra-deps  {org.clojure/test.check
                                    {:mvn/version "1.1.3"}}
-                     :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                   "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                   "--enable-native-access=ALL-UNNAMED"
-                                   "-Dclojure.compiler.direct-linking=true"]
+                     :jvm-opts    ["@../datalevin.jvmopts"]
                      :main-opts   ["-m" "datalevin-bench.test-runner"]}
-           :write   {:jvm-opts   ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"
-                                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "-Dclojure.compiler.direct-linking=true"]
+           :write   {:jvm-opts   ["@../datalevin.jvmopts"]
                      :main-opts  ["-m" "datalevin-bench.core"]
                      :ns-default datalevin-bench.core
                      :exec-fn    write}
-           :mixed   {:jvm-opts   ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"
-                                  "-Dclojure.compiler.direct-linking=true"]
+           :mixed   {:jvm-opts   ["@../datalevin.jvmopts"]
                      :main-opts  ["-m" "datalevin-bench.core"]
                      :ns-default datalevin-bench.core
                      :exec-fn    mixed}
-           :dl-init {:jvm-opts   ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"
-                                  "-Dclojure.compiler.direct-linking=true"]
+           :dl-init {:jvm-opts   ["@../datalevin.jvmopts"]
                      :main-opts  ["-m" "datalevin-bench.core"]
                      :ns-default datalevin-bench.core
                      :exec-fn    dl-init}

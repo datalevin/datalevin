@@ -166,7 +166,7 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
 
   (println "\n\n[ Running DSB query tests ]\n")
-  (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/tpcds-bench")
 
   (println "\n\n[ Checking RDF benchmarks ]\n")
   (sh "python3" "-B" "-m" "unittest" "test_prepare"
@@ -241,7 +241,7 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (sh "clojure" "-M:test" :dir "benchmarks/temporel-bench")
 
   (println "\n\n[ Running YCSB benchmark tests ]\n")
-  (sh "clojure" "-M:jvm:test" :dir "benchmarks/ycsb-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/ycsb-bench")
 
   (println "\n\n[ Running write benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/write-bench")

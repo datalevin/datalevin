@@ -609,38 +609,11 @@
              (= :leader (:ha-role m))
              (udf-readiness-required? m)
              (false? (:udf-ready? m)))
-    (let [owner-node-id  (:ha-authority-owner-node-id m)
-          owner-endpoint (or (get-in m [:ha-authority-lease :leader-endpoint])
-                             (some->> (:ha-members m)
-                                      (filter #(= owner-node-id
-                                                  (:node-id %)))
-                                      first
-                                      :endpoint))
-          ordered-endpoints
-          (into []
-                (comp
-                 (map :endpoint)
-                 (remove nil?)
-                 (remove s/blank?))
-                (sort-by :node-id (:ha-members m)))
-          retry-endpoints
-          (->> (cond-> []
-                 (and (string? owner-endpoint)
-                      (not (s/blank? owner-endpoint)))
-                 (conj owner-endpoint)
-                 :always
-                 (into ordered-endpoints))
-               distinct
-               vec)]
-      {:error                        :ha/write-rejected
-       :reason                       :udf-not-ready
-       :retryable?                   false
-       :db-name                      db-name
-       :ha-role                      (:ha-role m)
-       :ha-retry-endpoints           retry-endpoints
-       :ha-authoritative-leader-endpoint owner-endpoint
-       :ha-authoritative-leader-node-id owner-node-id
-       :udf-missing                  (:udf-missing m)})))
+    (dha/ha-write-rejection db-name m
+                            {:reason      :udf-not-ready
+                             :retryable?  false
+                             :ha-role     (:ha-role m)
+                             :udf-missing (:udf-missing m)})))
 
 (def ^:private udf-admission-exempt-write-types
   #{:txlog-update-snapshot-floor!
@@ -1803,8 +1776,7 @@
               (.set running false)
               (.countDown ^CountDownLatch (:event-loop-stop execution))
               (reset! lifecycle :stopped)
-              (resources/close-suppressing! t #(shutdown-server! server))
-              (throw t))))))))
+              (u/close-on-failure t #(shutdown-server! server)))))))))
 
 (defn- close-reopened-dbs!
   [^ConcurrentHashMap dbs]

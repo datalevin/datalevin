@@ -421,8 +421,7 @@
   different input order unobservable."
   [database in-cols steps]
   (when (and (<= 1 (count steps) 2)
-             (instance? DB database)
-             (instance? Store (.-store ^DB database)))
+             (db/local-db? database))
     (let [store ^Store (.-store ^DB database)
           pool  (.-column-pool store)
           init  (first steps)
@@ -490,9 +489,7 @@
   "Choose an indexed initialization for an already selected hash join."
   [database {:keys [in-cols tgt-steps tgt-size posting-target]}]
   (when (and c/hash-join-batched-probes?
-             (instance? DB database)
-             (instance? Store (.-store ^DB database))
-             (not (db/pending-tx-cache? database)))
+             (db/native-tuples? database))
     (if posting-target
       posting-target
       (when (and (>= (long tgt-size) (long c/hash-join-min-input-size))

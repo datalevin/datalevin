@@ -24,7 +24,6 @@
    [datalevin.storage.columns :as columns]
    [datalevin.util :refer [raise]])
   (:import
-   [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.utl QueryKey$KeyAccumulator]
    [java.util AbstractCollection Collection Collections List]
@@ -144,9 +143,7 @@
   ([database init refs] (column-keys database init refs nil))
   ([database {:keys [attr val]} refs explain]
    (when (and refs
-              (instance? DB database)
-              (instance? Store (:store database))
-              (not (db/pending-tx-cache? database))
+              (db/native-tuples? database)
               (not (db/writing? database)))
      (let [^Store store (:store database)
            pool         (.-column-pool store)]

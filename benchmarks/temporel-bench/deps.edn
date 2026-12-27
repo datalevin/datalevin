@@ -1,14 +1,17 @@
 {:paths ["src"]
  :deps {datalevin/datalevin {:local/root "../.."}}
  :aliases
- {:bench {:jvm-opts ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+ {:bench {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
           :main-opts ["-m" "temporel-bench.core"]}
+  :padding {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
+            :main-opts ["padding.clj"]}
   :compare
   {:extra-deps {org.duckdb/duckdb_jdbc {:mvn/version "2.0.1.0"}
                 local/openrulebench    {:local/root "../openrulebench"}}
-   :jvm-opts   ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+   :jvm-opts   ["@../datalevin.jvmopts" "-Xmx8g"]
    :main-opts  ["-m" "temporel-bench.compare"]}
   :check {:extra-paths ["test"]
           :main-opts ["-m" "temporel-bench.compare-test"]}
-  :test  {:extra-paths ["test"]
+  :test  {:jvm-opts ["@../datalevin.jvmopts"]
+          :extra-paths ["test"]
           :main-opts ["-m" "temporel-bench.core-test"]}}}

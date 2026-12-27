@@ -19,11 +19,19 @@
   [#403](https://github.com/datalevin/datalevin/issues/403).
 - [Datalog] exclude rows equal to a strict lower bound when splitting a
   parallel index scan [#404](https://github.com/datalevin/datalevin/issues/404).
+- [Datalog] keep all matching rows when combining `in` with a range comparison,
+  another `in`, or `not-in` on the same variable
+  [#405](https://github.com/datalevin/datalevin/issues/405).
 - [Datalog] join relations through a ready function binding before evaluating
   a predicate over their Cartesian product
   [#406](https://github.com/datalevin/datalevin/issues/406).
+- [Datalog] check rule arity
+  [#407](https://github.com/datalevin/datalevin/issues/407) [Thx @AnshulDesai].
 - [Datalog] allow constants and scalar inputs to constrain function results
   in rule calls [#408](https://github.com/datalevin/datalevin/issues/408).
+- [Datalog] accept integer literals and Clojure `BigInt` values in queries
+  against `:db.type/bigint` attributes
+  [#409](https://github.com/datalevin/datalevin/issues/409).
 
 ### Changed
 - [Datalog] removed background sampler, collecting during txn instead.
@@ -34,7 +42,7 @@
 - [Datalog] port applicable fixes from Datascript up to 1.8.1.
 - [Datalog] invariants and property based test suites to generalize regression
   tests for query bug fixes.
-- [Bench] add Datahike, WatDiv and WDbench benchmarks.
+- [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)
 

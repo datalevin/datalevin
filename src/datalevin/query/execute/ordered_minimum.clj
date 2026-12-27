@@ -143,9 +143,7 @@
 
 (defn- native-reader
   [database]
-  (when (and (instance? DB database)
-             (instance? Store (.-store ^DB database))
-             (not (db/pending-tx-cache? database)))
+  (when (db/native-tuples? database)
     (let [kv (.-lmdb ^Store (.-store ^DB database))]
       (when-not (l/writing? kv) kv))))
 

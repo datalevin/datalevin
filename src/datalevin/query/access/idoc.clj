@@ -11,6 +11,7 @@
   "Complete unordered access paths for indexed-document matches."
   (:require
    [datalevin.built-ins :as built-ins]
+   [datalevin.db :as db]
    [datalevin.constants :as c]
    [datalevin.idoc :as idoc]
    [datalevin.interface :refer [schema]]
@@ -105,8 +106,7 @@
     (let [source (:source-value spec)]
       (if (and (empty? (:requires spec))
                (= 3 (get-in spec [:projection :source-width]))
-               (instance? DB source)
-               (instance? Store (.-store ^DB source)))
+               (db/local-db? source))
         (let [^Store store (.-store ^DB source)
               indices      (st/store-idoc-indices store)
               args         (function/resolve-arguments spec)]

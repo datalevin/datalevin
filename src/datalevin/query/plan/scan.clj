@@ -251,9 +251,7 @@
                                      (count values)))
       (let [lmdb  (.-lmdb ^Store (:store db))
             props (get (db/-schema db) attr)]
-        (when (and (= :db.type/string (:db/valueType props))
-                   (not (:db/noindex props))
-                   (not= :db.cardinality/many (:db/cardinality props)))
+        (when (db/indexed-scalar-string? props)
           (let [ids   (LongHashSet. (int entries))
                 index (int entity)
                 visit (fn [^ByteBuffer row]

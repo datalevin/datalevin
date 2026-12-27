@@ -127,11 +127,6 @@
                 :else               m))
             {} (map vector in arguments))))
 
-(defn- fresh
-  [taken i]
-  (first (remove taken (map #(symbol (str "?__partial" i "_" %))
-                            (range)))))
-
 (defn- side
   "The single source whose one entity carries every aggregated variable."
   [where descriptors aggregated]
@@ -186,12 +181,8 @@
     (fn [clause {:keys [params body]}]
       (let [i      (vreset! n (inc (long @n)))
             bound  (zipmap params (rest clause))
-            fresh  (fn [v]
-                     (let [suffix (subs (name v) 1)]
-                       (first
-                         (remove taken
-                                 (map #(symbol (str prefix i "_" % "_" suffix))
-                                      (range))))))
+            stem   (str prefix i "_")
+            fresh  #(shape/fresh-var taken stem (str "_" (subs (name %) 1)))
             rename (rule/renamer bound fresh)]
         (mapv (partial rule/substitute-vars rename) body)))))
 
@@ -319,8 +310,9 @@
                        (every? (fn [[op v]] (or (= 'count op) (decimal? v)))
                                aggregates))
               (let [taken    (into (vars qm) (keys sources))
-                    partials (vec (map-indexed (fn [i _] (fresh taken i))
-                                               aggregates))
+                    partials (mapv #(shape/fresh-var
+                                      taken (str "?__partial" % "_"))
+                                   (range (count aggregates)))
                     used     (filterv (vars inner-where) (keys scalars))
                     narrow   (fn [options keep]
                                    (cond-> (dissoc options :native-extrema
@@ -695,19 +687,13 @@
                              [i j])))
           (let [elements (:find qm)
                 taken    (vars qm)
-                fresh-of (vec (map-indexed
-                                (fn [i e]
-                                  (if (aggregate e)
-                                    (first (remove taken
-                                                   (map #(symbol
-                                                           (str "?__total" i
-                                                                "_" %))
-                                                        (range))))
-                                    e))
-                                elements))
-                variant  (first (remove taken
-                                        (map #(symbol (str "?__variant" %))
-                                             (range))))
+                fresh-of (mapv (fn [i e]
+                                 (if (aggregate e)
+                                   (shape/fresh-var
+                                     taken (str "?__total" i "_"))
+                                   e))
+                               (range) elements)
+                variant  (shape/fresh-var taken "?__variant")
                 by-agg   (into {}
                                (keep (fn [[e v]]
                                        (when-let [ag (aggregate e)]

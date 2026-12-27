@@ -12,7 +12,7 @@
   (:require
    [datalevin.client.request :as cr]
    [datalevin.prepared :as prepared]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.net StandardSocketOptions]
    [java.nio.channels SelectionKey Selector SocketChannel]
@@ -176,8 +176,7 @@
                   response
                   (raise "Authentication failure: " message (or err-data {}))))
               (catch Throwable t
-                (cr/cleanup-after-failure! t #(close-connection! conn))
-                (throw t)))]
+                (u/close-on-failure t #(close-connection! conn))))]
         (close-connection! conn)
         (if (= type :authentication-ok)
           client-id

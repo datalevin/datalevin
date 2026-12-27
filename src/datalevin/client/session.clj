@@ -220,8 +220,7 @@
                          {:req req})))
               (catch Exception e
                 (cr/failed-exchange! req)
-                (cr/cleanup-after-failure! e #(close conn))
-                (throw e))
+                (u/close-on-failure e #(close conn)))
               (finally (release-connection pool' conn))))]
       (cond
         (retryable-server-busy? result)

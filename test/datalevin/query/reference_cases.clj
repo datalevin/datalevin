@@ -28,12 +28,13 @@
 
 (def ^:private domains
   {:db.type/long    number-gen
+   :db.type/bigint  (gen/one-of [number-gen (gen/fmap bigint number-gen)])
    :db.type/ref     id-gen
    :db.type/boolean gen/boolean
    :db.type/string  text-gen})
 
-(def ^:private scalar-type
-  (gen/elements [:db.type/long :db.type/string :db.type/boolean]))
+(def ^:private ordered-types [:db.type/long :db.type/bigint :db.type/string])
+(def ^:private scalar-type (gen/elements (conj ordered-types :db.type/boolean)))
 
 (defn- attr [type many?]
   (cond-> {:db/valueType type}
@@ -107,7 +108,7 @@
 
 (def intersections
   ;; #405. Shrink the number, order and operands of additional predicates.
-  (gen/let [type   (gen/elements [:db.type/long :db.type/string])
+  (gen/let [type   (gen/elements ordered-types)
             many?  gen/boolean
             points (gen/vector (domains type) 1 6)
             more   (gen/vector (restriction type) 1 3)

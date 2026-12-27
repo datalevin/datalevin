@@ -34,6 +34,8 @@
  :lint-as
  {datalevin.parser/deftrecord clojure.core/defrecord
   datalevin.bits/with-serialized-bf clojure.core/let
+  datalevin.built-ins/defcompare clojure.core/def
+  datalevin.built-ins/defextreme clojure.core/def
   datalevin.db.tx.execute/scalar-loop clojure.core/let
   datalevin.test-adapter.bits/with-serialized-bf clojure.core/let
   datalevin.util/defrecord-updatable clojure.core/defrecord

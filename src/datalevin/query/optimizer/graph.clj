@@ -387,7 +387,7 @@
   "Choose a stable column name for plan reuse without shadowing query vars."
   [context i]
   (let [taken (shape/collect-vars (:parsed-q context))]
-    (first (remove taken (map #(symbol (str "?__scan" i "_" %)) (range))))))
+    (shape/fresh-var taken (str "?__scan" i "_"))))
 
 (defn- distinct-scan-bindings
   "A scan appends each attribute value to a separate column. Make the

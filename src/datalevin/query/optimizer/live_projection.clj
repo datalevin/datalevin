@@ -26,10 +26,8 @@
    [datalevin.storage :as storage]
    [datalevin.util :as u])
   (:import
-   [datalevin.db DB]
    [datalevin.parser BindScalar Constant DefaultSrc Pattern PlainSymbol
     Predicate SrcVar Variable]
-   [datalevin.storage Store]
    [java.util List]))
 
 (def ^:dynamic *enabled?* true)
@@ -83,9 +81,7 @@
   (and (= 1 (count plan))
        (= 1 (count (get plan '$)))
        (not-any? seq [rels late-clauses access-plans])
-       (instance? DB database)
-       (instance? Store (:store database))
-       (not (db/pending-tx-cache? database))
+       (db/native-tuples? database)
        (not (db/writing? database))))
 
 (defn- stable-layout?

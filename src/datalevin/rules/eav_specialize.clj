@@ -231,7 +231,7 @@
    {:keys [attr bound-side]} pending-tx?]
   (let [next       (LongHashSet.)
         full-scan? (and (not pending-tx?)
-                        (db/local-ref-attr-adjacency? db)
+                        (db/local-db? db)
                         (>= (alength frontier)
                             bound-linear-full-scan-threshold))]
     (if full-scan?

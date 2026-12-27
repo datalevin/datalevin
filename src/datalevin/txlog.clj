@@ -844,9 +844,7 @@
            (let [remaining-ns (- deadline (lifetime/nano-time))
                  remaining    (max 0 (quot (+ remaining-ns 999999) 1000000))]
              (when-not (pos? remaining-ns)
-               (raise "Timed out waiting for durable LSN"
-                      {:type :txlog/commit-timeout :lsn lsn
-                       :timeout-ms timeout-ms}))
+               (sync/raise-commit-timeout! lsn timeout-ms))
              (if-let [round (do (sync/await-sync-collection!
                                  sync-manager (more-work-predicate state))
                                 (sync/begin-sync! sync-manager lsn))]
@@ -903,9 +901,7 @@
         _
         (when (and (>= (lifetime/nano-time) (long deadline-ns))
                    (> (long lsn) (long @(:last-durable-lsn sync-manager))))
-          (raise "Timed out waiting for durable LSN"
-                 {:type :txlog/commit-timeout :lsn lsn
-                  :timeout-ms timeout-ms}))
+          (sync/raise-commit-timeout! lsn timeout-ms))
         sync-begin      (sync/begin-append! sync-manager lsn true
                                             (more-work-predicate state))
         done-ms

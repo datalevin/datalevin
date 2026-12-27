@@ -10,7 +10,8 @@
 (ns ^:no-doc datalevin.client.request
   "A caller-owned budget shared by transport, restoration, and HA attempts."
   (:require
-   [datalevin.command :as cmd])
+   [datalevin.command :as cmd]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
    [java.util Set]
@@ -29,8 +30,7 @@
   (try
     (cleanup)
     (catch Throwable cleanup-error
-      (when-not (identical? failure cleanup-error)
-        (.addSuppressed failure cleanup-error)))))
+      (u/suppress! failure cleanup-error))))
 
 (defn untrack-transport!
   "Forget a closed provisional socket or selector in each enclosing recovery."

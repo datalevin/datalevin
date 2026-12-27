@@ -83,39 +83,45 @@
             ((:write-message deps) skey
              {:type :command-complete :username username})))))))
 
+(defn- with-user!
+  ([deps server skey username action denied f]
+   (with-user! deps server skey username action denied {} f))
+  ([deps server skey username action denied
+    {:keys [missing-message missing-data]
+     :or   {missing-message "User does not exist." missing-data {}}} f]
+   (let [conn (sys-conn deps server)]
+     (if-let [uid (auth/user-eid conn username)]
+       (with-permission! deps server skey action user-obj uid denied
+                         #(f conn uid))
+       (throw (ex-info missing-message missing-data))))))
+
 (defn reset-password
   [deps server skey {:keys [args]}]
-  (let [sys-conn            (sys-conn deps server)
-        [username password] args
-        uid                 (auth/user-eid sys-conn username)]
-    (if uid
-      (with-permission!
-        deps server skey alter-act user-obj uid
-        (str "Don't have permission to reset password of " username)
-        (fn []
-          (if (s/blank? password)
-            (raise "New password is required when resetting password" {})
-            (do
-              (auth/transact-new-password sys-conn username password)
-              (write-complete! deps skey)))))
-      (raise "User does not exist" {:username username}))))
+  (let [[username password] args]
+    (with-user!
+      deps server skey username alter-act
+      (str "Don't have permission to reset password of " username)
+      {:missing-message "User does not exist"
+       :missing-data    {:username username}}
+      (fn [conn _]
+        (when (s/blank? password)
+          (raise "New password is required when resetting password" {}))
+        (auth/transact-new-password conn username password)
+        (write-complete! deps skey)))))
 
 (defn drop-user
   [deps server skey {:keys [args]}]
-  (let [sys-conn   (sys-conn deps server)
-        [username] args
-        uid        (auth/user-eid sys-conn username)]
-    (if (= username c/default-username)
-      (raise "Default user cannot be dropped." {})
-      (if uid
-        (with-permission!
-          deps server skey create-act user-obj uid
-          "Don't have permission to drop the user"
-          (fn []
-            ((:disconnect-user deps) server username)
-            (auth/transact-drop-user sys-conn uid username)
-            (write-complete! deps skey)))
-        (raise "User does not exist." {:user username})))))
+  (let [[username] args]
+    (when (= username c/default-username)
+      (raise "Default user cannot be dropped." {}))
+    (with-user!
+      deps server skey username create-act
+      "Don't have permission to drop the user"
+      {:missing-data {:user username}}
+      (fn [conn uid]
+        ((:disconnect-user deps) server username)
+        (auth/transact-drop-user conn uid username)
+        (write-complete! deps skey)))))
 
 (defn list-users
   [deps server skey _]
@@ -135,22 +141,33 @@
         (auth/transact-new-role (sys-conn deps server) role-key)
         (write-complete! deps skey)))))
 
+(defn- with-role!
+  ([deps server skey role-key action denied f]
+   (with-role! deps server skey role-key action denied {} f))
+  ([deps server skey role-key action denied
+    {:keys [check! missing-data] :or {missing-data {}}} f]
+   (let [conn (sys-conn deps server)
+         rid  (auth/role-eid conn role-key)]
+     (when-not rid
+       (raise "Role does not exist." missing-data))
+     (when check! (check! conn))
+     (with-permission! deps server skey action role-obj rid denied
+                       #(f conn rid)))))
+
 (defn drop-role
   [deps server skey {:keys [args]}]
-  (let [sys-conn   (sys-conn deps server)
-        [role-key] args
-        rid        (auth/role-eid sys-conn role-key)]
-    (if rid
-      (if (auth/user-role-key? sys-conn role-key)
-        (raise "Cannot drop default role of an active user" {})
-        (with-permission!
-          deps server skey create-act role-obj rid
-          "Don't have permission to drop the role"
-          (fn []
-            (auth/transact-drop-role sys-conn rid)
-            ((:update-cached-permission deps) server role-key)
-            (write-complete! deps skey))))
-      (raise "Role does not exist." {:role role-key}))))
+  (let [[role-key] args]
+    (with-role!
+      deps server skey role-key create-act
+      "Don't have permission to drop the role"
+      {:missing-data {:role role-key}
+       :check! (fn [conn]
+                 (when (auth/user-role-key? conn role-key)
+                   (raise "Cannot drop default role of an active user" {})))}
+      (fn [conn rid]
+        (auth/transact-drop-role conn rid)
+        ((:update-cached-permission deps) server role-key)
+        (write-complete! deps skey)))))
 
 (defn list-roles
   [deps server skey _]
@@ -245,111 +262,80 @@
 
 (defn assign-role
   [deps server skey {:keys [args]}]
-  (let [sys-conn            (sys-conn deps server)
-        [role-key username] args
-        rid                 (auth/role-eid sys-conn role-key)]
-    (if rid
-      (with-permission!
-        deps server skey alter-act role-obj rid
-        "Don't have permission to assign the role to user"
-        (fn []
-          (auth/transact-user-role sys-conn rid username)
-          ((:update-cached-role deps) server username)
-          (write-complete! deps skey)))
-      (raise "Role does not exist." {}))))
+  (let [[role-key username] args]
+    (with-role!
+      deps server skey role-key alter-act
+      "Don't have permission to assign the role to user"
+      (fn [conn rid]
+        (auth/transact-user-role conn rid username)
+        ((:update-cached-role deps) server username)
+        (write-complete! deps skey)))))
 
 (defn withdraw-role
   [deps server skey {:keys [args]}]
-  (let [sys-conn            (sys-conn deps server)
-        [role-key username] args
-        rid                 (auth/role-eid sys-conn role-key)]
-    (if rid
-      (if (auth/user-role-key? sys-conn role-key username)
-        (raise "Cannot withdraw the default role of a user" {})
-        (with-permission!
-          deps server skey alter-act role-obj rid
-          "Don't have permission to withdraw the role from user"
-          (fn []
-            (auth/transact-withdraw-role sys-conn rid username)
-            ((:update-cached-role deps) server username)
-            (write-complete! deps skey))))
-      (raise "Role does not exist." {}))))
+  (let [[role-key username] args]
+    (with-role!
+      deps server skey role-key alter-act
+      "Don't have permission to withdraw the role from user"
+      {:check! (fn [conn]
+                 (when (auth/user-role-key? conn role-key username)
+                   (raise "Cannot withdraw the default role of a user" {})))}
+      (fn [conn rid]
+        (auth/transact-withdraw-role conn rid username)
+        ((:update-cached-role deps) server username)
+        (write-complete! deps skey)))))
 
 (defn list-user-roles
   [deps server skey {:keys [args]}]
-  (let [sys-conn   (sys-conn deps server)
-        [username] args
-        uid        (auth/user-eid sys-conn username)]
-    (if uid
-      (with-permission!
-        deps server skey view-act user-obj uid
-        "Don't have permission to view the user's roles"
-        (fn []
-          (write-result! deps skey (auth/user-roles sys-conn username))))
-      (raise "User does not exist." {}))))
+  (let [[username] args]
+    (with-user!
+      deps server skey username view-act
+      "Don't have permission to view the user's roles"
+      (fn [conn _]
+        (write-result! deps skey (auth/user-roles conn username))))))
 
 (defn grant-permission
   [deps server skey {:keys [args]}]
-  (let [sys-conn                              (sys-conn deps server)
-        [role-key perm-act perm-obj perm-tgt] args
-        rid                                   (auth/role-eid sys-conn role-key)]
-    (if rid
-      (with-permission!
-        deps server skey alter-act role-obj rid
-        "Don't have permission to grant permission to the role"
-        (fn []
-          (if (and (auth/permission-actions perm-act)
-                   (auth/permission-objects perm-obj))
-            (auth/transact-role-permission
-             sys-conn rid perm-act perm-obj perm-tgt)
-            (raise "Unknown permission action or object." {}))
-          ((:update-cached-permission deps) server role-key)
-          (write-complete! deps skey)))
-      (raise "Role does not exist." {}))))
+  (let [[role-key perm-act perm-obj perm-tgt] args]
+    (with-role!
+      deps server skey role-key alter-act
+      "Don't have permission to grant permission to the role"
+      (fn [conn rid]
+        (when-not (and (auth/permission-actions perm-act)
+                       (auth/permission-objects perm-obj))
+          (raise "Unknown permission action or object." {}))
+        (auth/transact-role-permission conn rid perm-act perm-obj perm-tgt)
+        ((:update-cached-permission deps) server role-key)
+        (write-complete! deps skey)))))
 
 (defn revoke-permission
   [deps server skey {:keys [args]}]
-  (let [sys-conn                              (sys-conn deps server)
-        [role-key perm-act perm-obj perm-tgt] args
-        rid                                   (auth/role-eid sys-conn role-key)]
-    (if rid
-      (with-permission!
-        deps server skey alter-act role-obj rid
-        "Don't have permission to revoke permission from the role"
-        (fn []
-          (auth/transact-revoke-permission
-           sys-conn rid perm-act perm-obj perm-tgt)
-          ((:update-cached-permission deps) server role-key)
-          (write-complete! deps skey)))
-      (raise "Role does not exist." {}))))
+  (let [[role-key perm-act perm-obj perm-tgt] args]
+    (with-role!
+      deps server skey role-key alter-act
+      "Don't have permission to revoke permission from the role"
+      (fn [conn rid]
+        (auth/transact-revoke-permission conn rid perm-act perm-obj perm-tgt)
+        ((:update-cached-permission deps) server role-key)
+        (write-complete! deps skey)))))
 
 (defn list-role-permissions
   [deps server skey {:keys [args]}]
-  (let [sys-conn   (sys-conn deps server)
-        [role-key] args
-        rid        (auth/role-eid sys-conn role-key)]
-    (if rid
-      (with-permission!
-        deps server skey view-act role-obj rid
-        "Don't have permission to list permissions of the role"
-        (fn []
-          (write-result!
-            deps skey (auth/role-permissions sys-conn role-key))))
-      (raise "Role does not exist." {}))))
+  (let [[role-key] args]
+    (with-role!
+      deps server skey role-key view-act
+      "Don't have permission to list permissions of the role"
+      (fn [conn _]
+        (write-result! deps skey (auth/role-permissions conn role-key))))))
 
 (defn list-user-permissions
   [deps server skey {:keys [args]}]
-  (let [sys-conn   (sys-conn deps server)
-        [username] args
-        uid        (auth/user-eid sys-conn username)]
-    (if uid
-      (with-permission!
-        deps server skey view-act user-obj uid
-        "Don't have permission to list permission of the user"
-        (fn []
-          (write-result!
-            deps skey (auth/user-permissions sys-conn username))))
-      (raise "User does not exist." {}))))
+  (let [[username] args]
+    (with-user!
+      deps server skey username view-act
+      "Don't have permission to list permission of the user"
+      (fn [conn _]
+        (write-result! deps skey (auth/user-permissions conn username))))))
 
 (defn query-system
   [deps server skey {:keys [args]}]

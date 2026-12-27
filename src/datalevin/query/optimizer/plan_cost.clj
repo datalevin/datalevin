@@ -230,7 +230,8 @@
         (if (< accepted (long c/hash-join-min-input-size))
           (add-plan-cost
             (truncate-estimate (estimate-scan-v-cost step accepted))
-            (truncate-estimate (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
+            (truncate-estimate
+              (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
           (truncate-estimate (estimate-scan-v-cost step inputs))))
       (truncate-estimate (estimate-scan-v-cost step inputs)))))
 

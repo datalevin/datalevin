@@ -187,9 +187,7 @@
   [runtime compilation boundaries]
   (ensure!
     (and (instance? Compilation compilation)
-         (identical? (:control runtime) (get-in compilation
-                                                [:runtime :control]))
-         (= (:query-id runtime) (get-in compilation [:runtime :query-id]))
+         (rt/same-query? runtime (:runtime compilation))
          (= :captured @(:state compilation)))
     :planning)
   (let [{:keys [runtime compiled close]} compilation]
@@ -412,10 +410,7 @@
   compiler's responsibility. On failure all compilation resources close now."
   [runtime compilation interfaces!]
   (ensure! (and (instance? Compilation compilation)
-                (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime)
-                   (get-in compilation [:runtime :query-id])))
+                (rt/same-query? runtime (:runtime compilation)))
            :planning)
   (let [{:keys [runtime entries compiled prepared state close]} compilation]
     (control/check-active! (:control runtime))
@@ -472,10 +467,7 @@
   [runtime planned]
   (ensure!
     (and (instance? Planned planned)
-         (identical? (:control runtime)
-                     (get-in planned [:compilation :runtime :control]))
-         (= (:query-id runtime)
-            (get-in planned [:compilation :runtime :query-id]))
+         (rt/same-query? runtime (get-in planned [:compilation :runtime]))
          (= :planned @(get-in planned [:compilation :state])))
     :planning)
   (control/check-active! (:control runtime))

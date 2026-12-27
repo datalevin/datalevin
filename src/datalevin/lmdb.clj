@@ -299,9 +299,7 @@
               (release resource)
               error
               (catch Throwable t
-                (when (and error
-                           (not (identical? error t)))
-                  (.addSuppressed error t))
+                (when error (u/suppress! error t))
                 (or error t))))
           primary entries)]
     (when failure (throw failure))))
@@ -577,7 +575,7 @@
   (ensure-wal-open-kv-wrapper! db)
   (@open-kv-wrapper db))
 
-(defn- nippy-dbi [lmdb dbi]
+(defn- dbi-dump-data [lmdb dbi]
   [{:dbi dbi :entries (entries lmdb dbi) :opts (dbi-opts lmdb dbi)}
    (for [[k v] (get-range lmdb dbi [:all] :raw :raw)]
      [(b/encode-base64 k) (b/encode-base64 v)])])
@@ -596,31 +594,25 @@
     (requiring-resolve (symbol "datalevin.custom-kv-dump" (name operation)))
     args))
 
+(defn- write-dbi-dump
+  [lmdb dbi data-output section?]
+  (if (custom-dump? lmdb dbi)
+    (custom-dump-call :dump! lmdb dbi data-output section?)
+    (let [[header rows :as data] (dbi-dump-data lmdb dbi)]
+      (if data-output
+        (nippy/freeze-to-out! data-output data)
+        (do (p/pprint (if section?
+                        (into {:datalevin.dump/section :kv} header)
+                        header))
+            (run! p/pprint rows))))))
+
 (defn dump-dbi
-  ([lmdb dbi]
-   (if (custom-dump? lmdb dbi)
-     (custom-dump-call :dump! lmdb dbi nil false)
-     (do (p/pprint {:dbi dbi :entries (entries lmdb dbi)
-                   :opts (dbi-opts lmdb dbi)})
-         (doseq [[k v] (get-range lmdb dbi [:all] :raw :raw)]
-           (p/pprint [(b/encode-base64 k) (b/encode-base64 v)])))))
-  ([lmdb dbi data-output]
-   (if (custom-dump? lmdb dbi)
-     (custom-dump-call :dump! lmdb dbi data-output false)
-     (if data-output
-       (nippy/freeze-to-out! data-output (nippy-dbi lmdb dbi))
-       (dump-dbi lmdb dbi)))))
+  ([lmdb dbi] (dump-dbi lmdb dbi nil))
+  ([lmdb dbi data-output] (write-dbi-dump lmdb dbi data-output false)))
 
 (defn dump-dbi-section
   [lmdb dbi]
-  (if (custom-dump? lmdb dbi)
-    (custom-dump-call :dump! lmdb dbi nil true)
-    (do (p/pprint {:datalevin.dump/section :kv
-                  :dbi                    dbi
-                  :entries                (entries lmdb dbi)
-                  :opts                   (dbi-opts lmdb dbi)})
-        (doseq [[k v] (get-range lmdb dbi [:all] :raw :raw)]
-          (p/pprint [(b/encode-base64 k) (b/encode-base64 v)])))))
+  (write-dbi-dump lmdb dbi nil true))
 
 (defn dump-all
   ([lmdb]
@@ -634,8 +626,8 @@
      (if data-output
        (nippy/freeze-to-out!
          data-output
-         (conj (for [dbi (set (list-dbis lmdb))] (nippy-dbi lmdb dbi))
-               (nippy-dbi lmdb c/kv-info)))
+         (conj (for [dbi (set (list-dbis lmdb))] (dbi-dump-data lmdb dbi))
+               (dbi-dump-data lmdb c/kv-info)))
        (dump-all lmdb)))))
 
 (defn- load-kv
@@ -909,11 +901,11 @@
   (try
     (abort-transact-kv db)
     (catch Throwable abort-error
-      (.addSuppressed ^Throwable primary abort-error)))
+      (u/suppress! primary abort-error)))
   (try
     (close-transact-kv db)
     (catch Throwable close-error
-      (.addSuppressed ^Throwable primary close-error))))
+      (u/suppress! primary close-error))))
 
 (defn data-size
   "data size in bytes, excluding kv-info DBI"

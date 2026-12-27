@@ -67,7 +67,7 @@
   retain ordinary CAS diagnostics and correction through the demanded route."
   [ctx value]
   (when (or (instance? Long value) (keyword? value)
-            (identical? clojure.lang.PersistentVector (class value)))
+            (plan/plain-vector? value))
     (prepared-program-entity ctx value)))
 
 (defn prepared-scalar-value

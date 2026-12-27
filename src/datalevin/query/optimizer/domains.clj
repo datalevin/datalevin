@@ -23,9 +23,7 @@
    [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan])
   (:import
-   [datalevin.db DB]
    [datalevin.parser Pattern]
-   [datalevin.storage Store]
    [java.nio.charset StandardCharsets]))
 
 (def ^:private ^:const max-domain-size 128)
@@ -54,9 +52,7 @@
                     source (get sources src)
                     [e a v :as pattern]
                     (shape/pattern-form form)
-                    schema (when (and (instance? DB source)
-                                      (instance? Store (:store source))
-                                      (not (db/pending-tx-cache? source)))
+                    schema (when (db/native-tuples? source)
                              (get (db/-schema source) a))]
                 (when (and (= 3 (count pattern))
                            (shape/binding-var? e)

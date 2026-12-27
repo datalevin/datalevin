@@ -12,6 +12,7 @@
   (:require
    [datalevin.util :refer [raise]]
    [datalevin.built-ins :as built-ins]
+   [datalevin.db :as db]
    [datalevin.interface :refer [vecs-info]]
    [datalevin.query.access :as access]
    [datalevin.query.access.function :as function]
@@ -19,7 +20,6 @@
    [datalevin.vector :as vector])
   (:import
    [datalevin.db DB]
-   [datalevin.storage Store]
    [datalevin.vector VectorIndex]))
 
 (defn- display-width
@@ -64,8 +64,7 @@
     (let [source (:source-value spec)
           {:keys [domains indices opts] :as request}
           (when (and (empty? (:requires spec))
-                     (instance? DB source)
-                     (instance? Store (.-store ^DB source)))
+                     (db/local-db? source))
             (request-for source spec))
           active (when request (into [] (keep indices) domains))
           width  (get-in spec [:projection :source-width])]

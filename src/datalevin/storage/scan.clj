@@ -1127,10 +1127,10 @@
                     (if-let [[start end] entity-range]
                       (if end [:closed-open start end] [:at-least start])
                       [:all]) :id))]
-      (let [^Iterator iterator
-            iterator
-            borrowed (when (instance? datalevin.lmdb.IBorrowedKVIterator iterator)
-                       (lmdb/current-kv iterator))]
+      (let [^Iterator iterator iterator
+            borrowed
+            (when (instance? datalevin.lmdb.IBorrowedKVIterator iterator)
+              (lmdb/current-kv iterator))]
         (loop [entity       (long -1)
                seen         (long 0)
                previous-aid (long -1)
@@ -1444,8 +1444,9 @@
         ts  (when seen (.get seen te))]
     (if ts
       (.addAll out (r/prod-tuples (r/single-tuples tuple) ts))
-      (let [vst (read-entity-many-values lmdb iter dimensions tuple eid aids preds
-                                         fidxs skips gstarts gcounts)]
+      (let [vst (read-entity-many-values
+                  lmdb iter dimensions tuple eid aids preds fidxs skips
+                  gstarts gcounts)]
         (when vst
           (when seen (.put seen te vst))
           (.addAll out (r/prod-tuples (r/single-tuples tuple) vst)))))))
@@ -1564,7 +1565,8 @@
 
 (defn eav-scan-v-list-chunk
   [lmdb ^List in ^EavScanDimensions dimensions attrs-v single? ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips cache-eids? ^ints gstarts ^ints gcounts]
+   ^objects preds ^objects fidxs ^booleans skips cache-eids?
+   ^ints gstarts ^ints gcounts]
   (let [eid-idx         (.-entity-index dimensions)
         nt              (.size in)
         out             (FastList. nt)

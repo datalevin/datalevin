@@ -52,10 +52,7 @@
 
 (defn- container?
   [value]
-  (let [t (class value)]
-    (or (plan/plain-map? value)
-        (identical? clojure.lang.PersistentVector t)
-        (identical? clojure.lang.APersistentVector$SubVector t))))
+  (or (plan/plain-map? value) (plan/literal-vector? value)))
 
 (defn- encode-form
   [form]

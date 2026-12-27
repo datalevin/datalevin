@@ -87,11 +87,10 @@
     (let [attr   (second (:pattern clause))
           source (get sources (pattern-source clause))]
       (and source
-           (db/-searchable? source)
            (= 3 (count (:pattern clause)))
            (instance? Constant attr)
            (keyword? (:value attr))
-           (not (get-in (db/-schema source) [(:value attr) :db/noindex]))))))
+           (db/indexed-attr? source (:value attr))))))
 
 (defn- keyed-not [keys body] (list* 'not-join (vec (sort keys)) body))
 
@@ -183,8 +182,7 @@
             ;; groups must stay visible even when it is absent from :find.
             group-vars (update-vals groups #(shape/collect-vars (map second %)))
             owners     (frequencies (mapcat identity (vals group-vars)))
-            shared
-            (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) owners)
+            shared     (shape/shared-vars owners)
             protected  (into (into bound (req/basis parsed-q))
                              (comp (filter #(instance? Not (parsed %)))
                                    (mapcat #(shape/collect-vars (forms %))))

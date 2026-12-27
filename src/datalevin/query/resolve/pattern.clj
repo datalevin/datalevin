@@ -199,10 +199,17 @@
   "After resolving lookup refs, a non-number cannot join a numeric column.
   Keep generic values and custom codecs on their usual lookup paths."
   [value-type value]
-  (and (not (number? value))
-       (case value-type
-         (:db.type/long :db.type/ref :db.type/double :db.type/float) true
-         false)))
+  (case value-type
+    :db.type/bigint (not (integer? value))
+    (:db.type/long :db.type/ref :db.type/double :db.type/float)
+    (not (number? value))
+    false))
+
+(defn- value-key
+  "Compare a bound integer with the decoded bigint key. Keep the original
+  binding in the returned tuple so later joins still see the caller's value."
+  [value-type value]
+  (if (identical? value-type :db.type/bigint) (b/bigint-key value) value))
 
 (defn- key-candidates
   [database [e a v :as pattern]]
@@ -248,7 +255,7 @@
       (when-some [v' (if (and ref-attr?
                               (or (shape/lookup-ref? v) (keyword? v)))
                        (db/entid db v)
-                       v)]
+                       (value-key value-type v))]
         (if (and native?
                  (lookup/exact-index-key? value-type v'))
           (let [^List tuples (db/-search-tuples db [nil a v'])]
@@ -276,7 +283,7 @@
           (when-some [resolved (db/entid db value)]
             [value resolved])
           (incompatible-numeric-key? value-type value) nil
-          :else [value value]))
+          :else [value (value-key value-type value)]))
       values)))
 
 (defn- pairs-by-resolved
@@ -343,6 +350,22 @@
                 (.add acc (object-array [entity original]))))))))
     acc))
 
+(defn- collect-domain-matches!
+  "Restore original value bindings after a scan, optionally restricting
+  the entity column to another bound domain."
+  [^List acc ^List tuples entities values]
+  (when tuples
+    (dotimes [i (.size tuples)]
+      (let [^objects tuple (.get tuples i)
+            entity         (aget tuple 0)]
+        (when-let [matches (get values (aget tuple 1))]
+          (if entities
+            (when-let [originals (get entities entity)]
+              (add-bounded-match! acc originals matches))
+            (doseq [value matches]
+              (.add acc (object-array [entity value]))))))))
+  acc)
+
 (defn- lookup-pattern-bounded-both
   "Intersect a pattern with bound sets on both entity and value while reading
    only the cheaper indexed side (or one full scan). Unlike a generic lookup
@@ -357,17 +380,10 @@
         acc          (FastList.)]
     (case strategy
       :entity
-      (when-let [^List tuples
-                 (db/-eav-scan-v-list
-                   db (pair-input-list entity-pairs) 0
-                   [[attr {:skip? false}]])]
-        (dotimes [i (.size tuples)]
-          (let [^objects tuple   (.get tuples i)
-                entity-originals (get entities (aget tuple 0))
-                value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals
-                       value-originals)
-              (add-bounded-match! acc entity-originals value-originals)))))
+      (collect-domain-matches!
+        acc (db/-eav-scan-v-list db (pair-input-list entity-pairs) 0
+                                 [[attr {:skip? false}]])
+        entities values)
 
       :value
       (when-let [^List tuples
@@ -379,14 +395,8 @@
               (add-bounded-match! acc entity-originals [(aget tuple 1)])))))
 
       :full
-      (when-let [^List tuples (db/-search-tuples db [nil attr nil])]
-        (dotimes [i (.size tuples)]
-          (let [^objects tuple   (.get tuples i)
-                entity-originals (get entities (aget tuple 0))
-                value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals
-                       value-originals)
-              (add-bounded-match! acc entity-originals value-originals))))))
+      (collect-domain-matches! acc (db/-search-tuples db [nil attr nil])
+                               entities values))
     acc))
 
 (declare lookup-pattern-coll)
@@ -425,7 +435,10 @@
   An index can normalize a bound value (for example signed floating zero);
   removing its column without checking would lose the binding's equality."
   [context database pattern search-pattern entity-values value]
-  (let [[_ attr resolved-value] search-pattern
+  (let [[_ attr operand]        search-pattern
+        value-type              (get-in (db/-schema database)
+                                        [attr :db/valueType])
+        resolved-value          (value-key value-type operand)
         original-entity         (first pattern)
         bound-entity            (substitute-constant context original-entity)
         entities                (if entity-values
@@ -433,9 +446,7 @@
                                   [[bound-entity (first search-pattern)]])
         exact?
         (and (db/native-tuples? database)
-             (lookup/exact-index-key?
-               (get-in (db/-schema database) [attr :db/valueType])
-               resolved-value))
+             (lookup/exact-index-key? value-type resolved-value))
         rows                    (FastList.)]
     (if (and entity-values
              (keyword? attr)
@@ -600,6 +611,16 @@
         (r/relation! attrs
                      (lookup-pattern-multi-value
                        db pattern value-values e-is-var?)))
+
+      ;; A plain hash join compares the original integer representations.
+      ;; Use the same resolved keys as indexed probes when a scan is cheaper.
+      (and value-values
+           (= :db.type/bigint (get-in (db/-schema db) [a :db/valueType])))
+      (let [pairs  (vec (resolve-value-pairs db a value-values))
+            values (pairs-by-resolved pairs)
+            tuples (db/-search-tuples db [nil a nil])]
+        (r/relation! {e 0, v 1}
+                     (collect-domain-matches! (FastList.) tuples nil values)))
 
       :else
       (let [search-pattern @search-pattern]

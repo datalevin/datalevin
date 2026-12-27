@@ -451,8 +451,7 @@
     ;; Only the full path builds an adjacency for every link.
     (when (or bound?
               (and (< 1 (count links))
-                   (db/local-ref-attr-adjacency? database)
-                   (not (db/pending-tx-cache? database))))
+                   (db/native-tuples? database)))
       (let [head (ffirst (get-in context [:rules rule-name]))
             path {:links links :head-vars (vec (rest head))}]
         (ref-plan database :linear path (map :attr links))))))
@@ -502,9 +501,8 @@
         traversal-node (long traversal-value)
         queue          (LongArrayList.)
         seen           (LongHashSet.)
-        cycle?         (boolean-array 1)
         full-scan?     (and *bound-transitive-full-scan?*
-                            (db/local-ref-attr-adjacency? db))
+                            (db/local-db? db))
         output-domain-size
         (when (and *bound-transitive-saturation?*
                    (not pending-tx?)
@@ -513,8 +511,15 @@
           ;; value of this attribute. Once all such values have been reached,
           ;; expanding the remaining queue cannot add an answer.
           (long (db/-cardinality db attr)))
-        tuples         (FastList.)]
-    (.add seen traversal-node)
+        tuples         (FastList.)
+        ;; Track emitted answers. A cycle emits the start once, but the
+        ;; initial queue entry already covers its outgoing edges.
+        visit!
+        (fn [^long neighbor]
+          (when (.add seen neighbor)
+            (when-not (== neighbor traversal-node)
+              (.add queue neighbor))
+            (add-bound-transitive-tuple! tuples neighbor)))]
     (.add queue traversal-node)
     (if pending-tx?
       ;; Transaction overlays are small and must use transaction-aware datom
@@ -528,17 +533,10 @@
                 datoms  ^List (db/-search db pattern)]
             (when datoms
               (dotimes [i (.size datoms)]
-                (let [datom    ^Datom (.get datoms i)
-                      neighbor (long (if (= bound-side :e)
-                                       (.-v datom)
-                                       (.-e datom)))]
-                  (if (== neighbor traversal-node)
-                    (when-not (aget cycle? 0)
-                      (aset cycle? 0 true)
-                      (add-bound-transitive-tuple! tuples neighbor))
-                    (when (.add seen neighbor)
-                      (.add queue neighbor)
-                      (add-bound-transitive-tuple! tuples neighbor))))))
+                (let [datom ^Datom (.get datoms i)]
+                  (visit! (long (if (= bound-side :e)
+                                  (.-v datom)
+                                  (.-e datom)))))))
             (recur (inc cursor)))))
       (let [switch-cursor
             ;; Indexed probes are optimal while the reachable subgraph is
@@ -560,15 +558,7 @@
                       n         (long (if neighbors (.size neighbors) 0))]
                   (when neighbors
                     (dotimes [i n]
-                      (let [neighbor
-                            (long (aget ^objects (.get neighbors i) 0))]
-                        (if (== neighbor traversal-node)
-                          (when-not (aget cycle? 0)
-                            (aset cycle? 0 true)
-                            (add-bound-transitive-tuple! tuples neighbor))
-                          (when (.add seen neighbor)
-                            (.add queue neighbor)
-                            (add-bound-transitive-tuple! tuples neighbor))))))
+                      (visit! (long (aget ^objects (.get neighbors i) 0)))))
                   (let [next-cursor  (inc cursor)
                         observations next-cursor
                         observed     (+ observed-edges n)
@@ -611,14 +601,7 @@
                       values ^LongArrayList (.get adjacency node)]
                   (when values
                     (dotimes [i (.size values)]
-                      (let [neighbor (.get values i)]
-                        (if (== neighbor traversal-node)
-                          (when-not (aget cycle? 0)
-                            (aset cycle? 0 true)
-                            (add-bound-transitive-tuple! tuples neighbor))
-                          (when (.add seen neighbor)
-                            (.add queue neighbor)
-                            (add-bound-transitive-tuple! tuples neighbor))))))
+                      (visit! (.get values i))))
                   (recur (inc cursor)))))))))
     (singleton-bound-binary-result tuples args bound-idx)))
 

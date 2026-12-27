@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [clojure.string :as str]
    [datalevin.parser :as parser]
+   [datalevin.query.shape :refer [fresh-var]]
    [datalevin.query.source :as source]
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.contract :as contract]
@@ -63,7 +64,7 @@
 
 (defn- fresh
   [taken stem]
-  (first (remove taken (map #(symbol (str "?fragment_" stem "_" %)) (range)))))
+  (fresh-var taken (str "?fragment_" stem "_")))
 
 (defn- determined
   "Variables whose value one binding of seed fixes: values of cardinality-one
@@ -123,10 +124,8 @@
 
 (defn- remote-absences
   [compiled root patterns descriptors base]
-  (let [root-entity?  (fn [source entity]
-                        (some #(and (= source (:source-symbol %))
-                                    (= entity (first (:terms %))))
-                              patterns))]
+  (let [sites        (:sites compiled)
+        root-entity? (relational/root-entity-predicate patterns sites)]
     (mapv (fn [i site]
             (some-> (relational/absence-clause
                       compiled descriptors root-entity? site)
@@ -134,7 +133,7 @@
                                   (count (:core-clauses root))
                                   (long i)))))
           (range)
-          (:sites compiled))))
+          sites)))
 
 (defn- partition-clauses
   [root patterns native-vars exported base absences]
@@ -653,8 +652,7 @@
     (close)
     (catch Throwable e
       (if primary
-        (when-not (identical? primary e)
-          (.addSuppressed ^Throwable primary e))
+        (u/suppress! primary e)
         (throw e)))))
 
 (defn- consume!

@@ -24,9 +24,7 @@
    [datalevin.query.execute.result
     :refer [adaptive-limit-query?]])
   (:import
-   [datalevin.db DB]
-   [datalevin.parser BindTuple FindRel Variable]
-   [datalevin.storage Store]))
+   [datalevin.parser BindTuple FindRel Variable]))
 
 (def ^:dynamic *aggregate-enrichment?* true)
 
@@ -38,9 +36,7 @@
             (when-let [{:keys [source attr] :as pattern}
                        (shape/variable-eav-pattern-parts form '$)]
               (let [database (get sources source)
-                    props    (when (and (instance? DB database)
-                                        (instance? Store (:store database))
-                                        (not (db/pending-tx-cache? database)))
+                    props    (when (db/native-tuples? database)
                                (get (db/-schema database) attr))]
                 (when (and (:db/aid props)
                            (not (:db/noindex props))

@@ -74,7 +74,7 @@
                      (> (count entity) (if explicit? 1 0))
                      (reduce-kv insert? true entity)))))
           unsupported-preflight)
-        (if (identical? clojure.lang.PersistentVector (class entity))
+        (if (plan/plain-vector? entity)
           (let [op   (nth entity 0 nil)
                 attr (nth entity 2 nil)]
             (if (and (= 4 (count entity))
@@ -313,9 +313,7 @@
   Writer bounds, uniqueness and old values remain runtime work."
   ([ctx forms] (compile-mixed-region ctx forms nil))
   ([ctx forms infos]
-   (when (and (identical? clojure.lang.PersistentVector (class forms))
-              (nil? (meta forms))
-              (pos? (count forms))
+   (when (and (plan/plain-forms? forms)
               (not (:auto-entity-time? (:opts ctx))))
      (let [infos        (or infos (HashMap.))
            tempids      (HashSet.)
@@ -357,10 +355,7 @@
                    (.add entries entry)
                    (recur (unchecked-inc index) true required-eid typed?)))
 
-               (and (identical? clojure.lang.PersistentVector (class form))
-                    (nil? (meta form))
-                    (= 4 (count form))
-                    (identical? :db/add (nth form 0)))
+               (plan/plain-add-form? form)
                (let [[_ e a v] form]
                  (when (positive-literal-id? e)
                    (let [e (long e)]

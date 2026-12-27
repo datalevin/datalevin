@@ -147,6 +147,12 @@
   (retain! runtime (control/reserve! (:control runtime)
                                      {:retained-bytes bytes})))
 
+(defn same-query?
+  "Child runtimes share the query ID and the same control object."
+  [runtime owner]
+  (and (identical? (:control runtime) (:control owner))
+       (= (:query-id runtime) (:query-id owner))))
+
 (defn with-workspace
   "Run synchronous work with an isolated cleanup stack on the same control.
   Consume or copy borrowed results before returning. Completed workspaces do
@@ -157,10 +163,7 @@
     (let [_       (source/check-active! (:control runtime))
           _
           (when-not (and (vector? owners)
-                         (every?
-                           #(and (identical? (:control runtime) (:control %))
-                                 (= (:query-id runtime) (:query-id %)))
-                           owners))
+                         (every? #(same-query? runtime %) owners))
             (value/fail! :query-source/invalid :execution))
           token   (source/reserve! (:control runtime)
                                    {:retained-bytes (+ 1024

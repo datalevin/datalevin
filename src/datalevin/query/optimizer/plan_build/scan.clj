@@ -611,15 +611,12 @@
 
 (defn- value-scan-keys
   [db node {:keys [attr] :as clause} population order-fixed?]
-  (when (and (instance? DB db)
-             (instance? Store (:store db))
+  (when (and (db/local-db? db)
              (evidence/domain-population? population)
              (>= (long population) 4096)
              (let [props ((db/-schema db) attr)]
-               (and (= :db.type/string (:db/valueType props))
-                    (not (:db/unique props))
-                    (not (:db/noindex props))
-                    (not= :db.cardinality/many (:db/cardinality props)))))
+               (and (db/indexed-scalar-string? props)
+                    (not (:db/unique props)))))
     ;; Only normalize whole-attribute fanout for an unrestricted star.
     ;; For compound predicates require enough surviving rows to price
     ;; the subsequent reference check before relying on sampled fanout.
@@ -897,12 +894,9 @@
              (not range)
              (<= 1 (long (or mcount 0)) (long c/posting-membership-limit))
              (instance? Store (:store db))
-             (evidence/revision db))
-    (let [props (get (db/-schema db) attr)]
-      (when (and (= :db.type/string (:db/valueType props))
-                 (not (:db/noindex props))
-                 (not= :db.cardinality/many (:db/cardinality props)))
-        {:attr attr :entries mcount :values [val]}))))
+             (evidence/revision db)
+             (db/indexed-scalar-string? (get (db/-schema db) attr)))
+    {:attr attr :entries mcount :values [val]}))
 
 (defn- posting-filter
   "A reverse lookup supplies the reference. The only remaining work must
@@ -925,9 +919,7 @@
         (when (and (= :db.type/ref (:db/valueType (schema ref)))
                    (not (:pred opts))
                    (not (:skip? opts))
-                   (= :db.type/string (:db/valueType props))
-                   (not (:db/noindex props))
-                   (not= :db.cardinality/many (:db/cardinality props))
+                   (db/indexed-scalar-string? props)
                    (string-points? range))
           {:attr attr :ref ref :entries mcount
            :values (mapv (comp second first) range)})))))
@@ -1034,8 +1026,7 @@
                       (:pred init)
                       (<= 4096 (long mcount))
                       (not (int? e))
-                      (instance? DB db)
-                      (instance? Store (:store db))
+                      (db/local-db? db)
                       (sampled-string-filters? node))
                (cheaper-string-scan db e node materialized-vars base)
                base))))))))

@@ -581,9 +581,7 @@
     (let [bound  (qresolve/bound-vars context)
           source (get (:sources context) source)]
       (when (and source
-                 (db/-searchable? source)
-                 (not (get-in (db/-schema source)
-                              [(:attr producer) :db/noindex]))
+                 (db/indexed-attr? source (:attr producer))
                  (not (contains? bound entity))
                  (contains? bound value))
         (assoc producer :source-db source)))))

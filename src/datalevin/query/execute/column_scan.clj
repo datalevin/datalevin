@@ -20,7 +20,6 @@
    [datalevin.storage.columns :as columns]
    [datalevin.query.view :as view])
   (:import
-   [datalevin.db DB]
    [datalevin.parser BindScalar Constant FindColl FindRel
     Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.storage Store]))
@@ -126,8 +125,7 @@
         database (get sources '$)]
     (when (and *enabled?*
                (or (instance? FindColl qfind) (instance? FindRel qfind))
-               (instance? DB database)
-               (instance? Store (.-store ^DB database))
+               (db/local-db? database)
                (seq (:entries @(.-column-pool ^Store (:store database))))
                (= 1 (count sources) (count qin))
                (instance? BindScalar (first qin))

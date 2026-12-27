@@ -42,7 +42,6 @@
    [java.util List]
    [datalevin.db DB]
    [datalevin.parser Constant Pattern]
-   [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
@@ -478,9 +477,7 @@
   (when (and c/hash-join-batched-probes?
              (< 1 (count candidates))
              value-bound?
-             (instance? DB source)
-             (instance? Store (:store source))
-             (not (db/pending-tx-cache? source))
+             (db/native-tuples? source)
              (not (rel-for-var context entity-sym)))
     (let [schema (db/-schema source)
           rel    (rel-for-var context value-sym)]
@@ -740,9 +737,7 @@
               (when-let [source (get sources
                                      (dp/source-symbol
                                        (:source parsed-clause)))]
-                (when (and (db/-searchable? source)
-                           (not (get-in (db/-schema source)
-                                        [(:value attr) :db/noindex])))
+                (when (db/indexed-attr? source (:value attr))
                   {:clause-idx clause-idx
                    :source     source
                    :pattern    (qresolve/resolve-pattern-lookup-refs

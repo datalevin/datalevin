@@ -879,8 +879,8 @@
   (str
     "LDBC SNB read-query benchmark for Datalevin\n\n"
     "Usage:\n"
-    "  clj -M -m ldbc-snb-bench.core load [--db PATH] [DATA_DIR]\n"
-    "  clj -M -m ldbc-snb-bench.core bench [OPTIONS] [IC1 IS1 ...]\n\n"
+    "  clj -M:load [--db PATH] [DATA_DIR]\n"
+    "  clj -M:bench [OPTIONS] [IC1 IS1 ...]\n\n"
     "Benchmark options:\n"
     "  --db PATH             Datalevin database (default db/ldbc-snb)\n"
     "  --parameters PATH     Official parameter directory or EDN suite\n"

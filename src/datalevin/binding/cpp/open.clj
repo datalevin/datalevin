@@ -206,13 +206,12 @@
                     (load-info-from-kv lmdb) runtime))
           lmdb)
         (catch Throwable e
-          (try
-            (if-let [lmdb @opened] (i/close-kv lmdb)
-                    (try (when-let [^Env env @native-env] (.close env))
-                         (finally
-                           (lifecycle/release-local-kv-handle! dir-key))))
-            (catch Throwable cleanup (.addSuppressed e cleanup)))
-          (throw e))))))
+          (u/close-on-failure
+            e #(if-let [lmdb @opened]
+                 (i/close-kv lmdb)
+                 (try (when-let [^Env env @native-env] (.close env))
+                      (finally
+                        (lifecycle/release-local-kv-handle! dir-key))))))))))
 
 (defn- check-snapshot-replacement! [dir]
   (let [canonical (.getCanonicalPath (io/file dir))]

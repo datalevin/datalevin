@@ -84,8 +84,7 @@
         (cr/check! :registration)
         (publish! replacement))
       (catch Throwable t
-        (cr/cleanup-after-failure! t #(close-connection! replacement))
-        (throw t)))))
+        (u/close-on-failure t #(close-connection! replacement))))))
 
 (defn borrow!
   [pool probe? {:keys [check-open! claim-slot! await-slot! slot-connection
@@ -111,5 +110,4 @@
       (install! pool slot (register!)))
     pool
     (catch Throwable t
-      (cr/cleanup-after-failure! t #(close-pool! pool))
-      (throw t))))
+      (u/close-on-failure t #(close-pool! pool)))))

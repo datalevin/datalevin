@@ -280,8 +280,7 @@
                 (vswap! (:state receiver) update :chunks inc))
               (recur))))))
     (catch Throwable failure
-      (cr/cleanup-after-failure! failure #(close! receiver))
-      (throw failure))))
+      (u/close-on-failure failure #(close! receiver)))))
 
 (defn receive-result!
   "Assemble a copy-out result or stream payloads to the bound file receiver."
@@ -291,8 +290,7 @@
     (try
       (receive! *receiver* receive-message copy-out-response)
       (catch Throwable failure
-        (cr/cleanup-after-failure! failure close-connection!)
-        (throw failure)))
+        (u/close-on-failure failure close-connection!)))
     (try
       (loop [data (transient [])]
         (let [msg (receive-message)]

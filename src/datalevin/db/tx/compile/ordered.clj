@@ -16,7 +16,7 @@
     :refer [application-add-metadata? classify-ordinary-form ctx-attr-info
             literal-long-id? literal-many-values? literal-scalar-info
             operand-decline ordinary-unique-types ordinary-value-flags
-            plain-tuple? positive-literal-id? prepared-write-metadata?
+            positive-literal-id? prepared-write-metadata?
             tuple-components-ready? value-conversion]]
    [datalevin.db.tx.compile.upsert
     :refer [active-upserts begin-upsert-form! decline-late-upserts!
@@ -41,7 +41,7 @@
 
 (defn- ordered-lookup?
   [ctx infos value]
-  (when (and (identical? clojure.lang.PersistentVector (class value))
+  (when (and (plan/plain-vector? value)
              (nil? (meta value))
              (= 2 (count value))
              (keyword? (nth value 0)))
@@ -68,7 +68,7 @@
 
 (defn- ordered-tuple-value?
   [ctx infos ^AttrInfo info value upserts]
-  (when (and (plain-tuple? value)
+  (when (and (plan/plain-forms? value)
              (<= (count value) 8))
     (when-let [types (.-ordered-tuple-types info)]
       (tuple-components-ready?
@@ -186,9 +186,7 @@
                                 (if multi?
                                   (do
                                     (when upserts
-                                      (if (identical?
-                                            clojure.lang.PersistentVector
-                                            (class value))
+                                      (if (plan/plain-vector? value)
                                         (extend-upserts! upserts)
                                         (decline-late-upserts! upserts)))
                                     (every?
@@ -232,7 +230,7 @@
                (do (decline-late-upserts! upserts)
                    (datom-operation-form form))
                form)]
-    (when (and (identical? clojure.lang.PersistentVector (class form))
+    (when (and (plan/plain-vector? form)
                (or (nil? (meta form))
                    (application-add-metadata? (meta form))))
       (let [[op e attr value extra] form
@@ -380,10 +378,7 @@
               (take-while
                 (fn [form]
                   (and
-                    (identical? clojure.lang.PersistentVector (class form))
-                    (nil? (meta form))
-                    (= 4 (count form))
-                    (identical? :db/add (nth form 0))
+                    (plan/plain-add-form? form)
                     (instance? Long (nth form 1))
                     (pos? (long (nth form 1)))
                     (when-let [^AttrInfo info
@@ -428,9 +423,7 @@
   decline. When requested, return :dynamic-non-ordinary for a form that
   also rules out ordinary execution."
   [ctx forms infos dynamic-fallback?]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
-             (nil? (meta forms))
-             (seq forms)
+  (when (and (plan/plain-forms? forms)
              (not (:auto-entity-time? (:opts ctx))))
     (let [infos   (or infos (HashMap.))
           rschema (:rschema ctx)

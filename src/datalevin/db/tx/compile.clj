@@ -57,7 +57,7 @@
   the blind rule cannot handle. Full eligibility remains in the region compiler;
   ordinary blind-policy declines do not acquire a different proof."
   [ctx forms]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
+  (when (and (plan/plain-vector? forms)
              (nil? (meta forms)))
     (let [schema  (:schema ctx)
           sources (:db/attrTuples (:rschema ctx))]
@@ -82,16 +82,14 @@
 (defn independent-request-shape
   "Select one materialized request family without schema reads or host methods."
   [forms]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
-             (nil? (meta forms))
-             (pos? (count forms)))
+  (when (plan/plain-forms? forms)
     (loop [index 0
            kinds 0]
       (if (< index (count forms))
         (let [form (nth forms index)
               kind
               (cond
-                (identical? clojure.lang.PersistentVector (class form))
+                (plan/plain-vector? form)
                 (let [n           (count form)
                       annotations (meta form)]
                   (when (and (or (= n 4) (= n 5))
@@ -161,10 +159,8 @@
                         (inert-patch-value? value))
                  true (reduced false)))
              true value))
-      (and
-        (or (identical? clojure.lang.PersistentVector (class value))
-            (identical? clojure.lang.APersistentVector$SubVector (class value)))
-        (every? inert-patch-value? value))))
+      (and (plan/literal-vector? value)
+           (every? inert-patch-value? value))))
 
 (defn patch-attribute-info
   "Select the ordinary patch worker while leaving patch operands undemanded."
@@ -194,13 +190,13 @@
   [value]
   (or (string? value) (keyword? value)
       (literal-long-id? value)
-      (and (identical? clojure.lang.PersistentVector (class value))
+      (and (plan/plain-vector? value)
            (nil? (meta value))
            (= 2 (count value))
            (keyword? (nth value 0))
            (let [key (nth value 1)]
              (or (inert-scalar-value? key)
-                 (and (identical? clojure.lang.PersistentVector (class key))
+                 (and (plan/plain-vector? key)
                       (nil? (meta key))
                       (<= 1 (count key) 8)
                       (every? #(or (nil? %) (inert-scalar-value? %)) key)))))))
@@ -216,17 +212,16 @@
            (and (application-add-metadata? (meta form))
                 (let [id (:db/id form)]
                   (or (positive-literal-id? id)
-                      (identical? clojure.lang.PersistentVector
-                                  (class id))))))))
+                      (plan/plain-vector? id)))))))
 
 (defn- literal-patch-form
   "Prove patch syntax once; also validate an explicitly supplied shape hint."
   [forms]
-  (when (and (identical? clojure.lang.PersistentVector (class forms))
+  (when (and (plan/plain-vector? forms)
              (nil? (meta forms))
              (= 1 (count forms)))
     (let [form (nth forms 0)]
-      (when (and (identical? clojure.lang.PersistentVector (class form))
+      (when (and (plan/plain-vector? form)
                  (= 4 (count form))
                  (identical? :db.fn/patchIdoc (nth form 0))
                  (positive-literal-id? (nth form 1))
@@ -238,7 +233,7 @@
   (cond
     (identical? Datom (class form)) :ordered
     (plan/plain-map? form) (when (declarative-map-syntax? form) :ordered)
-    (identical? clojure.lang.PersistentVector (class form))
+    (plan/plain-vector? form)
     (let [op (nth form 0 nil)
           n  (count form)]
       (if (and (keyword? op)
@@ -261,9 +256,7 @@
 (defn- classify-request [forms]
   (or (independent-request-shape forms)
       (when (literal-patch-form forms) :patch)
-      (when (and (identical? clojure.lang.PersistentVector (class forms))
-                 (nil? (meta forms))
-                 (seq forms))
+      (when (plan/plain-forms? forms)
         (reduce (fn [_ form]
                   (let [shape (declarative-form-shape form)]
                     (if (identical? :ordered shape) shape (reduced shape))))
@@ -301,7 +294,7 @@
   ([ctx forms shape]
    (cond-> (compile-program ctx forms)
      (and (non-ordinary-shape? shape)
-          (identical? clojure.lang.PersistentVector (class forms)))
+          (plan/plain-vector? forms))
      (assoc :ordinary-preflight-declined? true))))
 
 (defn- compile-fallback
@@ -381,7 +374,7 @@
          ;; selection proceeds to mixed/ordered rules. Singletons keep direct
          ;; attribute binding; each table belongs to this captured context.
          infos
-         (when (and (identical? clojure.lang.PersistentVector (class forms))
+         (when (and (plan/plain-vector? forms)
                     (> (count forms) 1)
                     (#{:scalar :scalar-operations :scalar-aliases
                        :explicit-additions :mixed} shape))

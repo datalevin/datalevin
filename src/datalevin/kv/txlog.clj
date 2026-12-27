@@ -146,7 +146,8 @@
      :slot-b  slot-b
      :current current}))
 
-(defn- commit-marker-applied-lsn
+(defn commit-marker-applied-lsn
+  "Applied LSN of the newest valid commit marker, or zero if none exists."
   [lmdb]
   (long (or (some-> (read-commit-marker-state lmdb)
                     :current

@@ -26,7 +26,6 @@
   (:import
    [datalevin.cpp EavColumns EavProjection EavProjection$DoubleCell
     EavStringCache]
-   [datalevin.db DB]
    [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent ForkJoinWorkerThread]))
@@ -382,9 +381,7 @@
           (promote! pool database version demand))))))
 
 (defn- local-db [source]
-  (when (and (instance? DB source)
-             (instance? Store (.-store ^DB source))
-             (not (db/pending-tx-cache? source)))
+  (when (db/native-tuples? source)
     source))
 
 (defn execute
