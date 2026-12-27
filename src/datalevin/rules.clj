@@ -118,13 +118,17 @@
 (declare schedule-rounds)
 
 (defn parse-rules
-  [rules]
-  (let [rules   (if (string? rules) (edn/read-string rules) rules)
-        parsed  (dp/parse-rules rules)
-        program (reduce normalize-rule (group-by ffirst rules) parsed)]
-    (if (some dp/aggregate-rule? parsed)
-      (schedule-rounds program (dp/rule-dependencies parsed))
-      program)))
+  "Parse a rule program and check the rule calls in an optional parsed query
+  `where` against it."
+  ([rules] (parse-rules rules nil))
+  ([rules where]
+   (let [rules   (if (string? rules) (edn/read-string rules) rules)
+         parsed  (dp/parse-rules rules)
+         _       (dp/validate-rule-calls parsed where)
+         program (reduce normalize-rule (group-by ffirst rules) parsed)]
+     (if (some dp/aggregate-rule? parsed)
+       (schedule-rounds program (dp/rule-dependencies parsed))
+       program))))
 
 (defprotocol INode
   (lowlink [this])

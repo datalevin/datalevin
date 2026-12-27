@@ -220,6 +220,7 @@
   binding tails stay unread. Local source facts are owned completely."
   [runtime parsed arguments join!]
   (let [check!  #(control/check-active! (:control runtime))
+        where   (:qwhere parsed)
         layouts (mapv #(layout! runtime % 0) (:qin parsed))
         sources (java.util.IdentityHashMap.)
         read!   (inputs/item-reader arguments)
@@ -249,6 +250,7 @@
                       (fail! :query-source/unsupported :inputs))
                     (let [owned  (value/owned-copy input check!)
                           parsed (parse! parser/parse-rules owned)]
+                      (parse! #(parser/validate-rule-calls parsed %) where)
                       (when (some parser/aggregate-rule? parsed)
                         (fail! :query-source/unsupported :inputs))
                       ;; The raw rules let the compiler inline non-recursive
