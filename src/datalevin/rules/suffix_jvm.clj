@@ -13,7 +13,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.jvm :as jvm :refer [argument local]]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.timeout :as timeout])
   (:import
@@ -445,7 +445,7 @@
                       :interpreter
                       (pipeline/interpret-rule input analysis
                                                (guard-types guards nil)))]
-        (when-let [report qplan/*explain*]
+        (when-let [report qe/*explain*]
           (locking report
             (vswap! report update :rule-pipelines (fnil conj [])
                     {:rules rules :physical-ir plan :pipeline backend

@@ -47,6 +47,26 @@
   (binding [*print-namespace-maps* false]
     (t)))
 
+(defn await-condition!
+  "Poll every 5 ms for up to five seconds, throwing on timeout."
+  [message pred]
+  (let [deadline (+ (System/nanoTime) 5000000000)]
+    (loop []
+      (when-not (pred)
+        (when (>= (System/nanoTime) deadline)
+          (throw (ex-info message {})))
+        (Thread/sleep 5)
+        (recur)))))
+
+(defn await-result!
+  "Return a promise or future's value, throwing on timeout."
+  [timeout-ms message task]
+  (let [timeout (Object.)
+        result  (deref task timeout-ms timeout)]
+    (when (identical? timeout result)
+      (throw (ex-info message {})))
+    result))
+
 (defn allocate-port
   []
   (with-open [s (ServerSocket. 0)]
@@ -58,8 +78,7 @@
   (.getLocalPort (.socket ^ServerSocketChannel (.-server-socket server))))
 
 (defn server-fixture
-  "Run a remote test against a temporary server on an available port. Both
-  test projects share this namespace, so either copy must provide the fixture."
+  "Run a remote test against a temporary server on an available port."
   [f]
   (let [dir    (u/tmp-dir (str "server-test-" (random-uuid)))
         server (srv/create {:port 0 :root dir})

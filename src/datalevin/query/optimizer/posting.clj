@@ -20,7 +20,7 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.requirements :as req]
-   [datalevin.query.plan :as plan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan.root-ir :as ir]
    [datalevin.query.shape :as shape])
   (:import
@@ -241,8 +241,8 @@
                           :need (:need spec)
                           :credit (if resume (:credit decision) 0.0))]
         (when evidence/*trace* (evidence/trace-posting! choice))
-        (when plan/*explain*
-          (vswap! plan/*explain* assoc :posting-acquisition choice))
+        (when qe/*explain*
+          (vswap! qe/*explain* assoc :posting-acquisition choice))
         (update-in memo [:selected :plan] assoc
                    :decision choice :resume resume)))))
 

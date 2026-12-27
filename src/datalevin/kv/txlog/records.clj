@@ -30,29 +30,38 @@
     :else
     (vec rows)))
 
+(defn- corrupt-record-data
+  [segment-id path record]
+  (cond-> {:type :txlog/corrupt :record record}
+    (some? segment-id)
+    (assoc :segment-id segment-id :path path :offset (:offset record))))
+
 (defn- txlog-record-payload
-  [record decode]
-  (try
-    (let [payload (decode ^bytes (:body record))]
-      (when-not (map? payload)
-        (raise "Malformed txn-log payload" {:record record}))
-      payload)
-    (catch Exception e
+  [segment-id path record decode]
+  (let [payload
+        (try
+          (decode ^bytes (:body record))
+          (catch Exception e
+            (throw (ex-info "Malformed txn-log payload"
+                            (corrupt-record-data segment-id path record)
+                            e))))]
+    (when-not (map? payload)
       (raise "Malformed txn-log payload"
-             e
-             {:type :txlog/corrupt
-              :record record}))))
+             (corrupt-record-data segment-id path record)))
+    (when-not (pos? (long (or (:lsn payload) 0)))
+      (raise "Txn-log payload missing valid positive LSN"
+             (corrupt-record-data segment-id path record)))
+    payload))
 
 (defn txlog-record-lsn
-  [record]
-  (let [payload (txlog-record-payload record
-                                      tcodec/decode-commit-row-payload-header)
-        lsn     (long (or (:lsn payload) 0))]
-    (when-not (pos? lsn)
-      (raise "Txn-log payload missing valid positive LSN"
-             {:type :txlog/corrupt
-              :record record}))
-    lsn))
+  "Read a validated LSN without decoding the operations."
+  (^long [record]
+   (txlog-record-lsn nil nil record))
+  (^long [segment-id path record]
+   (let [payload (txlog-record-payload
+                   segment-id path record
+                   tcodec/decode-commit-row-payload-header)]
+     (long (:lsn payload)))))
 
 (defn txlog-record-entry
   ([segment-id path record]
@@ -61,8 +70,7 @@
    (let [decode        (if include-rows?
                          tcodec/decode-commit-row-payload
                          tcodec/decode-commit-row-payload-header)
-         payload       (txlog-record-payload record decode)
-         lsn           (long (or (:lsn payload) 0))
+         payload       (txlog-record-payload segment-id path record decode)
          tx-time       (long (or (:tx-time payload)
                                  (:ts payload)
                                  0))
@@ -78,11 +86,7 @@
                                  (+ (long (:offset record))
                                     tcodec/record-header-size
                                     payload-bytes)))]
-     (when-not (pos? lsn)
-       (raise "Txn-log payload missing valid positive LSN"
-              {:type   :txlog/corrupt
-               :record record}))
-     (cond-> {:lsn lsn
+     (cond-> {:lsn (long (:lsn payload))
               :tx-time tx-time
               :segment-id (long segment-id)
               :offset (long (:offset record))

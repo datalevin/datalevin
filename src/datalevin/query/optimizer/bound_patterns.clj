@@ -33,7 +33,7 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite
     :refer [collection-input-plugin-threshold pattern-var-symbol]]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -523,8 +523,8 @@
 
 (defn- record-input-bound-eav-group!
   [stage]
-  (when qplan/*explain*
-    (vswap! qplan/*explain* update :input-bound-eav-groups
+  (when qe/*explain*
+    (vswap! qe/*explain* update :input-bound-eav-groups
             (fnil conj []) stage)))
 
 (defn- prefer-range-anchor?
@@ -553,8 +553,8 @@
       ;; as an indexed root and the bound pattern as a follow-up lookup.
       (if (prefer-range-anchor? context anchor)
         (do
-          (when qplan/*explain*
-            (vswap! qplan/*explain* assoc :range-first-bound-lookup
+          (when qe/*explain*
+            (vswap! qe/*explain* assoc :range-first-bound-lookup
                     (:pattern anchor)))
           (assoc context :range-first-bound-pattern
                  (select-keys anchor [:source :pattern])))

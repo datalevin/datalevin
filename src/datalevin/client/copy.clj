@@ -38,7 +38,7 @@
      ~@body
      (catch Exception failure#
        (if (some #(instance? IOException %)
-                 (take-while some? (iterate ex-cause failure#)))
+                 (u/cause-chain failure#))
          (throw (ex-info (ex-message failure#)
                          (merge {:error :copy/local-io} (ex-data failure#)
                                 {:copy/local-io? true})

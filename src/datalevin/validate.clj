@@ -17,6 +17,7 @@
    [datalevin.index :as idx]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
+   [datalevin.idoc.path :as idoc-path]
    [datalevin.udf :as udf]
    [datalevin.constants :as c]
    [datalevin.secondary-index :as si]
@@ -1184,42 +1185,6 @@
   [opts]
   (validate-index-options opts 'Vector :vector-opts :vector-domains))
 
-(defn- validate-idoc-path-selector
-  [where k selector]
-  (let [segments (cond
-                   (keyword? selector) [selector]
-                   (string? selector)  [selector]
-                   (vector? selector)  selector
-                   :else nil)]
-    (when-not segments
-      (raise "Idoc path selector must be a keyword, string, or vector"
-               {:error :store/validation
-                :where where
-                :key k
-                :selector selector}))
-    (doseq [seg segments]
-      (when-not (or (keyword? seg) (string? seg)
-                    (and (integer? seg)
-                         (not (neg? ^long seg))))
-        (raise "Idoc path selector segments must be keywords, strings, or "
-               "non-negative integers"
-                 {:error :store/validation
-                  :where where
-                  :key k
-                  :selector selector
-                  :segment seg})))))
-
-(defn- validate-idoc-path-selectors
-  [where k selectors]
-  (when-not (sequential? selectors)
-    (raise "Idoc path selector option must be a sequential collection"
-             {:error :store/validation
-              :where where
-              :key k
-              :value selectors}))
-  (doseq [selector selectors]
-    (validate-idoc-path-selector where k selector)))
-
 (defn- validate-idoc-domain-config*
   [where domain config]
   (when-not (map? config)
@@ -1235,7 +1200,8 @@
                 :indexing-mode mode :expected si/supported-indexing-modes})))
   (doseq [k [:indexed-paths :excluded-paths]]
     (when (contains? config k)
-      (validate-idoc-path-selectors where k (get config k)))))
+      (idoc-path/check-selectors
+        k (get config k) {:error :store/validation :where where}))))
 
 (defn validate-idoc-options
   [opts]
@@ -1332,7 +1298,8 @@
                     :attribute a
                     :key       k
                     :valueType (:db/valueType kv)}))
-        (validate-idoc-path-selectors :schema k (get kv k))))
+        (idoc-path/check-selectors
+          k (get kv k) {:error :store/validation :where :schema})))
 
     (when (and (:db/embedding kv)
                (not (identical? (:db/valueType kv) :db.type/string)))

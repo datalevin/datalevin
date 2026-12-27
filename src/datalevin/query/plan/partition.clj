@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.inline :refer [update]]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as storage]
@@ -22,8 +23,7 @@
   (:import
    [datalevin.utl QueryKey$RowSet]
    [java.util ArrayList Collection List]
-   [java.util.concurrent Callable ForkJoinPool ForkJoinTask
-    ForkJoinWorkerThread]
+   [java.util.concurrent Callable ForkJoinPool ForkJoinTask]
    [java.util.concurrent.atomic AtomicInteger]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -92,28 +92,13 @@
 
 (defn partition-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots ^long target-size]
-  (let [cpu-capacity      (max 1 cpu-count)
-        executor-capacity (inc (max 0 pool-slots))
-        useful-work       (max 1 (quot (+ n (dec target-size)) target-size))]
-    (long (min cpu-capacity executor-capacity useful-work))))
+  (parallel/participant-capacity n cpu-count pool-slots target-size))
 
 (defn partition-participant-count
   ^long [^long n]
   (if (< n (long c/query-partition-min-input-size))
     1
-    (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
-          ^Thread thread     (Thread/currentThread)
-          parallelism        (long (.getParallelism pool))
-          pool-slots
-          (if (and (instance? ForkJoinWorkerThread thread)
-                   (identical?
-                     pool
-                     (.getPool ^ForkJoinWorkerThread thread)))
-            (max 0 (dec parallelism))
-            parallelism)]
-      (partition-participant-capacity
-        n (.availableProcessors (Runtime/getRuntime)) pool-slots
-        (long c/query-partition-target-size)))))
+    (parallel/participant-count n (long c/query-partition-target-size))))
 
 (defn- copy-tuple-partition
   ^FastList [^List tuples ^long start ^long end]

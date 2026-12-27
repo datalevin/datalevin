@@ -19,7 +19,7 @@
    [datalevin.query.execute.point-lookup :refer [unsupported]]
    [datalevin.query.execute.result :as result]
    [datalevin.query.optimizer.direct :as direct]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.read-encode :as enc]
    [datalevin.storage :as storage]
    [datalevin.timeout :as timeout])
@@ -317,7 +317,7 @@
 (defn- encoded-range-db
   [inputs]
   (when (and (nil? timeout/*deadline*)
-             (not qplan/*explain*))
+             (not qe/*explain*))
     (when-let [^DB database (range-db inputs)]
       (when (instance? Store (.-store database))
         database))))

@@ -32,7 +32,7 @@
    [datalevin.query.plan.terminal :as terminal]
    [datalevin.query.plan.tuples :as tuples]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.query.resolve.witness :as witness]
+   [datalevin.query.explain :as qe]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
@@ -45,10 +45,6 @@
    [datalevin.storage Store]
    [datalevin.utl MinimumTuples]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(def ^:dynamic *explain* nil)
-
-(def ^:dynamic *intermediate-counts?* true)
 
 (def ^:dynamic *start-time* nil)
 
@@ -254,8 +250,8 @@
     (scan/init-execute db this nil false (index/initial this)))
 
   (-execute-pipe [this db _ sink]
-    (scan/init-execute db this sink (and *explain*
-                                         *intermediate-counts?*)
+    (scan/init-execute db this sink (and qe/*explain*
+                                         qe/*intermediate-counts?*)
                        (index/initial this)))
 
   (-sample [this db _]
@@ -380,7 +376,7 @@
 
 (defn reusable-sip-bitmap
   [step]
-  (hash-join/reusable-sip-bitmap step *sip-domains* *explain*))
+  (hash-join/reusable-sip-bitmap step *sip-domains* qe/*explain*))
 
 (defn projected-init-key
   "Return the value variable of a native [entity value] scan with no residual
@@ -450,7 +446,7 @@
                      (apply distinct? attrs))
             {:database database :store store :attrs attrs :width (count left)
              :left-key (left key) :right-key (right key)
-             :explain *explain*}))))))
+             :explain qe/*explain*}))))))
 
 (defn hash-join-execute
   [db in-cols tgt-steps ^List tuples]
@@ -523,7 +519,7 @@
   ([db {:keys [in-cols tgt-steps]} target input src sink]
    (hash-join/batched-hash-join-execute-into
      db in-cols tgt-steps target input src sink step-execute execute-steps
-     *explain*)))
+     qe/*explain*)))
 
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.
@@ -622,7 +618,7 @@
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
         (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe
-        (:column-refs this) *explain*)
+        (:column-refs this) qe/*explain*)
       (index-semi-join-execute db (or (:key-indices this)
                                       (range (count in-cols)))
                               join-steps src)))
@@ -631,7 +627,7 @@
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
-        src sink step-execute-pipe (:column-refs this) *explain*)
+        src sink step-execute-pipe (:column-refs this) qe/*explain*)
       (index-semi-join-execute-into
         db (or (:key-indices this) (range (count in-cols)))
         join-steps (p/materialize src) sink)))
@@ -728,8 +724,7 @@
       (let [context {:sources sources
                      :rules   rules
                      :rels    [(r/relation! (cols->attrs cols) tuples)]}
-            result  (binding [qu/*implicit-source* (get sources '$)
-                              witness/*explain*    *explain*]
+            result  (binding [qu/*implicit-source* (get sources '$)]
                       (qresolve/resolve-clause context clause))
             rels    (:rels result)]
         (if (seq rels)
@@ -778,7 +773,8 @@
     (tuples/execute inst params tail db source nil false step-execute-pipe))
   (-execute-pipe [_ db source sink]
     (tuples/execute inst params tail db source sink
-                    (and *explain* *intermediate-counts?*) step-execute-pipe)))
+                    (and qe/*explain* qe/*intermediate-counts?*)
+                    step-execute-pipe)))
 
 (defn- bind-instruction
   ([inst step] (bind-instruction inst step nil))
@@ -794,10 +790,10 @@
                          (:attrs-v step) (:result step))))))
 
 (defn- prepare-pipeline [db steps sink target]
-  (let [trace    (when *explain* (volatile! []))
+  (let [trace    (when qe/*explain* (volatile! []))
         options  {:database db :trace trace :bind bind-instruction
-                  :explain *explain*
-                  :fuse? (not (and *explain* *intermediate-counts?*))
+                  :explain qe/*explain*
+                  :fuse? (not (and qe/*explain* qe/*intermediate-counts?*))
                   :bind-sink!
                   (when (and target
                              (inl/implements-protocol? ITerminalDistinctSink
@@ -809,24 +805,25 @@
       schedule)))
 
 (defn- report-pipelines! [steps]
-  (when *explain*
+  (when qe/*explain*
     (when-let [programs (::programs (meta steps))]
-      (locking *explain*
-        (vswap! *explain* update :tuple-pipelines (fnil into []) programs)))))
+      (locking qe/*explain*
+        (vswap! qe/*explain* update :tuple-pipelines
+                (fnil into []) programs)))))
 
 (defn- save-intermediates
   [context steps sinks tuples]
   (report-pipelines! steps)
   (pipeline/save-intermediates
-    (when (and *explain*
-               *intermediate-counts?*) (:intermediates context))
+    (when (and qe/*explain*
+               qe/*intermediate-counts?*) (:intermediates context))
     steps sinks tuples))
 
 (defn- run-pipeline-into
   [db steps n sink]
   (pipeline/execute-into
-    db steps n sink (and *explain*
-                         *intermediate-counts?*) step-execute-pipe))
+    db steps n sink (and qe/*explain*
+                         qe/*intermediate-counts?*) step-execute-pipe))
 
 (defn- executable-steps
   [steps]
@@ -849,10 +846,10 @@
           db steps -type step-execute
           (fn [span source]
             (pipeline/execute-span
-              db span source (and *explain*
-                                  *intermediate-counts?*)
+              db span source (and qe/*explain*
+                                  qe/*intermediate-counts?*)
               step-execute step-execute-pipe))
-          *explain* first-segment
+          qe/*explain* first-segment
           (when-not sink
             (local-minimum-finisher db (:local-minimum-vars context) attrs
                                     (peek steps)))
@@ -862,8 +859,8 @@
                                                  step-execute-pipe)}))]
     (report-pipelines! steps)
     (pipeline/save-intermediate-counts
-      (when (and *explain*
-                 *intermediate-counts?*) (:intermediates context))
+      (when (and qe/*explain*
+                 qe/*intermediate-counts?*) (:intermediates context))
       steps counts)
     (if sink {:operator :pipeline} (r/relation! attrs tuples))))
 
@@ -909,8 +906,8 @@
 (defn- execute-serial
   [context db attrs steps]
   (let [n     (count steps)
-        sinks (when (and *explain*
-                         *intermediate-counts?*)
+        sinks (when (and qe/*explain*
+                         qe/*intermediate-counts?*)
                 (object-array (dec n)))]
     (loop [i 0
            src nil]
@@ -965,7 +962,7 @@
                  (and tuples/*enabled?*
                       tuple-opt/*enabled?*
                       (= :project-distinct (:op sink-ir))
-                      (not (and *explain* *intermediate-counts?*))
+                      (not (and qe/*explain* qe/*intermediate-counts?*))
                       (inl/implements-protocol? ITerminalDistinctSink sink)))
          (if-let [key (when (and (nil? segment)
                                  terminal-symbols

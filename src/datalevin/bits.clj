@@ -114,7 +114,7 @@
 (defn- native-decoding-error?
   [e]
   (some #(= :native-value/decode (:error (ex-data %)))
-        (take-while some? (iterate ex-cause e))))
+        (u/cause-chain e)))
 
 (defn- thaw-legacy
   [^bytes bs ^Exception primary]

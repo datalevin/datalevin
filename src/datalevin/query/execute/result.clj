@@ -19,6 +19,7 @@
    [datalevin.query.access :as qaccess :refer [finite-limit?]]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.relation :as r]
    [datalevin.spill :as sp]
@@ -257,8 +258,8 @@
               {:context context :result result})
      (do
        (result-explain context)
-       (when qplan/*explain*
-         (vswap! qplan/*explain* assoc :result result)))))
+       (when qe/*explain*
+         (vswap! qe/*explain* assoc :result result)))))
   ([{:keys [graph result-set plan opt-clauses late-clauses run?
             access-plans preferred-access-plan property-memo
             deferred-base-samples attribute-group-planning
@@ -268,15 +269,15 @@
             column-scan-plan triangle-join-plan fused-aggregation-plan
             fused-aggregation-fallback root-fallback executed-alternative]
      :as   context}]
-   (when qplan/*explain*
+   (when qe/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
-           @qplan/*explain*
+           @qe/*explain*
            memo-summary     (some-> property-memo qo/property-memo-summary)
            special-plan     (or column-scan-plan triangle-join-plan
                                 fused-aggregation-plan)
            selected-summary (:selected memo-summary)
            runtime-post-top-k
-           (:post-top-k-enrichment @qplan/*explain*)
+           (:post-top-k-enrichment @qe/*explain*)
            conventional-cost
            (some #(when (= :conventional (:kind %)) (:cost %))
                  (:alternatives memo-summary))
@@ -292,7 +293,7 @@
                                 (mapv #(qplan/step-explain % context) steps))
                        physical (assoc :physical-ir physical)
                        (and run?
-                            qplan/*intermediate-counts?*)
+                            qe/*intermediate-counts?*)
                        (assoc :actual-size
                               (get-in @(:intermediates context)
                                       [(:out (last steps))
@@ -325,12 +326,11 @@
            ppt
            (double (/ (+ parsing-time building-time planning-time) 1000000))]
        (when (and run?
-                  qplan/*intermediate-counts?*
+                  qe/*intermediate-counts?*
                   (:intermediates context))
-         (vswap! qplan/*explain* update :max-intermediate-size
-                 (fnil max 0) (:max-intermediate-size
-                                @(:intermediates context) 0)))
-       (vswap! qplan/*explain* assoc
+         (qe/note-intermediate-size!
+           (:max-intermediate-size @(:intermediates context) 0)))
+       (vswap! qe/*explain* assoc
                :actual-result-size (or explain-actual-result-size
                                        (count result-set))
                :parsing-time (format "%.3f" pat)
@@ -346,7 +346,7 @@
                :post-top-k-enrichment (or runtime-post-top-k
                                           post-top-k-enrichment)
                :aggregate-enrichment
-               (or (:aggregate-enrichment @qplan/*explain*)
+               (or (:aggregate-enrichment @qe/*explain*)
                    (:summary aggregate-enrichment))
                :keyed-group-reduction keyed-group-reduction
                :terminal-result-collection terminal-result-collection

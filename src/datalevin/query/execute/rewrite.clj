@@ -19,7 +19,7 @@
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite :as rewrite]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.util :as u])
@@ -340,8 +340,8 @@
                     where  (reduce (fn [forms {:keys [index columns]}]
                                      (assoc forms index (into [source] columns)))
                                    (get-in ctx [:parsed-q :qorig-where]) group)]
-                (when qplan/*explain*
-                  (vswap! qplan/*explain* update :shared-independent-relations
+                (when qe/*explain*
+                  (vswap! qe/*explain* update :shared-independent-relations
                           (fnil conj []) {:rows (count rows)
                                           :consumers (count group)}))
                 (-> ctx
@@ -394,8 +394,8 @@
                        (let [rel (first (:rels produced))]
                          (count (aget ^objects (first (:tuples rel))
                                       (int ((:attrs rel) relation-var)))))))]
-          (when qplan/*explain*
-            (vswap! qplan/*explain* update :pre-materialized-subqueries
+          (when qe/*explain*
+            (vswap! qe/*explain* update :pre-materialized-subqueries
                     (fnil conj []) stage))
           (recur
             (cond-> (-> context

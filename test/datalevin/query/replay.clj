@@ -32,15 +32,21 @@
         rows  (answer probe-query db (conj (vec args) keep?))]
     {:probe-answer rows :calls @calls}))
 
+(defn facts-conn
+  "Open an in-memory connection holding `facts`, each `[e a v]`."
+  ([schema facts] (facts-conn schema facts {:wal? false :cache-limit 0}))
+  ([schema facts opts]
+   (let [conn (d/create-conn nil schema opts)]
+     (when (seq facts)
+       (d/transact! conn (mapv #(into [:db/add] %) facts)))
+     conn)))
+
 (defn- run-case
   [{:keys [id schema datoms query args runs pair-limit]
     :or   {runs 1}
     :as   example}]
   (validate! example)
-  (with-open [^java.io.Closeable conn
-              (d/create-conn nil schema {:wal? false :cache-limit 0})]
-    (when (seq datoms)
-      (d/transact! conn (mapv #(into [:db/add] %) datoms)))
+  (with-open [^java.io.Closeable conn (facts-conn schema datoms)]
     (let [db @conn]
       (try
         (cond-> {:id id

@@ -18,6 +18,7 @@
    [datalevin.query.optimizer.estimates :as est]
    [datalevin.query.optimizer.posting-sample :as sample]
    [datalevin.query.optimizer.sampling :as sampling]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as p]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.shape :as shape]
@@ -327,8 +328,8 @@
                          (partial safe-clause? (db/-schema database))
                          (:qwhere parsed-q)))
               (when-let [choice (choose database steps sites)]
-                (when p/*explain*
-                  (vswap! p/*explain* assoc :live-projection choice))
+                (when qe/*explain*
+                  (vswap! qe/*explain* assoc :live-projection choice))
                 (assoc-in context [:plan '$ 0]
                           (place stages choice steps))))))))
     context))

@@ -387,10 +387,7 @@
     :or   {runs 1 estimates [1 20000]}
     :as   example}]
   (replay/validate! example)
-  (with-open [^Closeable conn
-              (d/create-conn nil schema {:wal? false :cache-limit 0})]
-    (when (seq datoms)
-      (d/transact! conn (mapv #(into [:db/add] %) datoms)))
+  (with-open [^Closeable conn (replay/facts-conn schema datoms)]
     (binding [q/*cache?*                  false
               pc/*plan-cache*             (LRUCache. 16)
               u/*reservoir-sampling-seed* 404
@@ -404,6 +401,11 @@
                               query db args))
             _        (invariants/check-plan! query args schema plan)
             expected (apply ref/q query datoms args)
+            _        (when-some [answer (:answer example)]
+                       (when-not (answers-agree? query answer expected)
+                         (throw (ex-info "Reference evaluator mismatch"
+                                         {:answer answer
+                                          :expected expected}))))
             verify   (fn [actual estimates decisions]
                        (when-not (answers-agree? query expected actual)
                          (throw (ex-info "Datalog result mismatch"

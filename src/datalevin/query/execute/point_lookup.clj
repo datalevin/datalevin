@@ -21,6 +21,7 @@
             tuple->persistent-vector tuples->return-map]]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.point-lookup :as point]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.read-encode :as enc]
    [datalevin.spill :as sp]
@@ -112,9 +113,9 @@
 
 (defn- begin-point-lookup-projection-explain!
   []
-  (when qplan/*explain*
-    (let [parsing-time (long (or (:parsing-time @qplan/*explain*) 0))]
-      (vswap! qplan/*explain* assoc
+  (when qe/*explain*
+    (let [parsing-time (long (or (:parsing-time @qe/*explain*) 0))]
+      (vswap! qe/*explain* assoc
               :building-time 0
               :planning-time (- (System/nanoTime)
                                 (+ ^long qplan/*start-time* parsing-time))))))
@@ -129,11 +130,11 @@
           :output-tuples output-tuples)))
 
 (defn- explain-projection! [shape memo run? n]
-  (when qplan/*explain*
+  (when qe/*explain*
     (result-explain {:run? run? :graph {} :property-memo memo
                      :opt-clauses [] :late-clauses [] :access-plans []
                      :explain-actual-result-size n})
-    (vswap! qplan/*explain* assoc :point-lookup-projection
+    (vswap! qe/*explain* assoc :point-lookup-projection
             (if run?
               (point-lookup-projection-summary shape n)
               (point-lookup-projection-summary shape)))))
@@ -228,10 +229,10 @@
                  (tuples->return-map m rows)
                  rows)]
     (timeout/assert-time-left)
-    (when qplan/*explain*
+    (when qe/*explain*
       (explain-projection! shape (.-memo layout) true
                            (query-result-size parsed-q result))
-      (vswap! qplan/*explain* assoc :result result))
+      (vswap! qe/*explain* assoc :result result))
     result))
 
 (def unsupported (Object.))
@@ -275,7 +276,7 @@
                     (db/db? database)
                     (or (not encoded?)
                         (and (nil? timeout/*deadline*)
-                             (not qplan/*explain*)))
+                             (not qe/*explain*)))
                     (db/native-tuples? database))
              (let [schema                     (db/-schema database)
                    value                      (input-value shape inputs)

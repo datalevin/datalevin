@@ -1,6 +1,7 @@
 (ns datalevin.query.corpus
   "Issue seeds shared by generation, deterministic replay and jar comparison.
-  IDs start with the issue number and, for #402, its numbered example.")
+  IDs start with the issue number and, for #402, its numbered example. An
+  optional :answer, derived by hand, also checks the reference evaluator.")
 
 (def ^:private many {:db/cardinality :db.cardinality/many})
 (def ^:private unique-name {:db/unique :db.unique/identity})
@@ -172,15 +173,17 @@
         '[:find ?m ?e :where [?m :name "ann"] [?e :likes ?m] [?e :age ?a]
           [(> ?m 100)]]]])))
 
-(defn range-cases [equal ^long greater]
-  (let [id (str "404/" equal "-" greater)]
+(defn range-cases [^long equal ^long greater]
+  (let [id    (str "404/" equal "-" greater)
+        above (for [^long v (range 1 (inc greater))] [(+ equal v) v])]
     (examples
       {:n number-attr}
       (map #(hash-map :n %) (concat (repeat equal 0) (range 1 (inc greater))))
       [[(str id "/open") '[:find ?e ?v :where [?e :n ?v] [(> ?v 0)]]
-        [] {:chunks 4}]
+        [] {:chunks 4 :answer (set above)}]
        [(str id "/exclude")
-        '[:find ?e :where [?e :n ?v] [(>= ?v 0)] [(not= ?v 0)]]]])))
+        '[:find ?e :where [?e :n ?v] [(>= ?v 0)] [(not= ?v 0)]]
+        [] {:answer (into #{} (map (comp vector first)) above)}]])))
 
 (defn computed-joins [n]
   (let [body  '[[?x :t ?a] [?x :p ?p] [(+ ?a 1) ?b] [?y :t2 ?b] [?y :q ?q]]
@@ -251,15 +254,17 @@
       (range-cases 32 16)
       (examples
         {:n number-attr} (map #(hash-map :n %) (range 6))
-        (for [[id filters]
-              '[["points" [[(in ?v [1 3 4 5])]]]
-                ["lower" [[(in ?v [1 3 4 5])] [(>= ?v 3)]]]
-                ["upper" [[(in ?v [1 3 4 5])] [(<= ?v 4)]]]
-                ["intersection" [[(in ?v [1 3 4 5])] [(in ?v [3 4 5])]]]
-                ["exclude" [[(in ?v [1 3 4 5])] [(not-in ?v [3])]]]
-                ["superset" [[(in ?v [1 3])] [(>= ?v 0)]]]
-                ["range" [[(>= ?v 1)] [(<= ?v 4)]]]]]
-          [(str "405/" id) (into '[:find ?v :where [?e :n ?v]] filters)]))
+        (for [[id filters values]
+              '[["points" [[(in ?v [1 3 4 5])]] [1 3 4 5]]
+                ["lower" [[(in ?v [1 3 4 5])] [(>= ?v 3)]] [3 4 5]]
+                ["upper" [[(in ?v [1 3 4 5])] [(<= ?v 4)]] [1 3 4]]
+                ["intersection" [[(in ?v [1 3 4 5])] [(in ?v [3 4 5])]]
+                 [3 4 5]]
+                ["exclude" [[(in ?v [1 3 4 5])] [(not-in ?v [3])]] [1 4 5]]
+                ["superset" [[(in ?v [1 3])] [(>= ?v 0)]] [1 3]]
+                ["range" [[(>= ?v 1)] [(<= ?v 4)]] [1 2 3 4]]]]
+          [(str "405/" id) (into '[:find ?v :where [?e :n ?v]] filters) []
+           {:answer (into #{} (map vector) values)}]))
       (computed-joins 40)
       (let [rules '[[(kind ?e ?k) [?e :a _] [(ground "A") ?k]]
                     [(kind ?e ?k) [?e :b _] [(ground "B") ?k]]]]

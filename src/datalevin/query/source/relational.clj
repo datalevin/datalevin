@@ -554,6 +554,14 @@
       (assoc compilation :entries
              (filterv #(or (not (:native %)) (named (:symbol %))) entries)))))
 
+(defn- plan-response?
+  [request response]
+  (and (value/plain-map? response)
+       (= #{:plan :columns} (set (keys response)))
+       (value/plain-map? (:plan response))
+       (vector? (:columns response))
+       (= (:columns request) (:columns response))))
+
 (defn plan!
   "Try a pure, owned relational plan before ordinary acquisition. Declining
   incurs no reads and leaves the existing fact-access compiler untouched."
@@ -594,12 +602,7 @@
                                           provider request))))]
           (when-not response (control/release! request-token))
           (when response
-          (ensure! (and (value/plain-map? response)
-                        (= #{:plan :columns} (set (keys response)))
-                        (value/plain-map? (:plan response))
-                        (vector? (:columns response))
-                        (= (:columns request) (:columns response)))
-                   :planning)
+          (ensure! (plan-response? request response) :planning)
           (let [borrowed (control/reserve! (:control runtime)
                                            {:retained-bytes (value/value-charge
                                                               response)})
@@ -949,12 +952,7 @@
       (when-let [response (rt/invoke runtime :planning negotiate)]
         (let [borrowed (rt/charge-metadata! runtime response :planning)]
           (try
-            (ensure! (and (value/plain-map? response)
-                          (= #{:plan :columns} (set (keys response)))
-                          (value/plain-map? (:plan response))
-                          (vector? (:columns response))
-                          (= (:columns request) (:columns response)))
-                     :planning)
+            (ensure! (plan-response? request response) :planning)
             (rt/retain-copy! runtime response)
             (rt/retain! runtime token)
             (vreset! retained? true)

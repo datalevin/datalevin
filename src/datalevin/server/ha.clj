@@ -20,6 +20,7 @@
    [datalevin.ha.publisher :as publisher]
    [datalevin.interface :as i]
    [datalevin.ha.replication :as drep]
+   [datalevin.ha.replication.store :as store]
    [datalevin.ha.util :as hu]
    [datalevin.server.deps :as sdeps]
    [datalevin.tx-group.compat :as group]
@@ -606,9 +607,9 @@
   [deps server db-name m running?]
   ;; Control-plane I/O must stay outside the database state update.
   (let [next-state
-        (binding [drep/*ha-current-state-fn*
+        (binding [store/*ha-current-state-fn*
                   #(get ((:dbs-fn deps) server) db-name)
-                  drep/*ha-with-local-store-read-fn*
+                  store/*ha-with-local-store-read-fn*
                   #((:with-db-runtime-store-read-access-fn deps)
                     server db-name %)]
           ((:ha-renew-step-fn deps) db-name m))]
@@ -629,13 +630,13 @@
                         (drep/apply-ha-follower-txlog-record!
                           state record current-state store-swap))
         next-state
-        (binding [drep/*ha-current-state-fn*         current-state
+        (binding [store/*ha-current-state-fn*         current-state
                   drep/*ha-follower-apply-record-fn*
                   (fn [state record]
                     (ha-follower-apply-record-with-guard
                       deps server db-name state record apply-record!))
-                  drep/*ha-with-local-store-swap-fn* store-swap
-                  drep/*ha-with-local-store-read-fn*
+                  store/*ha-with-local-store-swap-fn* store-swap
+                  store/*ha-with-local-store-read-fn*
                   #((:with-db-runtime-store-read-access-fn deps)
                     server db-name %)]
           ((:ha-follower-sync-step-fn deps) db-name m))]
@@ -831,7 +832,7 @@
     ((:await-ha-loop-stop-fn deps) :follower db-name
      (:ha-follower-loop-stopped-latch m))
     (try
-      (dha/persist-ha-runtime-local-applied-lsn! m)
+      (store/persist-ha-runtime-local-applied-lsn! m)
       (catch Throwable t
         (log/warn t "Failed to persist HA local applied LSN during shutdown"
                   {:db-name db-name

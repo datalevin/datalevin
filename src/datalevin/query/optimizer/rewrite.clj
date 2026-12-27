@@ -22,6 +22,7 @@
     :refer [variable-ref-count]]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.rules.clause :as clause]
@@ -614,7 +615,7 @@
         (if reuse? (:rewritten prepared)
             (substitute-where parsed-q replacements))]
     (cond-> (assoc context :parsed-q rewritten)
-      (and qplan/*explain*
+      (and qe/*explain*
            (seq replacements))
       (assoc ::req/original-vars (set/map-invert replacements)))))
 

@@ -5,6 +5,8 @@
 ### Added
 - [Storage] `d/with-read-transaction` to ensure all reads are against a
   consistent snapshot, used across read calls.
+- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
+  optimizer framework that considers the cost of evidence acquisition.
 
 ### Fixed
 - [CLI] broken dtlv binary.
@@ -22,8 +24,6 @@
   [#406](https://github.com/datalevin/datalevin/issues/406).
 
 ### Changed
-- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
-  optimizer framework that considers the cost of evidence acquisition.
 - [Datalog] removed background sampler, collecting during txn instead.
 
 ### Improved
@@ -32,7 +32,7 @@
 - [Datalog] port applicable fixes from Datascript up to 1.8.1.
 - [Datalog] invariants and property based test suites to generalize regression
   tests for query bug fixes.
-- [Bench] add datahike benchmark.
+- [Bench] add Datahike, WatDiv and WDbench benchmarks.
 
 ## 1.2.13 (2026-12-16)
 

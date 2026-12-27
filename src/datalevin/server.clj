@@ -30,6 +30,7 @@
    [datalevin.storage :as st]
    [datalevin.storage.options :as store-opts]
    [datalevin.ha :as dha]
+   [datalevin.ha.replication.store :as store]
    [datalevin.server.auth :as auth]
    [datalevin.server.connection :as connection]
    [datalevin.server.deps :as sdeps]
@@ -737,7 +738,7 @@
                              runtime-store
                              store)
                            published-store
-                           (dha/recover-ha-local-store-if-needed
+                           (store/recover-ha-local-store-if-needed
                             published-store)
                            ha-runtime-opts
                            (sha/resolved-ha-runtime-opts

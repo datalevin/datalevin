@@ -1945,19 +1945,49 @@ set of keywords. See [[set-env-flags]] for their meanings."}
   per-segment outcomes, errors, and directory-sync status."}
   gc-txlog-segments! kv/gc-txlog-segments!)
 
+(def ^:private key-range-doc
+  "`k-range` is a vector `[range-type k1 k2]`. Omit unused bounds.
+Use `[:all]` for all keys, `:at-least`, `:at-most`, `:greater-than`, or
+`:less-than` with one bound, and `:closed`, `:closed-open`, `:open`, or
+`:open-closed` with two bounds. Append `-back` to any range type to scan
+backwards, for example `[:all-back]`.")
+
+(def ^:private key-type-doc
+  "`k-type` specifies the key type. See [[read-buffer]] for supported types.")
+
+(def ^:private kv-types-doc
+  "`k-type` and `v-type` specify the key and value types, respectively.
+See [[read-buffer]] for supported types.")
+
+(def ^:private range-result-doc
+  "By default, each result is a `[k v]` pair. Set `ignore-key?` to `true` to
+return only values. Use `:ignore` as `v-type` to skip reading values.")
+
+(def ^:private range-pred-doc
+  "With `raw-pred?` set to `true` (the default), the call is `(pred kv)`,
+where `kv` is an `IKV` with key and value buffers of type `ByteBuffer`.
+With `raw-pred?` set to `false`, the call is `(pred k v)` with decoded
+keys and values.
+
+For a remote store, define `pred` with [[datalevin.interpret/inter-fn]].")
+
+(def ^:private spill-doc
+  "This function collects results eagerly. When memory pressure is high, it
+writes the remaining results to a temporary file. Configure this behavior
+with `:spill-opts` when calling [[open-kv]].")
+
 (def ^{:arglists '([db dbi-name k]
                    [db dbi-name k k-type]
                    [db dbi-name k k-type v-type]
                    [db dbi-name k k-type v-type ignore-key?])
-       :doc      "Get kv pair of the specified key `k` in the key-value store.
+       :doc
+       (str
+         "Get kv pair of the specified key `k` in the key-value store."
+         "\n\n" kv-types-doc "\n\n"
+         "If `ignore-key?` is `true` (default), only return the value,
+otherwise return `[k v]`, where `v` is the value.
 
-  `k-type` and `v-type` are data types of `k` and `v`, respectively.
-  The allowed data types are described in [[read-buffer]].
-
-  If `ignore-key?` is `true` (default), only return the value,
-  otherwise return `[k v]`, where `v` is the value
-
-  Examples:
+Examples:
 
         (get-value lmdb \"a\" 1)
         ;;==> 2
@@ -1972,21 +2002,21 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
         ;; key doesn't exist
         (gkvet-value lmdb \"a\" 2)
-        ;;==> nil "}
+        ;;==> nil ")}
   get-value i/get-value)
 
 (def ^{:arglists '([db dbi-name k]
                    [db dbi-name k k-type])
        :doc
-       "Get the rank (0-based position) of the key `k` in the sorted key order
-  of the key-value store.
+       (str
+         "Get the rank (0-based position) of the key `k` in the sorted key order
+of the key-value store."
+         "\n\n" key-type-doc "\n\n"
+         "The default key type is `:data`.
 
-  `k-type` is the data type of `k`. The allowed data types are described
-  in [[read-buffer]]. Default is `:data`.
+Returns nil if the key does not exist.
 
-  Returns nil if the key does not exist.
-
-  Examples:
+Examples:
 
         (get-rank lmdb \"a\" 1)
         ;;==> 0
@@ -1997,7 +2027,7 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
         ;; key doesn't exist
         (get-rank lmdb \"a\" 999)
-        ;;==> nil "}
+        ;;==> nil ")}
   get-rank i/get-rank)
 
 (def ^{:arglists '([db dbi-name rank]
@@ -2005,20 +2035,18 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name rank k-type v-type]
                    [db dbi-name rank k-type v-type ignore-key?])
        :doc
-       "Get the key-value pair at the given rank (0-based position) in sorted
-  key order of the key-value store.
+       (str
+         "Get the key-value pair at the given rank (0-based position) in sorted
+key order of the key-value store.
 
-  `rank` is the 0-based position in the sorted key order.
+`rank` is the 0-based position in the sorted key order."
+         "\n\n" kv-types-doc "\n\n"
+         "If `ignore-key?` is `true` (default), only return the value,
+otherwise return `[k v]`.
 
-  `k-type` and `v-type` are data types of the key and value, respectively.
-  The allowed data types are described in [[read-buffer]].
+Returns nil if the rank is out of bounds.
 
-  If `ignore-key?` is `true` (default), only return the value,
-  otherwise return `[k v]`.
-
-  Returns nil if the rank is out of bounds.
-
-  Examples:
+Examples:
 
         (get-by-rank lmdb \"a\" 0)
         ;;==> returns value of first key
@@ -2033,7 +2061,7 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
         ;; rank out of bounds
         (get-by-rank lmdb \"a\" 999999)
-        ;;==> nil "}
+        ;;==> nil ")}
   get-by-rank i/get-by-rank)
 
 (def ^{:arglists '([db dbi-name n]
@@ -2041,34 +2069,25 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name n k-type v-type]
                    [db dbi-name n k-type v-type ignore-key?])
        :doc
-       "Return n random samples of key-value pairs from the key-value store.
+       (str
+         "Return n random samples of key-value pairs from the key-value store.
 
-  `n` is the number of samples to return.
+`n` is the number of samples to return."
+         "\n\n" kv-types-doc "\n\n"
+         "If `ignore-key?` is `true` (default), only return values,
+otherwise return `[k v]` pairs.
 
-  `k-type` and `v-type` are data types of the key and value, respectively.
-  The allowed data types are described in [[read-buffer]].
+Returns nil if n is greater than the number of entries.
 
-  If `ignore-key?` is `true` (default), only return values,
-  otherwise return `[k v]` pairs.
-
-  Returns nil if n is greater than the number of entries.
-
-  Examples:
+Examples:
 
         (sample-kv lmdb \"a\" 3)
         ;;==> [\"val1\" \"val2\" \"val3\"]
 
         ;; return key value pairs
         (sample-kv lmdb \"a\" 3 :long :string false)
-        ;;==> [[1 \"val1\"] [5 \"val2\"] [10 \"val3\"]] "}
+        ;;==> [[1 \"val1\"] [5 \"val2\"] [10 \"val3\"]] ")}
   sample-kv i/sample-kv)
-
-(def ^:private key-range-doc
-  "`k-range` is a vector `[range-type k1 k2]`. Omit unused bounds.
-Use `[:all]` for all keys, `:at-least`, `:at-most`, `:greater-than`, or
-`:less-than` with one bound, and `:closed`, `:closed-open`, `:open`, or
-`:open-closed` with two bounds. Append `-back` to any range type to scan
-backwards, for example `[:all-back]`.")
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type]
@@ -2076,21 +2095,14 @@ backwards, for example `[:all-back]`.")
                    [db dbi-name k-range k-type v-type ignore-key?])
        :doc
        (str
-         "Return the first kv pair in the specified key range in the
-  key-value store;"
-         "\n\n" key-range-doc "\n\n"
-         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
-     The allowed data types are described in [[read-buffer]].
+         "Return the first key-value pair in the specified key range."
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "If both key and value are ignored, return `true` when the range
+contains an entry and `nil` otherwise.
 
-     Only the value will be returned if `ignore-key?` is `true`
-     (default if `false`);
-     If value is to be ignored, put `:ignore` as `v-type`
-
-     If both key and value are ignored, return true if found an entry, otherwise
-     return `nil`.
-
-     Examples:
-
+Examples:
 
               (get-first lmdb \"c\" [:all] :long :long)
               ;;==> [0 1]
@@ -2114,22 +2126,14 @@ backwards, for example `[:all-back]`.")
                    [db dbi-name n k-range k-type v-type ignore-key?])
        :doc
        (str
-         "Return the first `n` kv pairs in the specified key range in
-  the key-value store;
+         "Return the first `n` key-value pairs in the specified key range.
+`n` must be a positive integer."
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "See also [[get-first]].
 
-     `n` is a positive natural number."
-         "\n\n" key-range-doc "\n\n"
-         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
-     The allowed data types are described in [[read-buffer]].
-
-     Only the value will be returned if `ignore-key?` is `true`
-     (default if `false`);
-     If value is to be ignored, put `:ignore` as `v-type`
-
-     See also [[get-first]]
-
-     Examples:
-
+Examples:
 
               (get-first-n lmdb \"c\" 2 [:all] :long :long)
               ;;==> [[0 1] [2 9]]")}
@@ -2141,24 +2145,13 @@ backwards, for example `[:all-back]`.")
                    [db dbi-name k-range k-type v-type ignore-key?])
        :doc
        (str
-         "Return a seq of kv pairs in the specified key range in the
-  key-value store.
-
-This function is eager and attempts to load all data in range into memory. When
-the memory pressure is high, the remaining data is spilled on to a temporary
-disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
-to [[open-kv]]. See [[range-seq]] for a lazy version of this function."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
-The allowed data types are described in [[read-buffer]].
-
-Only the value will be returned if `ignore-key?` is `true`, default is `false`.
-
-If value is to be ignored, put `:ignore` as `v-type`.
-
-
-     Examples:
-
+         "Return a sequence of key-value pairs in the specified key range."
+         "\n\n" spill-doc "\n\n"
+         "For lazy access, see [[range-seq]]."
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "Examples:
 
               (get-range lmdb \"c\" [:at-least 9] :long :long)
               ;;==> [[10 11] [11 15] [13 14]]
@@ -2181,18 +2174,12 @@ If value is to be ignored, put `:ignore` as `v-type`.
        :doc
        (str
          "Returns a seq of keys in the specified key range in the
-  key-value store. This does not read the values, so it is faster than
-  [[get-range]].
-
-This function is eager and attempts to load all data in range into memory. When
-the memory pressure is high, the remaining data is spilled on to a temporary
-disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
-to [[open-kv]]."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` is data type of `k`. The allowed data types are described in
-[[read-buffer]].
-
-     Examples:
+key-value store. This does not read the values, so it is faster than
+[[get-range]]."
+         "\n\n" spill-doc
+         "\n\n" key-range-doc
+         "\n\n" key-type-doc "\n\n"
+         "Examples:
 
               (key-range lmdb \"c\" [:greater-than 9] :long)
               ;;==> [11 15 14]")}
@@ -2204,14 +2191,12 @@ to [[open-kv]]."
        :doc
        (str
          "Returns the number of keys in the specified key range in the
-  key-value store."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` is data type of key. The allowed data types are described in
-[[read-buffer]].
+key-value store."
+         "\n\n" key-range-doc
+         "\n\n" key-type-doc "\n\n"
+         "`cap` is a number, over which the count will stop.
 
-`cap` is a number, over which the count will stop.
-
-     Examples:
+Examples:
 
               (key-range lmdb \"c\" [:greater-than 9] :long)
               ;;==> 1002")}
@@ -2222,13 +2207,11 @@ to [[open-kv]]."
        :doc
        (str
          "Returns the number of list items for the specified key range
-  in the key-value store. This function is only applicable for dbi opened with
-  `open-list-dbi`."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` is data type of key. The allowed data types are described in
-[[read-buffer]].
-
-`cap` is a number, over which the count will stop.")}
+in the key-value store. This function is only applicable for dbi opened with
+`open-list-dbi`."
+         "\n\n" key-range-doc
+         "\n\n" key-type-doc "\n\n"
+         "`cap` is a number, over which the count will stop.")}
   key-range-list-count i/key-range-list-count)
 
 (def ^{:arglists '([db dbi-name visitor k-range]
@@ -2237,20 +2220,18 @@ to [[open-kv]]."
        :doc
        (str
          "Call `visitor` function on each key in the specified key
-  range, presumably for side effects. Return `nil`. If `raw-pred?` is true
-  (default), `visitor` takes a single `ByteBuffer` as the key, otherwise, takes
-  the decoded value of the key.
+range, presumably for side effects. Return `nil`. If `raw-pred?` is true
+(default), `visitor` takes a single `ByteBuffer` as the key, otherwise, takes
+the decoded value of the key.
 
-      If `visitor` function returns a special value
-      `:datalevin/terminate-visit`, the visit will stop immediately.
+If `visitor` function returns a special value
+`:datalevin/terminate-visit`, the visit will stop immediately.
 
-      For client/server usage, [[datalevin.interpret/inter-fn]] should be used
-      to define the `visitor` function. For babashka pod usage, `defpodfn`
-      should be used.
-
-    `k-type` indicates data type of `k` and the allowed data types are described
-    in [[read-buffer]]."
-         "\n\n" key-range-doc)}
+For client/server usage, [[datalevin.interpret/inter-fn]] should be used
+to define the `visitor` function. For babashka pod usage, `defpodfn`
+should be used."
+         "\n\n" key-range-doc
+         "\n\n" key-type-doc)}
   visit-key-range i/visit-key-range)
 
 (def ^{:arglists '([db dbi-name k-range]
@@ -2261,9 +2242,9 @@ to [[open-kv]]."
        :doc
        (str
          "Return a seq of kv pairs in the specified key range in the
-  key-value store. This function is similar to `get-range`, but the result is
-  lazy, as it loads the data items in batches into memory. `:batch-size` in
-  `opts` controls the batch size (default 100).
+key-value store. This function is similar to `get-range`, but the result is
+lazy, as it loads the data items in batches into memory. `:batch-size` in
+`opts` controls the batch size (default 100).
 
 The range implements `Seqable` and `IReduceInit` and supports one pass.
 `(seq rows)` returns a lazy sequence of individual rows. Use
@@ -2276,18 +2257,12 @@ remotely, open and consume the range inside [[with-read-transaction]].
 
 Use `with-open` to close the range promptly on the thread that opened it.
 You cannot fetch more pages after the read transaction ends."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "See [[get-range]] for examples.
 
-The allowed data types are described in [[read-buffer]].
-
-Only the value will be returned if `ignore-key?` is `true`, default is `false`;
-
-If value is to be ignored, put `:ignore` as `v-type`
-
-See [[get-range]] for usage of the augments.
-
-     Examples:
+Examples:
 
               (with-open [^AutoCloseable range (range-seq db \"c\" [:at-least 9]
         :long)]
@@ -2301,13 +2276,10 @@ See [[get-range]] for usage of the augments.
        :doc
        (str
          "Return the number of kv pairs in the specified key range in
-  the key-value store, does not process the kv pairs."
-         "\n\n" key-range-doc "\n\n"
-         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
-     The allowed data types are described in [[read-buffer]].
-
-     Examples:
-
+the key-value store, does not process the kv pairs."
+         "\n\n" key-range-doc
+         "\n\n" key-type-doc "\n\n"
+         "Examples:
 
               (range-count lmdb \"c\" [:at-least 9] :long)
               ;;==> 10 ")}
@@ -2321,23 +2293,13 @@ See [[get-range]] for usage of the augments.
                     raw-pred?])
        :doc
        (str
-         "Return the first kv pair that has logical true value of calling `pred`
-  in
-        the key-value store, where `pred` is a function. When `raw-pred?` is
-        true (default), `pred` takes an `IKV`
-        fetched from the store, with both key and value fields being a
-        `ByteBuffer`, otherwise, it takes already decoded `k` and `v`.
-
-      To access store on a server, [[interpret.inter-fn]] should be used to
-      define the `pred`."
-         "\n\n" key-range-doc "\n\n"
-         "    `k-type` and `v-type` are data types of `k` and `v`, respectively.
-     The allowed data types are described in [[read-buffer]].
-
-     Only the value will be returned if `ignore-key?` is `true`;
-     If value is to be ignored, put `:ignore` as `v-type`
-
-     Examples:
+         "Return the first key-value pair in the range for which `pred`
+returns a truthy value."
+         "\n\n" range-pred-doc
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "Examples:
 
               (require '[datalevin.interpret :as i])
 
@@ -2361,30 +2323,14 @@ See [[get-range]] for usage of the augments.
                     raw-pred?])
        :doc
        (str
-         "Return a seq of kv pair in the specified key range in the
-  key-value store, for only those
-     return true value for `pred` call, where `pred` is a function. When
-     `raw-pred?` is true (default), the call is `(pred kv)`, where `kv`
-     is a raw `IKV` object, with both key and value fields being a `ByteBuffer`;
-     otherwise, the call is `(pred k v)`, where `k` and `v` are already decoded
-     key and value.
-
-This function is eager and attempts to load all matching data in range into
-memory. When the memory pressure is high, the remaining data is spilled on to a
-temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
-map passed to [[open-kv]].
-
-To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
-The allowed data types are described in [[read-buffer]].
-
-Only the value will be returned if `ignore-key?` is `true`;
-
-If value is to be ignored, put `:ignore` as `v-type`
-
-     Examples:
+         "Return the key-value pairs in the range for which `pred` returns
+a truthy value."
+         "\n\n" spill-doc
+         "\n\n" range-pred-doc
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc
+         "\n\n" range-result-doc "\n\n"
+         "Examples:
 
               (require '[datalevin.interpret :as i])
 
@@ -2406,23 +2352,13 @@ If value is to be ignored, put `:ignore` as `v-type`
                    [db dbi-name pred k-range k-type v-type raw-pred?])
        :doc
        (str
-         "Return a seq of non-nil results of calling `pred` in the
-  specified key range in the key-value store, where `pred` is a function. If
-  `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise,
-  takes a pair of decoded `k` and `v` values.
-
-This function is eager and attempts to load all matching data in range into
-memory. When the memory pressure is high, the remaining data is spilled on to a
-temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
-map passed to [[open-kv]].
-
-To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
-The allowed data types are described in [[read-buffer]].
-
-See also [[range-filter]] ")}
+         "Return the non-nil results of calling `pred` on each key-value
+pair in the range."
+         "\n\n" spill-doc
+         "\n\n" range-pred-doc
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc "\n\n"
+         "See also [[range-filter]].")}
   range-keep i/range-keep)
 
 (def ^{:arglists '([db dbi-name pred k-range]
@@ -2431,18 +2367,12 @@ See also [[range-filter]] ")}
                    [db dbi-name pred k-range k-type v-type raw-pred?])
        :doc
        (str
-         "Return the first logical true esult of calling `pred` in the
-  specified key range in the key-value store, where `pred` is a function. If
-  `raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
-  otherwise, takes a pair of decoded `k` and `v` values.
-
-To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`."
-         "\n\n" key-range-doc "\n\n"
-         "`k-type` and `v-type` are data types of `k` and `v`, respectively.
-The allowed data types are described in [[read-buffer]].
-
-See also [[range-filter]] ")}
+         "Return the first truthy result of calling `pred` on a key-value
+pair in the range."
+         "\n\n" range-pred-doc
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc "\n\n"
+         "See also [[range-filter]].")}
   range-some i/range-some)
 
 (def ^{:arglists '([db dbi-name pred k-range]
@@ -2451,18 +2381,12 @@ See also [[range-filter]] ")}
                    [db dbi-name pred k-range k-type v-type raw-pred?])
        :doc
        (str
-         "Return the number of kv pairs in the specified key range in the
-key-value store, for only those return true value for `pred` function call. If
-`raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
-otherwise, takes a pair of decoded `k` and `v` values.
-
-To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`.
-
-`k-type` indicates data type of `k` and the allowed data types are described in
-[[read-buffer]]."
-         "\n\n" key-range-doc "\n\n"
-         "     Examples:
+         "Count the key-value pairs in the range for which `pred` returns
+a truthy value."
+         "\n\n" range-pred-doc
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc "\n\n"
+         "Examples:
 
               (require '[datalevin.interpret :as i])
 
@@ -2481,22 +2405,20 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
        :doc
        (str
          "Call `visitor` function on each kv pairs in the specified key
-  range, presumably for side effects. Return `nil`. Each kv pair is an `IKV`,
-  with both key and value fields being a `ByteBuffer`. If `raw-pred?` is true
-  (default), `visitor` takes a single raw `IKV` object, otherwise, takes a pair
-  of decoded `k` and `v` values.
+range, presumably for side effects. Return `nil`. Each kv pair is an `IKV`,
+with both key and value fields being a `ByteBuffer`. If `raw-pred?` is true
+(default), `visitor` takes a single raw `IKV` object, otherwise, takes a pair
+of decoded `k` and `v` values.
 
-      If `visitor` function returns a special value
-      `:datalevin/terminate-visit`, the visit will stop immediately.
+If `visitor` function returns a special value
+`:datalevin/terminate-visit`, the visit will stop immediately.
 
-      For client/server usage, [[datalevin.interpret/inter-fn]] should be used
-      to define the `visitor` function. For babashka pod usage, `defpodfn`
-      should be used.
-
-    `k-type` indicates data type of `k` and the allowed data types are described
-    in [[read-buffer]]."
-         "\n\n" key-range-doc "\n\n"
-         "     Examples:
+For client/server usage, [[datalevin.interpret/inter-fn]] should be used
+to define the `visitor` function. For babashka pod usage, `defpodfn`
+should be used."
+         "\n\n" key-range-doc
+         "\n\n" kv-types-doc "\n\n"
+         "Examples:
 
               (require '[datalevin.interpret :as i])
               (import '[java.util Hashmap])
@@ -2635,21 +2557,13 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
 
 (def ^{:arglists '([db list-name pred k-range k-type v-range v-type]
                    [db list-name pred k-range k-type v-range v-type raw-pred?])
-       :doc      "Return a seq of logical true results of calling `pred` in the
-  specified value range and the specified key range of a sub-database opened by
-  [[open-list-dbi]]. If `raw-pred?` is true (default), `pred` takes a single raw
-  KV object, otherwise, takes a pair of decoded `k` and `v` values.
-
-To access store on a server, [[interpret.inter-fn]] should be used to define the
-`pred`.
-
-This function is eager and attempts to load all matching data in range into
-memory. When the memory pressure is high, the remaining data is spilled on to a
-temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
-map passed to [[open-kv]].
-
-     The same range specification as `k-range` in [[get-range]] is
-     supported for both `k-range` and `v-range`."}
+       :doc
+       (str
+         "Return the truthy results of calling `pred` on key-value pairs
+in the specified key and value ranges of a DBI opened with [[open-list-dbi]]."
+         "\n\n" range-pred-doc
+         "\n\n" spill-doc "\n\n"
+         "Both `k-range` and `v-range` use the range syntax in [[get-range]].")}
   list-range-keep i/list-range-keep)
 
 (def ^{:arglists '([db list-name pred k-range k-type v-range v-type]

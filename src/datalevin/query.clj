@@ -24,6 +24,7 @@
    [datalevin.query.optimizer.population :as population]
    [datalevin.query.optimizer.producer-trace :as producers]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.resolve :as qresolve]
@@ -115,10 +116,10 @@
   [{:keys [run? intermediate-counts? cardinality-estimates evidence?
            clause-schedule?]
     :or   {run? false intermediate-counts? true}} query & inputs]
-  (binding [qplan/*explain*              (volatile! (if clause-schedule?
+  (binding [qe/*explain*                 (volatile! (if clause-schedule?
                                                      {:clause-schedule {}}
                                                      {}))
-            qplan/*intermediate-counts?* intermediate-counts?
+            qe/*intermediate-counts?*    intermediate-counts?
             qcache/*cache?*              false
             qcache/*query-cache*         *query-cache*
             ;; Keep experimental plans out of the application cache.
@@ -134,7 +135,7 @@
       (qcache/run-query root inputs (when-not run? #(qexec/plan* root %)))
       ;; Rewrites and access subqueries may have a different projection.
       ;; Describe the requested result even on a point lookup or fast path.
-      (cond-> (update @qplan/*explain* :consumer-requirements
+      (cond-> (update @qe/*explain* :consumer-requirements
                       #(population/describe (merge (req/result root) %)))
         (not run?) (dissoc :actual-result-size :execution-time)))))
 
@@ -371,7 +372,7 @@
   "Execute a query invoked by the query-language `q` function without sharing
   the containing query's explain accumulator."
   [query & inputs]
-  (binding [qplan/*explain* nil]
+  (binding [qe/*explain* nil]
     (apply q query inputs)))
 
 (defn explain

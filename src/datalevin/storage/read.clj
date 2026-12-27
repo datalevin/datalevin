@@ -22,7 +22,8 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.storage.access :refer [store-lmdb]]
    [datalevin.storage.scan :as scans
-    :refer [av-entities ave-tuples-scan* retrieved->attr]])
+    :refer [av-entities ave-tuples-scan* retrieved->attr]]
+   [datalevin.timeout :as timeout])
   (:import
    [java.util Collection]
    [datalevin.utl QueryKey]
@@ -146,20 +147,28 @@
 
 (defn v-tuples
   [store v]
-  (let [lmdb    (store-lmdb store)
-        attrs   (attrs store)
-        [kr vr] (eav-range lmdb (schema store))
-        pred    (fn [kv]
-                  (let [^ByteBuffer kb (lmdb/k kv)
-                        e              (b/read-buffer kb :id)
-                        ^ByteBuffer vb (lmdb/v kv)
-                        ^Retrieved r   (b/read-buffer vb :avg)
-                        rv             (retrieved->v lmdb r)]
-                    (when ((scans/vpred rv) v) [e (attrs (.-a r))])))
-        coll    (list-range-keep lmdb c/eav pred kr :id vr :avg)
-        size    (.size ^Collection coll)
-        res     (FastList. size)]
-    (doseq [[e attr] coll] (.add res (object-array [e attr])))
+  (let [lmdb     (store-lmdb store)
+        attrs    (attrs store)
+        [kr vr]  (eav-range lmdb (schema store))
+        deadline timeout/*deadline*
+        seen     (long-array 1)
+        res      (FastList.)]
+    ;; Count visited rows, including misses. Stop the cursor before raising
+    ;; a query timeout so the KV layer does not wrap it as a read failure.
+    (i/visit-list-range
+      lmdb c/eav
+      (fn [kv]
+        (when deadline (aset seen 0 (inc (aget seen 0))))
+        (if (and deadline
+                 (zero? (bit-and (aget seen 0) 4095))
+                 (zero? (long (timeout/time-left deadline))))
+          :datalevin/terminate-visit
+          (let [^Retrieved r (b/read-buffer (lmdb/v kv) :avg)]
+            (when ((scans/vpred (retrieved->v lmdb r)) v)
+              (.add res (object-array [(b/read-buffer (lmdb/k kv) :id)
+                                       (attrs (.-a r))]))))))
+      kr :id vr :avg true)
+    (timeout/assert-time-left deadline)
     res))
 
 (defn all-tuples

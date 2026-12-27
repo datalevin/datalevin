@@ -30,7 +30,7 @@
    [java.io File OutputStream]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
-   [java.nio.channels FileChannel]
+   [java.nio.channels ClosedChannelException FileChannel]
    [java.nio.file Files Path Paths LinkOption AccessDeniedException
     AtomicMoveNotSupportedException CopyOption OpenOption StandardCopyOption
     StandardOpenOption]
@@ -211,6 +211,22 @@
   (let [msgs (map message-fragment (butlast fragments))
         data (last fragments)]
     `(throw (ex-info (str ~@msgs) ~data))))
+
+(defn cause-chain
+  "Return `e` followed by its causes, outermost first."
+  [e]
+  (take-while some? (iterate ex-cause e)))
+
+(defn connection-lost?
+  "Whether `cause` itself, not one of its causes, reports a closed or broken
+  socket."
+  [cause]
+  (let [message (ex-message cause)]
+    (or (instance? ClosedChannelException cause)
+        (and (string? message)
+             (or (s/includes? message "Socket channel is closed.")
+                 (s/includes? message "Connection reset by peer")
+                 (s/includes? message "Broken pipe"))))))
 
 (defmacro cond+ [& clauses]
   (when-some [[test expr & rest] clauses]

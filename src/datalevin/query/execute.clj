@@ -72,13 +72,13 @@
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.count-bitmap :as plan-count-bitmap]
    [datalevin.query.plan.grouped-reference :as plan-grouped-reference]
    [datalevin.query.plan.tuples :as tuples]
    [datalevin.query.resolve :as qresolve]
-   [datalevin.query.resolve.witness :as witness]
    [datalevin.query.snapshot :refer [map+]]
    [datalevin.relation :as r]
    [datalevin.rules :as rules]
@@ -322,9 +322,9 @@
 
 (defn- build-explain
   []
-  (when qplan/*explain*
-    (let [{:keys [^long parsing-time]} @qplan/*explain*]
-      (vswap! qplan/*explain* assoc :building-time
+  (when qe/*explain*
+    (let [{:keys [^long parsing-time]} @qe/*explain*]
+      (vswap! qe/*explain* assoc :building-time
               (- ^long (System/nanoTime)
                  (+ ^long qplan/*start-time* parsing-time))))))
 
@@ -453,8 +453,8 @@
                    (scalar/project-input plan input (:tuples selected)))]
     (if rows
       (do
-        (when qplan/*explain*
-          (vswap! qplan/*explain* update :late-clause-decisions
+        (when qe/*explain*
+          (vswap! qe/*explain* update :late-clause-decisions
                   (fnil conj []) {:strategy :recursive-input-projection
                                   :attribute (:attr init)
                                   :clauses (vec (take 2 late-clauses))}))
@@ -538,12 +538,12 @@
         {:keys [kernel choice kind]} (get-in memo [:selected :plan])
         summary                      (:summary choice)
         planned                      (assoc context :property-memo memo)]
-    (when qplan/*explain*
+    (when qe/*explain*
       (allowance/record! :native-root (or kernel :original-clauses)))
-    (when (and qplan/*explain*
+    (when (and qe/*explain*
                (= :factored-aggregate kernel))
       (let [provided (get-in memo [:selected :properties :contributions])]
-        (vswap! qplan/*explain* assoc-in [:consumer-requirements :branches]
+        (vswap! qe/*explain* assoc-in [:consumer-requirements :branches]
                 (mapv (fn [{:keys [per attr var] :as branch}]
                         (assoc branch :delivers (get provided [per attr var])))
                       (:factors choice)))))
@@ -656,8 +656,8 @@
              (nil? (:keyed-group-reduction context)))
     (let [[a b] pending]
       (when-let [pair (scalar/evaluate-pair context a b)]
-        (when qplan/*explain*
-          (vswap! qplan/*explain* update :late-clause-decisions
+        (when qe/*explain*
+          (vswap! qe/*explain* update :late-clause-decisions
                   (fnil conj []) {:strategy :fused-recursive-loop
                                   :clauses [a b]}))
         {:idxs [0 1]
@@ -734,8 +734,8 @@
                              (scalar-rows tuples width (count cols) program)
                              (catch StringIndexOutOfBoundsException _ nil)
                              (catch ArithmeticException _ nil))]
-                  (when qplan/*explain*
-                    (vswap! qplan/*explain* update :late-clause-decisions
+                  (when qe/*explain*
+                    (vswap! qe/*explain* update :late-clause-decisions
                             (fnil conj []) {:strategy :compiled-scalar
                                             :clauses forms}))
                   {:idxs (range (count forms))
@@ -752,11 +752,9 @@
          executed          []
          candidate-values  nil
          candidates-ready? false]
-    (when (and qplan/*explain*
-               qplan/*intermediate-counts?*)
+    (when qe/*explain*
       (doseq [rel (:rels context)]
-        (vswap! qplan/*explain* update :max-intermediate-size
-                (fnil max 0) (count (:tuples rel)))))
+        (qe/note-intermediate-size! (count (:tuples rel)))))
     (if (empty? pending)
       (assoc context :late-clauses executed)
       (let [plan-candidates?
@@ -785,8 +783,8 @@
             consumed-idxs     (or (:idxs specialization) selected-idxs)
             selected-clauses  (mapv pending consumed-idxs)]
         (when-let [decision (:decision choice)]
-          (when qplan/*explain*
-            (vswap! qplan/*explain* update :late-clause-decisions
+          (when qe/*explain*
+            (vswap! qe/*explain* update :late-clause-decisions
                     (fnil conj []) decision)))
         (recur (if specialization
                  (:context specialization)
@@ -813,9 +811,9 @@
 
 (defn- plan-explain
   []
-  (when qplan/*explain*
-    (let [{:keys [^long parsing-time ^long building-time]} @qplan/*explain*]
-      (vswap! qplan/*explain* assoc :planning-time
+  (when qe/*explain*
+    (let [{:keys [^long parsing-time ^long building-time]} @qe/*explain*]
+      (vswap! qe/*explain* assoc :planning-time
               (- ^long (System/nanoTime)
                  (+ ^long qplan/*start-time* parsing-time building-time))))))
 
@@ -832,15 +830,14 @@
   (let [components (for [[_ components] plan
                          stages components]
                      (mapv schedule-step (mapcat :steps stages)))]
-    (vswap! qplan/*explain* update :clause-schedule assoc
+    (vswap! qe/*explain* update :clause-schedule assoc
             :where (:qorig-where parsed-q)
             :proved-empty? (= #{} result-set)
             :relations (mapv #(set (keys (:attrs %))) rels)
             :components (vec components))))
 
 (defn -q [context run?]
-  (binding [qu/*implicit-source* (get (:sources context) '$)
-            witness/*explain*    qplan/*explain*]
+  (binding [qu/*implicit-source* (get (:sources context) '$)]
     (let [specialize? (and *specialize?*
                            (nil? (::result-policy context))
                            (= *access-methods* default-access-methods))
@@ -877,8 +874,8 @@
                         (select-root planned
                                      (root/plan planned demand specialize?)))]
       (plan-explain)
-      (when (and qplan/*explain*
-                 (:clause-schedule @qplan/*explain*))
+      (when (and qe/*explain*
+                 (:clause-schedule @qe/*explain*))
         (explain-schedule! context))
       (if (and run?
                (not= #{} (:result-set context)))
@@ -1079,7 +1076,7 @@
                               :building-time 0
                               :planning-time 0})
           result
-          (binding [qplan/*explain*    explain
+          (binding [qe/*explain*       explain
                     qplan/*start-time* (System/nanoTime)]
             (execute))]
       (record-access-execution!
@@ -1397,9 +1394,9 @@
              aggregate-elements (or (:elements simplified) find-elements)
 
              _
-             (when (and qplan/*explain*
+             (when (and qe/*explain*
                         simplified)
-               (vswap! qplan/*explain* assoc :aggregate-count-rewrites
+               (vswap! qe/*explain* assoc :aggregate-count-rewrites
                        (:rewrites simplified)))
 
              context            (if options
@@ -1488,12 +1485,12 @@
     (let [selected (finish-query (:parsed-q context)
                                  (dissoc context :aggregate-enrichment))
           inputs   (conj (mapv (:sources context) source-vars) selected)
-          result   (binding [qplan/*explain*           nil
+          result   (binding [qe/*explain*              nil
                              *result-processor*        nil
                              *deferred-result-explain* nil]
                      (execute-query outer-query inputs))]
-      (when qplan/*explain*
-        (vswap! qplan/*explain* assoc :aggregate-enrichment
+      (when qe/*explain*
+        (vswap! qe/*explain* assoc :aggregate-enrichment
                 (assoc summary :selected-count (count selected)) :result
                 result))
       result)
@@ -1513,8 +1510,7 @@
 
 (defn- run-planned-context
   [{:keys [result-set sources] :as context}]
-  (binding [qu/*implicit-source* (get sources '$)
-            witness/*explain*    qplan/*explain*]
+  (binding [qu/*implicit-source* (get sources '$)]
     (if (= result-set #{})
       context
       (let [context (execute-plan context)]
@@ -1531,9 +1527,9 @@
   (let [prepared (-> context
                      (qo/materialize-input-bound-patterns)
                      (rewrite/resolve-redudants))]
-    (when (and qplan/*explain*
-               (:clause-schedule @qplan/*explain*))
-      (vswap! qplan/*explain* update :clause-schedule assoc
+    (when (and qe/*explain*
+               (:clause-schedule @qe/*explain*))
+      (vswap! qe/*explain* update :clause-schedule assoc
               :before (get-in context [:parsed-q :qorig-where])
               :empty-preparation? (boolean (some r/rel-empty (:rels prepared)))
               :after (get-in prepared [:parsed-q :qorig-where])))
@@ -1546,11 +1542,6 @@
   ;; Access clauses address the query before input substitution and
   ;; rule rewriting. Retain that scope independently of the paths.
   (let [context (-> (qplan/make-context parsed-q execute?)
-                    (cond-> (and execute?
-                                 qplan/*explain*
-                                 qplan/*intermediate-counts?*)
-                      (assoc :datalevin.query.resolve.context/report
-                             qplan/*explain*))
                     (cond-> (seq access-plans)
                       (assoc :access-query access-query))
                     (attach-access-plans access-plans)
@@ -1742,7 +1733,7 @@
       parsed-q)))
 
 (defn- finish-prefix [query db rows]
-  (binding [qplan/*explain* nil
+  (binding [qe/*explain*              nil
             *deferred-result-explain* nil]
     (finish-query query
                   (assoc (qplan/make-context query true)
@@ -1751,11 +1742,11 @@
 (defn- execute-fragment-choice
   [parsed-q inputs planned-context]
   (let [alternative (qo/selected-alternative planned-context)]
-    (if qplan/*explain*
+    (if qe/*explain*
       (if (= :access (:kind alternative))
         (let [execution   (volatile! {:batches [] :subqueries []})
               result
-              (binding [qplan/*explain*    nil
+              (binding [qe/*explain*       nil
                         *access-execution* execution]
                 (execute-alternative
                   parsed-q inputs (:access-plans planned-context)
@@ -1816,7 +1807,7 @@
   "Publish only a proved result. Reuse a competing plan after a decline."
   [parsed inputs run? kind]
   (when (= default-access-methods *access-methods*)
-    (let [explain  qplan/*explain*
+    (let [explain  qe/*explain*
           selected (when explain (volatile! nil))
           fallback (when (= kind :column-top-k) (volatile! nil))
           planned! (when explain
@@ -1900,7 +1891,7 @@
         result   (cond
                    point-reader (point-reader inputs)
                    (and range-reader
-                        (not qplan/*explain*)
+                        (not qe/*explain*)
                         (= default-access-methods *access-methods*))
                    (range-reader parsed-q inputs)
                    :else point-lookup/unsupported)]
@@ -1940,8 +1931,8 @@
 
 (defn mark-parsing-finished!
   []
-  (when qplan/*explain*
-    (vswap! qplan/*explain* assoc :parsing-time
+  (when qe/*explain*
+    (vswap! qe/*explain* assoc :parsing-time
             (- (System/nanoTime) ^long qplan/*start-time*))))
 
 (defn- plan-resolved-context

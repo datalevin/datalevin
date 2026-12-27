@@ -57,6 +57,31 @@
   (when-let [f @write-flags-observer-reader*]
     (f)))
 
+(defn require-dbi
+  "Resolve an already open handle without creating or reopening a DBI."
+  ^DBI [^HashMap dbis name]
+  (or (.get dbis name) (raise name " is not open" {})))
+
+(defn- kv-tx-target
+  "Resolve and validate a row that names its own DBI. Physical WAL rows
+  carry encoded bytes and require storage validation."
+  ([dbis row] (kv-tx-target dbis row false))
+  ([dbis row storage?]
+   (let [^KVTxData tx (l/->kv-tx-data row)
+         dbi          (require-dbi dbis (.-dbi-name tx))
+         validate?    (.-validate-data? dbi)]
+     (if storage?
+       (vld/validate-storage-tx-data tx validate?)
+       (vld/validate-kv-tx-data tx validate?))
+     [dbi tx])))
+
+(defn- typed-kv-tx
+  "Normalize a row for a DBI resolved once for the whole batch."
+  ^KVTxData [^DBI dbi row kt vt]
+  (let [tx (l/->kv-tx-data row kt vt)]
+    (vld/validate-kv-tx-data tx (.-validate-data? dbi))
+    tx))
+
 (defn- put-tx
   [^DBI dbi txn ^KVTxData tx]
   (case (.-op tx)
@@ -214,24 +239,24 @@
   "Consume a KV row or a contiguous run of owned EAV-only writes. These
   rows are barriers between indexed datom runs, including in scalar order."
   [^List rows i ^HashMap dbis txn validate? row]
-  (let [i        (long i)
-        tx       (if validate? (l/->kv-tx-data row) row)
-        compact? (instance? FrozenEAV tx)
-        name     (if compact? c/eav (.-dbi-name ^KVTxData tx))
-        ^DBI dbi (or (.get dbis name) (raise name " is not open" {}))]
-    (when validate?
-      (vld/validate-kv-tx-data tx (.-validate-data? dbi)))
-    (if (and (not validate?)
-             (<= (+ i 4) (.size rows))
-             (eav-row-run? rows i))
-      (put-eav-rows! rows i dbi txn)
-      (do
-        (if (or compact? (and (not validate?) (eav-kv-row? tx)))
-          (put-eav-row! dbi txn nil tx
-                        (when (< (inc i) (.size rows))
-                          (.get rows (inc i))))
-          (put-tx dbi txn tx))
-        (unchecked-inc i)))))
+  (let [i (long i)]
+    (if validate?
+      (let [[dbi tx] (kv-tx-target dbis row)]
+        (put-tx dbi txn tx)
+        (unchecked-inc i))
+      (let [compact? (instance? FrozenEAV row)
+            name     (if compact? c/eav (.-dbi-name ^KVTxData row))
+            dbi      (require-dbi dbis name)]
+        (if (and (<= (+ i 4) (.size rows))
+                 (eav-row-run? rows i))
+          (put-eav-rows! rows i dbi txn)
+          (do
+            (if (or compact? (eav-kv-row? row))
+              (put-eav-row! dbi txn nil row
+                            (when (< (inc i) (.size rows))
+                              (.get rows (inc i))))
+              (put-tx dbi txn row))
+            (unchecked-inc i)))))))
 
 (defn- transact-kv-rows*
   "Apply the KV portion of a row list after any datom index passes. Only
@@ -293,10 +318,7 @@
   (let [^List rows        (.-rows batch)
         ^FastList encoded (.-encoded batch)]
     (dotimes [index (.size rows)]
-      (let [^KVTxData tx (.get rows index)
-            name         (.-dbi-name tx)
-            ^DBI dbi     (or (.get dbis name) (raise name " is not open" {}))]
-        (vld/validate-kv-tx-data tx (.-validate-data? dbi))
+      (let [[dbi tx] (kv-tx-target dbis (.get rows index))]
         (.add encoded (put-captured-tx dbi txn tx batch))))))
 
 (defn- encoded-metadata-key
@@ -314,8 +336,7 @@
   [^CommitMetadata metadata ^HashMap dbis txn]
   ;; Reuse the open DBI and its input buffers; kv-info is never compressed.
   ;; Resolve once from the handle cache so drop/reopen cannot leave a stale DBI.
-  (let [^DBI dbi      (or (.get dbis c/kv-info)
-                          (raise c/kv-info " is not open" {}))
+  (let [^DBI dbi      (require-dbi dbis c/kv-info)
         ^longs fields (.-fields metadata)
         revision      (aget fields 0)]
     (.put-key dbi payload-lsn-key :raw)
@@ -569,11 +590,8 @@
 
 (defn transact1*
   [txs ^DBI dbi txn kt vt]
-  (let [validate? (.-validate-data? dbi)]
-    (doseq [t txs]
-      (let [tx (l/->kv-tx-data t kt vt)]
-        (vld/validate-kv-tx-data tx validate?)
-        (put-tx dbi txn tx)))))
+  (doseq [row txs]
+    (put-tx dbi txn (typed-kv-tx dbi row kt vt))))
 
 (defn- transact-datom-seq*
   [xs ^HashMap dbis txn]
@@ -583,18 +601,11 @@
     (when xs
       (let [t (first xs)]
         (if (instance? DatomKVTxData t)
-          (let [^DBI ave* (or ave (.get dbis c/ave)
-                              (raise c/ave " is not open" {}))
-                ^DBI eav* (or eav (.get dbis c/eav)
-                              (raise c/eav " is not open" {}))]
+          (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                ^DBI eav* (or eav (require-dbi dbis c/eav))]
             (put-datom-tx ave* eav* txn t nil)
             (recur (next xs) ave* eav*))
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (vld/validate-kv-tx-data tx validate?)
+          (let [[dbi tx] (kv-tx-target dbis t)]
             (put-tx dbi txn tx)
             (recur (next xs) ave eav)))))))
 
@@ -678,8 +689,8 @@
 
 (defn- transact-datom-index-passes*
   [^objects datoms n ^HashMap dbis txn ^Boolean add-only?]
-  (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-        ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))
+  (let [^DBI ave (require-dbi dbis c/ave)
+        ^DBI eav (require-dbi dbis c/eav)
         n        (int n)]
     (Arrays/sort datoms 0 n datom-eav-comparator)
     (let [fused?
@@ -804,14 +815,14 @@
          end   (datom-run-end rows start)
          n     (- end start)]
      (if (and (>= n datom-run-min-items)
-              (.-dupfixed? ^DBI (.get dbis c/ave))
+              (.-dupfixed? (require-dbi dbis c/ave))
               (wide-datom-run? (.get rows start) (.get rows (inc start))
                                (.get rows (+ start 2))))
        (let [datoms (object-array n)]
          (dotimes [j n] (aset datoms j (.get rows (+ start j))))
          (transact-datom-index-passes* datoms n dbis txn false))
-       (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-             ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
+       (let [^DBI ave (require-dbi dbis c/ave)
+             ^DBI eav (require-dbi dbis c/eav)]
          (dotimes [j n]
            (let [i (+ start j)]
              (put-datom-tx ave eav txn (.get rows i)
@@ -822,14 +833,14 @@
          end   (datom-run-end ops start (long n))
          count (quot (- end start) 2)]
      (if (and (>= count datom-run-min-items)
-              (.-dupfixed? ^DBI (.get dbis c/ave))
+              (.-dupfixed? (require-dbi dbis c/ave))
               (wide-datom-run? (aget ops (inc start)) (aget ops (+ start 3))
                                (aget ops (+ start 5))))
        (let [datoms (object-array count)]
          (dotimes [j count] (aset datoms j (aget ops (+ start (* 2 j) 1))))
          (transact-datom-index-passes* datoms count dbis txn false))
-       (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-             ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
+       (let [^DBI ave (require-dbi dbis c/ave)
+             ^DBI eav (require-dbi dbis c/eav)]
          (dotimes [j count]
            (let [i (+ start (* 2 j) 1)]
              (put-datom-tx ave eav txn (aget ops i)
@@ -857,10 +868,8 @@
               (if (and (<= (+ i datom-run-min-items) n)
                        (unconditional-datom? t))
                 (recur (long (transact-datom-run* txs i dbis txn)) ave eav)
-                (let [^DBI ave* (or ave (.get dbis c/ave)
-                                    (raise c/ave " is not open" {}))
-                      ^DBI eav* (or eav (.get dbis c/eav)
-                                    (raise c/eav " is not open" {}))]
+                (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                      ^DBI eav* (or eav (require-dbi dbis c/eav))]
                   (put-datom-tx ave* eav* txn t
                                 (when (< (inc i) n) (.get txs (inc i))))
                   (recur (unchecked-inc i) ave* eav*)))
@@ -880,47 +889,36 @@
         (transact-kv-rows* txs dbis txn validate?)))
     (transact-datom-rows-scalar* txs dbis txn validate?))))
 
+(defn- datom-first?
+  "Only a leading datom selects a mixed datom and KV batch."
+  [rows]
+  (instance? DatomKVTxData
+             (if (instance? List rows)
+               (when-not (.isEmpty ^List rows) (.get ^List rows 0))
+               (first rows))))
+
 (defn transact*
   [txs ^HashMap dbis txn]
   (phase/phase! :before-native-write txs)
   (let [storage? (instance? StorageRows txs)
         txs      (if storage? (.-rows ^StorageRows txs) txs)]
-   (cond
-    (instance? CommitMetadata txs)
-    (transact-commit-metadata* txs dbis txn)
+    (cond
+      (instance? CommitMetadata txs)
+      (transact-commit-metadata* txs dbis txn)
 
-    (instance? WriteBatch txs)
-    (transact-captured* txs dbis txn)
+      (instance? WriteBatch txs)
+      (transact-captured* txs dbis txn)
 
-    (instance? java.util.List txs)
-    (let [^java.util.List tx-list txs]
-      (if (and (pos? (.size tx-list))
-               (instance? DatomKVTxData (.get tx-list 0)))
-        (transact-datom-list* tx-list dbis txn)
-        (doseq [t tx-list]
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (if storage?
-              (vld/validate-storage-tx-data tx validate?)
-              (vld/validate-kv-tx-data tx validate?))
-            (put-tx dbi txn tx)))))
-    :else
-    (let [xs (seq txs)]
-      (if (instance? DatomKVTxData (first xs))
-        (transact-datom-seq* xs dbis txn)
-        (doseq [t xs]
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (if storage?
-              (vld/validate-storage-tx-data tx validate?)
-              (vld/validate-kv-tx-data tx validate?))
-            (put-tx dbi txn tx))))))))
+      :else
+      (let [list? (instance? List txs)
+            rows  (if list? txs (seq txs))]
+        (if (datom-first? rows)
+          (if list?
+            (transact-datom-list* rows dbis txn)
+            (transact-datom-seq* rows dbis txn))
+          (doseq [row rows]
+            (let [[dbi tx] (kv-tx-target dbis row storage?)]
+              (put-tx dbi txn tx))))))))
 
 (defn- prepared-add-only-datoms?
   [^objects ops]
@@ -974,10 +972,8 @@
             (if (and (<= (+ i (* 2 datom-run-min-items)) n)
                      (unconditional-datom? tx))
               (recur (long (transact-datom-run* ops i dbis txn n)) ave eav)
-              (let [^DBI ave* (or ave (.get dbis c/ave)
-                                  (raise c/ave " is not open" {}))
-                    ^DBI eav* (or eav (.get dbis c/eav)
-                                  (raise c/eav " is not open" {}))]
+              (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                    ^DBI eav* (or eav (require-dbi dbis c/eav))]
                 (put-datom-tx ave* eav* txn tx
                               (when (< (+ i 2) n) (aget ops (+ i 3))))
                 (recur (+ i 2) ave* eav*)))
@@ -1014,89 +1010,35 @@
           (put-prepared-kv! ops i txn)
           (recur (+ i 2)))))))
 
+(defn- store-op!
+  "Write a pair directly into the final array or the growing sequence buffer."
+  [out ^long i dbi tx]
+  (if (instance? FastList out)
+    (do (.add ^FastList out dbi) (.add ^FastList out tx))
+    (do (aset ^objects out i dbi) (aset ^objects out (inc i) tx))))
+
 (defn prepare-kvtx-ops
+  "Build alternating DBI and transaction slots. Datoms use a nil DBI.
+  Allocate the final array directly when the row count is cheap to obtain."
   [txs ^HashMap dbis dbi-name kt vt]
-  (if (and (instance? List txs)
-           (instance? RandomAccess txs))
-    (let [^List tx-list txs
-          n             (.size tx-list)
-          ^objects out  (object-array (* 2 n))]
-      (if dbi-name
-        (let [^DBI dbi  (or (.get dbis dbi-name)
-                            (raise dbi-name " is not open" {}))
-              validate? (.-validate-data? dbi)]
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [^KVTxData tx (l/->kv-tx-data (.get tx-list i) kt vt)]
-                (vld/validate-kv-tx-data tx validate?)
-                (aset out j dbi)
-                (aset out (unchecked-inc j) tx)
-                (recur (unchecked-inc i) (+ j 2))))))
-        (if (and (pos? n)
-                 (instance? DatomKVTxData (.get tx-list 0)))
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [t (.get tx-list i)]
-                (if (instance? DatomKVTxData t)
-                  (do
-                    (aset out j nil)
-                    (aset out (unchecked-inc j) t))
-                  (let [^KVTxData tx (l/->kv-tx-data t)
-                        dbi-name*    (.-dbi-name tx)
-                        ^DBI dbi     (or (.get dbis dbi-name*)
-                                         (raise dbi-name* " is not open" {}))
-                        validate?    (.-validate-data? dbi)]
-                    (vld/validate-kv-tx-data tx validate?)
-                    (aset out j dbi)
-                    (aset out (unchecked-inc j) tx)))
-                (recur (unchecked-inc i) (+ j 2)))))
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [^KVTxData tx (l/->kv-tx-data (.get tx-list i))
-                    dbi-name*    (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis dbi-name*)
-                                     (raise dbi-name* " is not open" {}))
-                    validate?    (.-validate-data? dbi)]
-                (vld/validate-kv-tx-data tx validate?)
-                (aset out j dbi)
-                (aset out (unchecked-inc j) tx)
-                (recur (unchecked-inc i) (+ j 2)))))))
-      out)
-    (let [^FastList out (FastList.)]
-      (if dbi-name
-        (let [^DBI dbi  (or (.get dbis dbi-name)
-                            (raise dbi-name " is not open" {}))
-              validate? (.-validate-data? dbi)]
-          (doseq [t txs]
-            (let [^KVTxData tx (l/->kv-tx-data t kt vt)]
-              (vld/validate-kv-tx-data tx validate?)
-              (.add out dbi)
-              (.add out tx))))
-        (let [xs (seq txs)]
-          (if (instance? DatomKVTxData (first xs))
-            (doseq [t xs]
-              (if (instance? DatomKVTxData t)
-                (do
-                  (.add out nil)
-                  (.add out t))
-                (let [^KVTxData tx (l/->kv-tx-data t)
-                      dbi-name*    (.-dbi-name tx)
-                      ^DBI dbi     (or (.get dbis dbi-name*)
-                                       (raise dbi-name* " is not open" {}))
-                      validate?    (.-validate-data? dbi)]
-                  (vld/validate-kv-tx-data tx validate?)
-                  (.add out dbi)
-                  (.add out tx))))
-            (doseq [t xs]
-              (let [^KVTxData tx (l/->kv-tx-data t)
-                    dbi-name*    (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis dbi-name*)
-                                     (raise dbi-name* " is not open" {}))
-                    validate?    (.-validate-data? dbi)]
-                (vld/validate-kv-tx-data tx validate?)
-                (.add out dbi)
-                (.add out tx))))))
-      (.toArray out))))
+  (let [dbi      (when dbi-name (require-dbi dbis dbi-name))
+        indexed? (and (instance? List txs)
+                      (instance? RandomAccess txs))
+        rows     (if indexed? txs (seq txs))
+        datoms?  (and (not dbi)
+                      (datom-first? rows))
+        out      (if indexed? (object-array (* 2 (count rows))) (FastList.))
+        it       (clojure.lang.RT/iter rows)]
+    (loop [i 0]
+      (if (.hasNext it)
+        (let [row (.next it)]
+          (cond
+            dbi (store-op! out i dbi (typed-kv-tx dbi row kt vt))
+            (and datoms?
+                 (instance? DatomKVTxData row))
+            (store-op! out i nil row)
+            :else
+            (let [[target tx] (kv-tx-target dbis row)]
+              (store-op! out i target tx)))
+          (recur (+ i 2)))
+        (if indexed? out (.toArray ^FastList out))))))

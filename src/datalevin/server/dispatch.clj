@@ -10,7 +10,6 @@
 (ns ^:no-doc datalevin.server.dispatch
   "Message dispatch and request handlers."
   (:require
-   [clojure.string :as s]
    [datalevin.binding.cpp :as cpp]
    [datalevin.buffer :as bf]
    [datalevin.command :as cmd]
@@ -26,7 +25,7 @@
    [taoensso.timbre :as log])
   (:import
    [java.nio ByteBuffer]
-   [java.nio.channels ClosedChannelException SelectionKey SocketChannel]
+   [java.nio.channels SelectionKey SocketChannel]
    [java.nio.file FileSystemException]))
 
 (def dispatch-deps-contract
@@ -101,17 +100,11 @@
   (boolean
    (some
     (fn [cause]
-      (let [message (ex-message cause)]
-        (or (instance? ClosedChannelException cause)
-            (= :server/connection-timeout (:error (ex-data cause)))
-            (= message "Socket channel is closed.")
-            (and (string? message)
-                 (or (s/includes? message "Connection reset by peer")
-                     (s/includes? message "Broken pipe"))))))
+      (or (u/connection-lost? cause)
+          (= :server/connection-timeout (:error (ex-data cause)))))
     ;; A closed file channel can have the same cause as a closed socket.
-    (take-while #(and (some? %)
-                      (not (instance? FileSystemException %)))
-                (iterate ex-cause e)))))
+    (take-while #(not (instance? FileSystemException %))
+                (u/cause-chain e)))))
 
 (defn- handled-request-error?
   [e]

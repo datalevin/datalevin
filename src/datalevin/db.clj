@@ -1052,7 +1052,7 @@
 
 ;; ----------------------------------------------------------------------------
 
-(declare entid-strict entid-some ref?)
+(declare entid-strict ref?)
 
 (defn- resolve-datom
   [db e a v default-e default-v]
@@ -1060,10 +1060,10 @@
     (vld/validate-attr a (list 'resolve-datom 'db e a v default-e default-v)))
   (let [v? (some? v)]
     (datom
-      (or (entid-some db e) default-e)  ;; e
-      a                                 ;; a
+      (or (txcommon/entid-some db e) default-e)
+      a
       (if (and v?
-               (ref? db a))          ;; v
+               (ref? db a))
         (entid-strict db v)
         (if v? v default-v)))))
 
@@ -1101,8 +1101,6 @@
     (with-read-view db #(txcommon/entid db eid))))
 
 (defn entid-strict [db eid] (txcommon/entid-strict db eid))
-
-(defn entid-some [db eid] (txcommon/entid-some db eid))
 
 (defn reverse-ref? ^Boolean [attr] (txcommon/reverse-ref? attr))
 

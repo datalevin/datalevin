@@ -67,31 +67,29 @@
                         (<= 0 timeout-ms 1000))))
       (raise "Invalid database notification request"
              {:error :notification/invalid-request}))
-    (with-permission!
-      deps server skey view-act database-obj
-      (auth/db-eid (sys-conn deps server) db-name)
-      "Don't have permission to subscribe to the database"
-      (fn []
-        (when-not ((:get-store deps) server db-name)
-          (raise "Notification database is not open"
-                 {:error :notification/database-closed :db-name db-name}))
-        (let [topic  (or (:notifications (db-state deps server db-name))
-                         (:notifications
-                          ((:update-db deps) server db-name
-                           #(if (:notifications %) %
-                                (assoc % :notifications
-                                       (notifications/topic))))))
-              result (notifications/await-change topic token timeout-ms)]
-          ;; Permissions may have changed while this connection was waiting.
-          (with-permission!
-            deps server skey view-act database-obj
-            (auth/db-eid (sys-conn deps server) db-name)
-            "Don't have permission to subscribe to the database"
-            (fn []
-              (when-not ((:get-store deps) server db-name)
-                (raise "Notification database is not open"
-                       {:error :notification/database-closed :db-name db-name}))
-              (write-result! deps skey (assoc result :db-name db-name)))))))))
+    (letfn [(with-access! [f]
+              (with-permission!
+                deps server skey view-act database-obj
+                (auth/db-eid (sys-conn deps server) db-name)
+                "Don't have permission to subscribe to the database"
+                (fn []
+                  (when-not ((:get-store deps) server db-name)
+                    (raise "Notification database is not open"
+                           {:error :notification/database-closed
+                            :db-name db-name}))
+                  (f))))]
+      (with-access!
+        (fn []
+          (let [topic  (or (:notifications (db-state deps server db-name))
+                           (:notifications
+                            ((:update-db deps) server db-name
+                             #(if (:notifications %) %
+                                  (assoc % :notifications
+                                         (notifications/topic))))))
+                result (notifications/await-change topic token timeout-ms)]
+            ;; Access can be revoked or the store closed during the wait.
+            (with-access!
+              #(write-result! deps skey (assoc result :db-name db-name)))))))))
 
 (defn- with-function-arg
   "Decode the function at wire argument 2 after any permission checks."

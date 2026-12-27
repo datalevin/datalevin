@@ -36,7 +36,7 @@
 
 (defn- interrupted-error?
   [e]
-  (let [chain (take-while some? (iterate ex-cause e))]
+  (let [chain (u/cause-chain e)]
     (boolean
      (some #(or (instance? InterruptedException %)
                 (instance? ClosedByInterruptException %)

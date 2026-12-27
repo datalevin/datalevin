@@ -542,56 +542,58 @@
             (.put terms (.-id pending) (.getKey kv))
             (.put dictionary (.getKey kv) (.-id pending))))))))
 
+(defn- index-doc!
+  "Stage a document in the batch and return [doc-id unique doc-terms].
+  Blank text leaves the batch unchanged and returns nil."
+  [^SearchEngine engine ^HashMap pending-terms ^FastList txs doc-ref doc-text]
+  (when-not (s/blank? doc-text)
+    (let [result          ((.-analyzer engine) doc-text)
+          doc-terms       ^HashMap (collect-terms result)
+          unique          (.size doc-terms)
+          doc-id          (.incrementAndGet ^AtomicInteger (.-max-doc engine))
+          index-position? (.-index-position? engine)
+          positions-dbi   (.-positions-dbi engine)
+          term-set        (IntHashSet.)]
+      (when (.-include-text? engine)
+        (.add txs (l/kv-tx :put (.-rawtext-dbi engine) doc-id
+                           doc-text :int :string)))
+      (doseq [^Map$Entry kv (.entrySet doc-terms)]
+        (let [[^IntArrayList positions ^IntArrayList offsets] (.getValue kv)
+              tf                  (.size positions)
+              ^PendingTerm pending
+              (pending-term! engine pending-terms (.getKey kv) true)
+              term-id             (.-id pending)
+              ^doubles max-weight (.-max-weight pending)]
+          (aset-double max-weight 0
+                       (add-max-weight (aget max-weight 0) tf unique))
+          (sl/set (.-postings pending) doc-id tf)
+          (if index-position?
+            (let [pos-info [(.toArray positions) (.toArray offsets)]]
+              (.add txs (l/kv-tx :put positions-dbi [doc-id term-id]
+                                 pos-info :int-int :pos-info)))
+            (.add term-set term-id))))
+      (.add txs (l/kv-tx :put (.-docs-dbi engine) doc-ref
+                         [doc-id unique (.toArray term-set)] :data :doc-info))
+      [doc-id unique doc-terms])))
+
 (defn ^:no-doc add-docs
   "Add a batch of unchecked `[doc-ref doc-text]` object arrays in one LMDB
   transaction. Intended for synchronous secondary indexing."
   [^SearchEngine engine ^List docs]
   (with-document-write-lock (.-lmdb engine) (.-docs engine) engine
-    (let [positions-dbi   (.-positions-dbi engine)
-          docs-map        ^SpillableMap (.-docs engine)
-          norms           ^IntShortHashMap (.-norms engine)
-          index-position? (.-index-position? engine)
-          include-text?   (.-include-text? engine)
-          pending-terms   (HashMap.)
-          new-docs        (FastList.)
-          txs             (FastList.)]
+    (let [docs-map      ^SpillableMap (.-docs engine)
+          norms         ^IntShortHashMap (.-norms engine)
+          pending-terms (HashMap.)
+          new-docs      (FastList.)
+          txs           (FastList.)]
       (try
         (dotimes [doc-idx (.size docs)]
           (let [^objects entry (.get docs doc-idx)
                 doc-ref        (aget entry 0)
                 doc-text       (aget entry 1)]
-            (when-not (s/blank? doc-text)
-              (let [result    ((.-analyzer engine) doc-text)
-                    doc-terms ^HashMap (collect-terms result)
-                    unique    (.size doc-terms)
-                    doc-id    (.incrementAndGet
-                                ^AtomicInteger (.-max-doc engine))
-                    term-set  (IntHashSet.)]
-                (when include-text?
-                  (.add txs (l/kv-tx :put (.-rawtext-dbi engine) doc-id
-                                     doc-text :int :string)))
-                (doseq [^Map$Entry kv (.entrySet doc-terms)]
-                  (let [term (.getKey kv)
-                        [^IntArrayList positions ^IntArrayList offsets]
-                        (.getValue kv)
-                        tf   (.size positions)
-                        ^PendingTerm pending
-                        (pending-term! engine pending-terms term true)
-                        tid  (.-id pending)]
-                    (let [^doubles max-weight (.-max-weight pending)]
-                      (aset-double max-weight 0
-                                   (add-max-weight (aget max-weight 0)
-                                                   tf unique)))
-                    (sl/set (.-postings pending) doc-id tf)
-                    (if index-position?
-                      (let [pos-info [(.toArray positions) (.toArray offsets)]]
-                        (.add txs (l/kv-tx :put positions-dbi [doc-id tid]
-                                           pos-info :int-int :pos-info)))
-                      (.add term-set tid))))
-                (let [doc-info [doc-id unique (.toArray term-set)]]
-                  (.add txs (l/kv-tx :put (.-docs-dbi engine) doc-ref doc-info
-                                     :data :doc-info))
-                  (.add new-docs [doc-id doc-ref unique]))))))
+            (when-let [[doc-id unique]
+                       (index-doc! engine pending-terms txs doc-ref doc-text)]
+              (.add new-docs [doc-id doc-ref unique]))))
         (flush-pending-terms! engine pending-terms txs current-max-weight)
         (doseq [[doc-id doc-ref unique] new-docs]
           (.put docs-map doc-id doc-ref)
@@ -610,8 +612,6 @@
           terms             ^SpillableMap (.-terms engine)
           docs-map          ^SpillableMap (.-docs engine)
           norms             ^IntShortHashMap (.-norms engine)
-          index-position?   (.-index-position? engine)
-          include-text?     (.-include-text? engine)
           pending-terms     (HashMap.)
           pending-doc-ids   (HashMap.)
           pending-doc-terms (HashMap.)
@@ -635,47 +635,15 @@
                   kind           (aget entry 0)
                   doc-ref        (aget entry 1)]
               (if (identical? kind :add)
-                (let [doc-text (aget entry 2)]
-                  (when-not (s/blank? doc-text)
-                    (let [result    ((.-analyzer engine) doc-text)
-                          doc-terms ^HashMap (collect-terms result)
-                          unique    (.size doc-terms)
-                          doc-id    (.incrementAndGet
-                                      ^AtomicInteger (.-max-doc engine))
-                          term-set  (IntHashSet.)]
-                      (when include-text?
-                        (.add txs (l/kv-tx :put rawtext-dbi doc-id doc-text
-                                           :int :string)))
-                      (doseq [^Map$Entry kv (.entrySet doc-terms)]
-                        (let [term    (.getKey kv)
-                              [^IntArrayList positions ^IntArrayList offsets]
-                              (.getValue kv)
-                              tf      (.size positions)
-                              ^PendingTerm pending
-                              (pending-term! engine pending-terms term true)
-                              term-id (.-id pending)]
-                          (let [^doubles max-weight (.-max-weight pending)]
-                            (aset-double
-                              max-weight 0
-                              (add-max-weight (aget max-weight 0) tf unique)))
-                          (sl/set (.-postings pending) doc-id tf)
-                          (if index-position?
-                            (.add txs
-                                  (l/kv-tx :put positions-dbi [doc-id term-id]
-                                           [(.toArray positions)
-                                            (.toArray offsets)]
-                                           :int-int :pos-info))
-                            (.add term-set term-id))))
-                      (.add txs
-                            (l/kv-tx :put (.-docs-dbi engine) doc-ref
-                                     [doc-id unique (.toArray term-set)]
-                                     :data :doc-info))
-                      (.put pending-doc-ids doc-ref doc-id)
-                      (.put pending-doc-terms doc-ref
-                            (.toArray (.keySet doc-terms)))
-                      (.remove deleted-refs doc-ref)
-                      (.put added-norms doc-id unique)
-                      (.add state-actions [:add doc-id doc-ref unique]))))
+                (when-let [[doc-id unique ^HashMap doc-terms]
+                           (index-doc! engine pending-terms txs doc-ref
+                                       (aget entry 2))]
+                  (.put pending-doc-ids doc-ref doc-id)
+                  (.put pending-doc-terms doc-ref
+                        (.toArray (.keySet doc-terms)))
+                  (.remove deleted-refs doc-ref)
+                  (.put added-norms doc-id unique)
+                  (.add state-actions [:add doc-id doc-ref unique]))
                 (let [[doc-id stored-ref]
                       (when-not (.contains deleted-refs doc-ref)
                         (if-let [doc-id (.get pending-doc-ids doc-ref)]
@@ -850,16 +818,19 @@
   (when-let [doc-ref (get-doc-ref engine doc-filter result)]
     [doc-ref score]))
 
+(defn- doc-offsets
+  [^SearchEngine engine terms doc-id]
+  (sequence
+    (comp (map (fn [tid]
+                 (when-let [offsets (get-offsets engine doc-id tid)]
+                   [(terms tid) (apply vector offsets)])))
+          (remove nil?))
+    (keys terms)))
+
 (defn- add-offsets
   [^SearchEngine engine doc-filter terms [_ doc-id :as result]]
   (when-let [doc-ref (get-doc-ref engine doc-filter result)]
-    [doc-ref
-     (sequence
-       (comp (map (fn [tid]
-                    (when-let [offsets (get-offsets engine doc-id tid)]
-                      [(terms tid) (apply vector offsets)])))
-             (remove nil?))
-       (keys terms))]))
+    [doc-ref (doc-offsets engine terms doc-id)]))
 
 (defn- get-rawtext
   [^SearchEngine engine doc-id]
@@ -874,15 +845,7 @@
 (defn- add-text+offset
   [^SearchEngine engine doc-filter terms [_ doc-id :as result]]
   (when-let [doc-ref (get-doc-ref engine doc-filter result)]
-    [doc-ref
-     (get-value (.-lmdb engine) (.-rawtext-dbi engine)
-                doc-id :int :string)
-     (sequence
-       (comp (map (fn [tid]
-                 (when-let [offsets (get-offsets engine doc-id tid)]
-                   [(terms tid) (apply vector offsets)])))
-          (remove nil?))
-       (keys terms))]))
+    [doc-ref (get-rawtext engine doc-id) (doc-offsets engine terms doc-id)]))
 
 (defn- display-xf
   [^SearchEngine engine doc-filter display tms]

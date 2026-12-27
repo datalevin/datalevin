@@ -20,6 +20,7 @@
     :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :refer [column-var]]
    [datalevin.storage :as storage]
@@ -314,8 +315,8 @@
                            (not= ref-attr key-attr))
                       (assoc :column-refs [ref-attr key-attr])))
                   indexed)]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* update :witness-semijoin (fnil conj [])
+    (when qe/*explain*
+      (vswap! qe/*explain* update :witness-semijoin (fnil conj [])
               {:selected     (dissoc choice :scan-steps :alternatives)
                :alternatives alternatives}))
     (if (= site (dec (count prefix)))

@@ -29,7 +29,7 @@
    [datalevin.datom Datom]
    [datalevin.storage Store]
    [java.io PushbackReader FileOutputStream FileInputStream DataOutputStream
-    DataInputStream IOException]))
+    DataInputStream]))
 
 (def ^:private mixed-dump-format-key :datalevin/dump-format)
 
@@ -297,7 +297,7 @@
 
 (defn load-auto
   [dir in schema opts]
-  (try
+  (l/with-load-errors "auto-detected data"
     (with-open [^PushbackReader r in]
       (let [read-form  #(edn/read {:eof     ::EOF
                                    :readers *data-readers*} r)
@@ -321,13 +321,7 @@
                 (i/close-kv lmdb))))
 
           :else
-          (load-datalog-from-first dir read-form first-form schema opts))))
-    (catch IOException e
-      (raise "IO error while loading auto-detected data: " e {}))
-    (catch RuntimeException e
-      (raise "Parse error while loading auto-detected data: " e {}))
-    (catch Exception e
-      (raise "Error loading auto-detected data: " e {}))))
+          (load-datalog-from-first dir read-form first-form schema opts))))))
 
 (defn- dump
   [conn ^String dumpfile]
@@ -350,7 +344,7 @@
          (raise "Error loading nippy file into Datalog DB: " e {})))
      (load-datalog dir in schema opts)))
   ([dir in schema opts]
-   (try
+   (l/with-load-errors "Datalog data"
      (with-open [^PushbackReader r in]
        (let [read-form  #(edn/read {:eof ::EOF :readers *data-readers*} r)
              first-form (read-form)]
@@ -360,13 +354,7 @@
              ((requiring-resolve 'datalevin.custom-kv-dump/read-bundle)
               first-form read-form)
              schema opts)
-           (load-datalog-from-first dir read-form first-form schema opts))))
-     (catch IOException e
-       (raise "IO error while loading Datalog data: " e {}))
-     (catch RuntimeException e
-       (raise "Parse error while loading Datalog data: " e {}))
-     (catch Exception e
-       (raise "Error loading Datalog data: " e {})))))
+           (load-datalog-from-first dir read-form first-form schema opts)))))))
 
 (defn- load
   [dir schema opts ^String dumpfile]

@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
+   [datalevin.query.explain :as qe]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
@@ -75,9 +76,7 @@
         production (reduce r/prod-rel rels)]
     ;; A selective predicate can hide the full size of its input product.
     (when (next rels)
-      (when-let [report (::report context)]
-        (vswap! report update :max-intermediate-size
-                (fnil max 0) (count (:tuples production)))))
+      (qe/note-intermediate-size! (count (:tuples production))))
     [(update context :rels #(remove rels %)) production]))
 
 (defn limit-rel

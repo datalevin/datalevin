@@ -22,6 +22,7 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :as columns])
   (:import
@@ -134,8 +135,8 @@
                          (:strata prev) (:seen-or-joins prev))]
               (update-in out [i :steps] conj step)))
           plans (map vector sites clauses))]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* update :existence-placement (fnil conj [])
+    (when qe/*explain*
+      (vswap! qe/*explain* update :existence-placement (fnil conj [])
               (assoc decision :clauses clauses)))
     ;; Root comparison consumes the cost of the completed component.
     (cond-> planned

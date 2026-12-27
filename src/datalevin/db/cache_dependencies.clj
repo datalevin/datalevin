@@ -241,62 +241,23 @@
     (let [{:keys [attrs]} touches
           tag             (first k)]
       (case tag
-        :init-tuples
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :sample-init-tuples
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :e-sample
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :default-ratio
-        (let [[_ a] k]
-          (contains? attrs a))
+        (:init-tuples :sample-init-tuples :e-sample :default-ratio :cardinality
+         :string-cache-capacity)
+        (contains? attrs (get k 1))
 
         :eav-scan-v
         (let [[_ _ _ attrs-v] k]
           (tx-affects-attrs-v? touches attrs-v))
 
-        :val-eq-scan-e
-        (let [[_ _ _ a] k]
-          (contains? attrs a))
+        (:val-eq-scan-e :val-eq-filter-e)
+        (contains? attrs (get k 3))
 
-        :val-eq-filter-e
-        (let [[_ _ _ a] k]
-          (contains? attrs a))
-
-        :search
+        (:search :search-tuples :first :count)
         (let [[_ e a v] k]
           (or (unresolved-pattern? e v)
               (tx-affects-pattern? touches e a v)))
 
-        :search-tuples
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :first
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :count
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :populated?
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
-            (or (unresolved-pattern? e v)
-                (tx-affects-pattern? touches e a v))
-            true))
-
-        :datoms
+        (:populated? :datoms)
         (let [[_ index c1 c2 c3] k]
           (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
             (or (unresolved-pattern? e v)
@@ -316,25 +277,12 @@
         :range-datoms
         true
 
-        :seek
+        (:seek :rseek)
         (let [[_ index c1 c2 c3] k]
-          (if-some [[_ a _] (index-components->pattern index c1 c2 c3)]
-            (let [[e* _ v*] (index-components->pattern index c1 c2 c3)]
-              (or (unresolved-pattern? e* v*)
-                  (tx-affects-pattern? touches e* a nil)))
+          (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
+            (or (unresolved-pattern? e v)
+                (tx-affects-pattern? touches e a nil))
             true))
-
-        :rseek
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[_ a _] (index-components->pattern index c1 c2 c3)]
-            (let [[e* _ v*] (index-components->pattern index c1 c2 c3)]
-              (or (unresolved-pattern? e* v*)
-                  (tx-affects-pattern? touches e* a nil)))
-            true))
-
-        (:cardinality :string-cache-capacity)
-        (let [[_ a] k]
-          (contains? attrs a))
 
         (:index-range :index-range-size)
         (let [[_ a start end] k]

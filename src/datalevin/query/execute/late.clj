@@ -28,7 +28,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.parallel :as parallel]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.util :as u :refer [saturating-add]])
@@ -390,8 +390,8 @@
 
 (defn- explain-late-or-join-choice
   [or-clause pending first-ready selected estimates]
-  (when qplan/*explain*
-    (vswap! qplan/*explain* update :late-or-join-branch-decisions
+  (when qe/*explain*
+    (vswap! qe/*explain* update :late-or-join-branch-decisions
             (fnil conj [])
             {:or-join        or-clause
              :from-index     first-ready

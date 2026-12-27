@@ -17,6 +17,7 @@
    [datalevin.interface :as i]
    [datalevin.join :as join]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.explain :as qe]
    [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.lookup :as lookup]
@@ -36,7 +37,6 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *enabled?* true)
-(def ^:dynamic *explain* nil)
 (def ^:dynamic *cost-pair-anchors?* true)
 (def ^:private ^:const ^long batch-size 256)
 
@@ -76,8 +76,8 @@
 
 (defn- posting-witness [database key-var attr value]
   (let [rows (db/-search-tuples database [nil attr value])]
-    (when *explain*
-      (vswap! *explain* update :existence-witness-plans (fnil conj [])
+    (when qe/*explain*
+      (vswap! qe/*explain* update :existence-witness-plans (fnil conj [])
               {:strategy :posting :attribute attr
                :correlation-vars [key-var] :posting-size (count rows)}))
     (r/relation! {key-var 0} rows)))
@@ -143,8 +143,8 @@
                               :probe (db/-populated? database :eav key attr
                                                      value))
                         (.add matches tuple))))
-                  (when *explain*
-                    (vswap! *explain* update
+                  (when qe/*explain*
+                    (vswap! qe/*explain* update
                             :existence-witness-plans (fnil conj [])
                             {:strategy         :index-presence
                              :index            index
@@ -424,7 +424,7 @@
                        results
                        [(run outer-keys)])]
     (when (every? some? results)
-      (when *explain*
+      (when qe/*explain*
         (let [statistics (mapv :statistics results)
               combined
               (reduce
@@ -434,7 +434,7 @@
                     [:input-keys :anchor-keys :visited-witnesses
                      :grouped-read-witnesses :read-batches :matched-keys]))
                 (first statistics) (rest statistics))]
-          (vswap! *explain* update :existence-witness-plans (fnil conj [])
+          (vswap! qe/*explain* update :existence-witness-plans (fnil conj [])
                   (assoc combined :correlation-vars vars
                          :partitions (count results)
                          :partition-key anchor-var
@@ -534,8 +534,8 @@
                                                comparison)]
                                   (r/project-distinct (first (:rels result))
                                                       vars)))]
-                  (when *explain*
-                    (vswap! *explain* update :existence-witness-plans
+                  (when qe/*explain*
+                    (vswap! qe/*explain* update :existence-witness-plans
                             (fnil conj [])
                             {:strategy :grouped-extremum
                              :correlation-vars vars :group-vars keys

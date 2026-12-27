@@ -38,6 +38,7 @@
    [datalevin.query.optimizer.plan-build.siblings :as siblings]
    [datalevin.query.optimizer.population :as population]
    [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
@@ -51,39 +52,6 @@
    [datalevin.storage Store]
    [datalevin.utl DPKey LRUCache]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn merge-pred-options
-  [v clause]
-  (scan/merge-pred-options v clause))
-
-(defn ^:no-doc initialization-step
-  "Emit the existing native initialization for one complete fixed attribute.
-  This is pure: no metadata refresh, statistics, cache, sampling or read is
-  needed to choose between a single pattern's physical alternatives. The
-  caller validates its schema and supplies nil for an unobserved value."
-  [entity attribute value-variable]
-  (scan/initialization-step entity attribute value-variable))
-
-(defn ^:no-doc entity-lookup-step
-  "Emit the native merge scan for a single attribute over an entity-key spool.
-  Like initialization-step this is pure; schema and read ownership stay with
-  the caller. nil value-variable means each matching entry needs no payload."
-  [entity attribute value-variable]
-  (scan/entity-lookup-step entity attribute value-variable))
-
-(defn ^:no-doc value-lookup-step
-  "Emit the native equal-value link over a distinct value-key spool. The
-  caller admits keys, validates the pinned schema and owns read execution."
-  [entity attribute value-variable]
-  (scan/value-lookup-step entity attribute value-variable))
-
-(defn multi-key-result-size
-  "Estimate selectivity contributed by additional equality keys.
-  Full independence is too aggressive for graph data, so each extra key
-  contributes the square root of its observed value-domain cardinality."
-  [db link-e link prev-plan new-base-plan result-size]
-  (join/multi-key-result-size db link-e link prev-plan new-base-plan
-                              result-size))
 
 (defn- plan-materialized-vars
   "Variables whose values must survive their originating index scan. Base
@@ -991,8 +959,8 @@
 (defn- assoc-source-plan
   [context src plans deferred attribute-group-planning decision]
   (when-let [prefix (:prefix-acquisition decision)]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* assoc :prefix-acquisition
+    (when qe/*explain*
+      (vswap! qe/*explain* assoc :prefix-acquisition
               (assoc prefix :cache-hit? (:cache-hit? decision)))))
   (let [context (cond-> (assoc-in context [:plan src] plans)
                   decision (assoc ::decision decision))

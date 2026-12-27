@@ -12,7 +12,7 @@
   region. The native planner and storage scan driver remain authoritative."
   (:require
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.plan-build :as plan-build]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.range :as query-range]
    [datalevin.query.plan :as plan]
    [datalevin.query.resolve :as resolve]
@@ -427,12 +427,12 @@
         ;; Reuse the native planner's pure single-pattern emitter. Mutable
         ;; Store metadata, global plan caches and installed access methods
         ;; cannot change this plan after its schema was captured in the view.
-        init            (plan-build/initialization-step
+        init            (scan/initialization-step
                           entity (:value attribute) value-var)
-        lookup          (plan-build/entity-lookup-step
+        lookup          (scan/entity-lookup-step
                           entity (:value attribute) value-var)
         value-lookup    (when value-var
-                          (plan-build/value-lookup-step
+                          (scan/value-lookup-step
                             entity (:value attribute) value-var))
         constraints     (predicate-constraints
                           node core-clauses

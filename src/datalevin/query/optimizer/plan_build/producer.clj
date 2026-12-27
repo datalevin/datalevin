@@ -20,6 +20,7 @@
     :refer [estimated-late-cost estimated-plan-cost]]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.rewrite :refer [build-graph]]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.root-ir :as ir]))
 
@@ -28,10 +29,10 @@
   (let [context (build-graph context)]
     ;; The first graph construction ends the normal building phase. Candidate
     ;; materialization and any residual replanning belong to planning time.
-    (when (and qplan/*explain*
-               (not (contains? @qplan/*explain* :building-time)))
-      (let [parsing-time (long (or (:parsing-time @qplan/*explain*) 0))]
-        (vswap! qplan/*explain* assoc :building-time
+    (when (and qe/*explain*
+               (not (contains? @qe/*explain* :building-time)))
+      (let [parsing-time (long (or (:parsing-time @qe/*explain*) 0))]
+        (vswap! qe/*explain* assoc :building-time
                 (- (System/nanoTime)
                    (+ (long qplan/*start-time*) parsing-time)))))
     (-> context build-plan plan-not-joins)))

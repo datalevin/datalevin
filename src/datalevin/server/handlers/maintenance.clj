@@ -11,7 +11,7 @@
   "HA watermarks, snapshots, log maintenance, and retention floors."
   (:require
    [clojure.string :as s]
-   [datalevin.ha :as dha]
+   [datalevin.ha.replication.store :as store]
    [datalevin.ha.control :as ctrl]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
@@ -21,7 +21,7 @@
     :refer [db-alter-permission! db-state kv-store wire-safe-diagnostic
             with-direct-db-transaction-slot with-permission!]]
    [datalevin.storage :as st]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :refer [cause-chain raise]])
   (:import
    [datalevin.storage Store]
    [java.util.concurrent Semaphore]))
@@ -108,7 +108,7 @@
               (s/includes? message "Invalid argument")
               (and (string? cause-msg)
                    (s/includes? cause-msg "Invalid argument")))))
-      (take-while some? (iterate ex-cause e)))))
+      (cause-chain e))))
 
 (defn- with-transient-runtime-store-retry
   [f]
@@ -198,7 +198,7 @@
   (kv/with-metadata-reader store
     (fn []
       (let [runtime (when (:ha-authority state)
-                      (dha/fresh-ha-local-watermark-snapshot state store))
+                      (store/fresh-ha-local-watermark-snapshot state store))
             max-tx  (when (and runtime
                                (not probe?)
                                (instance? Store (:store state)))

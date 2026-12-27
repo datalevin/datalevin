@@ -223,7 +223,7 @@
 
 (defn- terminal-error?
   [error]
-  (let [causes    (take-while some? (iterate ex-cause error))
+  (let [causes    (u/cause-chain error)
         local-io? (some (fn [cause]
                           (let [data (ex-data cause)]
                             (or (instance? FileSystemException cause)

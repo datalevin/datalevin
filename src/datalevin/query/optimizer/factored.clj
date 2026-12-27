@@ -24,7 +24,7 @@
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.snapshot :as snapshot]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.view :as view])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -268,7 +268,7 @@
                       (range-layout parsed-q graph)
                       (layout parsed-q))]
       (let [names   (::req/original-vars context)
-            spec    (if (and qplan/*explain*
+            spec    (if (and qe/*explain*
                              (seq names))
                       (update spec :factors
                               (fn [fs]
@@ -276,8 +276,8 @@
                                       fs)))
                       spec)
             product (candidate (sources '$) spec)]
-        (when qplan/*explain*
-          (vswap! qplan/*explain* assoc-in
+        (when qe/*explain*
+          (vswap! qe/*explain* assoc-in
                   [:consumer-requirements :branches]
                   (:factors spec)))
         product))))

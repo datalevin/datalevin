@@ -41,6 +41,7 @@
    [datalevin.query.optimizer.rewrite
     :refer [pattern-var-symbol rel-bound-var?]]
    [datalevin.query.optimizer.schedule :as schedule]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.rules :as rules]
@@ -238,8 +239,8 @@
 
 (defn- record-selective-value-decision!
   [decision]
-  (when qplan/*explain*
-    (vswap! qplan/*explain* update :pre-materialization-decisions
+  (when qe/*explain*
+    (vswap! qe/*explain* update :pre-materialization-decisions
             (fnil conj []) decision)))
 
 (defn- splice-rule-expansion
@@ -546,8 +547,8 @@
                                     :insufficient-savings
                                     :producer-budget)})
         selected?     (:selected? choice)]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* update :bounded-domain-decisions (fnil conj [])
+    (when qe/*explain*
+      (vswap! qe/*explain* update :bounded-domain-decisions (fnil conj [])
               {:anchor (get-in candidate [:anchor :form])
                :target (get-in candidate [:target :form])
                :equality-vars (:equality-vars candidate)

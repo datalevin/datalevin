@@ -32,7 +32,7 @@
   (:import
    [java.util List Comparator Collection Map Arrays Iterator]
    [datalevin.utl BufOps QueryKey QueryKey$KeyMap TupleSort]
-   [java.util.concurrent ExecutionException ForkJoinPool ForkJoinWorkerThread]
+   [java.util.concurrent ExecutionException]
    [java.nio ByteBuffer]
    [java.nio.charset StandardCharsets]
    [java.lang AutoCloseable]
@@ -629,28 +629,12 @@
 
 (defn parallel-scan-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots]
-  (let [cpu-capacity      (max 1 cpu-count)
-        executor-capacity (inc (max 0 pool-slots))
-        useful-work       (max
-                            1
-                            (quot (+ n
-                                     (dec parallel-scan-target-chunk-size))
-                                  parallel-scan-target-chunk-size))]
-    (long (min cpu-capacity executor-capacity useful-work))))
+  (parallel/participant-capacity n cpu-count pool-slots
+                                 parallel-scan-target-chunk-size))
 
 (defn parallel-scan-participant-count
   ^long [^long n]
-  (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
-        ^Thread thread     (Thread/currentThread)
-        parallelism        (long (.getParallelism pool))
-        pool-slots         (if (and (instance? ForkJoinWorkerThread thread)
-                                    (identical?
-                                      pool
-                                      (.getPool ^ForkJoinWorkerThread thread)))
-                             (max 0 (dec parallelism))
-                             parallelism)]
-    (parallel-scan-participant-capacity
-      n (.availableProcessors (Runtime/getRuntime)) pool-slots)))
+  (parallel/participant-count n parallel-scan-target-chunk-size))
 
 (defn ordered-parallel-list-chunks
   [^List in ^long requested-participants f]
@@ -1466,27 +1450,32 @@
           (when seen (.put seen te vst))
           (.addAll out (r/prod-tuples (r/single-tuples tuple) vst)))))))
 
-(defn visit-ave-entities
-  "Visit entity ids for fixed-width indexed value keys using one cursor.
-   The caller supplies the pinned aid/type and checks cancellation. Returning
-   :datalevin/terminate-visit stops only the current key's witness scan."
-  [lmdb aid vt ^List keys check! visitor]
+(defn visit-ave-postings
+  "Visit fixed-width AVE keys using one cursor. Pass each input and matching
+  entity to the visitor. Termination stops only the current posting."
+  [lmdb ^List inputs input-key index-key check! visitor]
   (scan/scan lmdb c/ave
     (with-open [^AutoCloseable iter
                 (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
-      (dotimes [i (.size keys)]
+      (dotimes [i (.size inputs)]
         (check!)
-        (let [value (aget ^objects (.get keys i) 0)]
-          (loop [next? (lmdb/seek-key iter (b/indexable nil aid value vt c/g0)
-                                      :avg)]
+        (let [input (input-key (.get inputs i))]
+          (loop [next? (lmdb/seek-key iter (index-key input) :avg)]
             (when next?
               (check!)
               (let [^ByteBuffer value-buffer
                     (lmdb/next-val iter)
-                    result (visitor value (.getLong value-buffer 0))]
+                    result (visitor input (.getLong value-buffer 0))]
                 (when-not (identical? result :datalevin/terminate-visit)
                   (recur (lmdb/has-next-val iter)))))))))
     (throw e)))
+
+(defn visit-ave-entities
+  "Probe one pinned attribute with the values in the first input column."
+  [lmdb aid vt keys check! visitor]
+  (visit-ave-postings
+    lmdb keys #(aget ^objects % 0) #(b/indexable nil aid % vt c/g0)
+    check! visitor))
 
 (defn- append-postings
   [^Collection out tuple ^List entities]

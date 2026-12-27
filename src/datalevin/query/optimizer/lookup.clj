@@ -37,13 +37,6 @@
 
 (def ^:const ^long multi-lookup-safety-limit 1000000)
 
-(defn- estimate-multi-lookup-output
-  ^long [^long bound-count ^long scan-count]
-  (long
-    (min scan-count
-         (Math/ceil (* (double bound-count)
-                       (double c/magic-link-ratio))))))
-
 (defn probe-cost
   ^double [^long bound-count ^long output-count]
   (let [bound  (double bound-count)
@@ -59,12 +52,16 @@
     (+ (* scan (double c/magic-cost-init-scan-e))
        (* (+ bound scan) (double c/magic-cost-hash-join)))))
 
+(defn- estimated-probe-cost
+  ^double [^long probes ^long scan-count]
+  (let [output (Math/ceil (* (double probes) (double c/magic-link-ratio)))]
+    (probe-cost probes (long (min scan-count output)))))
+
 (defn multi-lookup-cheaper?
   [^long bound-count ^long scan-count]
   (and (pos? bound-count)
        (<= bound-count multi-lookup-safety-limit)
-       (< (probe-cost bound-count
-                      (estimate-multi-lookup-output bound-count scan-count))
+       (< (estimated-probe-cost bound-count scan-count)
           (scan-cost bound-count scan-count))))
 
 (defn scan-size
@@ -100,6 +97,55 @@
                     true))]
     (allowance/record! :bound-lookup (if use? :probe :full))
     use?))
+
+(defn- covering-attributes
+  "Return nil unless AVE can supply every match for this scalar. A generic
+  or custom attribute can contain the same value under another encoding.
+  Empty attributes (including the implicit function slots) are harmless."
+  [database schema value]
+  (reduce-kv
+    (fn [attrs attr {vt :db/valueType noindex? :db/noindex}]
+      (cond
+        noindex? (reduced nil)
+        (exact-index-key? vt value) (conj attrs attr)
+
+        ;; A bigint can equal a long. Documents and user codecs may also
+        ;; decode to scalars. Other built-in types are disjoint here.
+        (and (c/datalog-value-types vt)
+             (not= vt :db.type/idoc)
+             (not (and (int? value)
+                       (= vt :db.type/bigint))))
+        attrs
+
+        (and (admission/positions? database :value-lookup {:attribute attr} 1)
+             (not (db/-populated? database :ave attr nil nil)))
+        attrs
+
+        :else (reduced nil)))
+    [] schema))
+
+(defn value-attributes
+  "Price a fixed value with unknown entity and attribute. The alternative
+  to probing each compatible AVE posting reads the entire EAV index."
+  [database [e a value]]
+  (when (and (nil? e)
+             (nil? a)
+             (or (int? value) (boolean? value))
+             (db/native-tuples? database))
+    (let [schema (db/-schema database)
+          n      (count schema)
+          size   (when (<= n multi-lookup-safety-limit)
+                   (scan-size database :value-lookup [nil nil nil] n))]
+      (when size
+        (if-let [attrs (covering-attributes database schema value)]
+          (let [k      (count attrs)
+                rows   (long size)
+                winner (cost/choose
+                         :value-lookup
+                         {:kind :full :cost (scan-cost k rows)}
+                         {:kind :probe :cost (estimated-probe-cost k rows)})]
+            (when (= :probe (:kind winner)) attrs))
+          (do (allowance/record! :value-lookup :uncovered) nil))))))
 
 (defn bounded-side-cost
   "Stop when even the lower bound loses. A partially priced alternative

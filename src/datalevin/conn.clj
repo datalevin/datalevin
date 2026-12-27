@@ -243,10 +243,6 @@
       (nil? @conn)
       (i/closed? ^Store (.-store ^DB @conn))))
 
-(defn abort-open-datalog-transaction!
-  [store primary]
-  (transaction/abort-open-datalog-transaction! store primary))
-
 (defmacro ^:no-doc with-compatibility-transaction
   "Retain the existing transaction implementation for unmigrated callers."
   [[conn orig-conn opts] & body]

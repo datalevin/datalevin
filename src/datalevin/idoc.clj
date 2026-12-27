@@ -912,52 +912,40 @@
               (matching-path-ids index path)))
       (RoaringBitmap.)))
 
-(defn- ids-for-predicate
-  [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate
-                                           expr ctx-path)
-        path                             (path/normalize-path format path)
-        arg-count                        (count args)
-        before                           (when (pos? pos) (nth args (dec pos)))
-        after                            (when (< pos arg-count) (nth args pos))
-        bounds                           (case op
-                                           (:< :<=) {:lo before :hi after}
-                                           (:> :>=) {:lo after :hi before}
-                                           :nil?    {})
-        {:keys [lo hi]}                  bounds]
+(defn- predicate-bounds
+  [format expr ctx-path]
+  (let [{:keys [op path args ^long pos]}
+        (predicate/parse-predicate expr ctx-path)
+        path   (path/normalize-path format path)
+        before (when (pos? pos) (nth args (dec pos)))
+        after  (when (< pos (count args)) (nth args pos))]
     (case op
-      :nil?           (ids-for-eq index path :json/null)
-      (:> :>= :< :<=) (do (when (and (nil? lo)
-                                     (nil? hi))
-                            (raise "Predicate requires bounds" {:expr expr}))
-                          (ids-for-range index path lo hi))
-      (raise "Unknown idoc predicate" {:op op}))))
+      (:< :<=) [op path before after]
+      (:> :>=) [op path after before]
+      :nil?    [op path nil nil])))
+
+(defn- ids-for-predicate
+  [^IdocIndex index expr [op path lo hi]]
+  (cond
+    (= :nil? op) (ids-for-eq index path :json/null)
+    (and (nil? lo)
+         (nil? hi))
+    (raise "Predicate requires bounds" {:expr expr})
+    :else (ids-for-range index path lo hi)))
 
 (defn- strict-predicate-verify-ids
-  [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate
-                                           expr ctx-path)
-        path                             (path/normalize-path format path)
-        arg-count                        (count args)
-        before                           (when (pos? pos) (nth args (dec pos)))
-        after                            (when (< pos arg-count) (nth args pos))
-        bounds                           (case op
-                                           :< {:lo before :hi after}
-                                           :> {:lo after :hi before}
-                                           nil)]
-    (when bounds
-      (let [{:keys [lo hi]} bounds
-            lo-ids          (when (some? lo) (ids-for-eq index path lo))
-            hi-ids          (when (some? hi) (ids-for-eq index path hi))]
-        (cond
-          (and lo-ids
-               hi-ids)
-          (do
-            (.or ^RoaringBitmap lo-ids ^RoaringBitmap hi-ids)
-            lo-ids)
-          lo-ids lo-ids
-          hi-ids hi-ids
-          :else  (RoaringBitmap.))))))
+  [^IdocIndex index [_ path lo hi]]
+  (let [lo-ids (when (some? lo) (ids-for-eq index path lo))
+        hi-ids (when (some? hi) (ids-for-eq index path hi))]
+    (cond
+      (and lo-ids
+           hi-ids)
+      (do
+        (.or ^RoaringBitmap lo-ids ^RoaringBitmap hi-ids)
+        lo-ids)
+      lo-ids lo-ids
+      hi-ids hi-ids
+      :else  (RoaringBitmap.))))
 
 (defn- all-doc-ids
   [^IdocIndex index]
@@ -1002,7 +990,7 @@
 
     (and (sequential? expr)
          (not (vector? expr)))
-    (ids-for-predicate index format expr ctx-path)
+    (ids-for-predicate index expr (predicate-bounds format expr ctx-path))
 
     :else
     (do
@@ -1014,13 +1002,15 @@
 (defn- select-candidates
   [^IdocIndex index expr]
   (let [format  (.-format index)
-        ids     (ids-for-expr index format expr nil)
-        strict? (and (sequential? expr)
-                     (not (vector? expr))
-                     (#{:> :<} (keyword (first expr))))
-        verify  (when strict?
-                  (strict-predicate-verify-ids index format expr nil))
-        exact?  (if strict?
+        strict  (when (and (sequential? expr)
+                           (not (vector? expr))
+                           (#{:> :<} (keyword (first expr))))
+                  (predicate-bounds format expr nil))
+        ids     (if strict
+                  (ids-for-predicate index expr strict)
+                  (ids-for-expr index format expr nil))
+        verify  (when strict (strict-predicate-verify-ids index strict))
+        exact?  (if strict
                   (and (some? ids)
                        (b/bitmap-empty? verify))
                   (and (some? ids)

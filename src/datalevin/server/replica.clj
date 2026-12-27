@@ -11,6 +11,7 @@
   "Background replica catch-up and source retention reporting."
   (:require
    [datalevin.ha.replication :as drep]
+   [datalevin.ha.replication.store :as store]
    [datalevin.interface :as i]
    [datalevin.replica :as replica]
    [taoensso.timbre :as log])
@@ -60,10 +61,10 @@
   ((:with-store-swap ctx)
     (fn []
       (let [next-state
-            (binding [drep/*ha-current-state-fn* (:state ctx)
-                      drep/*ha-with-local-store-swap-fn*
+            (binding [store/*ha-current-state-fn* (:state ctx)
+                      store/*ha-with-local-store-swap-fn*
                       (fn [f] (f))
-                      drep/*ha-with-local-store-read-fn*
+                      store/*ha-with-local-store-read-fn*
                       (fn [f] (f))]
               (drep/apply-ha-follower-txlog-record!
                ((:state ctx))

@@ -23,7 +23,7 @@
    [datalevin.remote DatalogStore]
    [datalevin.storage Store]))
 
-(defn abort-open-datalog-transaction!
+(defn- abort-open-datalog-transaction!
   [store primary]
   (try
     (i/abort-transact store)

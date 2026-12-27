@@ -23,6 +23,7 @@
    [datalevin.ha.publisher :as publisher]
    [datalevin.ha.replication :as repl]
    [datalevin.ha.replication.remote :as remote]
+   [datalevin.ha.replication.store :as store]
    [datalevin.ha.snapshot :as snap]
    [datalevin.ha.util :as hu]
    [datalevin.interface :as i]
@@ -56,12 +57,6 @@
   snap/ha-snapshot-install-marker-path)
 (def recover-ha-local-store-dir-if-needed!
   snap/recover-ha-local-store-dir-if-needed!)
-(def recover-ha-local-store-if-needed
-  #'repl/recover-ha-local-store-if-needed)
-(def fresh-ha-local-watermark-snapshot
-  #'repl/fresh-ha-local-watermark-snapshot)
-(def persist-ha-runtime-local-applied-lsn!
-  #'repl/persist-ha-runtime-local-applied-lsn!)
 
 (defn- demote-ha-leader
   [db-name m reason details now-ms]
@@ -258,17 +253,13 @@
   [db-name m]
   (clock/run-ha-clock-skew-hook db-name m))
 
-(def ^:dynamic *ha-with-local-store-swap-fn*
-  (fn [f]
-    (f)))
-
 (defn ha-follower-sync-step
   [db-name m]
   (if (and (= :follower (:ha-role m))
            (:ha-authority m))
-    (let [m0 (repl/refresh-ha-local-watermarks m)]
+    (let [m0 (store/refresh-ha-local-watermarks m)]
       (dissoc (repl/sync-ha-follower-state db-name m0 nil)
-              repl/ha-local-watermark-snapshot-key))
+              store/ha-local-watermark-snapshot-key))
     m))
 
 (defn- authority-deps
@@ -293,14 +284,14 @@
    :maybe-complete-ha-leader-fencing-fn  maybe-complete-ha-leader-fencing
    :fetch-leader-watermark-lsn-fn        repl/fetch-leader-watermark-lsn
    :fresh-ha-promotion-local-last-applied-lsn-fn
-   repl/fresh-ha-promotion-local-last-applied-lsn
+   store/fresh-ha-promotion-local-last-applied-lsn
    :ha-member-watermarks-fn              repl/ha-member-watermarks
    :highest-reachable-ha-member-watermark-fn
    repl/highest-reachable-ha-member-watermark
    :normalize-leader-watermark-result-fn
    remote/normalize-leader-watermark-result
-   :ha-promotion-lag-guard-fn            repl/ha-promotion-lag-guard
-   :ha-local-last-applied-lsn-fn         repl/ha-local-last-applied-lsn
+   :ha-promotion-lag-guard-fn            store/ha-promotion-lag-guard
+   :ha-local-last-applied-lsn-fn         store/ha-local-last-applied-lsn
    :observe-authority-state-fn           observe-authority-state})
 
 (defn- refresh-ha-clock-skew-state
@@ -406,7 +397,8 @@
                     {:caller-start-nanos caller-start-nanos
                      :reuse-ms           (long (or (:ha-lease-renew-ms m)
                                                    c/*ha-lease-renew-ms*))
-                     :current-state-fn   #(or (repl/*ha-current-state-fn*) m)})]
+                     :current-state-fn
+                     #(or (store/*ha-current-state-fn*) m)})]
               (finish-ha-leader-renew
                 db-name
                 m
@@ -432,7 +424,7 @@
   (if-not (:ha-authority m)
     m
     (let [started-demoting? (= :demoting (:ha-role m))
-          m0                (repl/refresh-ha-local-watermarks m)
+          m0                (store/refresh-ha-local-watermarks m)
           m1                (if (= :leader (:ha-role m0))
                               (try
                                 (renew-ha-leader-state db-name m0)
@@ -450,7 +442,7 @@
                                           (maybe-finish-ha-demotion m3)
                                           m3)
                               m3)]
-      (dissoc m4 repl/ha-local-watermark-snapshot-key))))
+      (dissoc m4 store/ha-local-watermark-snapshot-key))))
 
 (def ^:private ha-runtime-config-clear-keys
   [:ha-authority
@@ -565,7 +557,7 @@
 (def ^:private ha-runtime-clear-keys
   (vec
    (concat
-    [repl/ha-local-watermark-snapshot-key]
+    [store/ha-local-watermark-snapshot-key]
     ha-runtime-config-clear-keys
     ha-authority-observation-clear-keys
     ha-clock-skew-clear-keys
@@ -786,7 +778,7 @@
         clock-skew-hook    (:ha-clock-skew-hook ha-opts)
         local-endpoint     (local-ha-endpoint ha-opts)
         client-cache-state (cache/new-ha-client-cache-state db-name)
-        probe-executor     (repl/new-ha-probe-executor db-name)
+        probe-executor     (remote/new-ha-probe-executor db-name)
         authority          (ctrl/new-authority cp)]
     (try
       (start! authority)
@@ -943,7 +935,7 @@
             (log/warn stop-e "Failed to stop HA authority after startup failure"
                       {:db-name db-name})))
         (cache/stop-ha-client-cache-state! db-name client-cache-state)
-        (repl/stop-ha-probe-executor! db-name probe-executor)
+        (remote/stop-ha-probe-executor! db-name probe-executor)
         (throw e)))))
 
 (defn start-ha-authority
@@ -960,4 +952,4 @@
           (log/warn e "Failed to stop HA authority" {:db-name db-name}))))
     (finally
       (cache/stop-ha-client-cache-state! db-name (:ha-client-cache-state m))
-      (repl/stop-ha-probe-executor! db-name (:ha-probe-executor m)))))
+      (remote/stop-ha-probe-executor! db-name (:ha-probe-executor m)))))

@@ -14,7 +14,7 @@
    [datalevin.bits :as bits]
    [datalevin.db :as db]
    [datalevin.query.view :as view]
-   [datalevin.query.plan :as plan]
+   [datalevin.query.explain :as qe]
    [datalevin.timeout :as timeout])
   (:import
    [java.util HashMap]))
@@ -165,8 +165,8 @@
                    (into (:rows prefix) (:rows result))
                    (:rows result))
         context  (assoc context :rels [] :late-clauses [])]
-    (when plan/*explain*
-      (vswap! plan/*explain* assoc :posting-acquisition
+    (when qe/*explain*
+      (vswap! qe/*explain* assoc :posting-acquisition
               (cond-> (assoc decision :execution-visits (:visits result)
                              :reused-positions from)
                 (and resume

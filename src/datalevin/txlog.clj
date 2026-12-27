@@ -14,6 +14,7 @@
    [clojure.java.io :as io]
    [datalevin.constants :as c]
    [datalevin.interface :as i]
+   [datalevin.kv.txlog.records :as records]
    [datalevin.lmdb]
    [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.tx-group.phase :as phase]
@@ -48,20 +49,10 @@
 
 (defn- scanned-record-summary
   [^long segment-id ^String path record]
-  (let [payload (tcodec/decode-commit-row-payload-header
-                 ^bytes (:body record))
-        lsn     (long (or (:lsn payload) 0))]
-    (when-not (pos? lsn)
-      (raise "Txn-log payload missing valid positive LSN"
-             {:type :txlog/corrupt
-              :segment-id segment-id
-              :path path
-              :offset (long (:offset record))
-              :record record}))
-    {:lsn lsn
-     :segment-id segment-id
-     :offset (long (:offset record))
-     :checksum (long (:checksum record))}))
+  {:lsn (records/txlog-record-lsn segment-id path record)
+   :segment-id segment-id
+   :offset (long (:offset record))
+   :checksum (long (:checksum record))})
 
 (defn- scan-closed-segment-last-record-summary-once
   [^long segment-id ^File file allow-preallocated-tail?]
@@ -142,21 +133,8 @@
            :collect-records? false
            :on-record
            (fn [record]
-             (let [payload (tcodec/decode-commit-row-payload-header
-                             ^bytes (:body record))
-                   lsn     (long (or (:lsn payload) 0))]
-               (when-not (pos? lsn)
-                 (raise "Txn-log payload missing valid positive LSN"
-                        {:type :txlog/corrupt
-                         :segment-id (long active-id)
-                         :path active-path
-                         :offset (long (:offset record))
-                         :record record}))
-               (vreset! last-record
-                        {:lsn lsn
-                         :segment-id (long active-id)
-                         :offset (long (:offset record))
-                         :checksum (long (:checksum record))})))})]
+             (vreset! last-record
+                      (scanned-record-summary active-id active-path record)))})]
     [(tseg/segment-end-offset scan) @last-record]))
 
 (defn- retained-bytes
@@ -1450,14 +1428,15 @@
                  1))))]
       (complete-append! state append hooks))))
 
-(defn force-sync!
-  [state hooks]
-  (with-wal-use state
+(defn- force-durable!
+  "Force the segment channel until `target-lsn` is durable, flush metadata
+  and report progress. `hooks` are those of `wait-strict-durable!`, plus an
+  optional `:before-force-claim!`."
+  [state ^long target-lsn hooks force-meta?]
   (let [sync-manager (:sync-manager state)
         timeout-ms   (long (:commit-wait-ms state))
-        before       (sync/manager-state sync-manager)
-        target-lsn   (long (:last-appended-lsn before))
-        durable-lsn  (long (:last-durable-lsn before))]
+        durable-lsn  (long (:last-durable-lsn
+                            (sync/manager-state sync-manager)))]
     (when (> target-lsn durable-lsn)
       (let [^FileChannel ch
             @(:segment-channel state)
@@ -1469,13 +1448,20 @@
             sync-begin (sync/begin-append! sync-manager target-lsn true nil)]
         (wait-strict-durable! state ch sync-manager target-lsn timeout-ms hooks
                               sync-begin)))
-    (flush-meta! state true)
+    (flush-meta! state force-meta?)
     (let [after (sync/manager-state sync-manager)]
       {:target-lsn target-lsn
        :last-appended-lsn (long (:last-appended-lsn after))
        :last-durable-lsn (long (:last-durable-lsn after))
        :pending-count (long (:pending-count after))
-       :synced? (<= target-lsn (long (:last-durable-lsn after)))}))))
+       :synced? (<= target-lsn (long (:last-durable-lsn after)))})))
+
+(defn force-sync!
+  [state hooks]
+  (with-wal-use state
+    (let [target-lsn (long (:last-appended-lsn
+                            (sync/manager-state (:sync-manager state))))]
+      (force-durable! state target-lsn hooks true))))
 
 (defn force-through!
   "Force the WAL through `target-lsn` under an absolute deadline.
@@ -1487,40 +1473,20 @@
   ([state target-lsn deadline-ns]
    (force-through! state target-lsn deadline-ns true))
   ([state target-lsn deadline-ns force-meta?]
-  (when-not (some? @(:runtime-control state))
-    (raise "WAL-only force requires a bound runtime control"
-           {:type :txlog/no-runtime-control}))
-  (let [token (claim-wal-ownership! state deadline-ns)]
-    (try
-      (with-wal-use state
-        (let [sync-manager (:sync-manager state)
-              timeout-ms   (long (:commit-wait-ms state))
-              target-lsn   (long target-lsn)
-              deadline     (if (pos? (long deadline-ns))
-                             (long deadline-ns)
-                             (lifetime/deadline timeout-ms))
-              before       (sync/manager-state sync-manager)
-              durable-lsn  (long (:last-durable-lsn before))]
-          (when (> target-lsn durable-lsn)
-            (let [^FileChannel ch
-                  @(:segment-channel state)
-                  _          (when-not ch
-                               (raise "Txn-log segment channel is not available"
-                                      {:type :txlog/no-segment-channel}))
-                  sync-begin
-                  (sync/begin-append! sync-manager target-lsn true nil)]
-              (wait-strict-durable! state ch sync-manager target-lsn timeout-ms
-                                    {::wait-deadline-ns deadline}
-                                    sync-begin)))
-          (flush-meta! state force-meta?)
-          (let [after (sync/manager-state sync-manager)]
-            {:target-lsn target-lsn
-             :last-appended-lsn (long (:last-appended-lsn after))
-             :last-durable-lsn (long (:last-durable-lsn after))
-             :pending-count (long (:pending-count after))
-             :synced? (<= target-lsn (long (:last-durable-lsn after)))})))
-      (finally
-        (release-wal-ownership! state token))))))
+   (when-not (some? @(:runtime-control state))
+     (raise "WAL-only force requires a bound runtime control"
+            {:type :txlog/no-runtime-control}))
+   (let [token (claim-wal-ownership! state deadline-ns)]
+     (try
+       (with-wal-use state
+         (let [deadline (if (pos? (long deadline-ns))
+                          (long deadline-ns)
+                          (lifetime/deadline
+                            (long (:commit-wait-ms state))))]
+           (force-durable! state (long target-lsn)
+                           {::wait-deadline-ns deadline} force-meta?)))
+       (finally
+         (release-wal-ownership! state token))))))
 
 (defn pending-sync?
   "WAL-only diagnostic: whether appends left a force armed for maintenance.

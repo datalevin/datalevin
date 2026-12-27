@@ -12,6 +12,7 @@
   filtering."
   (:refer-clojure :exclude [assoc])
   (:require
+   [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.datom :as datom]
    [datalevin.db :as db]
@@ -22,6 +23,7 @@
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve.context :refer [rel-with-attr]]
    [datalevin.relation :as r]
+   [datalevin.storage.access :refer [store-lmdb]]
    [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u]
@@ -413,6 +415,11 @@
                      [(:e datom) (:a datom) (:v datom)]))]
     (lookup-pattern-coll datoms pattern)))
 
+(defn- pattern-columns
+  "Keep original positions when a lookup restores the bound columns."
+  [pattern]
+  (into {} (keep-indexed #(when (shape/binding-var? %2) [%2 %1])) pattern))
+
 (defn- lookup-bound-value
   "Use the index for candidates, then check the stored value as a join key.
   An index can normalize a bound value (for example signed floating zero);
@@ -457,10 +464,7 @@
             (.add rows (object-array
                          [(if (some? original) original (:e datom))
                           (:a datom) value]))))))
-    (r/relation! (into {}
-                       (keep-indexed #(when (shape/binding-var? %2) [%2 %1]))
-                       pattern)
-                 rows)))
+    (r/relation! (pattern-columns pattern) rows)))
 
 (defn- lookup-same-entity-value
   "A repeated variable is an equality check, even when a previous producer
@@ -480,6 +484,22 @@
                      (r/select-tuples
                        (fn [^objects t] (QueryKey/equiv (aget t 0) (aget t 1)))
                        tuples))))))
+
+(defn- lookup-value-postings
+  "Restore the attribute column omitted by each fixed AVE lookup."
+  [db pattern attrs value]
+  (let [schema (db/-schema db)
+        rows   (FastList.)
+        bound? (shape/binding-var? (nth pattern 2))]
+    (scan/visit-ave-postings
+      (store-lmdb (:store db)) attrs identity
+      (fn [attr]
+        (let [props (schema attr)]
+          (b/indexable nil (:db/aid props) value (:db/valueType props) c/g0)))
+      timeout/assert-time-left
+      (fn [attr eid]
+        (.add rows (object-array (if bound? [eid attr value] [eid attr])))))
+    (r/relation! (pattern-columns pattern) rows)))
 
 (defn lookup-pattern-db
   [context db pattern]
@@ -518,6 +538,8 @@
                   (db/-schema db) (nth tuple ((:attrs rel) a)))))
             (vld/validate-indexed-attr (db/-schema db) a)))
 
+        value-attrs       (when-not (keyword? a)
+                            (lookup/value-attributes db @search-pattern))
         use-bounded-both? (and entity-values
                                value-values)
         range-first       (:range-first-bound-pattern context)
@@ -528,6 +550,9 @@
                                (<= merged-eav-lookup-threshold
                                    (.size ^Set entity-values)))]
     (cond
+      value-attrs
+      (lookup-value-postings db pattern value-attrs (nth @search-pattern 2))
+
       (some? bound-value)
       (lookup-bound-value
         context db pattern @search-pattern entity-values bound-value)

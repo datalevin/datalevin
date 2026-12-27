@@ -675,6 +675,19 @@
                                (take entries)
                                (map #(load-kv dbi %)))))))
 
+(defmacro with-load-errors
+  "Label text dump failures and retain the original exception as the cause."
+  [label & body]
+  `(try
+     ~@body
+     (catch Exception e#
+       (let [prefix#
+             (cond
+               (instance? IOException e#) "IO error while loading "
+               (instance? RuntimeException e#) "Parse error while loading "
+               :else "Error loading ")]
+         (throw (ex-info (str prefix# ~label ": " (ex-message e#)) {} e#))))))
+
 (defn load-dbi
   ([lmdb dbi in nippy?]
    (if nippy?
@@ -686,7 +699,7 @@
            (transact-kv lmdb (map #(load-kv dbi %) kvs)))))
      (load-dbi lmdb dbi in)))
   ([lmdb dbi in]
-   (try
+   (with-load-errors "raw data"
      (with-open [^PushbackReader r in]
        (let [read-form                         #(edn/read {:eof ::EOF} r)
              {:keys [entries opts] :as header} (read-form)]
@@ -698,13 +711,7 @@
                (transact-kv lmdb (->> (repeatedly read-form)
                                       (take-while #(not= ::EOF %))
                                       (take entries)
-                                      (map #(load-kv dbi %))))))))
-     (catch IOException e
-       (raise "IO error while loading raw data: " (ex-message e) {}))
-     (catch RuntimeException e
-       (raise "Parse error while loading raw data: " (ex-message e) {}))
-     (catch Exception e
-       (raise "Error loading raw data: " (ex-message e) {})))))
+                                      (map #(load-kv dbi %)))))))))))
 
 (declare load-all-forms)
 
@@ -722,17 +729,11 @@
              (transact-kv lmdb (map #(load-kv dbi %) kvs))))))
      (load-all lmdb in)))
   ([lmdb in]
-   (try
+   (with-load-errors "raw data"
      (with-open [^PushbackReader r in]
        (let [read-form #(edn/read {:eof ::EOF} r)]
          (load-all-forms lmdb (take-while #(not= ::EOF %)
-                                          (repeatedly read-form)))))
-     (catch IOException e
-       (raise "IO error while loading raw data: " (ex-message e) {}))
-     (catch RuntimeException e
-       (raise "Parse error while loading raw data: " (ex-message e) {}))
-     (catch Exception e
-       (raise "Error loading raw data: " (ex-message e) {})))))
+                                          (repeatedly read-form))))))))
 
 (defn load-all-forms
   [lmdb forms]

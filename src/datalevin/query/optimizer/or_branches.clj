@@ -15,7 +15,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.shape :as shape]
-   [datalevin.query.plan :as plan])
+   [datalevin.query.explain :as qe])
   (:import
    [datalevin.db DB]
    [datalevin.parser Function Predicate]
@@ -234,8 +234,8 @@
     (if (empty? choices)
       context
       (let [forms (reduce-kv assoc forms choices)]
-        (when plan/*explain*
-          (vswap! plan/*explain* assoc :planned-or-join-branches
+        (when qe/*explain*
+          (vswap! qe/*explain* assoc :planned-or-join-branches
                   (mapv (fn [[idx clause]]
                           {:clause-index idx :variables (second clause)
                            :branch-count (count (nnext clause))

@@ -1112,8 +1112,7 @@
                         _         (when rtx (assert-native-write-owner! rtx))
                         one-shot? (nil? rtx)
                         ^DBI dbi  (when dbi-name
-                                    (or (.get dbis dbi-name)
-                                        (raise dbi-name " is not open" {})))
+                                    (write/require-dbi dbis dbi-name))
                         ^Txn txn  (if one-shot?
                                     (Txn/create env)
                                     (.-txn rtx))
