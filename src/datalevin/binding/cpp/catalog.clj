@@ -32,23 +32,22 @@
 (defn- create-dbi!
   "Create the DBI and its metadata under the same commit guard. The writer
   needs cleanup even when the native open fails before returning a handle."
-  [lmdb write-txn dbi-name flags opts]
-  (let [opened (volatile! nil)]
-    (i/open-transact-kv lmdb)
-    (try
-      (let [dbi (Dbi/open ^Txn (iter/rtx-txn @write-txn) dbi-name
-                          (buffer/kv-flags flags))]
-        (vreset! opened dbi)
-        (transact-kv lmdb [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
-                                    [:keyword :string])])
-        (let [status (i/close-transact-kv lmdb)]
-          (when-not (= :committed status)
-            (raise "DBI creation transaction did not commit"
-                   {:dbi dbi-name :status status})))
-        dbi)
-      (catch Throwable e
-        (when @write-txn (l/abort-open-transaction-kv! lmdb e))
-        (u/close-on-failure e #(when-let [^Dbi dbi @opened] (.close dbi)))))))
+  [lmdb write-txn dbi-name opts open!]
+  (i/open-transact-kv lmdb)
+  (try
+    (let [dbi (open! (iter/rtx-txn @write-txn))]
+      (transact-kv lmdb [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
+                                  [:keyword :string])])
+      (let [status (i/close-transact-kv lmdb)]
+        (when-not (= :committed status)
+          (raise "DBI creation transaction did not commit"
+                 {:dbi dbi-name :status status})))
+      dbi)
+    (catch Throwable e
+      (when @write-txn (l/abort-open-transaction-kv! lmdb e))
+      (throw e))))
+
+(defn- close-dbi! [^Dbi dbi] (.close dbi))
 
 (defn open-dbi!
   "Open a DBI and install its persistent and process-local metadata."
@@ -124,50 +123,60 @@
                             :dbi   dbi-name :val-compress :zstd}))
 
               raw?     (= dbi-name c/kv-info)
-              kp       (buffer/new-bufval key-size)
-              vp       (buffer/new-bufval val-size)
-              kc       (bf/allocate-buffer key-size)
-              vc       (bf/allocate-buffer val-size)
-              dbi      (if (and (not raw-existing?)
-                                (not raw?)
-                                (not= existing-opts opts))
-                         (create-dbi! lmdb write-txn dbi-name flags opts)
-                         (cond
-                           ;; Persisted slots were registered at startup.
-                           ;; Wrap the slot on the active reader. Opening a
-                           ;; second transaction would violate LMDB TLS.
-                           (and reader existing-opts)
-                           (Dbi/open ^Txn (iter/rtx-txn reader) dbi-name
-                                     (buffer/kv-flags (disj flags :create)))
+              create?  (and (not raw-existing?)
+                            (not raw?)
+                            (not= existing-opts opts))
+              custom?  (or (:key-type opts) (:value-type opts))]
+          ;; The registry owns the buffers and handle only after publication.
+          (u/with-acquired
+            (fn [own!]
+              (let [bufval!  #(own! (buffer/new-bufval %)
+                                    (fn [^BufVal v] (.close v)))
+                    scratch! #(own! (bf/allocate-buffer %) bf/release-buffer!)
+                    kp       (bufval! key-size)
+                    vp       (bufval! val-size)
+                    kc       (scratch! key-size)
+                    vc       (scratch! val-size)
+                    reuse?   (and (not create?)
+                                  reader
+                                  existing-opts)
+                    mask     (buffer/kv-flags (cond-> flags
+                                                reuse? (disj :create)))
+                    open!    (fn [^Txn txn]
+                               (own! (Dbi/open txn dbi-name mask) close-dbi!))
+                    dbi
+                    (cond
+                      create?
+                      (create-dbi! lmdb write-txn dbi-name opts open!)
 
-                           read-only?
-                           (with-open [txn (Txn/createReadOnly env)]
-                             (let [dbi (Dbi/open txn dbi-name
-                                                 (buffer/kv-flags flags))]
-                               (.commit txn)
-                               dbi))
+                      ;; Reuse the reader for persisted slots to respect TLS.
+                      reuse?
+                      (open! (iter/rtx-txn reader))
 
-                           :else
-                           (Dbi/create env dbi-name (buffer/kv-flags flags))))
-              db       (buffer/->DBI
-                         lmdb (when-not raw? k-comp)
-                         (when-not (or raw? dupfixed?) v-comp)
-                         dbi kp vp kc vc 0
-                         dupsort? dupfixed? counted?
-                         ;; The custom KV adapter validates logical data;
-                         ;; this DBI receives encoded references and bytes.
-                         (and validate-data?
-                              (not (or (:key-type opts) (:value-type opts))))
-                         nil nil)]
-          (when (and (not raw-existing?)
-                     (not raw?)
-                     (not= existing-opts opts))
-            ;; Publish cached metadata only after the guarded commit.
-            (vswap! info assoc-in [:dbis dbi-name] opts))
-          (when (or (:key-type opts) (:value-type opts))
-            (vswap! info update :custom-dbis (fnil conj #{}) dbi-name))
-          (.put dbis dbi-name db)
-          db)
+                      read-only?
+                      (with-open [txn (Txn/createReadOnly env)]
+                        (let [dbi (open! txn)]
+                          (.commit txn)
+                          dbi))
+
+                      :else
+                      (own! (Dbi/create env dbi-name mask) close-dbi!))
+                    db
+                    (buffer/->DBI
+                      lmdb (when-not raw? k-comp)
+                      (when-not (or raw? dupfixed?) v-comp)
+                      dbi kp vp kc vc 0 dupsort? dupfixed? counted?
+                      ;; The custom adapter validates before encoding.
+                      (and validate-data?
+                           (not custom?))
+                      nil nil)]
+                (when create?
+                  ;; Publish cached metadata only after the guarded commit.
+                  (vswap! info assoc-in [:dbis dbi-name] opts))
+                (when custom?
+                  (vswap! info update :custom-dbis (fnil conj #{}) dbi-name))
+                (.put dbis dbi-name db)
+                db))))
         (raise (str "Reached maximal number of DBI: " max-dbis) {})))))
 
 (defn drop-dbi!

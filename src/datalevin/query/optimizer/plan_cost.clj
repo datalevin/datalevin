@@ -251,7 +251,8 @@
       1)))
 
 (defn estimate-base-cost
-  [{:keys [mcount]} steps]
+  "A sampled merge may inspect only a prefix of the initial draw."
+  [{:keys [mcount merge-limit]} steps]
   (let [{:keys [pred value-scan-keys] :as init}
         (first steps)
         matches   (init-matches init (long mcount))
@@ -266,7 +267,8 @@
         init-cost (estimate-round (* ^double c/magic-cost-init-scan-e
                                      (double work)))]
     (if (< 1 (count steps))
-      (add-plan-cost init-cost (base-merge-cost init (peek steps) matches))
+      (let [inputs (if merge-limit (min matches (long merge-limit)) matches)]
+        (add-plan-cost init-cost (base-merge-cost init (peek steps) inputs)))
       init-cost)))
 
 (defn final-plan-cost ^double

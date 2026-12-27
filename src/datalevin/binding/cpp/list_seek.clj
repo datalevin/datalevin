@@ -11,15 +11,90 @@
   "Native list cursor probes using transaction-owned seek buffers."
   (:require
    [datalevin.binding.cpp.buffer :as buffer]
+   [datalevin.binding.cpp.iter :as iter]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.interface :refer [key-compressor val-compressor]]
-   [datalevin.lmdb]
+   [datalevin.lmdb :as l]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp BufVal Cursor]
+   [datalevin.cpp BufVal Cursor EavProjection Util]
    [datalevin.dtlvnative DTLV]
+   [java.lang AutoCloseable]
+   [java.nio ByteBuffer]
    [java.util Arrays Collection List]))
+
+(deftype ^:private ProjectedValues
+    [^EavProjection projection ^int width ^:unsynchronized-mutable ^int index]
+  l/IListRandKeyValIterator
+  (seek-key [_ eid _]
+    (set! index (int 0))
+    (.seek projection (long eid)))
+  (has-next-val [_]
+    (set! index (unchecked-inc-int index))
+    (< index width))
+  (next-val [_] (.value projection index))
+  AutoCloseable
+  (close [_] (.close projection)))
+
+(defn projected-values
+  "Borrow the selected duplicates in aid order until the next entity seek."
+  [^Cursor cur ^ints aids]
+  (ProjectedValues. (EavProjection. cur aids true) (alength aids) 0))
+
+(definterface ^:private IEavSeek
+  (^boolean seekAid [^long aid]))
+
+(defn- move
+  [^Cursor cur ^BufVal key ^BufVal value ^long op]
+  (let [rc (DTLV/mdb_cursor_get (.ptr cur) (.ptr key) (.ptr value) (int op))]
+    (Util/checkRc rc)
+    (not (== rc DTLV/MDB_NOTFOUND))))
+
+(defn eav-iterator
+  "Seek the entity and first requested attribute together. Keep the encoded
+  key on the cursor because nested reads can reuse transaction scratch.
+  Ordered duplicates are uncompressed, but the entity key may use a codec."
+  [dbi rtx ^Cursor cur ^long first-aid]
+  (let [codec   (iter/dbi-key-codec dbi)
+        scratch (when codec (l/key-bf rtx))
+        key     (.rangeBound cur 0 c/+max-key-size+)
+        value   (.rangeBound cur 2 c/+max-key-size+)
+        prefix  (.limit (.clear (.inBuf value)) Integer/BYTES)]
+    (reify
+      IEavSeek
+      (seekAid [_ aid]
+        ;; A cursor move can replace both descriptors with borrowed pointers.
+        (.reset key)
+        (.putInt prefix 0 (int aid))
+        (.reset value)
+        (move cur key value DTLV/MDB_GET_BOTH_RANGE))
+
+      l/IListRandKeyValIterator
+      (seek-key [this eid _]
+        (buffer/put-id-bufval key (long eid) codec scratch)
+        (.seekAid this first-aid))
+      (has-next-val [_] (move cur key value DTLV/MDB_NEXT_DUP))
+      (next-val [_] (.outBuf value))
+
+      AutoCloseable
+      (close [_]))))
+
+(defn skip-to-aid
+  "The previous advance found an unwanted field. A full iterator already
+  holds the duplicates. Otherwise walk one more nearby value before seeking
+  across the gap, even when one attribute accounts for the entire gap."
+  [iter ^long current ^long target]
+  (if (instance? IEavSeek iter)
+    (if (<= (- target current) 2)
+      (and (l/has-next-val iter)
+           (or (>= (.getInt ^ByteBuffer (l/next-val iter) 0) target)
+               (.seekAid ^IEavSeek iter target)))
+      (.seekAid ^IEavSeek iter target))
+    (loop []
+      (and (l/has-next-val iter)
+           (or (>= (.getInt ^ByteBuffer (l/next-val iter) 0) target)
+               (recur))))))
 
 (defn filter-id-int-prefix!
   [lmdb ^datalevin.lmdb.ICompress rtx ^BufVal start-kp ^BufVal start-vp

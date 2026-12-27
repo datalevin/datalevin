@@ -17,8 +17,8 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
-            group-completion posting-filter-cost]]
+    :refer [add-plan-cost bound-posting-filter estimate-hash-join-cost
+            estimate-link-cost group-completion posting-filter-cost]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
@@ -189,10 +189,14 @@
     (if-let [ref (:ref access)]
       (let [bound (join/plan-bindings previous)
             value (second (:vars (first (:steps base))))]
-        (and (= :_ref (:type link))
-             (= (:attr link) ref)
-             (not (contains? bound (:tgt link)))
-             (not (contains? bound value))))
+        (and (not (contains? bound (:tgt link)))
+             (if-let [v (:join-var access)]
+               (and (= :val-eq (:type link))
+                    (= v (:var link))
+                    (= ref (get (:attrs link) (:tgt link))))
+               (and (= :_ref (:type link))
+                    (= (:attr link) ref)
+                    (not (contains? bound value))))))
       (and (= :ref (:type link))
            (<= (long c/hash-join-min-input-size) (long (:size previous)))))))
 
@@ -309,6 +313,17 @@
           (recur (inc i) (if (nil? v) bound (conj bound v))))
         bound))))
 
+(defn- bind-membership [plan previous ^JoinChoice choice]
+  ;; Both alternatives pay for the link. Only the final lookup changes.
+  (let [access (::scan/posting-filter (.-base choice))
+        rows   (if (:ref access) (.-e-size choice) (:size previous))
+        steps  (:steps plan)
+        price  (cost/estimate-scan-v-cost (peek steps) rows)]
+    (-> plan
+        (assoc :cost (.-cost choice))
+        (assoc-in [:steps (dec (count steps)) :posting-filter]
+                  (bound-posting-filter access rows price)))))
+
 (defn- bind-join
   [^JoinBinding input {:keys [kernel key]}]
   (let [db          (.-db input)
@@ -347,11 +362,7 @@
                     (let [p (join/e-plan db previous key source link output
                                          base visits rows)]
                       (if (= kernel :posting-membership)
-                        (-> p
-                            (assoc :cost (.-cost choice))
-                            (assoc-in [:steps (if (= :ref (:type link)) 0 1)
-                                       :posting-filter]
-                                      (::scan/posting-filter base)))
+                        (bind-membership p previous choice)
                         p)))
             after (:cols (peek (:steps plan)))]
         (when (and plan

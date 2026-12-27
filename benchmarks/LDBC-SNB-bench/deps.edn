@@ -18,9 +18,11 @@
           :main-opts ["-m" "ldbc-snb-bench.audit"]}
   :compare {:main-opts ["-m" "ldbc-snb-bench.comparison"]}
   :repl {:jvm-opts ["@../datalevin.jvmopts"]
-         :main-opts ["-m" "nrepl.cmdline" "--middleware" "[cider.nrepl/cider-middleware]"]}
+         :main-opts ["-m" "nrepl.cmdline" "--middleware"
+                     "[cider.nrepl/cider-middleware]"]}
   :test {:jvm-opts ["@../datalevin.jvmopts"]
          :extra-paths ["test"]
-         :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}
+         :extra-deps {io.github.cognitect-labs/test-runner
+                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                       org.neo4j/neo4j {:mvn/version "2026.06.0"}}
          :main-opts ["-m" "cognitect.test-runner"]}}}

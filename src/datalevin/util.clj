@@ -230,14 +230,33 @@
     (suppress! primary t)
     (vreset! failure t)))
 
-(defn close-on-failure
-  "Run close once, suppress any cleanup failure and rethrow the primary."
+(defn close-suppressing!
+  "Attempt cleanup without replacing the original failure."
   [^Throwable primary close]
   (try
     (close)
     (catch Throwable secondary
-      (suppress! primary secondary)))
+      (suppress! primary secondary))))
+
+(defn close-on-failure
+  "Run close once, suppress any cleanup failure and rethrow the primary."
+  [^Throwable primary close]
+  (close-suppressing! primary close)
   (throw primary))
+
+(defn with-acquired
+  "Call f with (own! resource close!). On failure, close acquired resources
+  in reverse order. On success, ownership transfers to the caller."
+  [f]
+  (let [cleanups (volatile! ())]
+    (try
+      (f (fn [resource close!]
+           (vswap! cleanups conj #(close! resource))
+           resource))
+      (catch Throwable t
+        (doseq [close! @cleanups]
+          (close-suppressing! t close!))
+        (throw t)))))
 
 (defn connection-lost?
   "Whether `cause` itself, not one of its causes, reports a closed or broken

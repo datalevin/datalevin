@@ -3,6 +3,12 @@
 Measurements used a 12-core Apple M3 Pro with 36 GB of memory. See each
 benchmark for the versions tested and results from earlier runs.
 
+Run each benchmark's Clojure CLI commands from its own directory. Datalevin
+aliases load [shared JVM options](datalevin.jvmopts) through Java's
+`@../datalevin.jvmopts` argument file. These match the root `:dev` alias
+for module access, native access, and direct linking. Each benchmark sets
+its own heap options.
+
 The current benchmark suite includes:
 
 * [Write](write-bench) compares Datalevin's Datalog and SQLite write paths in

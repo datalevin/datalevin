@@ -17,9 +17,13 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.parser :as dp]
+   [datalevin.query.plan-cache :as pc]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.domains :as domains]
+   [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.bound-patterns
     :refer [materialize-bound-patterns-with-cost
             project-bound-patterns-with-cost project-seed-propagation-with-cost
@@ -114,21 +118,26 @@
   (final-plan-cost [plan]))
 
 (defn- delayed-anchor-cost
-  ^double [planned source-sym entity-sym]
+  ^double [planned source-sym entity-sym paid-root]
   (reduce
     (fn [^double best trace]
-      (if-let [idx' (first (keep-indexed
-                             (fn [idx plan]
-                               (when (plan-binds-var? plan entity-sym) idx))
-                             trace))]
-        (let [idx     (long idx')
-              current (double (plan-entry-cost (nth trace idx)))
-              prior   (double (if (zero? idx)
-                                0.0
-                                (plan-entry-cost
-                                  (nth trace (dec (long idx))))))]
-          (max best (max 0.0 (- current prior))))
-        best))
+      ;; A reference carried by the paid root can still need a lookup.
+      ;; The root's own filters, however, have already run.
+      (loop [stages (seq trace)
+             prior  nil]
+        (if-let [stage (first stages)]
+          (cond
+            (identical? stage paid-root)
+            (if (some #{entity-sym} (:out (peek (:steps stage))))
+              best
+              (recur (next stages) stage))
+
+            (plan-binds-var? stage entity-sym)
+            (let [before (if prior (plan-entry-cost prior) 0.0)]
+              (max best (- (plan-entry-cost stage) before)))
+
+            :else (recur (next stages) stage))
+          best)))
     0.0
     (get-in planned [:plan source-sym])))
 
@@ -155,13 +164,14 @@
             [source (first (:vars init))]))))))
 
 (defn- costed-selective-value-candidates
-  [planned ^double base-cost candidates]
+  [planned ^double base-cost candidates paid-root]
   (into []
         (keep
           (fn [{:keys [source-sym entity-sym source pattern] :as candidate}]
             ;; Even a free anchor cannot clear the search margin if the
             ;; delayed step is too small. Avoid a count in that case.
-            (let [delayed   (delayed-anchor-cost planned source-sym entity-sym)
+            (let [delayed   (delayed-anchor-cost planned source-sym
+                                                entity-sym paid-root)
                   remaining (max 0.0 (- base-cost delayed))]
               (if (and (instance? DB source)
                        (< (* selective-anchor-dominance-margin remaining)
@@ -488,7 +498,7 @@
 (defn- decide-value-trial [context planned candidate ^double base-cost]
   (let [trial         (try-selective-value-candidate
                         context candidate
-                        (min (double base-cost)
+                        (min (double (or (:trial-budget candidate) base-cost))
                              (double (:delayed-cost candidate))))
         choice        (producer/choose
                         planned base-cost
@@ -516,7 +526,7 @@
     (record-selective-value-decision! decision)
     (when selected? [(:context trial) (:context choice)])))
 
-(defn- value-offers [planned base-cost raw]
+(defn- value-offers [planned base-cost raw paid-root]
   (let [[src entity] (standalone-entity-scan planned)
         covered?     (fn [candidate]
                        (when (and entity
@@ -527,11 +537,10 @@
                                         :standalone-scan))
                          true))]
     (costed-selective-value-candidates planned base-cost
-                                       (remove covered? raw))))
+                                       (remove covered? raw) paid-root)))
 
-(defn- domain-winner [planned candidate]
+(defn- domain-winner [planned candidate baseline-cost]
   (let [domain        (domains/materialize candidate)
-        baseline-cost (estimated-context-work planned)
         trial         (when (and domain
                                  (domains/profitable? domain))
                         (-> planned
@@ -568,7 +577,8 @@
     (when selected? (:context choice))))
 
 (defn- decide-domain [planned candidate]
-  (assoc (or (domain-winner planned candidate) planned)
+  (assoc (or (domain-winner planned candidate (estimated-context-work planned))
+             planned)
          :datalevin.query-optimizer/selective-preplanned? true))
 
 (defn- propagate-bounded-domain
@@ -579,9 +589,9 @@
               (allowance/admit! :trials :domain-trial 1))
        (trace/with-trial candidate (decide-domain planned candidate))
        planned)))
-  ([planned candidate] (domain-winner planned candidate)))
+  ([planned candidate cost] (domain-winner planned candidate cost)))
 
-(defn- trial-offers [planned values rules size cost]
+(defn- trial-offers [planned values rules size cost paid-root]
   (let [domain (when (and (:plan planned)
                           (not= #{} (:result-set planned)))
                  (domains/next-trial planned))
@@ -598,7 +608,7 @@
                            :clause-idx (:idx domain)
                            :saving (:downstream-cost domain))])
                  (map #(assoc % :trial-kind :value-trial)
-                      (value-offers planned cost values))))))
+                      (value-offers planned cost values paid-root))))))
 
 (defn- run-trial [context planned candidate size cost]
   (let [kind (:trial-kind candidate)]
@@ -608,7 +618,8 @@
           (case kind
             :value-trial (decide-value-trial context planned candidate cost)
             :rule-trial [nil (decide-rule-trial planned candidate size cost)]
-            :domain-trial [nil (propagate-bounded-domain planned candidate)]))
+            :domain-trial
+            [nil (propagate-bounded-domain planned candidate cost)]))
         (when trace/*trace*
           (trace/skip! kind candidate :budget))))))
 
@@ -641,22 +652,82 @@
             (doseq [v values] (trace/skip! :value-trial v reason)))
           reason)))))
 
+(defn- trial-pricing
+  "Only a single complete native component prices the entire continuation.
+  A cached plan has no executed root and must pay for it again."
+  [{:keys [plan sources rels late-clauses access-plans graph]
+    reused? ::pc/reused?} rules]
+  (when (and (empty? rules)
+             (empty? rels)
+             (empty? late-clauses)
+             (empty? access-plans)
+             (= 1 (count plan))
+             (nil? memo/*select-plan*)
+             (nil? pricing/*profile*))
+    (let [[src components] (first plan)
+          db               (get sources src)
+          stages           (first components)]
+      (when (and (= 1 (count components))
+                 (seq stages)
+                 (not-any? nil? stages)
+                 (instance? DB db)
+                 (not (acq/configured? db))
+                 (not (evidence/estimator db)))
+        (let [root (first stages)
+              paid (when (:result (peek (:steps root))) root)
+              work (if paid (plan-entry-cost root) 0.0)]
+          {:remaining (max 0.0 (- (final-plan-cost stages) work))
+           :paid-root paid
+           ;; Amortize residual planning on reuse. The seed itself must
+           ;; still pay for fresh rows on every invocation.
+           :patterns (if reused?
+                       0
+                       (cost/pattern-count (vals (get graph src))))})))))
+
+(defn- price-trial
+  "A failed trial leaves the same incumbent. Quote the next seed and its
+  own residual planning before reserving a trial or reading any rows."
+  [candidate {:keys [remaining patterns] :as pricing}]
+  (if pricing
+    (let [kind   (:trial-kind candidate)
+          seed   (if (= kind :domain-trial)
+                   (domains/seed-cost candidate)
+                   (double (:anchor-cost candidate)))
+          work   (double remaining)
+          n      (long patterns)]
+      (if (cost/explore? :producer-trial work seed n)
+        (assoc candidate :trial-budget (- work (cost/planning-cost n)))
+        (when trace/*trace*
+          (trace/skip! kind candidate :planning-cost))))
+    candidate))
+
+(defn- try-offers [context planned size cost pricing offers]
+  (loop [offers (seq offers)]
+    (when offers
+      (let [kinds (distinct (map :trial-kind offers))
+            kind  (if (next kinds) :mixed (first kinds))]
+        (when-let [candidate (next-trial kind planned offers)]
+          (let [[seed result]
+                (when-let [offer (price-trial candidate pricing)]
+                  (run-trial context planned offer size cost))]
+            (if result
+              [seed result]
+              (let [tried? (fn [offer]
+                             (and (= (:trial-kind candidate)
+                                     (:trial-kind offer))
+                                  (= (:key candidate) (:key offer))))]
+                (recur (seq (remove tried? offers)))))))))))
+
 (defn- trial-round [context planned values rules]
-  (let [size (estimated-plan-size planned)
-        cost (estimated-context-work planned)]
-    (loop [offers (trial-offers planned values rules size cost)]
-      (when (seq offers)
-        (let [kinds (distinct (map :trial-kind offers))
-              kind  (if (next kinds) :mixed (first kinds))]
-          (when-let [candidate (next-trial kind planned offers)]
-            (let [[seed result] (run-trial context planned candidate size cost)]
-              (if result
-                [seed result]
-                (let [tried? (fn [offer]
-                               (and (= (:trial-kind candidate)
-                                       (:trial-kind offer))
-                                    (= (:key candidate) (:key offer))))]
-                  (recur (remove tried? offers)))))))))))
+  (let [{:keys [remaining patterns paid-root] :as pricing}
+        (trial-pricing planned rules)]
+    (when (or (nil? pricing)
+              (cost/explore? :producer-search (double remaining) 0.0
+                             (long patterns)))
+      (let [size   (estimated-plan-size planned)
+            cost   (or remaining (estimated-context-work planned))
+            offers (trial-offers planned values rules size cost paid-root)]
+        (try-offers context planned size cost pricing offers)))))
 
 (defn materialize-selective-value-lookups
   "Compare value, domain and nonrecursive rule seeds on one baseline.

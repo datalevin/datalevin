@@ -18,9 +18,11 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
-            estimate-round truncate-estimate]]
+    :refer [add-plan-cost bound-posting-filter estimate-hash-join-cost
+            estimate-link-cost estimate-round posting-filter-cost
+            posting-limit truncate-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
             point-scan-value]]
@@ -383,16 +385,35 @@
                       (< 1 (count (:vars init))) (stratified-ranks n k))
         (pipe/remove-end-scan rows)))))
 
+(defn- dimension-point-size
+  "Quote the short draw before reading any distinct-key counters."
+  [^DB db links init step]
+  (when (and step
+             *root-sample-target*
+             (not (:know-e? init))
+             (seq links)
+             (some? (point-scan-value init))
+             (instance? Store (.-store db)))
+    (let [schema (db/-schema db)]
+      (when (and (every? (fn [[a opts]]
+                           (and (nil? (:pred opts))
+                                (not= :db.cardinality/many
+                                      (:db/cardinality (schema a)))))
+                         (:attrs-v step))
+                 (every? (fn [{:keys [type attr]}]
+                           (and (= :_ref type)
+                                (not (:db/noindex (schema attr)))))
+                         links))
+        (min (long *root-sample-target*)
+             (long c/init-exec-size-threshold))))))
+
 (defn- sparse-reverse-links?
   [db links ^long population]
   ;; Even if every distinct reference lands inside this point restriction,
   ;; the fact cannot cover all its dimension keys.
-  (every? (fn [{:keys [type attr]}]
-            (and (= :_ref type)
-                 (not (:db/noindex ((db/-schema db) attr)))
-                 (when-some [keys (evidence/distinct-values
-                                    db attr :reverse-sample)]
-                   (< 0 (long keys) population))))
+  (every? (fn [{:keys [attr]}]
+            (when-some [keys (evidence/distinct-values db attr :reverse-sample)]
+              (< 0 (long keys) population)))
           links))
 
 (defn- dimension-point-sample
@@ -400,36 +421,22 @@
   order when the entity feeds reverse lookups and the merge only projects
   scalar attributes. Missing projections use ordinary survivor sampling."
   [^DB db links init step]
-  (when (and step
-             *root-sample-target*
-             (not (:know-e? init))
-             (seq links))
-    (let [value (point-scan-value init)
-          store (.-store db)]
-      (when (and (some? value)
-                 (instance? Store store)
-                 (every?
-                   (fn [[a opts]]
-                     (and (nil? (:pred opts))
-                          (not= :db.cardinality/many
-                                (:db/cardinality ((db/-schema db) a)))))
-                   (:attrs-v step))
-                 (sparse-reverse-links? db links (long (or (:mcount init) 0))))
-        (let [k (min (long *root-sample-target*)
-                     (long c/init-exec-size-threshold))]
-          ;; A short draw restarts the root sample. Reserve this attempt
-          ;; separately so the remaining allowance covers that restart.
-          (when-let [rows
-                     (when (evidence/admit-positions?
-                             db :dimension-point (:attr init) (* 2 k))
-                       (sample-point-rows store init value k))]
-            (let [n         (.size ^List rows)
-                  projected (when (= k n) (-sample step db rows))
-                  kept      (when projected (.size ^List projected))]
-              (if (= k kept)
-                [(assoc init :sample rows)
-                 (assoc step :sample projected)]
-                (evidence/trace-rejected-sample! db init n kept)))))))))
+  (when-let [size (dimension-point-size db links init step)]
+    (let [k (long size)]
+      ;; A short draw restarts the root sample. Reserve this attempt
+      ;; separately so the remaining allowance covers that restart.
+      (when (and (sparse-reverse-links? db links (long (or (:mcount init) 0)))
+                 (evidence/admit-positions?
+                   db :dimension-point (:attr init) (* 2 k)))
+        (when-let [rows (sample-point-rows (.-store db) init
+                                           (point-scan-value init) k)]
+          (let [n         (.size ^List rows)
+                projected (when (= k n) (-sample step db rows))
+                kept      (when projected (.size ^List projected))]
+            (if (= k kept)
+              [(assoc init :sample rows)
+               (assoc step :sample projected)]
+              (evidence/trace-rejected-sample! db init n kept))))))))
 
 (defn- merge-sample
   "Filter sampled roots in random order. With a survivor target, stop after
@@ -551,6 +558,36 @@
     (cond-> sampled
       response (vary-meta update ::acq/sample-work merge (:work response)))))
 
+(defn- sample-positions ^long [db [init step] ^long limit]
+  (+ (initial-positions db init limit) (if step limit 0)))
+
+(defn acquisition-cost
+  "Optimistic price of the other root, without buying evidence. A point
+  draw may restart and a filtered merge may need more survivor batches."
+  ^double [db node {:keys [steps cost]}]
+  (let [[init step] steps
+        limit       (long c/init-exec-size-threshold)]
+    (if (<= (long (:mcount init)) limit)
+      (double cost)
+      (let [reserve (sample-positions db steps limit)]
+        (if (allowance/available? :positions reserve)
+          (let [links  (:links node)
+                point  (dimension-point-size db links init step)
+                short? (and point
+                            (allowance/available?
+                              :positions
+                              (+ reserve (count links) (* 2 (long point)))))
+                batch  (long root-sample-batch)
+                target (long (or *root-sample-target* limit))
+                prefix (* batch (quot (+ target (dec batch)) batch))]
+            (double (estimate-base-cost
+                      {:mcount (if short? point limit) :merge-limit prefix}
+                      steps)))
+          ;; Without the reservation, search skips the sample. Charge zero
+          ;; so explore? can stop early only if replanning alone costs at
+          ;; least as much as the incumbent's remaining work.
+          0.0)))))
+
 (defn- sample-base-steps [steps db node]
   (let [init  (first steps)
         n     (long (:mcount init))
@@ -567,8 +604,7 @@
           steps
           (not (allowance/admit!
                  :positions :star-sample
-                 (+ (initial-positions db init limit)
-                    (if (next steps) limit 0))))
+                 (sample-positions db steps limit)))
           steps
           request (acquire-sample db steps node request)
           :else (native-base-steps steps db node))))))
@@ -882,6 +918,82 @@
     :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
     [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
+(defn- reference-point
+  "Only a constant on an indexed, many-valued reference can replace a
+  multi-value check. The execution reader verifies the posting size again."
+  [db attr value entries]
+  (when (and (pos-int? value)
+             (<= 1 (long (or entries 0)) (posting-limit))
+             (instance? Store (:store db)))
+    (let [props (get (db/-schema db) attr)]
+      (when (and (= :db.type/ref (:db/valueType props))
+                 (= :db.cardinality/many (:db/cardinality props))
+                 (not (:db/noindex props))
+                 (evidence/revision db))
+        {:attr attr :values [value] :entries entries}))))
+
+(defn- star-posting
+  "The unselected constant must be the only predicate. Its position in
+  the EAV layout depends on attribute IDs, not the order of the clauses."
+  [db {:keys [bound mpath]} fields]
+  (when (and (= :bound (first mpath))
+             (= 2 (count bound)))
+    (let [{:keys [attr val pred range count]}
+          (nth bound (- 1 (long (second mpath))))
+          checks (keep-indexed (fn [i [_ opts]] (when (:pred opts) i)) fields)
+          index  (first checks)
+          [field opts] (get fields index)]
+      (when (and (= attr field)
+                 (not (next checks))
+                 (nil? pred)
+                 (nil? range)
+                 (:skip? opts)
+                 (nil? (:fidx opts)))
+        (when-let [access (reference-point db attr val count)]
+          (assoc access :field index))))))
+
+(defn- star-membership
+  "Compare the constant check alone. Projecting the surviving entities
+  costs the same on both paths, regardless of their overlap."
+  [db node [init lookup :as steps]]
+  (let [rows   (long (or (:mcount init) 0))
+        access (when (and lookup
+                          (not (:know-e? init))
+                          (<= (long c/init-exec-size-threshold) rows))
+                 (star-posting db node (:attrs-v lookup)))
+        price  (when access (estimate-scan-v-cost rows 0 1 0))
+        winner (when access
+                 (cost/choose
+                   :star-membership
+                   {:kind :lookup :cost price}
+                   {:kind :posting :cost (posting-filter-cost access rows)}))]
+    (if (= :posting (:kind winner))
+      [init (-> lookup
+                (assoc :posting-filter (bound-posting-filter access rows price))
+                (update-in [:attrs-v (:field access) 1] assoc
+                           :constant-pred? true
+                           :constant-value (first (:values access))))]
+      steps)))
+
+(defn- joined-membership
+  "An incoming value equality supplies the only projected reference.
+  Keep the full prefix and filter each appended entity by the point."
+  [db [{:keys [attr val mcount know-e? pred range]} lookup :as steps]]
+  (when (and (pos-int? val)
+             (= 2 (count steps))
+             (not know-e?)
+             (nil? pred)
+             (nil? range)
+             (= 1 (count (:attrs-v lookup))))
+    (let [[ref opts] (first (:attrs-v lookup))]
+      (when (and (shape/binding-var? (first (:vars lookup)))
+                 (not (:skip? opts))
+                 (nil? (:pred opts))
+                 (not= ref attr)
+                 (= :db.type/ref (:db/valueType (get (db/-schema db) ref))))
+        (when-let [access (reference-point db attr val mcount)]
+          (assoc access :ref ref :join-var (first (:vars lookup))))))))
+
 (defn- reference-posting
   "A forward reference already supplies the entity. A single constant
   clause needs only membership in the corresponding AVE posting."
@@ -892,7 +1004,7 @@
              (not know-e?)
              (not pred)
              (not range)
-             (<= 1 (long (or mcount 0)) (long c/posting-membership-limit))
+             (<= 1 (long (or mcount 0)) (posting-limit))
              (instance? Store (:store db))
              (evidence/revision db)
              (db/indexed-scalar-string? (get (db/-schema db) attr)))
@@ -909,7 +1021,7 @@
                (nil? (:val init))
                (vector? range)
                (<= 2 (count range) (long c/hash-join-max-probe-keys))
-               (<= 1 (long (or mcount 0)) (long c/posting-membership-limit))
+               (<= 1 (long (or mcount 0)) (posting-limit))
                (= 1 (count (:attrs-v lookup)))
                (instance? Store (:store db))
                (evidence/revision db))
@@ -955,6 +1067,7 @@
     (let [plan (qplan/->Plan steps (estimate-base-cost node steps) size 0)]
       (evidence/with-price-origin
         (if-let [access (or (posting-filter db steps)
+                            (joined-membership db steps)
                             (reference-posting db steps))]
           (assoc plan ::posting-filter access)
           plan)
@@ -1018,7 +1131,7 @@
                       (not sample?)
                       (mapv #(assoc % :deferred-projection? true)))]
          (if single?
-           (qplan/->Plan isteps nil nil 0)
+           (qplan/->Plan (star-membership db node isteps) nil nil 0)
            (let [base (priced-base db e node isteps sample?)
                  init (first isteps)]
              (if (and sample?

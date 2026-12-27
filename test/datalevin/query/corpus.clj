@@ -197,6 +197,36 @@
        ["406/filtered" (conj base '[(not= ?p ?q)]) []
         {:pair-limit n :probe-query (conj probe '[(?keep ?p ?q)])}]])))
 
+(defn planning-cases [^long n]
+  (let [pair {:planning {0.0    {:join-search :explore}
+                         1.0e12 {:join-search :execute}}}]
+    (concat
+      ;; Two more edges than flags make the starting side unambiguous.
+      (examples
+        {:edge reference :a number-attr :v number-attr}
+        (for [^long i (range 1 (+ n 3))]
+          (cond-> {:edge (if (odd? i) 1 2) :v i}
+            (<= i n) (assoc :a 1)))
+        [["planning/forward"
+          '[:find ?e ?v :where [?e :a 1] [?e :edge ?f] [?f :v ?v]] [] pair]
+         ["planning/reverse"
+          '[:find ?e ?v :where [?f :a 1] [?e :edge ?f] [?e :v ?v]] [] pair]])
+      ;; A single star isolates the trial from join order. The middle
+      ;; price admits discovery but the seed cost rules out the trial.
+      (examples
+        {:id (merge number-attr unique-name)
+         :x number-attr :y number-attr :z number-attr}
+        (for [^long i (range 1 (inc n))]
+          {:id i :x i :y (- i) :z (inc i)})
+        [["planning/producer"
+          '[:find ?x ?y ?z :with ?e :where
+            [?e :id 1] [?e :x ?x] [?e :y ?y] [?e :z ?z]]
+          [] {:planning {0.0    {:producer-search :explore
+                                 :producer-trial :explore}
+                         10.0   {:producer-search :explore
+                                 :producer-trial :execute}
+                         1.0e12 {:producer-search :execute}}}]]))))
+
 (def seeds
   (vec
     (concat
@@ -266,6 +296,17 @@
           [(str "405/" id) (into '[:find ?v :where [?e :n ?v]] filters) []
            {:answer (into #{} (map vector) values)}]))
       (computed-joins 40)
+      (planning-cases 2)
+      (examples
+        {:parent refs :nation refs :role refs}
+        [{:parent [2 3]} {:nation [2 3] :role [4 5]} {:nation [2] :role [5]}]
+        [["posting/driving-keys"
+          '[:find ?country ?e :where [1 :parent ?country]
+            [?e :nation ?country] [?e :role 4]]
+          [] {:answer #{[2 2] [3 2]}}]
+         ["posting/independent-witnesses"
+          '[:find ?e ?r :where [?e :nation 2] [?e :role 4] [?e :role ?r]]
+          [] {:answer #{[2 4] [2 5]}}]])
       (let [rules '[[(kind ?e ?k) [?e :a _] [(ground "A") ?k]]
                     [(kind ?e ?k) [?e :b _] [(ground "B") ?k]]]]
         (examples

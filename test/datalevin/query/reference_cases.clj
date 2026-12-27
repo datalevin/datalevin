@@ -252,6 +252,7 @@
     (let [n     (+ (long limit) (long delta))
           bound (long bound)]
       {:threshold limit
+       :planning  {0.0 {} 1.0e12 {}}
        :schema    {:edge (attr :db.type/ref false)
                    :a    (attr :db.type/long false)}
        :datoms    (into []
@@ -261,6 +262,11 @@
                                 (cycle [bound bound (dec bound) (inc bound)])))
        :query     {:find '[?e ?f ?v] :where arms}
        :args      []})))
+
+(def planning-joins
+  (gen/let [n       (gen/choose 2 16)
+            example (gen/elements (corpus/planning-cases n))]
+    example))
 
 (def issue-variants
   ;; Rename both the query and its independent work probe. Keep the
@@ -303,6 +309,7 @@
          [:rule recursive-rules] [:bound-rule bound-rules]
          [:aggregate aggregates] [:mixed mixed-clauses]
          [:skewed-range skewed-ranges] [:threshold-join threshold-joins]
+         [:planning-join planning-joins]
          [:issue issue-variants]]))
 
 (def smoke-seeds [402 406])
@@ -384,7 +391,8 @@
 (defn check!
   "Replay one case. Compare unordered relations as bags so duplicate output
   rows cannot disappear. Return true or throw with both answers."
-  [{:keys [schema datoms query args chunks threshold runs estimates pair-limit]
+  [{:keys [schema datoms query args chunks threshold runs estimates pair-limit
+           planning]
     :or   {runs 1 estimates [1 20000]}
     :as   example}]
   (replay/validate! example)
@@ -415,7 +423,9 @@
                                           :decisions decisions}))))
             verify-report
             (fn [report estimate]
-              (invariants/check-schedule! report query args)
+              (if (:planning-price report)
+                (invariants/check-plan! query args schema report)
+                (invariants/check-schedule! report query args))
               (verify (:result report) estimate (:decisions report))
               (invariants/check-peak! query datoms report))]
         (dotimes [_ runs]
@@ -431,6 +441,9 @@
                                       :intermediate-counts? true}
                             query db args)]
           (verify-report report nil))
+        (when planning
+          (plans/visit-planning-costs!
+            planning query db args #(verify-report % nil)))
         (doseq [n estimates]
           (plans/visit-plans!
             {:cardinality-estimates n :max-plans 8 :clause-schedule? true

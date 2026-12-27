@@ -62,6 +62,14 @@
         (pos? (.get ^AtomicLong (:declines a))))
     (not= (effective-limits) defaults)))
 
+(defn available?
+  "Quote optional work without charging it. Concurrent workers can still
+  spend this allowance, so the reader must reserve it with admit!."
+  [unit ^long n]
+  (if-let [a *account*]
+    (<= n (.get ^AtomicLong (get a unit)))
+    true))
+
 (defn- reserve! [^AtomicLong counter ^long n]
   (loop []
     (let [left (.get counter)]

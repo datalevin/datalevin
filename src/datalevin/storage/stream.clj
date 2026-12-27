@@ -94,13 +94,13 @@
           (eav-layout schema attrs-v (comp qpred/fork-predicate :pred))
           dimensions (EavScanDimensions. (count attrs-v) (int nvs)
                                          (int eid-idx))
+          single?    (single-attrs? schema attrs-v)
           seen       (when cache-eids? (LongObjectHashMap.))
           dbi-name   c/eav]
       (scan/scan lmdb dbi-name
         (with-open [^AutoCloseable iter
-                    (lmdb/val-iterator
-                      (lmdb/iterate-list-val-full dbi rtx cur))]
-          (if (single-attrs? schema attrs-v)
+                    (scans/eav-iterator dbi rtx cur aids single?)]
+          (if single?
             (loop [tuple (p/produce in)]
               (when tuple
                 (eav-scan-v-single* lmdb iter dimensions out tuple

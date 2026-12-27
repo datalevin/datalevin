@@ -22,7 +22,7 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost
-            incoming-link-counts]]
+            incoming-link-counts posting-limit]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
@@ -30,6 +30,7 @@
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.join-enumeration :as enumeration]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.cost :as search]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
@@ -112,6 +113,14 @@
                                         (bindings e)))
           bases))
 
+(defn- edge-demand
+  "A leaf needs only consumer-visible variables. An empty vector allows
+  an existence test, while nil keeps the bindings for subsequent joins."
+  [nodes incoming required bindings source target base]
+  (let [semi (join/semi-join-required-vars
+               nodes incoming required source target base)]
+    [semi (if semi (set semi) (bindings target))]))
+
 (defn- prepare-edges
   "Compute demand once per edge from the logical clauses. Non-leaves
   also need the variables used by later links. Leaf eligibility still
@@ -126,10 +135,8 @@
            (fn [[source target]]
              (when (or (get groups target)
                        (not (zero? (long (:mcount (nodes target))))))
-               (let [semi (join/semi-join-required-vars
-                            nodes incoming required source target
-                            (targets [target]))
-                     live (if semi (set semi) (bindings target))]
+               (let [[semi live] (edge-demand nodes incoming required bindings
+                                              source target (targets [target]))]
                  (assoc (->SearchEdge
                           source target (get node-ids source)
                           (get node-ids target)
@@ -454,19 +461,22 @@
     (dp-key node-ids entities (.isOrdered ^DPKey (ffirst table)))
     entities))
 
+(defn- execution-stage [plan root?]
+  (cond-> (dissoc plan ::join/key-sources ::join/bindings
+                  ::population/context ::placement/entries ::memo/check-sites
+                  ::memo/rival ::secondary? ::parent)
+    root? (dissoc ::join/merge-layout ::join/value-columns
+                  ::join/filtered-keys ::join/ranges ::join/point-union
+                  ::join/measured-visits)))
+
 (defn- trace-finish
   [^List tables ^long n-1 node-ids finish]
   (loop [i     n-1
          plan  finish
          plans ()]
-    (let [stage (dissoc plan ::join/key-sources ::join/bindings
-                        ::population/context
-                        ::placement/entries ::memo/check-sites
-                        ::memo/rival ::secondary? ::parent)]
+    (let [stage (execution-stage plan (zero? i))]
       (if (zero? i)
-        (cons (dissoc stage ::join/merge-layout ::join/value-columns
-                      ::join/filtered-keys ::join/ranges ::join/point-union)
-              plans)
+        (cons stage plans)
         (let [table (.get tables (dec i))
               in    (:in (first (:steps plan)))
               prev  (or (::parent plan)
@@ -528,13 +538,120 @@
         :else bases)
       bases)))
 
+(defn- pair-driver
+  "Only start with a root the ordinary planner would execute completely.
+  Leave overlapping links, physical replay and custom evidence to search."
+  [db nodes component]
+  (let [[a b]  (sort-by #(:mcount (nodes %)) component)
+        root   (nodes a)
+        target (nodes b)
+        link   (first (:links root))]
+    (when (and (= 1 (count (:links root)) (count (:links target)))
+               (= b (:tgt link))
+               (#{:ref :_ref :val-eq} (:type link))
+               (<= 1 (long (or (scan/exact-root-count root) 0))
+                   (long c/init-exec-size-threshold))
+               (scan/exact-root-count target)
+               (db/local-db? db)
+               (not (acq/configured? db))
+               (not (evidence/estimator db)))
+      a)))
+
+(defn- pair-estimates
+  "A forward lookup pays once per input. For an expansion, require the
+  full degree total on the actual keys before stopping search."
+  [db root link index ledger]
+  (let [rows (:result (peek (:steps root)))
+        n    (count rows)]
+    (when (and rows
+               (<= n (long c/init-exec-size-threshold)))
+      (cond
+        (= :ref (:type link)) [nil n]
+        (zero? n) [0 0]
+        :else
+        (when-let [attr (or (:attr link) (get (:attrs link) (:tgt link)))]
+          (when-some [total (acq/complete-total ledger db nil rows attr index)]
+            [total total]))))))
+
+(defn- bind-incumbent
+  "Compare the remaining join against sampling or executing the other
+  root and pricing another order. The first root has already executed."
+  [db nodes root source base link index sizes [semi live]]
+  (let [output  [source (:tgt link)]
+        choices (enumeration/alternatives output root link index base sizes
+                                          (some? semi) live)
+        choice  (enumeration/select choices)]
+    (when choice
+      (let [target    (nodes (:tgt link))
+            patterns  (search/pattern-count [(nodes source) target])
+            price     (scan/acquisition-cost db target base)
+            remaining (- (double (:cost choice)) (double (:cost root)))]
+        (when-not (search/explore? :join-search remaining price patterns)
+          (when-let [bound (enumeration/materialize
+                             db root source output choice)]
+            {:plan [(execution-stage root true) (execution-stage bound false)]
+             :replan-acquisition price}))))))
+
+(defn- prepare-base
+  "Use the same population for pricing and evidence. Full search can
+  inherit an already prepared root from this component's first pair."
+  [populations base]
+  (if (and populations
+           base
+           (nil? (::population/context base)))
+    (join/prepare-population populations base)
+    base))
+
+(defn- start-pair
+  "A failed binding or expensive continuation leaves both orders open.
+  Pass the executed root and its measured expansion on to join search."
+  [db nodes incoming required bindings materialized source populations]
+  (let [link    (first (:links (nodes source)))
+        target  (:tgt link)
+        root    (prepare-base populations
+                              (scan/base-plan db nodes source false true
+                                              materialized))
+        cols    (:cols (peek (:steps root)))
+        index   (when root (join/index-by-link cols source link))
+        base    (when (and index
+                           (join/prefix-supplies-vars? cols (bindings source)))
+                  (prepare-base populations
+                                (scan/base-plan db nodes target false false
+                                                materialized)))
+        ledger  (when (and populations
+                           base)
+                  (join/join-ledger db source link root base))
+        sizes   (when base (pair-estimates db root link index ledger))
+        visits  (first sizes)]
+    (when (and ledger
+               sizes)
+      (evidence/trace-native-join! @ledger sizes nil))
+    (when root
+      (let [choice (when sizes
+                     (let [demand (edge-demand nodes incoming required bindings
+                                               source target base)]
+                       (bind-incumbent db nodes root source base link index
+                                       sizes demand)))]
+        (assoc choice :root
+               (cond-> root
+                 visits (join/remember-visits link index visits ledger)))))))
+
+(defn- remaining-bases
+  [db nodes component deferred materialized driver root]
+  (if root
+    (let [other (:tgt (first (:links (nodes driver))))
+          base  (scan/base-plan db nodes other false true materialized)]
+      (cond-> {[driver] root}
+        base (assoc [other] base)))
+    (scan/build-base-plans db nodes component deferred materialized)))
+
 (defn- plan-component
-  ([consumer witnesses checks db sources rules nodes incoming-link-counts
+  ([full? consumer witnesses checks db sources rules nodes incoming-link-counts
     required-vars component deferred]
-   (plan-component consumer witnesses checks db sources rules nodes
+   (plan-component full? consumer witnesses checks db sources rules nodes
                    incoming-link-counts required-vars component deferred
                    {} component nil))
-  ([consumer witnesses checks db sources rules nodes incoming-link-counts
+  ([full? consumer witnesses checks db sources rules nodes incoming-link-counts
     required-vars component deferred groups dp-component entity-order]
    (let [n                 (count dp-component)
          ;; A deferred attribute scan still needs its owner after the join.
@@ -548,23 +665,42 @@
        {:plan [(scan/base-plan db nodes (first component) true true
                                materialized-vars)]}
        (let [bindings    (req/join-bindings nodes component materialized-vars)
-             base-plans  (scan/build-base-plans
-                           db nodes component deferred materialized-vars)
-             base-plans  (fanout/guard-bases db nodes base-plans)
-             ;; Strip population descriptions along with the other search
-             ;; annotations when tracing the winning execution plan.
              populations (when witnesses
                            (population/context nodes component groups
                                                witnesses))
-             base-plans  (if populations
+             ;; A paid replan must enumerate both orders.
+             driver      (when (and (not full?)
+                                    (= n 2)
+                                    (empty? groups)
+                                    (empty? deferred)
+                                    (nil? consumer)
+                                    (nil? checks)
+                                    (nil? pricing/*profile*)
+                                    (nil? memo/*select-plan*))
+                           (pair-driver db nodes component))
+             opening     (when driver
+                           (start-pair db nodes incoming-link-counts
+                                       required-vars bindings materialized-vars
+                                       driver populations))
+             incumbent   (:plan opening)
+             base-plans  (when-not incumbent
+                           (remaining-bases db nodes component deferred
+                                            materialized-vars driver
+                                            (:root opening)))
+             base-plans  (fanout/guard-bases db nodes base-plans)
+             ;; Strip population descriptions along with the other search
+             ;; annotations when tracing the winning execution plan.
+             base-plans  (if (and populations
+                                  base-plans)
                            (update-vals base-plans
-                                        (partial join/prepare-population
-                                                 populations))
+                                        (partial prepare-base populations))
                            base-plans)
              node-ids    (dp-node-ids dp-component)]
-         (if (or (empty? base-plans)
-                 (not (bases-deliver? base-plans bindings)))
-           {:plan [nil]}
+         (cond
+           incumbent (dissoc opening :root)
+           (or (empty? base-plans)
+               (not (bases-deliver? base-plans bindings))) {:plan [nil]}
+           :else
            (let [raw-pairs     (into (vec (connected-pairs nodes component))
                                      (map (fn [[id {:keys [owner]}]]
                                             [owner id]))
@@ -698,15 +834,31 @@
 
 (def ^:private connected-components qog/connected-components)
 
+(defn- replan-quote
+  "Reopening a source plans every pattern again. Only unfinished joins
+  offer savings. Their roots must run again on a hit, so include them in
+  the execution ceiling. Keep only prices and the reader revision."
+  [db nodes selected]
+  (when (some :replan-acquisition selected)
+    (let [pending (filter :replan-acquisition selected)]
+      {:revision    (evidence/revision db)
+       :patterns    (search/pattern-count (vals nodes))
+       :acquisition (reduce (fn [^double n component]
+                              (+ n (double (:replan-acquisition component))))
+                            0.0 pending)
+       :work        (reduce (fn [^double n component]
+                              (+ n (cost/final-plan-cost (:plan component))))
+                            0.0 pending)})))
+
 (defn- plan-components
   [db sources rules nodes required-vars projected-vars witnesses consumer
-   checks]
+   checks full?]
   (let [cc              (connected-components nodes)
         hint            (when (and consumer
                                    (= 1 (count cc)))
                           (enumeration/grouping-hint db nodes consumer))
         checks          (when (= 1 (count cc)) checks)
-        plan-component  (partial plan-component hint witnesses checks)
+        plan-component  (partial plan-component full? hint witnesses checks)
         incoming-counts (incoming-link-counts nodes)
         components      (mapv
                           (fn [component]
@@ -770,6 +922,7 @@
        (assoc-in plans [0 (dec (count (first plans))) :group-estimate]
                  (select-keys hint [:consumer :estimated-groups]))
        plans)
+     :replan (replan-quote db nodes selected)
      :decision (:decision choice)
      :deferred deferred
      :attribute-group-planning
@@ -1060,6 +1213,45 @@
                         late-clauses optimizable-not-joins)
         optimizable-not-joins))))
 
+(defn- plan-entry
+  [bindings sources {:keys [plans replan] :as choice}]
+  (cond-> {:bindings   bindings
+           :sources    sources
+           :store-keys (into [] (keep :store-key) (vals sources))
+           :bind-sources?
+           (boolean (some per-query-step?
+                          (mapcat :steps (mapcat identity plans))))
+           :plans      (strip-result plans)
+           :decision   (:decision choice)
+           :deferred   (:deferred choice)
+           :attribute-group-planning (:attribute-group-planning choice)}
+    replan (assoc :replan (assoc replan :ticket (atom false)))))
+
+(defn- replan-action
+  "A changed reader needs fresh estimates before deciding whether to buy
+  the other root. On the same reader, pricing needs no new evidence."
+  [db {:keys [revision work acquisition patterns]}]
+  (cond
+    (or (nil? revision)
+        (not= revision (evidence/revision db))) :refresh
+    (search/explore? :replan-search (double work) (double acquisition)
+                     (long patterns)) :explore))
+
+(defn- claim-replan [db {:keys [ticket] :as replan}]
+  (when-not @ticket
+    (when-let [action (replan-action db replan)]
+      (when (compare-and-set! ticket false true)
+        action))))
+
+(defn- publish-plan!
+  [^LRUCache cache k cached bindings state sources choice]
+  (when (and (not (allowance/constrained?))
+             (placement/cacheable-decision? (:decision choice)))
+    ;; A concurrent miss must not overwrite a promoted entry.
+    (pc/put! cache k (plan-entry bindings state choice)
+             #(and (identical? cached (.get cache k))
+                   (current-plan-sources? state sources)))))
+
 (defn build-plan
   "Generate a query plan that looks like this:
 
@@ -1117,7 +1309,7 @@
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses
-                                  group-key check-key]
+                                  group-key check-key (posting-limit)]
                   cache          pc/*plan-cache*
                   cacheable?     (and runtime-key
                                       (not (allowance/constrained?))
@@ -1126,10 +1318,19 @@
                   hit?           (and cached
                                       (= (:bindings cached) bindings)
                                       (current-plan-sources?
-                                        (:sources cached) sources))]
+                                        (:sources cached) sources))
+                  ;; Other readers can run the stripped plan while one
+                  ;; caller refreshes the estimates or explores both orders.
+                  replan         (when hit? (:replan cached))
+                  refresh        (when replan (claim-replan db replan))
+                  c              (assoc c ::pc/reused? (boolean hit?))]
               (allowance/record! :plan-cache
-                                 (cond hit? :hit cacheable? :miss :else :skip))
-              (if hit?
+                                 (cond refresh :replan
+                                       hit? :hit
+                                       cacheable? :miss
+                                       :else :skip))
+              (if (and hit?
+                       (not refresh))
                 (assoc-source-plan
                   c src
                   (if (:bind-sources? cached)
@@ -1138,64 +1339,55 @@
                   (:deferred cached)
                   (:attribute-group-planning cached)
                   (some-> (:decision cached) (assoc :cache-hit? true)))
-                (let [source-state (plan-sources sources)
-                      nodes        (scan/update-nodes db nodes src group)
-                      ;; Pass fresh observations to the offline counter
-                      ;; through this invocation, outside the plan cache.
-                      stamp        (when (::scan/retain? parsed-q)
-                                     (view/capture db))
-                      c            (cond-> c
-                                     stamp
-                                     (assoc-in [::base-scans src]
-                                               {:database db :stamp stamp
-                                                :graph (graph src)
-                                                :nodes nodes}))]
-                  ;; A zero count has already been verified against the actual
-                  ;; index by scan-evidence. Since every graph node is
-                  ;; conjunctive, no base sampling or join enumeration can make
-                  ;; this source component satisfiable.
-                  (if (some #(zero? (long (:mcount %))) (vals nodes))
-                    (reduced (assoc c :result-set #{}))
-                    (let [{:keys [plans deferred decision
-                                  attribute-group-planning]}
-                          (if (< 1 (count nodes))
-                            (plan-components
-                              db sources rules nodes required-vars
-                              projected-vars witnesses group checks)
-                            {:plans
-                             [[(scan/base-plan
-                                 db nodes (ffirst nodes) true true
-                                 (plan-materialized-vars
-                                   nodes required-vars))]]
-                             :deferred                 #{}
-                             :attribute-group-planning nil})]
-                      (if (some #(some nil? %) plans)
-                        (reduced (resolve-original-clauses context))
-                        (do (when (and cacheable?
-                                       (not (allowance/constrained?))
-                                       (placement/cacheable-decision? decision))
-                              (pc/put!
-                                cache k
-                                {:bindings   bindings
-                                 :sources    source-state
-                                 :store-keys (into [] (keep :store-key)
-                                                   (vals source-state))
-                                 :bind-sources?
-                                 (boolean
-                                   (some per-query-step?
-                                         (mapcat :steps
-                                                 (mapcat identity plans))))
-                                 :plans      (strip-result plans)
-                                 :decision   decision
-                                 :deferred   deferred
-                                 :attribute-group-planning
-                                 attribute-group-planning}
-                                #(current-plan-sources? source-state sources)))
-                            (assoc-source-plan
-                              c src plans deferred
-                              attribute-group-planning
-                              (some-> decision
-                                      (assoc :cache-hit? false)))))))))))
+                (try
+                  (let [source-state (plan-sources sources)
+                        nodes        (scan/update-nodes db nodes src group)
+                        ;; Pass fresh observations to the offline counter
+                        ;; through this invocation, outside the plan cache.
+                        stamp        (when (::scan/retain? parsed-q)
+                                       (view/capture db))
+                        c            (cond-> c
+                                       stamp
+                                       (assoc-in [::base-scans src]
+                                                 {:database db :stamp stamp
+                                                  :graph (graph src)
+                                                  :nodes nodes}))]
+                    ;; A zero count has already been verified against the actual
+                    ;; index by scan-evidence. Since every graph node is
+                    ;; conjunctive, no sampling or enumeration can make
+                    ;; this component satisfiable.
+                    (if (some #(zero? (long (:mcount %))) (vals nodes))
+                      (reduced (assoc c :result-set #{}))
+                      (let [{:keys [plans deferred decision
+                                    attribute-group-planning]
+                             :as choice}
+                            (if (< 1 (count nodes))
+                              (plan-components
+                                db sources rules nodes required-vars
+                                projected-vars witnesses group checks
+                                (= refresh :explore))
+                              {:plans
+                               [[(scan/base-plan
+                                   db nodes (ffirst nodes) true true
+                                   (plan-materialized-vars
+                                     nodes required-vars))]]
+                               :deferred                 #{}
+                               :attribute-group-planning nil})]
+                        (if (some #(some nil? %) plans)
+                          (reduced (resolve-original-clauses context))
+                          (do (when cacheable?
+                                (publish-plan! cache k cached bindings
+                                               source-state sources choice))
+                              (assoc-source-plan
+                                c src plans deferred
+                                attribute-group-planning
+                                (some-> decision
+                                        (assoc :cache-hit? false))))))))
+                  (finally
+                    ;; Retry if planning failed or publication was declined.
+                    (when (and refresh
+                               (identical? cached (.get ^LRUCache cache k)))
+                      (reset! (:ticket replan) false)))))))
           context graph)))
     context))
 

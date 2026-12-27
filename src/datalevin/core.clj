@@ -1074,9 +1074,8 @@ Only usable for debug output.
 
 ;; Conn
 (def ^{:arglists '([conn])
-       :doc      "Returns `true` if this is an open connection to a local
-  Datalog db, `false`
-  otherwise."}
+       :doc      "Return true if the connection holds a Datalog DB.
+  Checks the local handle only. Use `closed?` to check the store."}
   conn? conn/conn?)
 
 (def ^{:arglists '([db])
@@ -1328,10 +1327,8 @@ Only usable for debug output.
   unlisten-db! conn/unlisten-db!)
 
 (def ^{:arglists '([conn])
-       :doc      "Returns the underlying Datalog database object from a
-  connection. Note that Datalevin does not have \"db as a value\" feature, the
-  returned object is NOT a database value, but a reference to the database
-  object. "}
+       :doc      "Return the connection's current DB reference without a
+  server request. Use `with-read-transaction` to pin a snapshot."}
   db conn/db)
 
 (def ^{:arglists '([conn])

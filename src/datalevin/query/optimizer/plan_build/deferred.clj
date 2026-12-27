@@ -432,6 +432,7 @@
                             (double c/deferred-eav-min-cost-improvement))]
         (if (< (double potential) min-saving)
           {:plan eager
+           :replan-acquisition (:replan-acquisition eager-choice)
            :attribute-group-planning
            {:groups   (unplanned-attribute-group-summary (:groups classified))
             :alternatives
@@ -479,6 +480,8 @@
                            (get placements id)))
                   (sort-by (comp str key) (:groups classified)))]
             {:plan selected
+             :replan-acquisition (when (= :eager selected-kind)
+                                   (:replan-acquisition eager-choice))
              :attribute-group-planning
              {:groups   group-summary
               :alternatives

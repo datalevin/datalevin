@@ -726,6 +726,16 @@
 ;;            :max-eid       max-eid
 ;;            :max-tx        max-tx}))))
 
+(defn ^:no-doc prepare-remote-read
+  "Prepare against the local handle. Execution validates cached results."
+  [^DB db operation args]
+  (let [store (.-store db)]
+    (when (and (remote-prepared-store? store)
+               (not (pending-tx-cache? db)))
+      (cache/check-remote-read! store)
+      (cache/ensure-remote-cache! store)
+      (i/prepare-remote-read store operation args))))
+
 (defn db?
   "Check if x is an instance of DB.
   For remote DBs, refresh the local cache when the server reports newer state.

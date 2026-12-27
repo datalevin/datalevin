@@ -152,9 +152,8 @@
     (apply explain-plan opts args)))
 
 (defn- only-remote-db
-  "Return [remote-db [updated-inputs]] if the inputs contain only one db
-  and its backing store is a remote one, where the remote-db in the inputs is
-  replaced by `:remote-db-placeholder, otherwise return `nil`"
+  "Route a single remote DB without fetching metadata. Replace that input
+  with :remote-db-placeholder for server execution."
   [inputs]
   (loop [remaining  (seq inputs)
          idx        0
@@ -170,29 +169,31 @@
                      (not (db/pending-tx-cache? input)))
             (recur (next remaining) (inc idx) input idx))
           (recur (next remaining) (inc idx) remote-db remote-idx)))
-      (when (and remote-db
-                 (db/db? remote-db))
+      (when remote-db
         [(.-store ^DB remote-db)
          (assoc (vec inputs) remote-idx :remote-db-placeholder)]))))
 
 (defn- remote-query-result
-  ([store query inputs execute]
-   (remote-query-result store query inputs nil execute))
-  ([store query inputs validate execute]
-   (cache/check-remote-read! store)
-   ;; Secondary indexes, server functions and UDF registries can change without
-   ;; a source transaction. Their result tokens are only available on the
-   ;; server.
-   ;; Inputs can supply index calls through rules or nested queries.
-   (if (and *cache?*
-            qcache/*cache?*
-            (cache/cache-active? store)
-            (not-any? #(and (symbol? %)
-                            (or (namespace %) (= 'udf %)
-                                (contains? qresolve/tuple-producing-fns %)))
-                      (tree-seq coll? seq [query inputs])))
-     (cache/cached-remote-read store [:q query inputs] validate execute)
-     (execute))))
+  [store query inputs execute]
+  (cache/check-remote-read! store)
+  (let [cache? (and *cache?*
+                    qcache/*cache?*)]
+    ;; Establish capacity before inspecting inputs, which may be lazy.
+    (when cache? (cache/ensure-remote-cache! store))
+    ;; Secondary indexes, server functions and UDF registries can change
+    ;; without a source transaction. Rules and nested queries can supply
+    ;; these calls through inputs.
+    (if (and cache?
+             (cache/cache-active? store)
+             (not-any? #(and (symbol? %)
+                             (or (namespace %) (= 'udf %)
+                                 (contains? qresolve/tuple-producing-fns %)))
+                       (tree-seq coll? seq [query inputs])))
+      ;; Only a prospective hit needs a freshness RPC. A miss reads the
+      ;; server's current view directly, just like a prepared query.
+      (cache/cached-remote-read store [:q query inputs]
+                                #(cache/refresh-remote-cache! store) execute)
+      (execute))))
 
 (defn q
   [query & inputs]
@@ -339,13 +340,11 @@
   "Prepare a query bound to a local or remote DB view. Its first :in binding
   must be a database source. Execute with a vector of the remaining inputs."
   [^DB db query]
-  {:pre [(db/db? db)]}
+  {:pre [(instance? DB db)]}
   (let [parsed-q (prepared-query query)
         expected (dec (count (:qin parsed-q)))
         store    (.-store db)
-        remote   (when (and (db/remote-prepared-store? store)
-                            (not (db/pending-tx-cache? db)))
-                   (i/prepare-remote-read store :q [query nil]))
+        remote   (db/prepare-remote-read db :q [query nil])
         ;; The local reader checks the assembled inputs before using caches;
         ;; remote preparations check their supplied inputs before the RPC.
         reader   (when-not remote (result-reader parsed-q))]
@@ -357,8 +356,7 @@
             (raise "Prepared remote queries require exactly one database source"
                    {:error :prepared/query-sources}))
           (let [inputs (into [:remote-db-placeholder] inputs)]
-            (remote-query-result store query inputs #(db/db? db)
-                                 #(remote inputs)))))
+            (remote-query-result store query inputs #(remote inputs)))))
       (prepared/prepared-read
         (fn [inputs]
           (check-query-input-count! inputs expected)
@@ -382,5 +380,7 @@
     ;; reserves nil for ordinary query execution.
     (run-source query inputs (if (nil? opts) {} opts))
     (if-let [[store inputs'] (only-remote-db inputs)]
-      (i/explain store opts query inputs')
+      (do
+        (cache/check-remote-read! store)
+        (i/explain store opts query inputs'))
       (apply explain* opts query inputs))))

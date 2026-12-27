@@ -357,14 +357,41 @@
        (* outer-size ^double c/magic-cost-link-probe)
        (* result-size ^double c/magic-cost-link-retrieval))))
 
+(defn posting-limit
+  "Unbatched pipelines only support ordinary EAV lookups."
+  ^long []
+  (if (pos? (long c/query-pipe-batch-size))
+    (long c/posting-membership-limit)
+    0))
+
+(defn- posting-work
+  ^long [^long keys ^long entries ^long rows]
+  (add-plan-cost
+    (estimate-link-cost keys entries)
+    (estimate-round
+      (+ (* entries (double c/magic-cost-init-scan-e))
+         (* rows (double c/magic-cost-link-probe))))))
+
 (defn posting-filter-cost
   "Pay once to read the postings and build a set, then probe it per row."
   ^long [{:keys [values entries]} ^long rows]
-  (add-plan-cost
-    (estimate-link-cost (count values) entries)
-    (estimate-round
-      (+ (* (long entries) (double c/magic-cost-init-scan-e))
-         (* rows (double c/magic-cost-link-probe))))))
+  (posting-work (count values) entries rows))
+
+(defn bound-posting-filter
+  "Keep the largest build that still beats the alternative on this prefix.
+  Search only for a selected filter, using the same rounded costs as DEO."
+  [access ^long rows ^double lookup-cost]
+  (let [keys  (count (:values access))
+        limit (posting-limit)
+        bound (loop [lo 0
+                     hi limit]
+                (if (< lo hi)
+                  (let [mid (- hi (quot (- hi lo) 2))]
+                    (if (< (double (posting-work keys mid rows)) lookup-cost)
+                      (recur mid hi)
+                      (recur lo (dec mid))))
+                  lo))]
+    (assoc access :max-entries bound)))
 
 (defn estimate-hash-join-cost
   "Price a hash join by its dominating input or output work. The legacy input

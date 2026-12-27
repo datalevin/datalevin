@@ -17,7 +17,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-link-cost materialized-output-cost]]
+    :refer [estimate-link-cost materialized-output-cost selective-anchor-cost]]
    [datalevin.query.optimizer.plan-cost :refer [final-plan-cost]]
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.schedule :as schedule]
@@ -231,11 +231,17 @@
                 (recur (next inputs) result (+ rows n) (inc probes))))))
         {:values (vec (sort values)) :rows rows :probes probes}))))
 
+(defn seed-cost
+  "Price the known point lookup before discovering its dependent keys."
+  ^double [{{:keys [source attr value]} :anchor}]
+  (selective-anchor-cost (population source attr value)))
+
 (defn materialize
   "Produce a complete necessary domain within a fixed lookup/row budget.
   An overflowing prefix is discarded, never used as a membership restriction."
-  [{:keys [anchor path] :as candidate}]
-  (let [{:keys [source attr value]} anchor]
+  [{:keys [anchor path trial-budget] :as candidate}]
+  (let [{:keys [source attr value]} anchor
+        budget (double (or trial-budget Double/POSITIVE_INFINITY))]
     (when-let [seed (bounded-values source :ave attr [value] max-producer-rows)]
       (loop [values (:values seed)
              steps  path
@@ -243,16 +249,19 @@
              cost   (+ (double (estimate-link-cost (:probes seed) (:rows seed)))
                        (materialized-output-cost (:rows seed) 1))
              stages [(assoc (dissoc seed :values) :pattern (:form anchor))]]
-        (if-let [{:keys [direction attr form]} (first steps)]
-          (when-let [result (bounded-values source direction attr values
-                                            (- max-producer-rows rows))]
-            (recur (:values result) (next steps) (+ rows (long (:rows result)))
-                   (+ cost (double (estimate-link-cost
-                                     (:probes result) (:rows result)))
-                      (materialized-output-cost (:rows result) 1))
-                   (conj stages (assoc (dissoc result :values) :pattern form))))
-          (assoc candidate :values values :producer-cost cost
-                 :producer-rows rows :stages stages))))))
+        (when (< cost budget)
+          (if-let [{:keys [direction attr form]} (first steps)]
+            (when-let [result (bounded-values source direction attr values
+                                              (- max-producer-rows rows))]
+              (recur (:values result) (next steps)
+                     (+ rows (long (:rows result)))
+                     (+ cost (double (estimate-link-cost
+                                       (:probes result) (:rows result)))
+                        (materialized-output-cost (:rows result) 1))
+                     (conj stages (assoc (dissoc result :values)
+                                         :pattern form))))
+            (assoc candidate :values values :producer-cost cost
+                   :producer-rows rows :stages stages)))))))
 
 (defn profitable?
   "Use existing attribute counts to price membership and downstream savings.

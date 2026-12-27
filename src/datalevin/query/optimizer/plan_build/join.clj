@@ -392,6 +392,27 @@
       (.put ratios ratio-key ratio)
       (* ^long prev-size ratio))))
 
+(defn remember-visits
+  "Keep the complete posting total and its evidence on the measured root.
+  Only the same producer rows can reuse it as an exact observation."
+  [plan link index total ledger]
+  (let [rows (:result (peek (:steps plan)))
+        fact (when ledger (peek (:observations @ledger)))]
+    (assoc plan ::measured-visits [link index rows total fact])))
+
+(defn- complete-visits [ledger db cache plan link attr index]
+  (let [[edge slot input total fact] (::measured-visits plan)
+        rows                         (:result (peek (:steps plan)))]
+    (if (and (= link edge)
+             (= index slot)
+             (identical? input rows)
+             (or (nil? ledger) fact))
+      (do (when ledger
+            (acq/observe! ledger (assoc fact :method :reuse)
+                          {:summary-reuses 1}))
+          total)
+      (acq/complete-total ledger db cache rows attr index))))
+
 (defn- estimate-link-size*
   [db link-e {:keys [type attr attrs tgt] :as link} ^ConcurrentHashMap ratios
    ^IdentityHashMap build-cache prev-size prev-plan index ledger]
@@ -435,10 +456,10 @@
                ratio)))
 
         (< 0 rsize)
-        (if-some [size (acq/complete-total ledger db build-cache
-                                            result attr index)]
+        (if-some [size (complete-visits ledger db build-cache prev-plan
+                                        link attr index)]
           (do (record-ratio! ratios ratio-key prev-plan index
-                             (/ (long size) rsize) nil)
+                             (/ (double size) rsize) nil)
               size)
           (prior-size db attr ratios ratio-key prev-plan index
                       prev-size ledger))

@@ -230,28 +230,35 @@
               (run input))))))))
 
 (defn- posting-predicate
-  "Only publish a complete domain from the current reader. A stale size
-  estimate can only cause an EAV fallback."
+  "Only publish a complete domain from the current reader. Without a
+  planner estimate and build bound, keep the original EAV lookup."
   [db {:keys [entity fields]} {:keys [posting-filter result]}]
-  (let [{:keys [attr values entries]} posting-filter
-        [[field opts]] fields
-        limit                   (long c/posting-membership-limit)]
+  (let [{:keys [attr values entries max-entries]} posting-filter
+        [field opts] (get fields (:field posting-filter 0))
+        limit        (min (long c/posting-membership-limit)
+                          (long (or max-entries 0)))]
     (when (and (nil? result)
-               (= 1 (count fields))
                (= attr field)
                (:skip? opts)
                (or (:disjoint-range-pred? opts)
                    (and (:constant-pred? opts)
                         (= values [(:constant-value opts)])))
                (nil? (:fidx opts))
-               (<= 1 (long entries) limit)
+               (<= 1 (long (or entries 0)) limit)
                (view/revision db)
                (not (db/writing? db))
                (admission/positions? db :posting-membership attr
                                      (count values)))
       (let [lmdb  (.-lmdb ^Store (:store db))
             props (get (db/-schema db) attr)]
-        (when (db/indexed-scalar-string? props)
+        (when (or (and (= 1 (count fields))
+                       (db/indexed-scalar-string? props)
+                       (every? string? values))
+                  (and (= :db.type/ref (:db/valueType props))
+                       (= :db.cardinality/many (:db/cardinality props))
+                       (not (:db/noindex props))
+                       (:constant-pred? opts)
+                       (pos-int? (:constant-value opts))))
           (let [ids   (LongHashSet. (int entries))
                 index (int entity)
                 visit (fn [^ByteBuffer row]
@@ -261,7 +268,7 @@
             (loop [xs (seq values)]
               (if xs
                 (let [key (b/indexable nil (:db/aid props) (first xs)
-                                       :db.type/string c/g0)]
+                                       (:db/valueType props) c/g0)]
                   (when (and (not (b/giant? key))
                              (<= (long (i/list-count lmdb c/ave key :avg))
                                  (- limit (.size ids))))
@@ -280,13 +287,16 @@
                (locking explain
                  (vswap! explain update :posting-memberships (fnil conj [])
                          (get-in step [:posting-filter :attr]))))
-             test))))
+             [test (:field (:posting-filter step) 0)]))))
 
 (defn- lookup-rows [db ^List rows index attrs-v posting-test]
-  (if-let [test (when (and posting-test
-                           (not (.isEmpty rows)))
-                  @posting-test)]
-    (r/select-tuples test rows)
+  (if-let [[test field] (when (and posting-test
+                                   (not (.isEmpty rows)))
+                          @posting-test)]
+    (let [matches (r/select-tuples test rows)]
+      (if (next attrs-v)
+        (db/-eav-scan-v-list db matches index (u/vec-remove attrs-v field))
+        matches))
     (db/-eav-scan-v-list db rows index attrs-v)))
 
 (defn merge-execute

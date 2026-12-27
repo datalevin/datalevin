@@ -42,6 +42,7 @@
 - [Datalog] port applicable fixes from Datascript up to 1.8.1.
 - [Datalog] invariants and property based test suites to generalize regression
   tests for query bug fixes.
+- [Datalog] faster EAV projected scan.
 - [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)

@@ -19,7 +19,7 @@
    [java.io ByteArrayInputStream ByteArrayOutputStream File]
    [java.util Random UUID]
    [org.eclipse.rdf4j.rio Rio RDFFormat]
-   [org.eclipse.rdf4j.model Statement IRI BNode Literal]
+   [org.eclipse.rdf4j.model Statement IRI BNode Literal Resource]
    [org.semanticweb.owlapi.apibinding OWLManager]
    [org.semanticweb.owlapi.formats RDFXMLDocumentFormat]
    [org.semanticweb.owlapi.model OWLOntology]
@@ -93,7 +93,8 @@
   (let [out (ByteArrayOutputStream.)]
     (.saveOntology manager ontology (RDFXMLDocumentFormat.) out)
     (with-open [in (ByteArrayInputStream. (.toByteArray out))]
-      (let [model (Rio/parse in "" RDFFormat/RDFXML)]
+      (let [^Resource/1 contexts (make-array Resource 0)
+            model                (Rio/parse in "" RDFFormat/RDFXML contexts)]
         (vec (map statement->triple model))))))
 
 (defn- ontology-info

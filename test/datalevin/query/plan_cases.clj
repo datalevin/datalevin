@@ -3,7 +3,10 @@
   (:require
    [datalevin.db :as db]
    [datalevin.query :as q]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan-cache :as pc]
    [datalevin.util :as u])
   (:import
@@ -73,3 +76,28 @@
             (when (or (nil? max-plans) (< run (long max-plans)))
               (when-let [path (next-path (:decisions report))]
                 (recur path (inc run))))))))))
+
+(defn visit-planning-costs!
+  "Vary only the planning price on one reader. Forced memo selections,
+  injected estimates and pricing profiles bypass early stopping. Evidence
+  mode gives each execution a fresh plan cache and records the decisions."
+  [expectations query database args visit!]
+  (db/with-read-view database
+    (fn []
+      (binding [q/*cache?*                  false
+                memo/*select-plan*          nil
+                pricing/*profile*           nil
+                allowance/*account*         nil
+                u/*reservoir-sampling-seed* 404]
+        (doseq [[price expected] expectations]
+          (binding [cost/*planning-per-pattern* price]
+            (let [opts   {:run? true :evidence? true :clause-schedule? true}
+                  report (apply q/explain opts query database args)
+                  prices (get-in report [:evidence :allowance :prices])]
+              (doseq [[op winner] expected]
+                (when-not (= winner (get-in prices [op :winner]))
+                  (throw (ex-info "Planning price missed expected decision"
+                                  {:price price :operation op
+                                   :expected winner :prices prices}))))
+              (visit! (assoc report :planning-price price
+                             :decisions prices)))))))))

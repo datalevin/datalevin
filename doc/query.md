@@ -506,6 +506,14 @@ When a query is slow, start with these checks.
    in `:physical-plan-alternatives` to compare estimated work. Use the
    timing fields for elapsed milliseconds.
 
+The first two executions can use different join orders. If exploring
+another order would cost more than the first execution could save, the
+optimizer can cache a provisional plan. On its first reuse, one caller
+compares both orders and caches the resulting plan. Concurrent callers
+can keep using the provisional plan during that comparison. The optimizer
+also reconsiders selective lookups on reuse and charges for the rows
+each execution must read.
+
 ### Tracing estimates
 
 If an estimate looks surprising, use `:evidence? true` to see what the

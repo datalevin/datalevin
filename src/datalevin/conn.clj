@@ -45,20 +45,21 @@
 (declare close closed? remove-conn shutdown-transact-async-executor!
          shutdown-transact-async-executor-if-idle!)
 
-(defn conn?
+(defn- connection-db
+  "Inspect the handle locally. Remote reads validate their own cache hits."
   [conn]
-  (and (instance? clojure.lang.IDeref conn)
-       (db/db? @conn)))
+  (when (instance? clojure.lang.IDeref conn)
+    (let [view @conn]
+      (when (instance? DB view) view))))
+
+(defn conn? [conn] (some? (connection-db conn)))
 
 (defn datalog-kv
   "Return the KV handle backing a Datalog connection or DB."
   [x]
-  (let [db    (cond
-                (conn? x) @x
-                (db/db? x) x
-                :else
-                (raise "Expected a Datalog connection or DB"
-                         {:input x}))
+  (let [db    (or (when (instance? DB x) x)
+                  (connection-db x)
+                  (raise "Expected a Datalog connection or DB" {:input x}))
         store (.-store ^DB db)]
     (cond
       (instance? Store store)
@@ -814,8 +815,9 @@
 
 (defn db
   [conn]
-  {:pre [(conn? conn)]}
-  @conn)
+  (let [view (connection-db conn)]
+    (assert view "Expected a Datalog connection")
+    view))
 
 (defn opts
   [conn]
@@ -831,14 +833,12 @@
 (defn schema
   "Return the schema of Datalog DB"
   [conn]
-  {:pre [(conn? conn)]}
-  (let [database @conn]
+  (let [database (db conn)]
     (db/with-read-view database #(db/-schema database))))
 
 (defn schema-snapshot
   "Return the complete schema and its revision from one storage snapshot."
   [conn]
-  {:pre [(conn? conn)]}
   (i/schema-snapshot (.-store ^DB (db conn))))
 
 (defn- secondary-index-store

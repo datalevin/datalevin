@@ -179,7 +179,7 @@
   (when-not (or (writing-view? store) (remote-read/active? store))
     (let [cache (cache-for-store store)]
       (when (should-check-remote-cache? store cache)
-        (let [{:keys [last-modified max-tx schema-revision]}
+        (let [{:keys [last-modified max-tx schema-revision opts]}
               (i/db-info store)
               target        (long (or last-modified 0))
               cached-max-tx (cached-remote-cache-max-tx store)]
@@ -190,11 +190,17 @@
                        (some? cached-max-tx)
                        (< (long cached-max-tx)
                           (long max-tx))))
-            (refresh-cache store target max-tx)
+            (refresh-cache store target max-tx (:cache-limit opts))
             (do
               (mark-remote-cache-max-tx! store max-tx)
               (mark-remote-cache-check! store)))
           (mark-remote-schema-revision! store schema-revision))))))
+
+(defn ensure-remote-cache!
+  "A remote open normally supplies the counters and cache options."
+  [store]
+  (when-not (cache-for-store store)
+    (refresh-remote-cache! store)))
 
 (defn refresh-cache-if-stale
   "Refresh a local read cache only when the store has advanced past its target.

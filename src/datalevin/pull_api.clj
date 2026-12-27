@@ -566,24 +566,21 @@
   without re-parsing."
   ([db pattern] (prepare-pull db pattern nil))
   ([^DB db pattern opts]
-   {:pre [(db/db? db)]}
-   (let [store (.-store db)]
-     (if (and (db/remote-prepared-store? store)
-              (not (db/pending-tx-cache? db)))
-       (let [remote (i/prepare-remote-read store :pull [pattern nil opts])]
-         (prepared/prepared-read
-           (fn [id]
-             (remote-pull-result db :pull pattern id opts #(remote id)))))
-       (let [^LRUCache cache (.-pull-readers db)
-             k               [pattern opts]
-             reader          (or (.get cache k)
-                                 (let [r (pull-reader pattern opts)]
-                                   (db/with-read-view db
-                                     #(parse-opts db pattern opts))
-                                   (.put cache k r)
-                                   r))]
-         (prepared/prepared-read #(reader db % false)
-                                 #(reader %1 %2 false)))))))
+   {:pre [(instance? DB db)]}
+   (if-let [remote (db/prepare-remote-read db :pull [pattern nil opts])]
+     (prepared/prepared-read
+       (fn [id]
+         (remote-pull-result db :pull pattern id opts #(remote id))))
+     (let [^LRUCache cache (.-pull-readers db)
+           k               [pattern opts]
+           reader          (or (.get cache k)
+                               (let [r (pull-reader pattern opts)]
+                                 (db/with-read-view db
+                                   #(parse-opts db pattern opts))
+                                 (.put cache k r)
+                                 r))]
+       (prepared/prepared-read #(reader db % false)
+                               #(reader %1 %2 false))))))
 
 (defn pull-many*
   ([^DB db pattern ids] (pull-many* db pattern ids {}))

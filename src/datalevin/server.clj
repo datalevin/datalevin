@@ -103,8 +103,7 @@
           (close-store store)
           (catch Throwable _
             nil)))
-      (ensure-ha-client-op-dbi-open!
-        (open-owned-kv env-dir env-opts)))
+      (open-owned-kv env-dir env-opts))
 
     :else
     (raise "Unknown store" {})))

@@ -26,6 +26,39 @@
     (allowance/record-choice! operation (:kind winner) incumbent rival)
     winner))
 
+(defn pattern-count
+  "Count the bound and free patterns in the nodes being planned. Predicates
+  attached to a pattern add no separate unit of planning work."
+  ^long [nodes]
+  (reduce (fn [^long n node]
+            (+ n (count (:bound node)) (count (:free node))))
+          0 nodes))
+
+(def ^:dynamic *planning-per-pattern*
+  "Planning work per pattern. Bind only for replay with a fresh plan cache."
+  ;; A search threshold in physical work units. Reuse prices the join
+  ;; again including its root. The JOB and RDF sweep found no
+  ;; single optimum across fresh and repeated calls. See the 2026-12-27
+  ;; pattern price experiment in doc/measurements/vldb2027/planning-cost.
+  400.0)
+
+(defn planning-cost ^double [^long patterns]
+  (* (double *planning-per-pattern*) patterns))
+
+(defn explore?
+  "Even a free replacement can save at most the incumbent's remaining
+  work. Compare it with acquiring evidence and planning the next alternative.
+  The caller must already have a legal plan. Never use this as a row bound."
+  [operation ^double incumbent ^double acquisition ^long patterns]
+  (let [price    (+ acquisition (planning-cost patterns))
+        explore? (> incumbent price)]
+    (when (:decisions allowance/*account*)
+      (allowance/record-choice!
+        operation (if explore? :explore :execute)
+        {:kind :execute :cost incumbent}
+        {:kind :explore :cost price}))
+    explore?))
+
 (defn winner [frontier]
   (case (count frontier)
     0 nil

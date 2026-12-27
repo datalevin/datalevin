@@ -47,7 +47,7 @@
                  (nat-int? key)
                  (< (long key) (long width))
                  (case op
-                   :posting-membership (#{:ref :_ref} link)
+                   :posting-membership (#{:ref :_ref :val-eq} link)
                    :hash-join (#{:_ref :val-eq} link)
                    :or-join (= :or-join link)
                    :attribute-group (= :attribute-group link)

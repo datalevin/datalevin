@@ -12,27 +12,8 @@
   (:require
    [datalevin.util :as u]))
 
-(defn close-suppressing!
-  "Attempt cleanup without replacing the original failure."
-  [^Throwable failure close!]
-  (try
-    (close!)
-    (catch Throwable cleanup-error
-      (u/suppress! failure cleanup-error))))
-
-(defn with-acquired
-  "Call f with (own! resource close!). On failure, close acquired resources
-  in reverse order. On success, ownership transfers to the caller."
-  [f]
-  (let [cleanups (volatile! ())]
-    (try
-      (f (fn [resource close!]
-           (vswap! cleanups conj #(close! resource))
-           resource))
-      (catch Throwable t
-        (doseq [close! @cleanups]
-          (close-suppressing! t close!))
-        (throw t)))))
+(def close-suppressing! u/close-suppressing!)
+(def with-acquired u/with-acquired)
 
 (defn close-all!
   "Attempt every cleanup and report the first failure with suppressed errors."

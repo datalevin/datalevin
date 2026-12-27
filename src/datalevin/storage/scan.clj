@@ -12,6 +12,7 @@
   (:require
    [datalevin.binding.cpp :as cpp]
    [datalevin.binding.cpp.iter :as cpp-iter]
+   [datalevin.binding.cpp.list-seek :as seek]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
@@ -986,6 +987,11 @@
         :avg :id true)
       (mapv #(long (i/list-count lmdb c/eav % :id)) @entities))))
 
+(defn- sparse-projection?
+  [^long requested ^long width]
+  (and (<= 12 width)
+       (< (* 2 requested) width)))
+
 (defn entity-materialization-plan
   "Estimate row width from at most eight entities carrying the anchor attribute.
   Count EAV duplicates, including cardinality-many values, without materializing
@@ -1007,8 +1013,7 @@
         ;; rows can regress despite cheaper JNI arguments. Keep dense rows full.
         selective? (if auto?
                      (and width
-                          (<= 12 (long width))
-                          (< (* 2 (long requested)) (long width)))
+                          (sparse-projection? requested width))
                      (true? *selective-materialization?*))
         mode       (cond
                      (not native?) :ordinary
@@ -1239,6 +1244,43 @@
 
 (deftype EavScanDimensions [^int attr-count ^int value-count ^int entity-index])
 
+(defn eav-iterator
+  "Sample one entity in a large scalar batch. Its width estimates whether
+  selective reads pay off. Closely spaced aids favor ordinary cursor steps.
+  Both estimates affect cost only."
+  ([dbi rtx cur aids single?]
+   (eav-iterator dbi rtx cur aids single? nil 0))
+  ([dbi rtx cur ^ints aids single? ^List rows index]
+   (let [n     (alength aids)
+         width (when (and single?
+                          (< 1 n)
+                          rows
+                          (<= 128 (.size rows)))
+                 (let [row (.get rows (quot (.size rows) 2))
+                       eid (aget ^objects row (int index))]
+                   (cpp/list-count-at rtx cur eid :id)))]
+     (cond
+       ;; For a few fields the combined cursor seek costs less than
+       ;; preparing and filling the projection descriptors.
+       (and (<= 4 n)
+            width
+            *project-entity-rows?*
+            (EavProjection/seekAvailable)
+            (sparse-projection? n width)
+            (>= (- (aget aids (dec n)) (aget aids 0)) (* 2 (dec n)))
+            (lmdb/read-only? rtx)
+            (nil? (cpp-iter/dbi-key-codec dbi))
+            (nil? (cpp-iter/dbi-value-codec dbi)))
+       (seek/projected-values cur aids)
+
+       (or (not single?)
+           (>= n 16)
+           (and width
+                (< (long width) 12)))
+       (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))
+
+       :else (seek/eav-iterator dbi rtx cur (aget aids 0))))))
+
 (defn- read-scalar-attributes
   "Fill the scalar columns after an optional input prefix. A missing
   attribute returns nil, a failed check returns :reject, and a successful
@@ -1287,7 +1329,7 @@
                                  (u/long-inc ai) (u/long-inc vi))))
                     :reject))))
             (< ^int a ^int (aget aids ai))
-            (recur (lmdb/has-next-val iter) ai vi)
+            (recur (seek/skip-to-aid iter a (aget aids ai)) ai vi)
             ;; Past a required attribute: it is missing, so stop walking.
             :else nil))
         (when (== ai na)
@@ -1311,9 +1353,7 @@
             skips      (boolean-array n)]
         (fn [lmdb eid]
           (scan/scan lmdb c/eav
-            (with-open [^AutoCloseable iter
-                        (lmdb/val-iterator
-                          (lmdb/iterate-list-val-full dbi rtx cur))]
+            (with-open [^AutoCloseable iter (eav-iterator dbi rtx cur ids true)]
               (read-scalar-attributes lmdb iter dimensions nil eid ids
                                       empty-opts empty-opts skips false))
             (raise "Fail to read scalar fields: " e {:eid eid})))))))
@@ -1334,7 +1374,7 @@
                              #(ByteBuffer/allocate c/+max-key-size+)))]
     (scan/scan lmdb c/eav
       (with-open [^AutoCloseable iter
-                  (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
+                  (eav-iterator dbi rtx cur aids true input entity-index)]
         (dotimes [i n]
           (when (zero? (bit-and i 4095)) (check!))
           (let [^objects tuple (.get input i)]
@@ -1345,7 +1385,8 @@
                       aid               (.getInt value 0)
                       expected          (aget aids pos)]
                   (cond
-                    (< aid expected) (recur (lmdb/has-next-val iter) pos)
+                    (< aid expected)
+                    (recur (seek/skip-to-aid iter aid expected) pos)
                     (= aid expected)
                     (if (< pos payload-size)
                       (let [^ByteBuffer saved (aget buffers pos)]
@@ -1587,8 +1628,7 @@
         dbi-name        c/eav]
     (scan/scan lmdb dbi-name
       (with-open [^AutoCloseable iter
-                  (lmdb/val-iterator
-                    (lmdb/iterate-list-val-full dbi rtx cur))]
+                  (eav-iterator dbi rtx cur aids single? in eid-idx)]
         (if single?
           (dotimes [i nt]
             (let [^objects tuple

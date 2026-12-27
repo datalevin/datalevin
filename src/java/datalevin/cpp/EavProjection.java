@@ -41,6 +41,8 @@ public final class EavProjection implements AutoCloseable {
         DTLV.MDB_val.class, DTLV.MDB_val.class, IntPointer.class, int.class);
     private static final MethodHandle NEXT = find("dtlv_eav_projector_next",
         int.class, Pointer.class);
+    private static final MethodHandle SEEK = find("dtlv_eav_projector_seek",
+        int.class, Pointer.class, long.class);
     private static final MethodHandle DESTROY = find("dtlv_eav_projector_destroy",
         void.class, Pointer.class);
 
@@ -51,6 +53,10 @@ public final class EavProjection implements AutoCloseable {
 
     public static boolean selectiveAvailable() {
         return CREATE != null && NEXT != null && DESTROY != null;
+    }
+
+    public static boolean seekAvailable() {
+        return SEEK != null && selectiveAvailable();
     }
 
     public static boolean available() {
@@ -78,6 +84,7 @@ public final class EavProjection implements AutoCloseable {
     private boolean first = true;
     private boolean closed;
     private long endExclusive = -1;
+    private boolean bounded;
     private boolean exhausted;
     private int pending = -2;
 
@@ -143,6 +150,7 @@ public final class EavProjection implements AutoCloseable {
     public EavProjection(Cursor cursor, int[] attributes, boolean selective,
                          long start, long endExclusive) {
         this(cursor, attributes, selective);
+        bounded = true;
         this.endExclusive = endExclusive;
         try (BufVal lower = new BufVal(Long.BYTES)) {
             if (start < 0 || (endExclusive >= 0 && endExclusive <= start)) {
@@ -164,6 +172,24 @@ public final class EavProjection implements AutoCloseable {
             close();
             throw error;
         }
+    }
+
+    /** Read all selected attributes of one exact entity in one native call. */
+    public boolean seek(long eid) {
+        if (closed) throw new IllegalStateException("Projection is closed");
+        if (bounded || projector == null || SEEK == null) {
+            throw new IllegalStateException("Keyed projection unavailable");
+        }
+        final int rc;
+        try {
+            rc = (int) SEEK.invokeExact(projector, eid);
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+        if (rc == DTLV.DTLV_TRUE) return true;
+        if (rc == DTLV.DTLV_FALSE || rc == DTLV.MDB_NOTFOUND) return false;
+        Util.checkRc(rc);
+        throw new IllegalStateException("Unexpected projection result: " + rc);
     }
 
     /** Return 1 for a complete entity, 0 for an incomplete one, or -1 at EOF. */

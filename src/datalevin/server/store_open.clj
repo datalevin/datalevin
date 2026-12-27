@@ -41,9 +41,6 @@
 (defn open-owned-store [dir schema opts]
   (binding [lease/*exclusive-native-open?* true] (st/open dir schema opts)))
 
-(defn open-owned-kv [dir opts]
-  (binding [lease/*exclusive-native-open?* true] (l/open-kv dir opts)))
-
 (defn ensure-ha-client-op-dbi-open!
   [lmdb]
   (try
@@ -51,6 +48,19 @@
     (catch Exception _
       (i/open-dbi lmdb c/ha-client-ops)))
   lmdb)
+
+(defn open-owned-kv
+  "Transfer ownership only after all required server DBIs are open."
+  ([dir opts] (open-owned-kv dir opts nil))
+  ([dir opts dbis]
+   (resources/with-acquired
+     (fn [own!]
+       (let [lmdb (binding [lease/*exclusive-native-open?* true]
+                    (own! (l/open-kv dir opts) i/close-kv))]
+         (ensure-ha-client-op-dbi-open! lmdb)
+         (doseq [dbi dbis :when (i/dbi-opts lmdb dbi)]
+           (i/get-dbi lmdb dbi false))
+         lmdb)))))
 
 (defn usable-store
   [store]
@@ -90,13 +100,7 @@
       (do
         (dha/recover-ha-local-store-dir-if-needed! dir)
         (open-owned-store dir nil nil))
-      (resources/with-acquired
-        (fn [own!]
-          (let [lmdb (own! (open-owned-kv dir {}) i/close-kv)]
-            (ensure-ha-client-op-dbi-open! lmdb)
-            (doseq [dbi dbis :when (i/dbi-opts lmdb dbi)]
-              (i/get-dbi lmdb dbi false))
-            lmdb))))))
+      (open-owned-kv dir {} dbis))))
 
 (defn- cleared-store? [^Store store]
   (let [lmdb (kv/raw-lmdb (.-lmdb store))]
@@ -303,7 +307,7 @@
             (dha/recover-ha-local-store-dir-if-needed! dir)
             (open-owned-store dir schema opts))
           :key-value
-          (ensure-ha-client-op-dbi-open! (open-owned-kv dir opts)))
+          (open-owned-kv dir opts))
         (catch Exception e
           (if (multiple-lmdb-open-error? e)
             (or (await-reusable-store get-store server db-name schema opts
