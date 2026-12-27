@@ -907,6 +907,22 @@
           (flatten-rule-vars vars0) " vs. " (flatten-rule-vars vars)
           {:error :parser/rule, :rule name})))))
 
+(defn validate-rule-calls
+  "Require each rule call in a parsed form to match the arity of its rule."
+  [rules form]
+  (let [arities (into {}
+                      (map (fn [{:keys [name branches]}]
+                             [(:symbol name)
+                              (apply + (rule-vars-arity
+                                         (:vars (first branches))))]))
+                      rules)]
+    (doseq [{:keys [name args]} (collect #(instance? RuleExpr %) form)
+            :let  [arity (arities (:symbol name))]
+            :when (and arity (not= arity (count args)))]
+      (raise "Arity mismatch for rule '" (:symbol name) "': expected " arity
+             " arguments, got " (count args)
+             {:error :parser/where, :rule name}))))
+
 (defn aggregate-rule?
   [rule]
   (instance? AggregateRuleVars (:vars (first (:branches rule)))))
@@ -923,11 +939,14 @@
 
 (defn parse-rules
   [form]
-  (vec
-    (for [[name raw] (group-by :name (parse-seq parse-rule form))
-          :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %)) raw)]]
-      (do (validate-arity name branches)
-          (Rule. name branches)))))
+  (let [rules (vec
+                (for [[name raw] (group-by :name (parse-seq parse-rule form))
+                      :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %))
+                                           raw)]]
+                  (do (validate-arity name branches)
+                      (Rule. name branches))))]
+    (validate-rule-calls rules (mapcat :branches rules))
+    rules))
 
 
 ;; query
