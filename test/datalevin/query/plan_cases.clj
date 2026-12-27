@@ -77,10 +77,61 @@
               (when-let [path (next-path (:decisions report))]
                 (recur path (inc run))))))))))
 
+(defn- check-prices! [report expected]
+  (doseq [[op winner] expected]
+    (when-not (= winner (get-in report [:decisions op :winner]))
+      (let [trace (select-keys report [:planning-price :planning-pass
+                                       :decisions :plan-cache])]
+        (throw (ex-info "Planning price missed expected decision"
+                        (assoc trace :operation op :expected winner))))))
+  report)
+
+(defn- cached-run [query database args pass]
+  ;; Evidence mode replaces the cache. Trace the allowance alone and give
+  ;; each execution its own budget, including the hits.
+  (binding [allowance/*account* (allowance/account true)]
+    (let [opts   {:run? true :clause-schedule? true}
+          report (apply q/explain opts query database args)
+          work   (allowance/report)
+          events (get-in work [:decisions :plan-cache])
+          paid?  (= :explore (get-in work [:prices :replan-search :winner]))
+          event  (case pass
+                   (:before :cold) :miss
+                   :refresh :replan
+                   :reuse (if paid? :replan :hit)
+                   :hit)
+          trace  {:planning-price cost/*planning-per-pattern*
+                  :planning-pass  pass
+                  :plan-cache     events
+                  :decisions      (:prices work)}]
+      (when-not (get events event)
+        (throw (ex-info "Missing plan cache event"
+                        (assoc trace :expected event))))
+      (merge report trace))))
+
+(defn- visit-price! [price expected query database args visit!]
+  (binding [cost/*planning-per-pattern* price
+            pc/*plan-cache*             (LRUCache. 16)]
+    (let [opts   {:run? true :evidence? true :clause-schedule? true}
+          report (apply q/explain opts query database args)
+          prices (get-in report [:evidence :allowance :prices])
+          traced (assoc report :planning-price price :planning-pass :evidence
+                        :decisions prices)
+          cold   (dissoc expected :replan-search)
+          ;; Producer decisions run again even on a baseline hit.
+          warm   (select-keys expected [:replan-search :producer-search
+                                        :producer-trial])
+          run    #(cached-run query database args %)]
+      (visit! (check-prices! traced cold))
+      (visit! (check-prices! (run :cold) cold))
+      (let [reuse (check-prices! (run :reuse) warm)]
+        (visit! reuse)
+        (when (get-in reuse [:plan-cache :replan])
+          (visit! (check-prices! (run :settled) {:replan-search nil})))))))
+
 (defn visit-planning-costs!
-  "Vary only the planning price on one reader. Forced memo selections,
-  injected estimates and pricing profiles bypass early stopping. Evidence
-  mode gives each execution a fresh plan cache and records the decisions."
+  "Check each price in evidence mode, then on a miss and a reuse of an
+  isolated cache. Only the reuse can make a :replan-search decision."
   [expectations query database args visit!]
   (db/with-read-view database
     (fn []
@@ -90,14 +141,22 @@
                 allowance/*account*         nil
                 u/*reservoir-sampling-seed* 404]
         (doseq [[price expected] expectations]
-          (binding [cost/*planning-per-pattern* price]
-            (let [opts   {:run? true :evidence? true :clause-schedule? true}
-                  report (apply q/explain opts query database args)
-                  prices (get-in report [:evidence :allowance :prices])]
-              (doseq [[op winner] expected]
-                (when-not (= winner (get-in prices [op :winner]))
-                  (throw (ex-info "Planning price missed expected decision"
-                                  {:price price :operation op
-                                   :expected winner :prices prices}))))
-              (visit! (assoc report :planning-price price
-                             :decisions prices)))))))))
+          (visit-price! price expected query database args visit!))))))
+
+(defn visit-plan-refresh!
+  "Keep a provisional plan across a commit. Each explain must release its
+  reader before the next invocation can observe the new revision."
+  [query database args commit! visit!]
+  (binding [pc/*plan-cache*             (LRUCache. 16)
+            cost/*planning-per-pattern* 1.0e12
+            allowance/*account*         nil
+            memo/*select-plan*          nil
+            pricing/*profile*           nil]
+    (let [run #(cached-run query %1 args %2)]
+      (visit! (check-prices! (run database :before)
+                             {:join-search :execute}))
+      (let [updated (commit!)]
+        (visit! (check-prices! (run updated :refresh)
+                               {:join-search :execute :replan-search nil}))
+        (visit! (check-prices! (run updated :refreshed)
+                               {:replan-search :execute}))))))

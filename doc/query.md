@@ -2,8 +2,8 @@
 
 Use `d/q` to ask a question about a database. A query is Clojure data.
 Its `:where` clauses describe which facts must match, `:find` selects the
-values to return, and `:in` names the inputs. Datalevin chooses the indexes
-and join order for you.
+values to return, and `:in` names the inputs. You can run the examples in
+order in a Clojure REPL.
 
 - [Run a query](#run-a-query)
 - [Pass inputs and choose a result shape](#inputs-and-result-shapes)
@@ -15,7 +15,7 @@ and join order for you.
 - [Combine queries](#nested-queries-and-derived-relations)
 - [Repeat a query](#repeating-a-query)
 - [Inspect a slow query](#reading-a-query-plan)
-- [Trace the optimizer's estimates](#tracing-estimates)
+- [Set a deadline](#setting-a-deadline)
 - [Call a registered function](#runtime-udfs-in-queries)
 
 ## Run a query
@@ -69,12 +69,12 @@ The quote keeps Clojure from evaluating the query. Pass the database value
 database, use your own connection and skip the setup above.
 
 When you query one database, all data patterns in a single `d/q` call read
-the same snapshot. If another client transfers money between two accounts
-while the query runs, you see both balances before the transfer or both
-after it. A single `d/pull` or `d/pull-many` also keeps one snapshot across
-lookup references, nested entities and all requested IDs. Separate calls can
-see different commits. Use a [read transaction](transact.md#read-transactions)
-to share a snapshot across calls in an embedded database.
+the same snapshot. If another client changes an order's customer and total
+in one transaction, the query sees either both old values or both new ones.
+A single `d/pull` or `d/pull-many` also keeps one snapshot across lookup
+references, nested entities and all requested IDs. Separate calls can see
+different commits. Use a [read transaction](transact.md#read-transactions)
+to share a snapshot across calls.
 
 ## Inputs and result shapes
 
@@ -263,9 +263,16 @@ sort by a pulled attribute, also include the attribute variable in `:find`
 and order by that variable.
 
 Both `:limit` and `:offset` accept constants or scalar inputs. If the data
-changes between requests, rows can move from one page to another. In an
-embedded database, use a [read transaction](transact.md#read-transactions)
-to read several pages from the same snapshot.
+changes between requests, rows can move from one page to another. To keep
+the pages consistent, read them in one
+[read transaction](transact.md#read-transactions). This works with embedded
+and [remote connections](transact.md#remote-read-transactions).
+
+```clojure
+(d/with-read-transaction [db conn]
+  (into (d/q order-page db 2 0) (d/q order-page db 2 2)))
+;; => [[103 50] [101 30] [102 30]]
+```
 
 The choice of distinct rows affects pagination. To list one total per
 order, keep the order ID in `:with` even though only the total is shown.
@@ -364,19 +371,15 @@ returns two and `(count-distinct ?x)` returns one.
 | `[##Inf ##-Inf]` | NaN | NaN | −∞ | +∞ |
 | `[-0.0 0.0]` | +0.0 | +0.0 | −0.0 | −0.0 |
 
-For a given input order, the same numeric rules apply to queries, rule
-heads and external sources. Compare exact results by value and type.
-For floating results, the signs of zero and infinity matter. All NaN
-payloads are equivalent. A query uses these results directly in joins
-and `:having` comparisons without a rounding tolerance.
+Joins and `:having` compare aggregate results without a rounding tolerance.
+Use exact numeric types when rounding would change a decision. For example,
+store prices in cents as longs if the totals fit in 64 bits. With extreme
+floating-point values, a grouped sum can produce infinity even when adding
+the values one at a time gives a finite answer.
 
-The JVM's parallel grouped aggregation can combine rounded subtotals.
-With extreme floating-point values, this can produce infinity even when
-a sequential sum stays finite. Use exact numeric types when rounding
-would change a decision. Queries over external sources report arithmetic
-errors as `:query-source/arithmetic`. See the
-[numeric test cases](../test/data/numeric-aggregates.edn) and
-[storage limits](limits.md) for more detail.
+The same numeric rules apply to rule heads and external sources. Queries
+over external sources report arithmetic errors as `:query-source/arithmetic`.
+See [storage limits](limits.md) for the values you can store.
 
 ## Nested queries and derived relations
 
@@ -439,123 +442,71 @@ its result before reduction.
 
 ## Reading a query plan
 
-Pass an options map to `d/explain`, followed by the same query and inputs
-you would pass to `d/q`. Start with `{}` to inspect the plan without
-requesting the answer. Planning itself can read indexes and sample rows.
+If a query is slow or returns more rows than you expected, use `d/explain`
+with the same query and inputs you passed to `d/q`. The first argument is
+an options map. Pass `{}` to see the plan without requesting the results.
+Datalevin may still read data to estimate how many rows will match.
 
 ```clojure
 (def planned (d/explain {} orders-by-customer @conn "Ava"))
-
-(get-in planned [:consumer-requirements :basis])
-;; => #{?number ?total}
-
 (:plan planned)
 ```
 
-The native optimizer starts with what the query needs to return.
-`:basis` lists the variables that distinguish rows before projection or
-aggregation. Here the order number and total suffice. In the
-[pagination example](#ordering-and-pagination), `:with ?order` adds
-`?order` to the basis even though it never appears in the answer.
-
-In `:plan`, look for a step that finds Ava by name, a reverse lookup of
-orders by `:order/customer`, and a step that reads each order's number
-and total. Different inputs and data can change that sequence.
+Look for the descriptions under `:steps`. In this example, you can follow
+the customer name to the customer ID, then to the orders and their totals.
+The steps can vary with the data and inputs.
 
 ### Comparing estimates with execution
 
-Use `:run? true` to execute the query and compare estimates with actual
-counts. The answer under `:result` includes ordering, offset and limit.
-`:actual-result-size` can count tuples before aggregation or pagination,
-so it may exceed the number of rows in the answer.
+Pass `{:run? true}` to run the query and include its answer under `:result`.
 
 ```clojure
 (def report (d/explain {:run? true} orders-by-customer @conn "Ava"))
+(:result report)
+;; => #{[101 30] [102 30]}
 
-(select-keys report [:actual-result-size :result])
-;; => {:actual-result-size 2 :result #{[101 30] [102 30]}}
+(select-keys report [:prepare-time :execution-time :max-intermediate-size])
+```
 
+- **Where did the time go?** Compare `:prepare-time` and `:execution-time`
+  in milliseconds. For a repeated query, try a
+  [prepared read](#repeating-a-query). To time execution without collecting
+  intermediate row counts, pass `{:run? true :intermediate-counts? false}`.
+- **Why did a small answer take so much work?** Check
+  `:max-intermediate-size` for the largest observed row count. A query can
+  match thousands of rows before grouping them or returning one page.
+  Use `:result` to check the final answer. The reported `:actual-result-size`
+  can describe an earlier stage.
+- **Which clause added the rows?** Compare the estimated `:size` and
+  observed `:actual-size` alongside the steps in `:plan`, when available.
+
+```clojure
 (mapv #(select-keys % [:size :actual-size])
       (get-in report [:plan '$ 0]))
 ;; => [{:size 1 :actual-size 1} {:size 2 :actual-size 2}]
 ```
 
 Here `$` names the default database and `0` selects the first group of
-joined patterns. The first step found one customer and the second found
-two orders, just as estimated. Other plans can have a different shape.
-
-When a query is slow, start with these checks.
-
-1. Compare `:prepare-time` and `:execution-time` in milliseconds. The
-   preparation time includes parsing, building the query graph and
-   planning. Use `{:run? true :intermediate-counts? false}` to time
-   execution without collecting intermediate row counts.
-2. Read `:steps` in `:plan`. Where available, compare the estimated
-   `:size` with `:actual-size`. If a step turns a few rows into thousands,
-   check for a missing join variable or two many-valued attributes that
-   produce every pair. A final result can be small even when the join is
-   large.
-3. Check `:query-graph` for the ranges and predicates on each attribute.
-   A scan's `:pred` lists the remaining expressions in evaluation order,
-   or `:opaque-predicate` if the expressions are unavailable. Check
-   `:late-clauses` for filters and calculations applied after the index
-   reads.
-4. When available, compare `:selected-plan-alternative` with
-   `:executed-plan-alternative`. Check `:kind` to see which strategy ran
-   and `:fallback` to see why execution switched strategies. Use `:cost`
-   in `:physical-plan-alternatives` to compare estimated work. Use the
-   timing fields for elapsed milliseconds.
-
-The first two executions can use different join orders. If exploring
-another order would cost more than the first execution could save, the
-optimizer can cache a provisional plan. On its first reuse, one caller
-compares both orders and caches the resulting plan. Concurrent callers
-can keep using the provisional plan during that comparison. The optimizer
-also reconsiders selective lookups on reuse and charges for the rows
-each execution must read.
-
-### Tracing estimates
-
-If an estimate looks surprising, use `:evidence? true` to see what the
-native optimizer measured. This replans with a private plan cache and
-leaves the application's cached plan in place. Add `:run? true` to run
-the freshly planned query in the same call. Preparation time then
-includes the cost of tracing.
-
-```clojure
-(def trace (d/explain {:evidence? true} orders-by-customer @conn "Ava"))
-
-(for [obs (get-in trace [:evidence :observations])
-      :when (and (= :scan-entries (:quantity obs))
-                 (= :customer/name (:attr obs)))]
-  (select-keys obs [:scope :kind :value]))
-;; => ({:scope {:value "Ava"} :kind :exact :value 1})
-```
-
-Read `:kind` together with `:scope`. Here the index establishes exactly
-one entry for the name "Ava". That count alone says nothing about how
-many orders Ava placed. A join estimate can still be off even if the
-initial scan count is exact.
-
-- `[:evidence :work]` records operations such as index lookups and rows
-  sampled during planning. `[:evidence :allowance]` shows the budget for
-  optional work and how much remains.
-- `[:producer-search :decisions]` shows which starting scans and lookups
-  the planner considered. For example, look for `:stage :choose-span` to
-  see the competing attributes and their estimated costs.
-
-Each list of observations or decisions holds up to 256 entries. Check
-`:omitted` in its parent map for the number left out. Some queries bypass
-these planning steps and produce empty lists.
+joined patterns. One customer matched and she placed two orders. If the
+second count looked too large, check that both patterns use the same
+`?customer` variable. Using a different variable for the order's customer
+would let orders from other customers match too.
 
 Queries over external sources have a
 [separate explain report](query-source-spi.md#errors-caching-and-explanation).
 
-### Setting a deadline
+## Setting a deadline
 
-Use `:timeout 5000` in a query to set a five-second deadline. A nested
-query inherits the outer deadline and can shorten it. A query timeout
-raises an exception with `:type :query/timeout`.
+Add `:timeout` to the query to limit how long it can run, in milliseconds.
+For example, give the order lookup five seconds.
+
+```clojure
+(d/q (into orders-by-customer [:timeout 5000]) @conn "Ava")
+;; => #{[101 30] [102 30]}
+```
+
+A nested query inherits the outer deadline and can shorten it. If the
+deadline expires, the query raises an exception with `:type :query/timeout`.
 
 Close the example connection when you finish.
 
@@ -608,10 +559,3 @@ On a [remote server](server.md), `q` and `explain` can call built-ins,
 registered UDFs and sandboxed `inter-fn` inputs. The server rejects
 arbitrary qualified Clojure symbols, reflective dot forms and raw client
 functions.
-
-## Benchmarks
-
-See the [DataScript workload](../benchmarks/datascript-bench) for small
-queries, [JOB](../benchmarks/JOB-bench) for multi-way joins,
-[LDBC SNB](../benchmarks/LDBC-SNB-bench) for graph queries and
-[Math Genealogy](../benchmarks/math-bench) for recursive rules.

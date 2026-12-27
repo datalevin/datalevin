@@ -17,7 +17,6 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.parser :as dp]
-   [datalevin.query.plan-cache :as pc]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.domains :as domains]
@@ -655,8 +654,7 @@
 (defn- trial-pricing
   "Only a single complete native component prices the entire continuation.
   A cached plan has no executed root and must pay for it again."
-  [{:keys [plan sources rels late-clauses access-plans graph]
-    reused? ::pc/reused?} rules]
+  [{:keys [plan sources rels late-clauses access-plans graph]} rules]
   (when (and (empty? rules)
              (empty? rels)
              (empty? late-clauses)
@@ -678,11 +676,9 @@
               work (if paid (plan-entry-cost root) 0.0)]
           {:remaining (max 0.0 (- (final-plan-cost stages) work))
            :paid-root paid
-           ;; Amortize residual planning on reuse. The seed itself must
-           ;; still pay for fresh rows on every invocation.
-           :patterns (if reused?
-                       0
-                       (cost/pattern-count (vals (get graph src))))})))))
+           ;; A cached baseline still needs a fresh producer decision.
+           ;; Residual plan reuse is unknown until the seed is built.
+           :patterns (cost/pattern-count (vals (get graph src)))})))))
 
 (defn- price-trial
   "A failed trial leaves the same incumbent. Quote the next seed and its

@@ -7,6 +7,9 @@
   consistent snapshot, used across read calls.
 - [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
   optimizer framework that considers the cost of evidence acquisition.
+- [Test] invariant based query testing infrastructure.
+- [Test] reproducible failures and replay.
+- [Test] systematic fault injection and resource leak detection.
 
 ### Fixed
 - [CLI] broken dtlv binary.

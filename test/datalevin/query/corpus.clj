@@ -198,8 +198,14 @@
         {:pair-limit n :probe-query (conj probe '[(?keep ?p ?q)])}]])))
 
 (defn planning-cases [^long n]
-  (let [pair {:planning {0.0    {:join-search :explore}
-                         1.0e12 {:join-search :execute}}}]
+  (let [pair {:planning-retract [1 :a 1]
+              :planning {0.0    {:join-search :explore}
+                         1.0e12 {:join-search   :execute
+                                 :replan-search :execute}}}
+        ;; Price the forward search between the remaining lookup work
+        ;; and the cost of running both stages on the next invocation.
+        paid (assoc-in pair [:planning (* 16.0 n)]
+                       {:join-search :execute :replan-search :explore})]
     (concat
       ;; Two more edges than flags make the starting side unambiguous.
       (examples
@@ -208,7 +214,7 @@
           (cond-> {:edge (if (odd? i) 1 2) :v i}
             (<= i n) (assoc :a 1)))
         [["planning/forward"
-          '[:find ?e ?v :where [?e :a 1] [?e :edge ?f] [?f :v ?v]] [] pair]
+          '[:find ?e ?v :where [?e :a 1] [?e :edge ?f] [?f :v ?v]] [] paid]
          ["planning/reverse"
           '[:find ?e ?v :where [?f :a 1] [?e :edge ?f] [?e :v ?v]] [] pair]])
       ;; A single star isolates the trial from join order. The middle

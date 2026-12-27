@@ -49,6 +49,7 @@
   (:import
    [java.util IdentityHashMap List]
    [java.util.concurrent ConcurrentHashMap]
+   [java.util.concurrent.atomic AtomicLong]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.utl DPKey LRUCache]
@@ -1225,17 +1226,19 @@
            :decision   (:decision choice)
            :deferred   (:deferred choice)
            :attribute-group-planning (:attribute-group-planning choice)}
-    replan (assoc :replan (assoc replan :ticket (atom false)))))
+    replan (assoc :replan (assoc replan :ticket (atom false)
+                                        :hits (AtomicLong.)))))
 
 (defn- replan-action
-  "A changed reader needs fresh estimates before deciding whether to buy
-  the other root. On the same reader, pricing needs no new evidence."
-  [db {:keys [revision work acquisition patterns]}]
-  (cond
-    (or (nil? revision)
-        (not= revision (evidence/revision db))) :refresh
-    (search/explore? :replan-search (double work) (double acquisition)
-                     (long patterns)) :explore))
+  "Only stable readers refresh estimates or accumulate hits toward a search.
+  A writer can reuse the plan even though it has no revision to compare."
+  [db {:keys [revision work acquisition patterns hits]}]
+  (when-some [current (evidence/revision db)]
+    (cond
+      (not= revision current) :refresh
+      (search/explore? :replan-search
+                       (* (double work) (.incrementAndGet ^AtomicLong hits))
+                       (double acquisition) (long patterns)) :explore)))
 
 (defn- claim-replan [db {:keys [ticket] :as replan}]
   (when-not @ticket
@@ -1244,13 +1247,17 @@
         action))))
 
 (defn- publish-plan!
-  [^LRUCache cache k cached bindings state sources choice]
-  (when (and (not (allowance/constrained?))
-             (placement/cacheable-decision? (:decision choice)))
-    ;; A concurrent miss must not overwrite a promoted entry.
-    (pc/put! cache k (plan-entry bindings state choice)
-             #(and (identical? cached (.get cache k))
-                   (current-plan-sources? state sources)))))
+  [^LRUCache cache k cached refresh bindings state sources choice]
+  (let [entry (if (and (not (allowance/constrained?))
+                       (placement/cacheable-decision? (:decision choice)))
+                (plan-entry bindings state choice)
+                ;; Retire the paid quote even if we cannot keep the new plan.
+                (when refresh (dissoc cached :replan)))]
+    (when entry
+      ;; A concurrent miss must not overwrite a promoted entry.
+      (pc/put! cache k entry
+               #(and (identical? cached (.get cache k))
+                     (current-plan-sources? state sources))))))
 
 (defn build-plan
   "Generate a query plan that looks like this:
@@ -1322,8 +1329,7 @@
                   ;; Other readers can run the stripped plan while one
                   ;; caller refreshes the estimates or explores both orders.
                   replan         (when hit? (:replan cached))
-                  refresh        (when replan (claim-replan db replan))
-                  c              (assoc c ::pc/reused? (boolean hit?))]
+                  refresh        (when replan (claim-replan db replan))]
               (allowance/record! :plan-cache
                                  (cond refresh :replan
                                        hit? :hit
@@ -1376,7 +1382,7 @@
                         (if (some #(some nil? %) plans)
                           (reduced (resolve-original-clauses context))
                           (do (when cacheable?
-                                (publish-plan! cache k cached bindings
+                                (publish-plan! cache k cached refresh bindings
                                                source-state sources choice))
                               (assoc-source-plan
                                 c src plans deferred
@@ -1384,7 +1390,7 @@
                                 (some-> decision
                                         (assoc :cache-hit? false))))))))
                   (finally
-                    ;; Retry if planning failed or publication was declined.
+                    ;; Only an unfinished attempt can reuse the old ticket.
                     (when (and refresh
                                (identical? cached (.get ^LRUCache cache k)))
                       (reset! (:ticket replan) false)))))))

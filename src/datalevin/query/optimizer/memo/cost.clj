@@ -36,11 +36,10 @@
 
 (def ^:dynamic *planning-per-pattern*
   "Planning work per pattern. Bind only for replay with a fresh plan cache."
-  ;; A search threshold in physical work units. Reuse prices the join
-  ;; again including its root. The JOB and RDF sweep found no
-  ;; single optimum across fresh and repeated calls. See the 2026-12-27
-  ;; pattern price experiment in doc/measurements/vldb2027/planning-cost.
-  400.0)
+  ;; Provisional threshold from the JOB and RDF cache reuse sweeps.
+  ;; Higher prices can skip useful join searches on skewed inputs.
+  ;; See reuse-2026-12-27/price-grid in doc/measurements/vldb2027/planning-cost.
+  5600.0)
 
 (defn planning-cost ^double [^long patterns]
   (* (double *planning-per-pattern*) patterns))

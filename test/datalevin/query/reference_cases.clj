@@ -392,7 +392,7 @@
   "Replay one case. Compare unordered relations as bags so duplicate output
   rows cannot disappear. Return true or throw with both answers."
   [{:keys [schema datoms query args chunks threshold runs estimates pair-limit
-           planning]
+           planning planning-retract]
     :or   {runs 1 estimates [1 20000]}
     :as   example}]
   (replay/validate! example)
@@ -415,21 +415,21 @@
                          (throw (ex-info "Reference evaluator mismatch"
                                          {:answer answer
                                           :expected expected}))))
-            verify   (fn [actual estimates decisions]
+            verify   (fn [expected actual estimates decisions]
                        (when-not (answers-agree? query expected actual)
                          (throw (ex-info "Datalog result mismatch"
                                          {:expected expected :actual actual
                                           :estimates estimates
                                           :decisions decisions}))))
             verify-report
-            (fn [report estimate]
+            (fn [report estimate datoms expected]
               (if (:planning-price report)
                 (invariants/check-plan! query args schema report)
                 (invariants/check-schedule! report query args))
-              (verify (:result report) estimate (:decisions report))
+              (verify expected (:result report) estimate (:decisions report))
               (invariants/check-peak! query datoms report))]
         (dotimes [_ runs]
-          (verify (apply d/q query db args) nil nil))
+          (verify expected (apply d/q query db args) nil nil))
         (when pair-limit
           (let [probe   (replay/probe db example)
                 outcome (probe-verdict example expected probe)]
@@ -440,16 +440,31 @@
         (let [report (apply d/explain {:run? true :clause-schedule? true
                                       :intermediate-counts? true}
                             query db args)]
-          (verify-report report nil))
+          (verify-report report nil datoms expected))
         (when planning
           (plans/visit-planning-costs!
-            planning query db args #(verify-report % nil)))
+            planning query db args #(verify-report % nil datoms expected)))
         (doseq [n estimates]
           (plans/visit-plans!
             {:cardinality-estimates n :max-plans 8 :clause-schedule? true
              :intermediate-counts? true}
             query db args
-            #(verify-report % n))))))
+            #(verify-report % n datoms expected)))
+        (when planning-retract
+          (let [facts   (filterv #(not= planning-retract %) datoms)
+                changed (apply ref/q query facts args)
+                commit! (fn []
+                          (d/transact! conn
+                                       [(into [:db/retract] planning-retract)])
+                          @conn)]
+            (when (answers-agree? query expected changed)
+              (throw (ex-info "Retraction must change the reference answer"
+                              {:datom planning-retract})))
+            (plans/visit-plan-refresh!
+              query db args commit!
+              #(if (= :before (:planning-pass %))
+                 (verify-report % nil datoms expected)
+                 (verify-report % nil facts changed))))))))
   true)
 
 (defn failure

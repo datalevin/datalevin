@@ -37,8 +37,9 @@
 
 (defn- observed-run [query database expected]
   (binding [allowance/*account* (allowance/account true)]
-    (is (= expected (:result (d/explain {:run? true} query database))))
-    (allowance/report)))
+    (let [report (d/explain {:run? true} query database)]
+      (is (= expected (:result report)))
+      (assoc (allowance/report) :plan (:plan report)))))
 
 (deftest stop-before-sampling-the-other-root
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
@@ -79,15 +80,17 @@
               (is (= 1 (get-in cold [:decisions :producer-search :execute])))
               (is (nil? (get-in cold [:charges :value-trial])))
               (is (nil? (get-in cold [:charges :star-sample])))
-              (dotimes [_ 2]
+              (doseq [hits [1 2]]
                 (let [warm (run)
-                      cost (get-in warm [:prices :replan-search :costs])]
+                      cost (get-in warm [:prices :replan-search :costs])
+                      work (double (get-in cold [:plan '$ 0 1 :cost]))]
                   (is (= {:hit 1} (get-in warm [:decisions :plan-cache])))
                   (is (nil? (get-in warm [:charges :star-sample])))
                   (is (= :execute
                          (get-in warm [:prices :replan-search :winner])))
                   (is (= (:explore bid) (:explore cost)))
-                  (is (< (double (:execute bid)) (double (:execute cost)))))))))
+                  (is (< (double (:execute bid)) work))
+                  (is (= (* (long hits) work) (:execute cost))))))))
         (testing "a write requires a new quote and fresh root rows"
           (d/transact! conn [{:db/id 103 :owner 3 :flag 8}])
           (let [query (into '[:find ?e ?n :where] (reverse clauses))
@@ -95,14 +98,29 @@
                 rows  (reference/q query facts)
                 run   #(observed-run query @conn rows)
                 fresh (run)
-                warm  (run)]
+                warm  (run)
+                quote (get-in warm [:prices :replan-search :costs])
+                work  (double (get-in fresh [:plan '$ 0 1 :cost]))]
             (is (= #{[101 1] [102 2] [103 3]} rows))
             (is (= {:replan 1} (get-in fresh [:decisions :plan-cache])))
             (is (nil? (get-in fresh [:prices :replan-search])))
             (is (= :execute (get-in fresh [:prices :join-search :winner])))
             (is (= {:hit 1} (get-in warm [:decisions :plan-cache])))
-            (is (= :execute
-                   (get-in warm [:prices :replan-search :winner])))))))))
+            (is (= work (:execute quote)))
+            (is (= :execute (get-in warm [:prices :replan-search :winner])))
+            (testing "reuse pays for the other order exactly once"
+              (let [limit (long (/ (double (:explore quote)) work))]
+                (dotimes [_ (dec limit)]
+                  (is (= {:hit 1} (get-in (run) [:decisions :plan-cache]))))
+                (let [paid (run)
+                      next (run)]
+                  (is (= {:replan 1} (get-in paid [:decisions :plan-cache])))
+                  (is (= :explore
+                         (get-in paid [:prices :replan-search :winner])))
+                  (is (some? (get-in paid [:charges :star-sample])))
+                  (is (= {:hit 1} (get-in next [:decisions :plan-cache])))
+                  (is (nil? (get-in next [:prices :replan-search])))
+                  (is (nil? (get-in next [:charges :star-sample]))))))))))))
 
 (deftest replan-prices-only-savings-from-unfinished-joins
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
