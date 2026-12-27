@@ -1024,12 +1024,7 @@
        (catch Throwable failure
          ;; Only the returned DB can own this opened store. Release it after
          ;; transaction retries have ended, including lazy input failures.
-         (try
-           (i/close store)
-           (catch Throwable close-error
-             (when-not (identical? failure close-error)
-               (.addSuppressed failure close-error))))
-         (throw failure))))))
+         (u/close-on-failure failure #(i/close store)))))))
 
 (defn fill-db
   [db datoms]

@@ -498,11 +498,7 @@
         (create-directory! (.resolve path ".incomplete"))
         path
         (catch Throwable failure
-          (try (cleanup-backup-destination! path)
-               (catch Throwable cleanup
-                 (when-not (identical? failure cleanup)
-                   (.addSuppressed failure cleanup))))
-          (throw failure))))))
+          (u/close-on-failure failure #(cleanup-backup-destination! path)))))))
 
 (defn- publish-backup!
   [^Path stage ^Path final result]

@@ -19,13 +19,13 @@
    [datalevin.protocol.context :as context]
    [datalevin.pull-wire]
    [datalevin.read-encode]
-   [datalevin.util :refer [raise]]
+   [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
    [taoensso.nippy :as nippy]
    [taoensso.nippy.impl :as nippy-impl]
    [cognitect.transit :as transit])
   (:import
-   [java.io ByteArrayInputStream ByteArrayOutputStream EOFException]
+   [java.io ByteArrayInputStream ByteArrayOutputStream]
    [java.nio ByteBuffer BufferOverflowException]
    [java.util UUID]
    [java.nio.channels ClosedSelectorException SocketChannel Selector
@@ -219,16 +219,8 @@
 
 (defn- freeze-nippy-bf
   [^ByteBuffer bf v]
-  (try
-    (context/with-cache (nippy-impl/new-cache-state)
-      (nippy/freeze-to-bb! bf v))
-    (catch EOFException e
-      ;; Nippy 3.9 translates buffer overflow to EOFException without a cause.
-      ;; Only translate that specific error; custom serializers can throw EOF.
-      (if (some-> (.getMessage e)
-                  (.startsWith "ByteBuffer overflow while freezing:"))
-        (throw (doto (BufferOverflowException.) (.initCause e)))
-        (throw e)))))
+  (context/with-cache (nippy-impl/new-cache-state)
+    (b/freeze-to-bb! bf v)))
 
 (defn write-nippy-bf
   "Write a Clojure value as nippy encoded bytes into a ByteBuffer"
@@ -478,11 +470,7 @@
       (.register ch selector (int ops))
       (cr/track-transport! selector)
       (catch Throwable t
-        (try (.close selector)
-             (catch Throwable close-error
-               (when-not (identical? t close-error)
-                 (.addSuppressed t close-error))))
-        (throw t)))))
+        (u/close-on-failure t #(.close selector))))))
 
 (defn send-all
   "Send all data in buffer to channel, will block if channel is busy.

@@ -455,9 +455,7 @@
                   (.close txn)
                   (if aborted? :aborted :committed)))
               (catch Throwable t
-                (try (finish-native-write! write-txn wtxn)
-                     (catch Throwable cleanup (.addSuppressed t cleanup)))
-                (throw t)))]
+                (u/close-on-failure t #(finish-native-write! write-txn wtxn))))]
         (finish-native-write! write-txn wtxn)
         result))
     (raise "Calling `close-transact-kv` without opening" {})))
@@ -1178,9 +1176,7 @@
       (doseq [state (.values states)]
         (try (l/restore-transaction-state! state view)
              (catch Throwable t
-               (if-let [primary @failure]
-                 (.addSuppressed ^Throwable primary t)
-                 (vreset! failure t)))))
+               (u/record-failure! failure t))))
       (when-let [t @failure] (throw t))
       (finally
         (reader/close-all! readers)

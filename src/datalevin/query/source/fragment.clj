@@ -742,9 +742,7 @@
       (try
         (action)
         (catch Throwable e
-          (if-let [first-error @error]
-            (.addSuppressed ^Throwable first-error e)
-            (vreset! error e)))))
+          (u/record-failure! error e))))
     (when-let [e @error]
       (throw e))))
 

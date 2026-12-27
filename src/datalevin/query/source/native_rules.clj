@@ -14,7 +14,8 @@
   (:require
    [clojure.set :as set]
    [datalevin.parser :as parser]
-   [datalevin.query.source.common :refer [canonical head-vars]]
+   [datalevin.query.source.common
+    :refer [canonical head-vars input-seeds schedule-operations]]
    [datalevin.query.source.collection :as collection]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.recursion :as recursion]
@@ -382,25 +383,11 @@
                          operations)]
     (loop [inputs initial]
       (check!)
-      (let [[known pending]
-            (loop [known   inputs
-                   pending operations]
-              (check!)
-              (if-let [ready (some #(when (set/subset? (:requires %) known)
-                                      %)
-                                   pending)]
-                (recur (into known (:columns ready))
-                       (filterv #(not (identical? ready %)) pending))
-                [known pending]))
-            missing (set/difference (if (seq pending)
-                                      (into #{} (mapcat :requires) pending)
-                                      exports)
-                                    known)
-            roots   (set/difference missing
-                                    (into #{} (mapcat :columns) pending))
-            next    (into inputs
-                          (set/intersection exports
-                                            (if (seq roots) roots missing)))]
+      (let [[known pending unbound]
+            (schedule-operations check! inputs operations)
+            ;; A completed body may still need caller bindings for its head.
+            missing (if (seq pending) unbound (set/difference exports known))
+            next    (into inputs (input-seeds exports pending missing))]
         (cond
           (not= inputs next) (recur next)
           (or (seq pending) (seq missing))

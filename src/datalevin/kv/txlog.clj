@@ -262,10 +262,7 @@
           (try
             (spool/append! buffer (or pending []))
             (catch Throwable failure
-              (try
-                (.close ^java.io.Closeable buffer)
-                (catch Throwable cleanup (.addSuppressed failure cleanup)))
-              (throw failure)))
+              (u/close-on-failure failure #(.close ^java.io.Closeable buffer))))
           (vswap! info-v assoc :txlog-pending-ops buffer)
           (when-let [arena (:kv-encode-buffer (:txlog-state @info-v))]
             (encoding/reset-arena! arena)))))))

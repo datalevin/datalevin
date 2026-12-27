@@ -279,9 +279,7 @@
                                         (:metadata space))
         provider)
       (catch Throwable e
-        (try (emb/close-provider provider)
-             (catch Throwable cleanup (.addSuppressed e cleanup)))
-        (throw e)))))
+        (u/close-on-failure e #(emb/close-provider provider))))))
 
 (defn init-embedding-providers
   [dir domains runtime-providers]

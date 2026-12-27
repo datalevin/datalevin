@@ -1414,18 +1414,32 @@
     (first clauses)
     (cons 'and clauses)))
 
-(defn- bound-function-output?
-  "A literal constrains an output but cannot replace a binding pattern.
-  Keep the rule boundary so the caller unifies with the resulting rows."
+(defn- binds-head-var?
+  "Check only binding forms, including nested tuples and join declarations.
+  Call arguments and pattern terms can accept literals."
+  [bound form]
+  (let [head     (shape/clause-head form)
+        args     (shape/clause-args form)
+        binding? #(some bound (tree-seq sequential? seq %))]
+    (case (when (symbol? head) (name head))
+      ("and" "or" "not") (some #(binds-head-var? bound %) args)
+      ("or-join" "not-join")
+      (or (binding? (first args))
+          (some #(binds-head-var? bound %) (next args)))
+      (and (sequential? (first form))
+           (dp/parse-fn form)
+           (binding? (second form))))))
+
+(defn- literal-in-binding?
+  "Keep the rule boundary when substitution would put a literal in a
+  binding form. The caller then unifies with the resulting rows."
   [branches args]
   (let [literal? #(not (or (shape/free-var? %) (= '_ %)))]
     (when (some literal? args)
       (some (fn [[head & body]]
               (let [bound (set (keep (fn [[v x]] (when (literal? x) v))
                                      (map vector (rest head) args)))]
-                (some #(and (shape/function-clause? %)
-                            (some bound (shape/collect-vars (second %))))
-                      (tree-seq seq? rest (cons 'and body)))))
+                (some #(binds-head-var? bound %) body)))
             branches))))
 
 (defn- expand-rule
@@ -1459,7 +1473,7 @@
           head (shape/clause-head clause)
           args (shape/clause-args clause)]
       (when-not (or (recursive? deps head)
-                    (bound-function-output? (rules head) args)
+                    (literal-in-binding? (rules head) args)
                     (clause/aggregate-plan (rules head)))
         (expand-rule context rules deps src head args)))))
 
@@ -1484,7 +1498,7 @@
                ;; body may produce a required variable, which cannot satisfy
                ;; the caller's obligation to supply that argument.
                (not (required-heads-rule? rules head))
-               (not (bound-function-output? (rules head) args))
+               (not (literal-in-binding? (rules head) args))
                (not (and (rule-needs-set-boundary? rules head)
                          (or nested-rule?
                              (rule-depends-on-derived-relation?

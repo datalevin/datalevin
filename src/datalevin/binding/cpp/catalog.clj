@@ -266,10 +266,7 @@
         (when error (throw error))
         (make-snapshot dbi-name state close! (AtomicBoolean.)))
       (catch Throwable e
-        (try (close!)
-             (catch Throwable cleanup
-               (when-not (identical? e cleanup) (.addSuppressed e cleanup))))
-        (throw e)))))
+        (u/close-on-failure e close!)))))
 
 (defn snapshot!
   [^Env env dbi-name make-snapshot]

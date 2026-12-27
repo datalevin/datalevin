@@ -5,7 +5,8 @@
   (:refer-clojure :exclude [run!])
   (:require
    [datalevin.query.snapshot :as snapshot]
-   [datalevin.relation :as relation])
+   [datalevin.relation :as relation]
+   [datalevin.util :as u])
   (:import
    [java.math BigInteger]
    [java.util HashSet IdentityHashMap List]
@@ -98,9 +99,7 @@
                                  (.remove iterator)
                                  (try (release-token! token)
                                       (catch Throwable e
-                                        (if-let [primary @error]
-                                          (.addSuppressed ^Throwable primary e)
-                                            (vreset! error e))))))
+                                        (u/record-failure! error e)))))
                              (when-let [e @error] (throw e)))))
         schemas        (volatile! nil)
         new-list!      (fn [^long width]
@@ -242,5 +241,4 @@
                :merge! merge! :after! after!})]
         {:relations result :check! active! :close close})
       (catch Throwable e
-        (try (close) (catch Throwable secondary (.addSuppressed e secondary)))
-        (throw e)))))
+        (u/close-on-failure e close)))))

@@ -30,7 +30,8 @@
    [datalevin.query.source.scope-selection :as scopes]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.union-selection :as unions]
-   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
+   [datalevin.util :as u])
   (:import
    [java.util IdentityHashMap]))
 
@@ -91,11 +92,7 @@
     (control/cancel!
       (:control runtime)
       (control/reason (ex-data primary)))
-    (try
-      (close)
-      (catch Throwable secondary
-        (.addSuppressed ^Throwable primary secondary)))
-    (throw primary)))
+    (u/close-on-failure primary close)))
 
 (defn with-descriptors
   "Share accepted definitions across attempts, never sessions or plans.
@@ -146,9 +143,7 @@
                                 (try
                                   (cleanup)
                                   (catch Throwable e
-                                    (if-let [error @primary]
-                                      (.addSuppressed ^Throwable error e)
-                                      (vreset! primary e)))))
+                                    (u/record-failure! primary e))))
                               (reset! (:cleanup child) [])
                               (when-let [error @primary]
                                 (throw error)))))]

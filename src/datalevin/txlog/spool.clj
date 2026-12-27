@@ -2,7 +2,8 @@
   "Spillable pending bytes for atomic bulk WAL transactions. Scratch bytes are
   never replayed; commit appends them through the ordinary WAL insertion path."
   (:require
-   [datalevin.txlog.codec :as codec])
+   [datalevin.txlog.codec :as codec]
+   [datalevin.util :as u])
   (:import
    [datalevin.cpp UnsafeAccess]
    [java.io Closeable]
@@ -70,9 +71,7 @@
                     [StandardOpenOption/READ StandardOpenOption/WRITE
                      StandardOpenOption/DELETE_ON_CLOSE]))}
       (catch Throwable failure
-        (try (Files/deleteIfExists path)
-             (catch Throwable cleanup (.addSuppressed failure cleanup)))
-        (throw failure)))))
+        (u/close-on-failure failure #(Files/deleteIfExists path))))))
 
 (defn byte-count
   "Number of buffered row bytes, excluding the reserved header."

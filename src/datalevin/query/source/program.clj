@@ -26,7 +26,8 @@
    [datalevin.query.resolve :as resolve]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.arithmetic :as arithmetic]
-   [datalevin.query.source.common :refer [canonical canonical-columns]]
+   [datalevin.query.source.common
+    :refer [canonical canonical-columns input-seeds schedule-operations]]
    [datalevin.query.source.collection :as collection]
    [datalevin.query.source.contract :refer [by-variable]]
    [datalevin.query.source.control :as control]
@@ -57,7 +58,8 @@
    [datalevin.relation :as relation]
    [datalevin.rules :as rules]
    [datalevin.spill :as spill]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser Constant DefaultSrc FindColl FindRel FindScalar FindTuple
     Function Not Pattern Predicate RuleExpr SrcVar Variable]
@@ -73,11 +75,7 @@
                 error)]
     (control/cancel!
       (:control runtime) (control/reason (ex-data error)))
-    (try
-      ((:close compilation))
-      (catch Throwable secondary
-        (.addSuppressed ^Throwable error secondary)))
-    (throw error)))
+    (u/close-on-failure error (:close compilation))))
 
 (defn- child-id [branch] (if (map? branch) (:region-id branch) branch))
 
@@ -731,25 +729,11 @@
                                  sites)))]
               (loop [required #{}]
                 (check!)
-                (let [[known pending]
-                      (loop [known   (into required (keys (:bindings r)))
-                             pending operations]
-                        (check!)
-                        (if-let [ready (some
-                                         #(when (set/subset? (:requires %)
-                                                             known) %) pending)]
-                          (recur (into known (:columns ready))
-                                 (filterv #(not (identical? ready %)) pending))
-                          [known pending]))
-                      missing
-                      (set/difference (into #{} (mapcat :requires)
-                                            pending) known)
-                      roots (set/difference missing (into #{} (mapcat :columns)
-                                                          pending))
-                      next  (into required
-                                  (set/intersection (:input-vars r)
-                                                    (if (seq roots) roots
-                                                      missing)))]
+                (let [initial (into required (keys (:bindings r)))
+                      [_ pending missing]
+                      (schedule-operations check! initial operations)
+                      seeds   (input-seeds (:input-vars r) pending missing)
+                      next    (into required seeds)]
                   (if (= required next) required (recur next)))))))))
     {} (reverse (:regions compiled))))
 
@@ -2066,9 +2050,7 @@
                      (reset! (:cleanup child) [])
                      (doseq [f held]
                        (try (f) (catch Throwable e
-                                  (if-let [first-error @error]
-                                    (.addSuppressed ^Throwable first-error e)
-                                    (vreset! error e)))))
+                                  (u/record-failure! error e))))
                      (when-let [e @error] (throw e))))]
     (try
       (let [{:keys [runtime options deadline]}

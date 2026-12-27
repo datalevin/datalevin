@@ -36,11 +36,7 @@
       ((:write-message deps) skey
        {:type :authentication-ok :client-id client-id})
       (catch Throwable t
-        (try ((:remove-client deps) server client-id)
-             (catch Throwable cleanup-error
-               (when-not (identical? t cleanup-error)
-                 (.addSuppressed t cleanup-error))))
-        (throw t)))
+        (u/close-on-failure t #((:remove-client deps) server client-id))))
     (raise "Failed to authenticate" {})))
 
 (defn disconnect

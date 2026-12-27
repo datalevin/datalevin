@@ -189,7 +189,8 @@ def main():
             dataset = root / args.suite
             cache = os.environ.get("RDF_BENCH_CACHE", ".cache")
             subprocess.run([sys.executable, "-B", "prepare.py", args.suite,
-                            dataset, "--cache", cache], check=True,
+                            dataset, "--cache", cache, "--profile", "release"],
+                           check=True,
                            cwd=ROOT / "benchmarks" / "rdf-bench", timeout=900)
             base_inputs = next_inputs = [dataset, args.baseline]
         elif args.suite == "pokec":

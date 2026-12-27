@@ -126,11 +126,6 @@
               (pour tx-store datoms)
               (i/close-transact store)
               (catch Throwable failure
-                (try
-                  (i/abort-transact store)
-                  (catch Throwable abort-error
-                    (when-not (identical? failure abort-error)
-                      (.addSuppressed failure abort-error))))
-                (throw failure))))))
+                (u/close-on-failure failure #(i/abort-transact store)))))))
       store)
     (quick-fill store datoms)))

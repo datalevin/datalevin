@@ -119,10 +119,7 @@
                    (try
                      (f)
                      (catch Throwable t
-                       (if-let [primary @failure]
-                         (when-not (identical? primary t)
-                           (.addSuppressed ^Throwable primary t))
-                         (vreset! failure t)))))]
+                       (u/record-failure! failure t))))]
     (try
       (when-not (cl/disconnected? client)
         (close-request!))

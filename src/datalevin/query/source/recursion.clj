@@ -6,7 +6,8 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value]
-   [datalevin.rules.fixed-point :as fixed-point])
+   [datalevin.rules.fixed-point :as fixed-point]
+   [datalevin.util :as u])
   (:import
    [java.util IdentityHashMap]))
 
@@ -79,6 +80,4 @@
                           (:relations @kernel))
              :close close}
             (catch Throwable e
-              (try (close) (catch Throwable secondary
-                             (.addSuppressed e secondary)))
-              (throw e))))))))
+              (u/close-on-failure e close))))))))

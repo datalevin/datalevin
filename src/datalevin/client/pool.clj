@@ -11,7 +11,7 @@
   "Connection slot selection, waiters, and pool shutdown."
   (:require
    [datalevin.client.request :as cr]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
@@ -69,10 +69,7 @@
             (try
               (close-connection! conn)
               (catch Throwable t
-                (if-let [primary @failure]
-                  (when-not (identical? primary t)
-                    (.addSuppressed ^Throwable primary t))
-                  (vreset! failure t))))))
+                (u/record-failure! failure t)))))
         (.clear owners)
         (.remove preferred)
         (when-let [t @failure] (throw t))))))

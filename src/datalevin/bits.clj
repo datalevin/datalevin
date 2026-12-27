@@ -288,6 +288,19 @@
   [^ByteBuffer bf ^long post-v]
   (get-bytes bf (- (.remaining bf) post-v)))
 
+(defn freeze-to-bb!
+  "Freeze a value in the caller's Nippy cache and allowlist scope.
+  Nippy 3.9 reports buffer overflow as EOF. Restore the signal used for
+  buffer growth while preserving EOFs thrown by custom serializers."
+  [^ByteBuffer bb x]
+  (try
+    (nippy/freeze-to-bb! bb x)
+    (catch EOFException e
+      (if (some-> (.getMessage e)
+                  (.startsWith "ByteBuffer overflow while freezing:"))
+        (throw (doto (BufferOverflowException.) (.initCause e)))
+        (throw e)))))
+
 (defn serialize-bf
   "Serialize directly into a ByteBuffer using the same bytes as serialize.
   Preserves the caller's native-value context and isolates the value's cache."
@@ -295,20 +308,11 @@
   (when (instance? java.lang.Class x)
     (raise "Unfreezable type: java.lang.Class" {}))
   (let [allowlist (serialization-allowlist)]
-    (try
-      (nippy/with-cache
-        (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-          (nippy/freeze-to-bb! bb x)
-          (binding [nippy/*freeze-serializable-allowlist* allowlist]
-            (nippy/freeze-to-bb! bb x))))
-      (catch EOFException e
-        ;; Nippy 3.9 rolls back the position, but reports overflow as EOF.
-        ;; Storage callers need BufferOverflowException to grow value buffers
-        ;; or reject oversized keys. Preserve unrelated custom serializer EOFs.
-        (if (some-> (.getMessage e)
-                    (.startsWith "ByteBuffer overflow while freezing:"))
-          (throw (doto (BufferOverflowException.) (.initCause e)))
-          (throw e))))))
+    (nippy/with-cache
+      (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
+        (freeze-to-bb! bb x)
+        (binding [nippy/*freeze-serializable-allowlist* allowlist]
+          (freeze-to-bb! bb x))))))
 
 (defn- deserialize-bf*
   [^ByteBuffer bb]

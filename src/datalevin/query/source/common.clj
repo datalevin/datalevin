@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.source.common
   "Shared planning and reservation helpers for query sources."
   (:require
+   [clojure.set :as set]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :refer [fail!]]))
@@ -23,6 +24,27 @@
   "Return rule head symbols in argument order, required before free."
   [{{:keys [required free]} :vars}]
   (mapv :symbol (concat required free)))
+
+(defn schedule-operations
+  "Bind the columns of the first ready operation until no more can run.
+  Return [known pending missing], where missing contains the unbound
+  requirements of the pending operations."
+  [check! initial operations]
+  (loop [known   initial
+         pending operations]
+    (check!)
+    (if-let [ready (some #(when (set/subset? (:requires %) known) %) pending)]
+      (recur (into known (:columns ready))
+             (filterv #(not (identical? ready %)) pending))
+      [known pending (set/difference (into #{} (mapcat :requires) pending)
+                                     known)])))
+
+(defn input-seeds
+  "Prefer missing variables with no pending producer. If dependencies
+  form a cycle, allow any missing variable the caller can supply."
+  [available pending missing]
+  (let [roots (set/difference missing (into #{} (mapcat :columns) pending))]
+    (set/intersection available (if (seq roots) roots missing))))
 
 (defn optional-plan
   "Return nil only when a candidate declines during planning. Propagate

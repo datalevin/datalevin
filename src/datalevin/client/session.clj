@@ -17,7 +17,7 @@
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
    [datalevin.native-value :as nv]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Set]
    [java.util.concurrent ConcurrentHashMap]
@@ -341,10 +341,7 @@
     (doseq [cleanup cleanups]
       (try (cleanup)
            (catch Throwable t
-             (if-let [primary @failure]
-               (when-not (identical? primary t)
-                 (.addSuppressed ^Throwable primary t))
-               (vreset! failure t)))))
+             (u/record-failure! failure t))))
     (when-let [t @failure] (throw t))))
 
 (defn open-database!

@@ -22,6 +22,8 @@
 - [Datalog] join relations through a ready function binding before evaluating
   a predicate over their Cartesian product
   [#406](https://github.com/datalevin/datalevin/issues/406).
+- [Datalog] allow constants and scalar inputs to constrain function results
+  in rule calls [#408](https://github.com/datalevin/datalevin/issues/408).
 
 ### Changed
 - [Datalog] removed background sampler, collecting during txn instead.

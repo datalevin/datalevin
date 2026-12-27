@@ -338,10 +338,7 @@
                                (catch Throwable t
                                  (when (instance? InterruptedException t)
                                    (vreset! interrupted? true))
-                                 (if-let [^Throwable first-error @failure]
-                                   (when-not (identical? first-error t)
-                                     (.addSuppressed first-error t))
-                                   (vreset! failure t)))
+                                 (u/record-failure! failure t))
                                (finally
                                  ;; Carry executor-wait interrupts through the
                                  ;; rest of cleanup without cancelling storage

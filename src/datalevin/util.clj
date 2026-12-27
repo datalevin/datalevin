@@ -217,6 +217,28 @@
   [e]
   (take-while some? (iterate ex-cause e)))
 
+(defn suppress!
+  "Attach a secondary failure unless cleanup threw the primary itself."
+  [^Throwable primary ^Throwable secondary]
+  (when-not (identical? primary secondary)
+    (.addSuppressed primary secondary)))
+
+(defn record-failure!
+  "Keep the first failure in a caller-owned volatile and suppress later ones."
+  [failure t]
+  (if-let [primary @failure]
+    (suppress! primary t)
+    (vreset! failure t)))
+
+(defn close-on-failure
+  "Run close once, suppress any cleanup failure and rethrow the primary."
+  [^Throwable primary close]
+  (try
+    (close)
+    (catch Throwable secondary
+      (suppress! primary secondary)))
+  (throw primary))
+
 (defn connection-lost?
   "Whether `cause` itself, not one of its causes, reports a closed or broken
   socket."
