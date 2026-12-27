@@ -10,9 +10,8 @@
 (ns ^:no-doc datalevin.mcp.data
   "Read and write Datalog and KV data through the shared JSON API."
   (:require
-   [datalevin.json-api.shared :as shared]
    [datalevin.mcp.arguments :as arg]
-   [datalevin.mcp.resources :as resources]))
+   [datalevin.mcp.resources :as resources :refer [exec!]]))
 
 (defn- normalize-kv-tx
   [tx]
@@ -30,10 +29,7 @@
 
 (defn- ensure-kv-dbi-open!
   [state kv-handle dbi]
-  (shared/exec-request (:session-state @state)
-                       {"op"   "open-dbi"
-                        "args" {"kv" kv-handle
-                                "dbi-name" dbi}})
+  (exec! state "open-dbi" {"kv" kv-handle "dbi-name" dbi})
   nil)
 
 (defn- kv-typed-args
@@ -60,10 +56,7 @@
                      (assoc "ignore-key?" (not (arg/require-boolean
                                                  (get arguments "returnPair")
                                                  "returnPair"))))
-        result     (get (shared/exec-request (:session-state @state)
-                                             {"op"   "get-value"
-                                              "args" args})
-                        "result")]
+        result     (exec! state "get-value" args)]
     {"kv"     kv-id
      "dbi"    dbi
      "result" result}))
@@ -85,10 +78,7 @@
 
                      (contains? arguments "offset")
                      (assoc "offset" (get arguments "offset")))
-        result     (get (shared/exec-request (:session-state @state)
-                                             {"op"   "get-range"
-                                              "args" args})
-                        "result")]
+        result     (exec! state "get-range" args)]
     {"kv"     kv-id
      "dbi"    dbi
      "result" result}))
@@ -102,23 +92,10 @@
                      (arg/require-string (get arguments "dbi") "dbi"))
         _          (when dbi
                      (ensure-kv-dbi-open! state kv-handle* dbi))
-        args
-        (cond-> {"kv"  kv-handle*
-                 "txs" (normalize-kv-txs (get arguments "txs"))}
-          dbi
-          (assoc "dbi-name" dbi)
-
-          (contains? arguments "keyType")
-          (assoc "k-type" (arg/require-string (get arguments "keyType")
-                                              "keyType"))
-
-          (contains? arguments "valueType")
-          (assoc "v-type" (arg/require-string (get arguments "valueType")
-                                              "valueType")))
-        result     (get (shared/exec-request (:session-state @state)
-                                             {"op"   "transact-kv"
-                                              "args" args})
-                        "result")]
+        txs        (normalize-kv-txs (get arguments "txs"))
+        args       (cond-> {"kv" kv-handle* "txs" txs}
+                     dbi (assoc "dbi-name" dbi))
+        result     (exec! state "transact-kv" (kv-typed-args args arguments))]
     {"kv"     kv-id
      "result" (or result ":transacted")}))
 
@@ -131,136 +108,55 @@
                         (arg/require-vector (get arguments "inputs") "inputs"))
                       [])
         conn-handle (resources/database-handle state database-id)
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "q"
-                                               "args" {"conn"   conn-handle
-                                                       "query"  query
-                                                       "inputs" inputs}})
-                         "result")]
+        args        {"conn" conn-handle "query" query "inputs" inputs}]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "q" args)}))
 
-(defn- datoms-database
-  [state arguments]
+(defn- read-datoms
+  [state arguments op]
   (let [database-id (arg/require-string (get arguments "database") "database")
-        index       (arg/require-string (get arguments "index") "index")
-        conn-handle (resources/database-handle state database-id)
-        args        (cond-> {"conn"  conn-handle
-                             "index" index}
-                      (contains? arguments "c1")
-                      (assoc "c1" (arg/decode-datavalue (get arguments "c1")))
-
-                      (contains? arguments "c2")
-                      (assoc "c2" (arg/decode-datavalue (get arguments "c2")))
-
-                      (contains? arguments "c3")
-                      (assoc "c3" (arg/decode-datavalue (get arguments "c3")))
-
-                      (contains? arguments "limit")
-                      (assoc "limit" (get arguments "limit"))
-
-                      (contains? arguments "offset")
-                      (assoc "offset" (get arguments "offset")))
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "datoms"
-                                               "args" args})
-                         "result")]
+        index       (when (= op "datoms")
+                      (arg/require-string (get arguments "index") "index"))
+        handle      (resources/database-handle state database-id)
+        components  (if index ["c1" "c2" "c3"] ["e" "a" "v"])
+        decoded     (update-vals (select-keys arguments components)
+                                 arg/decode-datavalue)
+        args        (cond-> (assoc decoded "conn" handle)
+                      index (assoc "index" index)
+                      (not= op "count-datoms")
+                      (merge (select-keys arguments ["limit" "offset"])))]
     {"database" database-id
-     "result"   result}))
-
-(defn- search-datoms-database
-  [state arguments]
-  (let [database-id (arg/require-string (get arguments "database") "database")
-        conn-handle (resources/database-handle state database-id)
-        args        (cond-> {"conn" conn-handle}
-                      (contains? arguments "e")
-                      (assoc "e" (arg/decode-datavalue (get arguments "e")))
-
-                      (contains? arguments "a")
-                      (assoc "a" (arg/decode-datavalue (get arguments "a")))
-
-                      (contains? arguments "v")
-                      (assoc "v" (arg/decode-datavalue (get arguments "v")))
-
-                      (contains? arguments "limit")
-                      (assoc "limit" (get arguments "limit"))
-
-                      (contains? arguments "offset")
-                      (assoc "offset" (get arguments "offset")))
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "search-datoms"
-                                               "args" args})
-                         "result")]
-    {"database" database-id
-     "result"   result}))
-
-(defn- count-datoms-database
-  [state arguments]
-  (let [database-id (arg/require-string (get arguments "database") "database")
-        conn-handle (resources/database-handle state database-id)
-        args        (cond-> {"conn" conn-handle}
-                      (contains? arguments "e")
-                      (assoc "e" (arg/decode-datavalue (get arguments "e")))
-
-                      (contains? arguments "a")
-                      (assoc "a" (arg/decode-datavalue (get arguments "a")))
-
-                      (contains? arguments "v")
-                      (assoc "v" (arg/decode-datavalue (get arguments "v"))))
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "count-datoms"
-                                               "args" args})
-                         "result")]
-    {"database" database-id
-     "result"   result}))
+     "result"   (exec! state op args)}))
 
 (defn- pull-database
   [state arguments]
   (let [database-id (arg/require-string (get arguments "database") "database")
-        conn-handle (resources/database-handle state database-id)
-        result      (get (shared/exec-request
-                           (:session-state @state)
-                           {"op"   "pull"
-                            "args" {"conn"     conn-handle
-                                    "selector" (arg/decode-datavalue
-                                                 (get arguments "selector"))
-                                    "eid"      (arg/decode-datavalue
-                                                 (get arguments "eid"))}})
-                         "result")]
+        args        {"conn"     (resources/database-handle state database-id)
+                     "selector" (arg/decode-datavalue
+                                  (get arguments "selector"))
+                     "eid"      (arg/decode-datavalue (get arguments "eid"))}]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "pull" args)}))
 
 (defn- entity-database
   [state arguments]
   (let [database-id (arg/require-string (get arguments "database") "database")
-        conn-handle (resources/database-handle state database-id)
-        result      (get (shared/exec-request
-                           (:session-state @state)
-                           {"op"   "entity"
-                            "args" {"conn" conn-handle
-                                    "eid"  (arg/decode-datavalue
-                                             (get arguments "eid"))}})
-                         "result")]
+        args        {"conn" (resources/database-handle state database-id)
+                     "eid"  (arg/decode-datavalue (get arguments "eid"))}]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "entity" args)}))
 
 (defn- pull-many-database
   [state arguments]
   (let [database-id (arg/require-string (get arguments "database") "database")
-        conn-handle (resources/database-handle state database-id)
-        result      (get (shared/exec-request
-                           (:session-state @state)
-                           {"op"   "pull-many"
-                            "args" {"conn"     conn-handle
-                                    "selector" (arg/decode-datavalue
-                                                 (get arguments "selector"))
-                                    "eids"     (arg/decode-datavalue
-                                                 (arg/require-vector
-                                                   (get arguments "eids")
-                                                   "eids"))}})
-                         "result")]
+        args        {"conn"     (resources/database-handle state database-id)
+                     "selector" (arg/decode-datavalue
+                                  (get arguments "selector"))
+                     "eids"     (arg/decode-datavalue
+                                  (arg/require-vector (get arguments "eids")
+                                                      "eids"))}]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "pull-many" args)}))
 
 (defn- transact-database
   [state arguments]
@@ -272,40 +168,28 @@
                              "tx-data" (arg/decode-datavalue tx-data)}
                       (contains? arguments "txMeta")
                       (assoc "tx-meta" (arg/decode-datavalue
-                                         (get arguments "txMeta"))))
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "transact!"
-                                               "args" args})
-                         "result")]
+                                         (get arguments "txMeta"))))]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "transact!" args)}))
 
 (defn- fulltext-datoms-database
   [state arguments]
   (let [database-id (arg/require-string (get arguments "database") "database")
         conn-handle (resources/database-handle state database-id)
-        args        (cond-> {"conn"  conn-handle
-                             "query" (arg/require-string (get arguments "query")
-                                                     "query")}
-                      (contains? arguments "opts")
-                      (assoc "opts" (arg/decode-datavalue
-                                      (arg/require-map (get arguments "opts")
-                                                   "opts"))))
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "fulltext-datoms"
-                                               "args" args})
-                         "result")]
+        query       (arg/require-string (get arguments "query") "query")
+        args        (arg/with-opts {"conn" conn-handle "query" query}
+                                   arguments)]
     {"database" database-id
-     "result"   result}))
+     "result"   (exec! state "fulltext-datoms" args)}))
 
 (def handlers
   {"datalevin_kv_get"           kv-get
    "datalevin_kv_range"         kv-range
    "datalevin_kv_transact"      transact-kv-store
    "datalevin_query"            query-database
-   "datalevin_datoms"           datoms-database
-   "datalevin_search_datoms"    search-datoms-database
-   "datalevin_count_datoms"     count-datoms-database
+   "datalevin_datoms"           #(read-datoms %1 %2 "datoms")
+   "datalevin_search_datoms"    #(read-datoms %1 %2 "search-datoms")
+   "datalevin_count_datoms"     #(read-datoms %1 %2 "count-datoms")
    "datalevin_pull"             pull-database
    "datalevin_entity"           entity-database
    "datalevin_pull_many"        pull-many-database

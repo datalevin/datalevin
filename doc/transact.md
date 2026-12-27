@@ -36,6 +36,172 @@ LMDB suggests that:
 > by newer write transactions, thus the database can grow quickly. Write
 > transactions prevent other write transactions, since writes are serialized.
 
+## Read transactions
+
+An embedded query or pull reads one snapshot per database, including any
+nested reads on the same thread. Use `d/with-read-transaction` to extend
+that guarantee across several calls, even if another thread commits between
+them. The snapshot starts on entry. A connection or DB binds a DB that you
+can pass directly to Datalog reads. Application KV tables in the same
+database share that snapshot.
+
+Every part of a read must agree with the pinned revision. This includes
+the schema, the table catalog, cached results and synchronous index state.
+Schema changes invalidate cached results at commit. When a reader predates
+a change, it can still read the old data without publishing those results
+into the live cache.
+
+Query planning uses the same snapshot as execution. The optimizer can
+reuse a join plan for the same input revisions. If a worker cannot open
+a matching reader, the calling thread handles that work. To inspect the
+evidence and the selected physical plan, run
+`(d/explain {:evidence? true :run? true} query db)` inside the body.
+
+Full-text, vector and indexed-document searches use the snapshot with the
+default synchronous indexing mode. Domains configured with
+`:indexing-mode :async` remain eventually consistent. Their matches can
+lag behind the snapshot or reflect a later update. Reading an entity
+returned by a search still uses the pinned snapshot.
+
+If the live vector graph has changed, the first synchronous vector search
+rebuilds a private graph from the snapshot's checkpoint and later changes.
+Subsequent searches in the same transaction can reuse it. Full-text search
+can rebuild its document and term tables from the snapshot when the live
+tables have changed or the search uses custom callbacks. Indexed-document
+searches can also rebuild document references and paths from the snapshot.
+Keep transactions short to release these resources and let LMDB reclaim old
+pages.
+
+```clojure
+;; Open the application table once, before reading.
+(d/open-dbi (d/datalog-kv conn) "app-state")
+
+(d/with-read-transaction [db conn]
+  {:total (d/q '[:find (sum ?v) . :where [_ :balance ?v]] db)
+   :first-account (d/pull db [:balance] 1)
+   :revision (d/get-value (d/datalog-kv db) "app-state" :revision)})
+```
+
+For a standalone KV store, pass its handle. The binding is then a KV handle.
+Previously created tables are available on the first read after reopening
+the store. A single `d/sample-kv` call counts entries and reads the selected
+positions on one snapshot, even outside an explicit read transaction.
+
+```clojure
+(d/with-read-transaction [view kv]
+  [(d/get-value view "accounts" 1)
+   (d/get-value view "accounts" 2)])
+```
+
+For a callback, use `(d/with-read-transaction-fn source f)`. Java offers
+`withReadTransaction` on both `Connection` and `KV`, with corresponding
+static methods on `Datalevin`. The Java callback receives a borrowed handle
+for the calling thread. It closes automatically when the callback exits.
+Use the original connection or KV handle for work on another thread.
+
+```java
+Object balance = conn.withReadTransaction(view ->
+    view.query("[:find ?v . :where [1 :balance ?v]]"));
+Object revision = kv.withReadTransaction(view ->
+    view.getValue("app-state", "revision"));
+```
+
+These examples open separate snapshots. To combine Datalog and KV reads
+in one Java callback, use `view.datalogKV()` on the connection view.
+The returned KV handle belongs to the callback thread and closes with
+the connection view, even if the callback throws.
+
+Nested reads in the same environment reuse the snapshot. The body runs on
+the calling thread and releases its reader on return or exception. Create
+and access lazy entities inside the body, and finish consuming cursors there.
+Use `with-open` to release a `d/range-seq` promptly. Each read scope closes
+any remaining ranges opened in its environment, including on exceptions.
+Returning a Clojure DB or KV handle does not retain the snapshot.
+
+In Clojure, reads you dispatch to another thread with `future`, `pmap` or
+`core.async` do not inherit the snapshot. They can see newer commits without
+warning, even if you wait for them inside the body. Remote requests on those
+threads borrow a separate pooled connection. To process data in parallel
+from one revision, realize the results on the calling thread first, then
+pass the values to workers.
+
+Other threads can continue writing. Dropping a DBI requires exclusive access
+to the database catalog. Ordinary queries and explicit read transactions in
+the same environment can both hold the catalog lock, even when they read a
+different DBI. If `d/drop-dbi` fails with `:transaction/active-readers`,
+retry after the readers finish.
+
+Run `d/copy` outside the read transaction. A backup opens its own snapshot.
+Both regular and compact copies fail with `:transaction/unsupported-copy`
+inside a read transaction.
+
+To read staged writes, pass the view from `d/with-transaction` or
+`d/with-transaction-kv`. Writes to the same environment fail with
+`:transaction/read-only`. This includes buffering documents for a later
+commit, submitting asynchronous writes, re-indexing, processing index jobs,
+rotating WAL snapshots and deleting WAL segments. In embedded mode a WAL GC
+dry run is allowed. Embedded WAL reads, diagnostics and file listings can
+reflect changes made after the reader opened.
+
+### Lazy KV ranges
+
+An embedded `d/range-seq` holds one reader until you close the range, so
+every page sees the same snapshot. A remote `d/range-seq` fetches pages in
+separate requests. Outside a transaction, a commit between requests can
+make later pages reflect a newer revision.
+
+For a consistent remote scan, open and consume the range inside the same
+`d/with-read-transaction` body. This example returns the realized rows so
+you can use them after the transaction ends.
+
+```clojure
+(d/with-read-transaction [view kv]
+  (with-open [^java.lang.AutoCloseable rows
+              (d/range-seq view "accounts" [:all])]
+    (vec (seq rows))))
+```
+
+### Remote read transactions
+
+The same examples work with a remote connection or KV store. The server
+pins its reader before the callback starts. Use the same client and database
+throughout the callback. A connection and its `d/datalog-kv` handle share
+the snapshot, including prepared reads and successive pages of a range.
+An independently opened client has its own view, even for the same URI.
+If a query joins multiple databases, open a read transaction for each one
+whose revision must remain stable. Each snapshot starts separately.
+The client bypasses its ordinary read caches for the duration of the scope.
+
+Read transaction logs, commit markers, watermarks, replica status and
+snapshot or retention metadata outside the remote read transaction. These
+commands consult live files or server state. The client and server reject
+them inside the scope with `:transaction/read-only`. For an HA read with
+a minimum LSN, obtain that position before opening the reader.
+
+Each outer read reserves one pooled connection and one server transaction
+slot. Nested reads on the same client and database reuse both. Size the pool
+for simultaneous callbacks and any other requests they wait for. New clients
+can attach to a running database with the default server configuration and
+continue reading and writing. Opens that supply a schema or server options,
+activate a runtime, or require recovery can wait for active readers. Complete
+those opens before entering the callback.
+
+The server releases the reader on close or disconnect. The default maximum
+lifetime is 60 seconds, configurable with `:read-transaction-timeout-ms`.
+
+On consensus HA databases, ordinary reads use the leader. Pass a positive
+WAL position in `[db conn {:ha-min-lsn n}]` to allow a confirmed snapshot
+on the selected endpoint, including a synchronized follower. See
+[reading from a follower](ha.md#reading-from-a-follower).
+
+The client can renew an expired session before the callback starts.
+After opening, it stays on one server and socket. If the connection breaks
+or the reader expires, the transaction fails with
+`:transaction/snapshot-lost`. The client never replays the callback. Retry
+the whole operation only if its application effects are safe to repeat.
+Upgrade the server before using this API. An older server rejects the open
+before the callback starts.
+
 ## Empty and unchanged Datalog transactions
 
 A successful Datalog transaction consumes a transaction ID even when its report

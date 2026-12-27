@@ -93,8 +93,8 @@
           include-stop?    (dtlv-bool (.-include-stop? ctx))
           sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          k                (.key cur)
-          v                (.val cur)
+          k                (.iteratorKey cur)
+          v                (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_key_iter.)]
       (Util/checkRc
@@ -109,19 +109,18 @@
         AutoCloseable
         (close [_] (DTLV/dtlv_key_iter_destroy iter))))))
 
-(deftype KeySampleIterable [lmdb
-                            db
+(deftype KeySampleIterable [db
                             ^longs indices
                             ^Cursor cur
                             rtx
-                            ^RangeContext ctx]
+                            ^RangeContext ctx
+                            ^BufVal k
+                            ^BufVal v]
   Iterable
   (iterator
     [_]
     (let [sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          k                (.key cur)
-          v                (.val cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_key_rank_sample_iter.)
           samples          (alength indices)]
@@ -161,8 +160,8 @@
           include-stop-val?  (dtlv-bool (.-include-stop? vctx))
           sv                 (dtlv-val (.-start-bf vctx))
           ev                 (dtlv-val (.-stop-bf vctx))
-          k                  (.key cur)
-          v                  (.val cur)
+          k                  (.iteratorKey cur)
+          v                  (.iteratorVal cur)
           value-compressor   (dbi-value-codec db)
           iter               (DTLV$dtlv_list_iter.)]
       (Util/checkRc
@@ -179,19 +178,18 @@
         AutoCloseable
         (close [_] (DTLV/dtlv_list_iter_destroy iter))))))
 
-(deftype ListSampleIterable [lmdb
-                             db
+(deftype ListSampleIterable [db
                              ^longs indices
                              ^Cursor cur
                              rtx
-                             ^RangeContext ctx]
+                             ^RangeContext ctx
+                             ^BufVal k
+                             ^BufVal v]
   Iterable
   (iterator
     [_]
     (let [sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          k                (.key cur)
-          v                (.val cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_list_rank_sample_iter.)
           samples          (alength indices)]
@@ -222,22 +220,15 @@
           include-stop?    (dtlv-bool (.-include-stop? ctx))
           sk               (dtlv-val (.-start-bf ctx))
           ek               (dtlv-val (.-stop-bf ctx))
-          ;; Decoding a giant value can issue a nested read on the same
-          ;; transaction. Keep cursor outputs separate from its scratch buffers.
-          k                (BufVal. 0)
-          v                (BufVal. 0)
+          k                (.iteratorKey cur)
+          v                (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_list_key_range_full_val_iter.)
           borrowed         (->KV k v (dbi-key-codec db) value-compressor rtx)]
-      (try
-        (Util/checkRc
-          (DTLV/dtlv_list_key_range_full_val_iter_create
-            iter (.ptr cur) (.ptr k) (.ptr v)
-            ^int include-start? ^int include-stop? sk ek))
-        (catch Throwable e
-          (.close v)
-          (.close k)
-          (throw e)))
+      (Util/checkRc
+        (DTLV/dtlv_list_key_range_full_val_iter_create
+          iter (.ptr cur) (.ptr k) (.ptr v)
+          ^int include-start? ^int include-stop? sk ek))
       (reify
         Iterator
         (hasNext [_]
@@ -249,9 +240,7 @@
 
         AutoCloseable
         (close [_]
-          (try
-            (DTLV/dtlv_list_key_range_full_val_iter_destroy iter)
-            (finally (.close v) (.close k))))))))
+          (DTLV/dtlv_list_key_range_full_val_iter_destroy iter))))))
 
 (deftype ListFullValIterable [lmdb
                               db
@@ -260,8 +249,8 @@
   IListRandKeyValIterable
   (val-iterator
     [_]
-    (let [^BufVal k        (.key cur)
-          ^BufVal v        (.val cur)
+    (let [^BufVal k        (.iteratorKey cur)
+          ^BufVal v        (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
           iter             (DTLV$dtlv_list_val_full_iter.)]
       (Util/checkRc

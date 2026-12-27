@@ -12,7 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
-   [datalevin.util :as u :refer [raise]])
+   [datalevin.util :as u])
   (:import
    [java.util.concurrent TimeUnit]))
 
@@ -20,14 +20,9 @@
 (def ^:private lease-suffix "/lease")
 (def ^:private membership-hash-suffix "/ha/v2/membership-hash")
 
-
 (defn- require-non-blank-string
   [x where]
-  (when-not (u/non-blank-string? x)
-    (raise "HA value must be a non-blank string"
-           {:error :ha/validation
-            :where where
-            :value x}))
+  (hu/require-non-blank-string! x where :ha/validation "HA value")
   x)
 
 (defn lease-key
@@ -131,11 +126,6 @@
                        c/*ha-write-admission-lease-margin-ms*
                        0)))))
 
-(defn ha-write-admission-lease-margin-nanos
-  [m]
-  (.toNanos TimeUnit/MILLISECONDS
-            (ha-write-admission-lease-margin-ms m)))
-
 (defn ha-clock-skew-budget-ms
   ^long [m]
   (long (max 0
@@ -151,8 +141,7 @@
         (let [lease-until-ms (long lease-until-ms)
               skew-budget-ms (ha-clock-skew-budget-ms m)]
           (>= (long now-ms)
-              (hu/saturated-long-add lease-until-ms
-                                     skew-budget-ms))))))
+              (u/saturating-add lease-until-ms skew-budget-ms))))))
 
 (defn ha-renew-timeout-ms
   ^long [m now-ms now-nanos]

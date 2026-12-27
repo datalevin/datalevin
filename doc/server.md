@@ -209,9 +209,10 @@ stops the server; restarting requires a new instance.
 
 `create` accepts these execution limits:
 
-* `:transaction-threads`: maximum simultaneous explicit transactions. Default
-  four times the CPU count, bounded between 16 and 128. Further transaction
-  opens are rejected immediately when this limit is reached.
+* `:transaction-threads` limits simultaneous explicit read and write
+  transactions together. The default is four times the CPU count, bounded
+  between 16 and 128. The server rejects further transaction opens immediately
+  when this limit is reached.
 * `:background-threads`: maximum simultaneous HA and replica background tasks,
   with the same default. Allow capacity for all configured tasks.
 * `:migration-threads` limits simultaneous database migrations when restoring
@@ -227,7 +228,9 @@ accepted for compatibility but has no effect.
 
 Exhausted transaction capacity and expired write-access waits return
 `:error :server/busy` with `:retryable? true` before the operation executes.
-The client automatically retries these responses, including without HA, with
+When opening a [read transaction](transact.md#remote-read-transactions), the
+client reports a capacity rejection immediately without running the callback.
+For writes, the client retries these responses, including without HA, with
 exponential backoff from 25 ms up to 200 ms. Retries share the request's
 `:time-out` budget and release the pooled connection between attempts.
 Other connections, including transaction commit and abort, continue independently.
@@ -744,6 +747,7 @@ through `server/create` or the corresponding CLI flags:
 | `:max-message-size` / `--max-message-size` | `67108864` | Maximum received payload bytes, both on the wire and after decompression, excluding the five-byte frame header. |
 | `:authentication-timeout-ms` / `--authentication-timeout-ms` | `10000` | Absolute time from acceptance to authentication. Anonymous traffic does not extend it. |
 | `:read-timeout-ms` / `--read-timeout-ms` | `60000` | Time to receive each complete message, including waiting for its first byte except between requests in an active explicit transaction. Partial progress does not extend it. |
+| `:read-transaction-timeout-ms` / `--read-transaction-timeout-ms` | `60000` | Total lifetime of a remote read transaction, including idle time and all requests. |
 | `:write-timeout-ms` / `--write-timeout-ms` | `60000` | Time to send a complete response, including bulk transfers. Partial progress does not extend it. |
 
 All values must be positive 32-bit integers; `:max-message-size` must also leave

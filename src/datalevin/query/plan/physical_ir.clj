@@ -11,7 +11,10 @@
   "Typed query-local programs and physical pipelines. Slot numbers are
   logical until the runtime borrows the input columns."
   (:require
+   [datalevin.query.plan.alternative-ir :as alternative]
+   [datalevin.query.plan.direct-ir :as direct]
    [datalevin.query.plan.index-ir :as index]
+   [datalevin.query.plan.root-ir :as root]
    [datalevin.query.shape :as shape])
   (:import
    [datalevin.cpp ColumnInput]
@@ -56,13 +59,25 @@
         [(if (= :long (first left) (first right)) :long :double)
          op left right]))))
 
-(defn- lower [env forms]
+(defn- substring [env [op v start end :as form]]
+  (when (and (= 'subs op)
+             (<= 3 (count form) 4)
+             (= :string (first (get env v)))
+             (int? start)
+             (<= 0 (long start) Integer/MAX_VALUE)
+             (or (= 3 (count form))
+                 (and (int? end)
+                      (<= (long start) (long end) Integer/MAX_VALUE))))
+    [:string :subs (nth (get env v) 2) [start end]]))
+
+(defn- lower [env forms scalar?]
   (loop [env   env
          forms (seq forms)
          ops   []]
     (if-let [[out index [op & args :as call]] (first forms)]
       (if out
-        (when-let [expr (expression env call)]
+        (when-let [expr (or (expression env call)
+                            (when scalar? (substring env call)))]
           (recur (assoc env out [(first expr) :slot index])
                  (next forms) (conj ops [:store index expr])))
         (when (and (comparisons op)
@@ -111,7 +126,7 @@
                                (when-let [kind (get types sym)]
                                  [sym [kind :slot index]])))
                     columns)]
-      (when-let [ops (lower env forms)]
+      (when-let [ops (lower env forms (nil? plan))]
         (let [used   (into #{} (filter symbol?)
                            (tree-seq sequential? seq forms))
               adds   (updates env ops plan)
@@ -737,6 +752,17 @@
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
   (case (:op input)
+    (:unique-lookup :entity-lookup :value-lookup :bound-projection :bound-keys
+     :ranked-relation :ordered-witnesses :ordered-index)
+    (direct/analyze plan)
+    (:empty :merged-datoms :native-components :posting-input
+     :entity-rows :edge-relations :neighbor-rows
+     :reference-domain)
+    (when (or (nil? (:columns plan))
+              (= :reference-counts (:kernel (analyze (:columns plan)))))
+      (root/analyze plan))
+    (:access-rows :entity-branches :join-prefix :pending-clauses)
+    (alternative/analyze plan)
     (:ave-scan :eav-point :entity-domain :tuple-input) (index/analyze plan)
     :rule-input (analyze-rule plan)
     :batch-input

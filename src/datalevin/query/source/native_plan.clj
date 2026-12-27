@@ -12,14 +12,14 @@
   region. The native planner and storage scan driver remain authoritative."
   (:require
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.plan-build :as plan-build]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.range :as query-range]
    [datalevin.query.plan :as plan]
    [datalevin.query.resolve :as resolve]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.native :as native]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.storage.scan :as scans])
   (:import
@@ -29,10 +29,6 @@
    [datalevin.utl QueryKey QueryKey$KeySet]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn- unsupported! [] (fail! :query-source/unsupported :planning))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :native-view)))
 
 (defn- private-variable
   [prefix variables check!]
@@ -216,8 +212,7 @@
                          (not (symbol? bound))
                          (some? physical)
                          (or (= '= operator)
-                             (#{:db.type/long :db.type/ref :db.type/float
-                                :db.type/double :db.type/instant}
+                             (query-range/exact-inequality-range?
                                (:db/valueType props))))
                 {:variables (cond-> [v]
                               (instance? Variable term) (conj (:symbol term)))
@@ -406,10 +401,11 @@
   (let [snapshot        (get snapshots (.-store ^DB database))
 
         _               (native/check-view! (:control runtime) snapshot)
-        token           (rt/charge!
-                          runtime (mapv :variable columns)
-                          (+ 16384 (* 1024 (count core-clauses))) 1)
-        _               (rt/own! runtime #(control/release! token))
+        _               (rt/retain!
+                          runtime
+                          (rt/charge!
+                            runtime (mapv :variable columns)
+                            (+ 16384 (* 1024 (count core-clauses))) 1))
 
         [e attribute v] (:pattern node)
 
@@ -431,12 +427,12 @@
         ;; Reuse the native planner's pure single-pattern emitter. Mutable
         ;; Store metadata, global plan caches and installed access methods
         ;; cannot change this plan after its schema was captured in the view.
-        init            (plan-build/initialization-step
+        init            (scan/initialization-step
                           entity (:value attribute) value-var)
-        lookup          (plan-build/entity-lookup-step
+        lookup          (scan/entity-lookup-step
                           entity (:value attribute) value-var)
         value-lookup    (when value-var
-                          (plan-build/value-lookup-step
+                          (scan/value-lookup-step
                             entity (:value attribute) value-var))
         constraints     (predicate-constraints
                           node core-clauses
@@ -514,7 +510,8 @@
                                result (join! left right)]
                            (ensure!
                              (= output-cols
-                                (mapv key (sort-by val (:attrs result)))))
+                                (mapv key (sort-by val (:attrs result))))
+                             :native-view)
                            (:tuples result)))))))))
            ;; An independent mapped producer can bound this read before
            ;; decoding.

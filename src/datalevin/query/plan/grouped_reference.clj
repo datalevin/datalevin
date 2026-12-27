@@ -22,7 +22,7 @@
    [datalevin.scan :as scan]
    [datalevin.storage :as storage]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
    [datalevin.storage.scan :as index-scan])
   (:import
    [datalevin.db DB]
@@ -39,9 +39,6 @@
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:private ^:const batch-size 16384)
-(def ^:private ^:const ranges-per-reader 16)
-(def ^:private ^:const sample-size 128)
-(def ^:private all-values [[:closed c/v0] [:closed c/vmax]])
 
 (defn- date-ids ^Roaring64Bitmap [lmdb {:keys [db/aid db/valueType]} window]
   (let [ids     (Roaring64Bitmap.)
@@ -123,9 +120,8 @@
 
 (defn- posting-work
   [{:keys [database lmdb reference ref-attr]} ^Roaring64Bitmap ids
-   {:keys [window root-keys reference-rows]}]
+   {:keys [window root-keys reference-rows]} ^long n]
   (let [rows  (long reference-rows)
-        n     (min rows sample-size)
         ranks (long-array
                 (map #(range-cut 0 rows (inc (* 2 (long %))) (* 2 n))
                      (range n)))
@@ -154,24 +150,9 @@
       [0.0 0.0])))
 
 (defn- choose-access [plan ^Roaring64Bitmap ids]
-  (let [n           (.getLongCardinality ids)
-        full        {:window all-values :root-keys (:root-keys plan)
-                     :reference-rows (:reference-rows plan)}
-        bounded     (bounded-scan-range plan ids)
-        optimistic  (optimizer/scan-costs full bounded n 0.0 0.0)]
-    (if (or (zero? n)
-            (zero? (long (:reference-rows plan)))
-            (<= (double (:lookup-upper-bound optimistic))
-                (double (:scan optimistic))))
-      [(assoc optimistic :access :lookup :scan-lower-bound? true)]
-      (let [sampled (or bounded full)
-            [keys postings samples]
-            (posting-work plan ids sampled)
-            costs   (optimizer/scan-costs full bounded n keys postings)]
-        [(assoc costs :estimated-live-keys keys :estimated-postings postings
-                :access (if (< (double (:scan costs)) (double (:lookup costs)))
-                          :scan :lookup))
-         (when (= sampled (:scan-range costs)) samples)]))))
+  (optimizer/choose-access plan (.getLongCardinality ids)
+                           #(bounded-scan-range plan ids)
+                           #(posting-work plan ids %1 %2)))
 
 (defn- read-batches [database schema attr more? next-row consume!]
   (let [attrs  [[attr {:skip? false :cache-eids? false}]]
@@ -336,9 +317,7 @@
         workers (long (:scan-workers choice))
         split?  (and ordered?
                      (< 1 workers))
-        n       (if split?
-                  (min rows (* workers ranges-per-reader))
-                  workers)
+        n       (optimizer/partition-count plan choice)
         ranks   (long-array (map #(range-cut 0 rows (long %) n) (range 1 n)))
         cuts    (sample-refs lmdb reference window ranks)
         ranges  (half-open-ranges window cuts)]
@@ -403,7 +382,7 @@
 (defn- build-input
   "Use the shared observation and admission policy. Only start a scan if
   the entire date population can fit, including explicit sparse IDs."
-  [pool store {:keys [lmdb schema-revision columns]} snapshot population]
+  [pool store {:keys [lmdb stamp columns]} snapshot population]
   (let [{:keys [workers aids scan-columns]} columns
         ranges (index-scan/entity-ranges lmdb workers)
         read!  (fn [projection bounds]
@@ -414,7 +393,7 @@
                      (fn [interval consume ids?]
                        (index-scan/fold-entity-rows
                          lmdb aids scan-columns row consume parallel/check!
-                         schema-revision ids? nil interval)))))
+                         (:schema-revision stamp) ids? nil interval)))))
         run    (fn [projection]
                  (when projection
                    (parallel/map-read lmdb snapshot (partial read! projection)
@@ -475,14 +454,12 @@
 (defn execute
   "Aggregate within the caller's read snapshot. A schema change invalidates
    the cardinality proof and requests the conventional replan."
-  [context {:keys [lmdb schema-revision] :as plan}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (= (long schema-revision) (metadata/schema-revision lmdb))
-        (when-let [{:keys [grouped summary]}
-                   (binding [storage/*parallel-list-scan?* false]
-                     (group-input plan (parallel/snapshot-id rtx)))]
-          (assoc context :rels [] :late-clauses []
-                 :fused-aggregation grouped
-                 :fused-aggregation-plan summary)))
-      (finally (i/return-rtx lmdb rtx)))))
+  [context {:keys [lmdb stamp] :as plan}]
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (when (view/current? stamp lmdb)
+      (when-let [{:keys [grouped summary]}
+                 (binding [storage/*parallel-list-scan?* false]
+                   (group-input plan (parallel/snapshot-id rtx)))]
+        (assoc context :rels [] :late-clauses []
+               :fused-aggregation grouped
+               :fused-aggregation-plan summary)))))

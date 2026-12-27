@@ -29,50 +29,62 @@
                    (map :symbol))]
      (r/relation! (zipmap vars (range)) (FastList.) deadline))))
 
+(defn check-tuple-value!
+  "Validate a single row against its tuple binding before projection."
+  [binding value ^long width]
+  (let [array? (u/array? value)
+        tuple? (or array? (u/seqable? value))]
+    (when-not (and tuple?
+                   (<= width (count value)))
+      (let [source (dp/source binding)
+            data   {:error :query/binding :value value :binding source}]
+        (if tuple?
+          (raise "Not enough elements in a collection "
+                 (if array? (vec value) value) " to bind tuple " source data)
+          (raise "Cannot bind value " value " to tuple " source data))))))
+
+(def ^:private objects-class (class (object-array 0)))
+
+(defn- reusable-rows?
+  "Only a list of full-width object arrays can back a relation directly."
+  [binding ^List tuples ^long width]
+  (let [size (.size tuples)]
+    (loop [i 0]
+      (if (== i size)
+        true
+        (let [row (.get tuples i)]
+          (when (instance? objects-class row)
+            (check-tuple-value! binding row width)
+            (recur (inc i))))))))
+
 (defn tuple-list->rel
   "Convert function-result rows to a relation. Materialize sequential lists
-  once before indexing; aggregate subqueries commonly return lazy sequences."
+  once before indexing. Aggregate subqueries commonly return lazy sequences."
   [binding ^List tuples
    {:keys [attrs source-attrs needed source-width output-width]} deadline]
   (let [^List tuples (if (instance? RandomAccess tuples) tuples (vec tuples))
         size         (.size tuples)
+        item-binding (:binding binding)
         source-width (long source-width)
         output-width (long output-width)]
-    (if (zero? size)
+    (cond
+      (zero? size)
       (empty-rel binding deadline)
-      (let [t0 (.get tuples 0)]
-        (if (u/array? t0)
-          (let [^objects t0 t0]
-            (when (< (alength t0) source-width)
-              (raise "Not enough elements in a collection " tuples
-                     " to bind tuple " (dp/source binding)
-                     {:error   :query/binding
-                      :value   tuples
-                      :binding (dp/source binding)}))
-            (r/relation! source-attrs tuples deadline))
-          (let [^ints src-idxs
-                (or needed (int-array (range source-width)))
-                res (FastList. size)]
-            (dotimes [i size]
-              (let [row (.get tuples i)]
-                (when-not (u/seqable? row)
-                  (raise "Cannot bind value " row " to tuple "
-                         (dp/source (:binding binding))
-                         {:error   :query/binding
-                          :value   row
-                          :binding (dp/source (:binding binding))}))
-                (when (< (count row) source-width)
-                  (raise "Not enough elements in a collection " row
-                         " to bind tuple "
-                         (dp/source (:binding binding))
-                         {:error   :query/binding
-                          :value   row
-                          :binding (dp/source (:binding binding))}))
-                (let [tuple (object-array output-width)]
-                  (dotimes [j output-width]
-                    (aset tuple j (nth row (aget src-idxs j))))
-                  (.add res tuple))))
-            (r/relation! attrs res deadline)))))))
+
+      (reusable-rows? item-binding tuples source-width)
+      (r/relation! source-attrs tuples deadline)
+
+      :else
+      (let [^ints src-idxs (or needed (int-array (range source-width)))
+            res            (FastList. size)]
+        (dotimes [i size]
+          (let [row (.get tuples i)]
+            (check-tuple-value! item-binding row source-width)
+            (let [tuple (object-array output-width)]
+              (dotimes [j output-width]
+                (aset tuple j (nth row (aget src-idxs j))))
+              (.add res tuple))))
+        (r/relation! attrs res deadline)))))
 
 (defn attach-needed-meta
   "Attach :tuple-needed metadata to resolved arguments, or append a metadata
@@ -195,16 +207,7 @@
       (let [^objects tuple (.get tuples i)
             value          (tuple-fn tuple)]
         (when-not (nil? value)
-          (when-not (u/seqable? value)
-            (raise "Cannot bind value " value " to tuple "
-                   (dp/source binding)
-                   {:error :query/binding, :value value,
-                    :binding (dp/source binding)}))
-          (when (< (count value) source-width)
-            (raise "Not enough elements in a collection " value
-                   " to bind tuple " (dp/source binding)
-                   {:error :query/binding, :value value,
-                    :binding (dp/source binding)}))
+          (check-tuple-value! binding value source-width)
           (append-flat-tuple-product! res tuple value product-plan))))
     (r/with-unique-keys-from
       (r/relation! (aget ^objects product-plan 0) res) production)))

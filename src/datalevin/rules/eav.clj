@@ -14,7 +14,8 @@
    [datalevin.db :as db]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
-   [datalevin.rules.clause :refer [rule-call?]])
+   [datalevin.rules.clause :refer [rule-call?]]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl ArrayUtil]
    [datalevin.db DB]
@@ -183,17 +184,11 @@
   [^HashMap groups ^objects tuple ^ints tuple-idxs ^objects scratch lookup]
   (case (alength tuple-idxs)
     0
-    (or (.get groups empty-group-key)
-        (let [values (HashSet.)]
-          (.put groups empty-group-key values)
-          values))
+    (u/get-or-put! groups empty-group-key (HashSet.))
 
     1
     (let [key (aget tuple (aget tuple-idxs 0))]
-      (or (.get groups key)
-          (let [values (HashSet.)]
-            (.put groups key values)
-            values)))
+      (u/get-or-put! groups key (HashSet.)))
 
     (do
       (dotimes [i (alength tuple-idxs)]

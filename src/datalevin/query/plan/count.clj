@@ -16,11 +16,11 @@
    [datalevin.query.optimizer.count :as optimizer]
    [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.plan.terminal :as terminal]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util BitSet List]
-   [java.util.concurrent Callable ExecutorService Future]
    [org.eclipse.collections.api.iterator LongIterator]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
@@ -198,8 +198,9 @@
       0 step-execute-pipe)))
 
 (defn- execute-factored
-  [database {:keys [prefix branches]} execute-steps step-execute-pipe]
-  (let [branches (sort-by #(if (= :hash (:access %)) 0 1) branches)
+  [database plan execute-steps step-execute-pipe]
+  (let [{:keys [prefix branches]} (optimizer/bind-posting-samples database plan)
+        branches (sort-by #(if (= :hash (:access %)) 0 1) branches)
         single?  (= 1 (count branches))
         prepared (volatile! nil)]
     (pipeline/reduce-step-batches
@@ -264,12 +265,7 @@
 
 (defn- run-builds
   [jobs]
-  (let [bindings (get-thread-bindings)
-        results  (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
-                             (mapv (fn [job]
-                                     ^Callable #(with-bindings bindings (job)))
-                                   jobs))]
-    (mapv #(.get ^Future %) results)))
+  (snapshot/map-tasks (pipeline/get-pipe-thread-pool) (fn [job] (job)) jobs))
 
 (defn- anchored-inputs
   [database {:keys [steps branches]} scan]
@@ -297,7 +293,8 @@
 (defn execute-anchored
   "Build independent branch counts and weight each anchor tuple by its matches."
   ^long [database plan step-execute]
-  (let [scan    (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+  (let [plan    (optimizer/bind-posting-samples database plan)
+        scan    (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
         [^List rows ^objects counts ^ints indexes]
         (anchored-inputs database plan scan)
         matches (long-array (alength counts))
@@ -343,25 +340,24 @@
 
 (defn execute-bridge
   "Count both sides and weight each qualifying connecting row by its matches."
-  ^long [database {:keys [sides directions]} step-execute]
-  (let [scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+  ^long [database plan step-execute]
+  (let [{:keys [sides directions]}
+        (optimizer/bind-posting-samples database plan)
+        scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
         [^LongLongHashMap left ^LongLongHashMap right :as counts]
         (run-builds (mapv (fn [side] #(side-counts database side scan)) sides))]
     (if (or (.isEmpty left) (.isEmpty right))
       0
-      (let [[left-keys right-keys :as domains] (mapv count-keys counts)
-            [left-access right-access]         directions
-            index
-            (if (<= (optimizer/probe-work database left-access left-keys)
-                    (optimizer/probe-work database right-access right-keys))
-              0 1)
-            ^LongLongHashMap input             (counts index)
-            ^LongLongHashMap output            (counts (- 1 index))
+      (let [domains                 (mapv count-keys counts)
+            index                   (optimizer/bridge-direction
+                                      database directions domains)
+            ^LongLongHashMap input  (counts index)
+            ^LongLongHashMap output (counts (- 1 index))
             ;; The posting supplies the probe key and entity ID. The EAV
             ;; checks append the opposite key for each surviving entity.
             ^List rows
             (checked-postings database (directions index) (domains index))
-            n                                  (long (if rows (.size rows) 0))]
+            n                       (long (if rows (.size rows) 0))]
         (loop [i     0
                total 0]
           (if (< i n)

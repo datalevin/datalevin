@@ -13,6 +13,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]
    [datalevin.query.group :as group]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -49,30 +50,19 @@
   (-keyed-stats [sink])
   (-keyed-relation [sink]))
 
-(defn- add-sum-values
-  [a b]
-  (NumberOps/add a b))
+(defn- add-sum! [^Map sums k value]
+  (.put sums k (if (.containsKey sums k)
+                 (NumberOps/add (.get sums k) value)
+                 value)))
 
 (defn- sums-relation
-  [group-vars value-var ^Map sums]
-  (let [vars   (conj group-vars value-var)
-        attrs  (zipmap vars (range))
-        tuples (FastList. (.size sums))]
-    (doseq [[group-key value] sums]
-      (let [tuple (object-array (count vars))]
-        (dotimes [i (count group-vars)]
-          (aset tuple i (nth group-key i)))
-        (aset tuple (count group-vars) value)
-        (.add tuples tuple)))
-    (r/relation! attrs tuples)))
-
-(defn- mapped-sums-relation
+  "Only injective reductions need to map physical keys back to groups."
   [group-vars value-var ^Map sums ^Map outer-groups]
   (let [vars   (conj group-vars value-var)
         attrs  (zipmap vars (range))
         tuples (FastList. (.size sums))]
-    (doseq [[outer-key value] sums]
-      (let [group-key (first (.get outer-groups outer-key))
+    (doseq [[k value] sums]
+      (let [group-key (if outer-groups (first (.get outer-groups k)) k)
             tuple     (object-array (count vars))]
         (dotimes [i (count group-vars)]
           (aset tuple i (nth group-key i)))
@@ -90,10 +80,7 @@
     (let [key [group-key identity-key]]
       (when-not (.containsKey identities key)
         (.put identities key value)
-        (.put sums group-key
-              (if (.containsKey sums group-key)
-                (add-sum-values (.get sums group-key) value)
-                value))
+        (add-sum! sums group-key value)
         true)))
   (-fork-keyed [_]
     (DistinctSumSink.
@@ -106,7 +93,7 @@
     {:identity-count (.size identities)
      :group-count    (.size sums)})
   (-keyed-relation [_]
-    (sums-relation group-vars value-var sums)))
+    (sums-relation group-vars value-var sums nil)))
 
 (defn distinct-sum-sink
   "Construct a forkable reducer that implements the query engine's exact
@@ -137,22 +124,22 @@
       (transient [])
       plan)))
 
-(defn- planned-array!
-  ^objects [^objects tuple plan ^objects scratch]
-  (loop [i    (long 0)
-         plan (seq plan)]
-    (if-let [[idx constant? constant] (first plan)]
-      (do
-        (aset scratch (int i)
-              (if constant? constant (aget tuple (int idx))))
-        (recur (u/long-inc i) (next plan)))
-      scratch)))
+(defn producer-projection
+  "Plan tuple and constant columns for both reduction and union replay."
+  [attrs constants vars]
+  (mapv (fn [var]
+          (if (contains? constants var)
+            [-1 true (get constants var)]
+            [(long (attrs var)) false nil]))
+        vars))
 
-(defn- value-plan
-  [attrs constants var]
-  (if (contains? constants var)
-    [-1 true (get constants var)]
-    [(long (attrs var)) false nil]))
+(defn project-producer!
+  "Write the projected columns into the supplied array and return it."
+  ^objects [^objects tuple plan ^objects out]
+  (dotimes [i (count plan)]
+    (let [[idx constant? constant] (nth plan i)]
+      (aset out i (if constant? constant (aget tuple (int idx))))))
+  out)
 
 (defn- outer-group-state
   [outer-rel outer-key-vars group-vars]
@@ -164,13 +151,12 @@
         injective?        (volatile! true)
         ^List outer-ts    (:tuples outer-rel)]
     (dotimes [i (.size outer-ts)]
+      (when (zero? (bit-and i 1023)) (parallel/check!))
       (let [^objects tuple (.get outer-ts i)
             outer-key      (tuple-values tuple outer-key-i)
             group-key      (tuple-values tuple group-i)
-            groups         (or (.get outer-groups outer-key)
-                               (let [groups (QueryKey$KeySet.)]
-                                 (.put outer-groups outer-key groups)
-                                 groups))]
+            groups
+            (u/get-or-put! outer-groups outer-key (QueryKey$KeySet.))]
         (when (.add ^Set groups group-key)
           (when (< 1 (.size ^Set groups))
             (vreset! injective? false))
@@ -183,20 +169,16 @@
      :outer-count  (.size outer-ts)}))
 
 (defn- producer-plan
-  [producer outer-key-vars with-vars value-var]
+  [producer outer-key-vars identity-vars]
   (let [{:keys [rel constants distinct?]}
         (if (contains? producer :rel)
           (merge {:constants {} :distinct? false} producer)
           {:rel producer :constants {} :distinct? true})
         attrs         (:attrs rel)
-        identity-vars (into (vec outer-key-vars)
-                            (conj (vec with-vars) value-var))
         identity-idxs (mapv attrs identity-vars)
-        identity-plan (mapv #(value-plan attrs constants %)
-                            (conj (vec with-vars) value-var))
-        physical-plan (mapv #(value-plan attrs constants %) identity-vars)
-        [value-i value-constant? constant-value]
-        (value-plan attrs constants value-var)]
+        physical-plan (producer-projection attrs constants identity-vars)
+        identity-plan (subvec physical-plan (count outer-key-vars))
+        [value-i value-constant? constant-value] (peek identity-plan)]
     {:rel                   rel
      :distinct?             distinct?
      :outer-key-i           (int-array (map attrs outer-key-vars))
@@ -214,7 +196,7 @@
   ^objects [^objects tuple plan direct? ^objects scratch]
   (if direct?
     tuple
-    (planned-array! tuple plan scratch)))
+    (project-producer! tuple plan scratch)))
 
 (defn- producer-value
   [^objects tuple ^long value-i value-constant? constant-value]
@@ -252,6 +234,7 @@
                                          (not physical-identity-direct?))
                                 (object-array (count physical-plan)))]
         (dotimes [i (.size tuples)]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
           (let [^objects tuple (.get tuples i)
                 identity
                 (when check-identity?
@@ -277,12 +260,8 @@
                     (aset accepted 0 (unchecked-inc (aget accepted 0)))
                     ;; Aggregate on the narrower physical key and map it to
                     ;; the logical group only once when emitting each group.
-                    (.put sums outer-key
-                          (if (.containsKey sums outer-key)
-                            (add-sum-values (.get sums outer-key) value)
-                            value))))))))))
-    {:relation       (mapped-sums-relation
-                       group-vars value-var sums outer-groups)
+                    (add-sum! sums outer-key value)))))))))
+    {:relation       (sums-relation group-vars value-var sums outer-groups)
      :identity-count (aget accepted 0)
      :group-count    (.size sums)
      :identity-mode  (cond
@@ -298,6 +277,7 @@
       (let [^List tuples      (:tuples rel)
             ^ints outer-key-i outer-key-i]
         (dotimes [i (.size tuples)]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
           (let [^objects tuple (.get tuples i)
                 outer-key      (tuple-values tuple outer-key-i)
                 groups         (.get outer-groups outer-key)]
@@ -311,49 +291,47 @@
             :identity-mode :seen-set}
            (-keyed-stats sink))))
 
+(defn producer-row-count
+  "Count input rows before deduplication, including virtual producers."
+  ^long [producers]
+  (reduce
+    (fn [^long n producer]
+      (if-some [tuples (:tuples (or (:rel producer) producer))]
+        (unchecked-add n (long (.size ^List tuples)))
+        n))
+    0 producers))
+
 (defn keyed-sum-producers
-  "Feed terminal producer relations into an exact keyed sum. A producer map
-  may provide virtual constant columns with `:constants`; when `:distinct?` is
-  false, identities are deduplicated in the reducer rather than by first
-  materializing a projected relation."
-  [outer-rel producers
-   {:keys [outer-key-vars group-vars with-vars value-var
-           producer-disjoint?]}]
-  (let [producers      (into []
-                             (filter #(some? (:tuples (or (:rel %) %))))
-                             producers)
-        producer-plans (mapv #(producer-plan % outer-key-vars with-vars
-                                             value-var)
-                             producers)
-        input-count    (reduce
-                         (fn [^long n {:keys [rel]}]
-                           (unchecked-add n
-                                          (long (.size ^List (:tuples rel)))))
-                         0 producer-plans)
-        {:keys [outer-groups injective? outer-count]}
-        (outer-group-state outer-rel outer-key-vars group-vars)
-        reduction
-        (if injective?
-          (sum-injective-producers producer-plans outer-groups group-vars
-                                   value-var input-count producer-disjoint?)
-          (sum-noninjective-producers producer-plans outer-groups group-vars
-                                      value-var))]
-    (merge {:input-count    input-count
-            :outer-count    outer-count
-            :producer-count (count producers)}
-           reduction)))
-
-(defn keyed-sum-relations
-  "Feed projected, branch-distinct terminal producers directly into an exact
-  keyed sum. Cross-producer duplicates are removed in the sink, so the caller
-  need not materialize their union."
-  [outer-rel fragment-rels plan]
-  (keyed-sum-producers outer-rel fragment-rels plan))
-
-(defn keyed-sum-relation
-  "Reduce one materialized, already-distinct terminal fragment."
-  [outer-rel fragment-rel plan]
-  (keyed-sum-relations outer-rel [fragment-rel] plan))
+  "Feed projected relations or producers with virtual constant columns into
+  an exact keyed sum. Callers that already counted the rows for the runtime
+  cost check can supply that count."
+  ([outer-rel producers plan]
+   (keyed-sum-producers outer-rel producers plan
+                        (producer-row-count producers)))
+  ([outer-rel producers
+    {:keys [outer-key-vars group-vars with-vars value-var producer-disjoint?]}
+    input-count]
+   (let [identity-vars  (into (vec outer-key-vars)
+                              (conj (vec with-vars) value-var))
+         producer-plans (into []
+                              (comp
+                                (filter #(some? (:tuples (or (:rel %) %))))
+                                (map #(producer-plan % outer-key-vars
+                                                     identity-vars)))
+                              producers)
+         {:keys [outer-groups injective? outer-count]}
+         (outer-group-state outer-rel outer-key-vars group-vars)
+         reduction
+         (if injective?
+           (sum-injective-producers producer-plans outer-groups group-vars
+                                    value-var input-count producer-disjoint?)
+           (sum-noninjective-producers producer-plans outer-groups group-vars
+                                       value-var))]
+     (parallel/check!)
+     (merge {:input-count    input-count
+             :outer-count    outer-count
+             :producer-count (count producer-plans)}
+            reduction))))
 
 (defprotocol IContextResolve
   (-context-resolve [var context]))
@@ -636,27 +614,36 @@
             :else
             (recur (rest elems) (inc idx))))))))
 
+(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
+
+(defn- having-column [^long idx]
+  ;; Ordered aggregation lends its array directly to HAVING.
+  (fn [row]
+    (if (instance? object-array-class row)
+      (aget ^objects row idx)
+      (nth row idx))))
+
 (defn- compile-having-arg
   "Resolve an aggregate column once, before visiting the result groups."
   [arg find-elements]
   (cond
     (dp/aggregate? arg)
     (if-some [idx (find-aggregate-idx arg find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (constantly nil))
 
     (dp/find-expr? arg)
     (if-some [idx (u/index-of #(and (dp/find-expr? %)
                                    (= (:fn %) (:fn arg)))
                              find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (constantly nil))
 
     (instance? Variable arg)
     (if-some [idx (u/index-of #(and (instance? Variable %)
                                    (= (:symbol %) (:symbol arg)))
                              find-elements)]
-      #(nth % idx)
+      (having-column idx)
       (u/raise "Having variable " (:symbol arg) " is not a :find variable"
                {:error :query/having :variable (:symbol arg)}))
 
@@ -717,10 +704,3 @@
        (if (= 1 (count predicates))
          (first predicates)
          (fn [row] (every? #(% row) predicates)))))))
-
-(defn apply-having
-  "Filter aggregated results by having predicates."
-  [having find-elements results]
-  (if-let [keep-group? (compile-having having find-elements)]
-    (filter keep-group? results)
-    results))

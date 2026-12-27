@@ -22,13 +22,15 @@
             transact-kv]]
    [datalevin.lmdb :as l]
    [datalevin.migrate :as m]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.txlog.writer-lock :as writer]
    [datalevin.util :as u :refer [raise]]
    [datalevin.validate :as vld])
   (:import
-   [datalevin.cpp Env]
+   [datalevin.cpp Dbi Env Txn]
    [java.io File]
    [java.nio ByteBuffer]
    [java.nio.charset StandardCharsets]
@@ -147,6 +149,14 @@
       (raise "Unable to read VERSION file"
              {:msg (.getMessage e)}))))
 
+(defn- missing-version! [dir]
+  (let [path (str dir)]
+    (raise "Cannot verify database compatibility in " path
+           ". The VERSION file is missing or empty. Restore the original "
+           "VERSION file from a matching backup. See "
+           "https://github.com/datalevin/datalevin/blob/master/doc/upgrade.md"
+           {:error :lmdb/missing-version :dir path})))
+
 ;; Earlier development builds used VERSION itself as the WAL fence.
 (def ^:private legacy-wal-storage-version "1.3.0")
 
@@ -186,7 +196,8 @@
                                  :flags         c/default-env-flags
                                  :wal?          false
                                  :spill?        true
-                                 :raw-existing? true})
+                                 :raw-existing? true
+                                 :local-handle-key dir-key})
                      (volatile! nil))]
           (vreset! opened lmdb)
           (i/open-dbi lmdb c/kv-info)
@@ -195,13 +206,12 @@
                     (load-info-from-kv lmdb) runtime))
           lmdb)
         (catch Throwable e
-          (try
-            (if-let [lmdb @opened] (i/close-kv lmdb)
-                    (try (when-let [^Env env @native-env] (.close env))
-                         (finally
-                           (lifecycle/release-local-kv-handle! dir-key))))
-            (catch Throwable cleanup (.addSuppressed e cleanup)))
-          (throw e))))))
+          (u/close-on-failure
+            e #(if-let [lmdb @opened]
+                 (i/close-kv lmdb)
+                 (try (when-let [^Env env @native-env] (.close env))
+                      (finally
+                        (lifecycle/release-local-kv-handle! dir-key))))))))))
 
 (defn- check-snapshot-replacement! [dir]
   (let [canonical (.getCanonicalPath (io/file dir))]
@@ -260,7 +270,8 @@
       (protocol/ensure-exclusive-compat-lease! lease dir))))
 
 (defn- refresh-patch-version! [dir-file]
-  (let [version (read-version-file dir-file)]
+  (let [version (or (read-version-file dir-file)
+                    (missing-version! dir-file))]
     (when-not (or (= version c/version)
                   (= version legacy-wal-storage-version))
       (let [stored  (c/parse-version version)
@@ -342,6 +353,19 @@
                  (not (i/closed-kv? lmdb)))
         (protocol/downgrade-compat-lease! lease dir))
       wrapped)))
+
+(defn- restore-dbi-handles!
+  "LMDB fixes the visible DBI slots when a reader starts. Register existing
+  slots together before exposing the environment. Their Java buffers and
+  codecs can still be allocated lazily on first use."
+  [^Env env dbis]
+  (when (seq dbis)
+    (with-open [txn (Txn/createReadOnly env)]
+      (doseq [[dbi {:keys [flags]}] dbis]
+        (with-open [_ (Dbi/open txn dbi (buffer/kv-flags
+                                         (disj (set flags) :create)))]
+          nil))
+      (.commit txn))))
 
 (defn- open-kv*
   [new-lmdb dir dir-file ^File db-file
@@ -459,11 +483,15 @@
                                                 :temp? temp?})
                              key-compress (assoc :key-compress key-compress)
                              val-compress (assoc :val-compress val-compress))
-            info-ref       (volatile! info)
+            ;; Every view and the shutdown hook must drain the same native
+            ;; borrowers, including on environments opened without a WAL.
+            runtime        {:native-lifetime (lifetime/create)
+                            :compat-open-lease compat-open-lease
+                            :local-handle-key local-handle-key}
+            info-ref       (volatile! (merge info runtime))
             scheduled-sync (volatile! nil)
             lmdb           (new-lmdb env info-ref scheduled-sync)]
         (vreset! opened lmdb)
-        (vswap! info-ref assoc :compat-open-lease compat-open-lease)
         ;; Spill collections may outlive the application database until GC.
         ;; Their synchronous temporary stores must not keep global executors
         ;; alive after the last application database closes.
@@ -505,13 +533,9 @@
                 merged-info (retain-wal-options!
                               lmdb stored-info merged-info)]
             (if (empty? loaded-info)
-              (vreset! info-ref
-                       (assoc (init-info lmdb merged-info)
-                              :compat-open-lease compat-open-lease))
+              (vreset! info-ref (merge (init-info lmdb merged-info) runtime))
               (do
-                (vreset!
-                  info-ref
-                  (assoc merged-info :compat-open-lease compat-open-lease))
+                (vreset! info-ref (merge merged-info runtime))
                 (when (and ha?
                            (not disabled?)
                            (not= :consensus-lease (:ha-mode stored-info)))
@@ -519,6 +543,7 @@
                                       :consensus-lease]]))
                 (when-not (or disabled? (:compression loaded-info))
                   (transact-kv lmdb [[:put c/kv-info :compression manifest]]))))
+            (restore-dbi-handles! env (:dbis @info-ref))
             (lifecycle/register-shutdown-hook!
               dir (Thread. #(lifecycle/run-shutdown-close! dir lmdb)))
             (when-not (some #{:rdonly-env} flags)
@@ -530,6 +555,8 @@
         (when disabled?
           (vswap! info-ref assoc :wal-read-only-reason disabled?))
         (vswap! info-ref assoc :custom-type-cache (atom {})
+                :catalog-lock
+                (java.util.concurrent.locks.ReentrantReadWriteLock.)
                 :write-groups (ConcurrentHashMap.)
                 :runtime-opts runtime-opts)
         (when new-env?
@@ -564,6 +591,7 @@
   "Validate and open a native environment using the supplied handle
   constructor."
   [new-lmdb dir opts]
+  (phase/phase! :open-env dir)
   (let [migration-kv-types
         (:migration-kv-types opts)
 
@@ -628,7 +656,4 @@
                 (raise "Corrupt VERSION file" {:input version})))
             (open-persistent! new-lmdb dir dir-file db-file opts))
           :else
-          (raise "Database requires migration. Please follow instruction at "
-                 "https://github.com/datalevin/datalevin/blob/master/doc/upg"
-                 "rade.md"
-                 {:dir dir}))))))
+          (missing-version! dir))))))

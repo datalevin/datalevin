@@ -33,8 +33,8 @@ final class ClojureCodec {
     private ClojureCodec() {
     }
 
-    static Object toClojure(Object value) {
-        if (value == null
+    private static boolean isScalar(Object value) {
+        return value == null
                 || value instanceof Keyword
                 || value instanceof Symbol
                 || value instanceof String
@@ -48,7 +48,12 @@ final class ClojureCodec {
                 || value instanceof BigInteger
                 || value instanceof BigDecimal
                 || value instanceof UUID
-                || value instanceof byte[]) {
+                || value instanceof byte[]
+                || value instanceof Date;
+    }
+
+    static Object toClojure(Object value) {
+        if (isScalar(value)) {
             return value;
         }
 
@@ -58,10 +63,6 @@ final class ClojureCodec {
 
         if (value instanceof Instant instant) {
             return Date.from(instant);
-        }
-
-        if (value instanceof Date) {
-            return value;
         }
 
         if (value instanceof EdnLiteral literal) {
@@ -93,19 +94,11 @@ final class ClojureCodec {
         }
 
         if (value instanceof Set<?> set) {
-            ArrayList<Object> values = new ArrayList<>(set.size());
-            for (Object item : set) {
-                values.add(toClojure(item));
-            }
-            return PersistentHashSet.create(values);
+            return PersistentHashSet.create(clojureItems(set));
         }
 
-        if (value instanceof java.util.Collection<?> collection) {
-            ArrayList<Object> values = new ArrayList<>(collection.size());
-            for (Object item : collection) {
-                values.add(toClojure(item));
-            }
-            return PersistentVector.create(values);
+        if (value instanceof Collection<?> collection) {
+            return PersistentVector.create(clojureItems(collection));
         }
 
         if (value instanceof Map<?, ?> map) {
@@ -128,12 +121,16 @@ final class ClojureCodec {
         return value;
     }
 
-    static Object ednList(Collection<?> items) {
+    private static ArrayList<Object> clojureItems(Collection<?> items) {
         ArrayList<Object> values = new ArrayList<>(items.size());
         for (Object item : items) {
             values.add(toClojure(item));
         }
-        return PersistentList.create(values);
+        return values;
+    }
+
+    static Object ednList(Collection<?> items) {
+        return PersistentList.create(clojureItems(items));
     }
 
     static Object runtimeInput(Object value) {
@@ -141,22 +138,7 @@ final class ClojureCodec {
     }
 
     static Object bridgeOutput(Object value) {
-        if (value == null
-                || value instanceof NativeValue
-                || value instanceof Keyword
-                || value instanceof Symbol
-                || value instanceof String
-                || value instanceof Boolean
-                || value instanceof Integer
-                || value instanceof Long
-                || value instanceof Short
-                || value instanceof Byte
-                || value instanceof Double
-                || value instanceof Float
-                || value instanceof BigInteger
-                || value instanceof BigDecimal
-                || value instanceof UUID
-                || value instanceof byte[]) {
+        if (isScalar(value) || value instanceof NativeValue) {
             return value;
         }
 
@@ -166,10 +148,6 @@ final class ClojureCodec {
 
         if (value instanceof Instant instant) {
             return Date.from(instant);
-        }
-
-        if (value instanceof Date) {
-            return value;
         }
 
         if (isDatom(value)) {
@@ -208,20 +186,8 @@ final class ClojureCodec {
             return result;
         }
 
-        if (value instanceof Collection<?> collection) {
-            ArrayList<Object> result = new ArrayList<>(collection.size());
-            for (Object item : collection) {
-                result.add(bridgeOutput(item));
-            }
-            return result;
-        }
-
-        if (value instanceof Iterable<?> iterable) {
-            ArrayList<Object> result = new ArrayList<>();
-            for (Object item : iterable) {
-                result.add(bridgeOutput(item));
-            }
-            return result;
+        if (value instanceof Iterable<?> items) {
+            return bridgeList(items);
         }
 
         if (value instanceof Object[] array) {
@@ -242,33 +208,21 @@ final class ClojureCodec {
      * hashable in the host language.
      */
     static Object bridgeQueryOutput(Object value) {
-        if (value instanceof Set<?> set) {
-            ArrayList<Object> result = new ArrayList<>(set.size());
-            for (Object item : set) {
-                result.add(bridgeOutput(item));
-            }
-            return result;
+        return value instanceof Set<?> set
+                ? bridgeList(set) : bridgeOutput(value);
+    }
+
+    private static ArrayList<Object> bridgeList(Iterable<?> items) {
+        ArrayList<Object> result = items instanceof Collection<?> collection
+                ? new ArrayList<>(collection.size()) : new ArrayList<>();
+        for (Object item : items) {
+            result.add(bridgeOutput(item));
         }
-        return bridgeOutput(value);
+        return result;
     }
 
     static boolean isRuntimeInput(Object value) {
-        return value == null
-                || value instanceof Keyword
-                || value instanceof Symbol
-                || value instanceof String
-                || value instanceof Boolean
-                || value instanceof Integer
-                || value instanceof Long
-                || value instanceof Short
-                || value instanceof Byte
-                || value instanceof Double
-                || value instanceof Float
-                || value instanceof BigInteger
-                || value instanceof BigDecimal
-                || value instanceof UUID
-                || value instanceof byte[]
-                || value instanceof Date
+        return isScalar(value)
                 || value instanceof IPersistentMap
                 || value instanceof IPersistentCollection;
     }

@@ -2,26 +2,28 @@
  {:analyze-call
   {datalevin.scan/scan hooks.datalevin/scan
    datalevin.protocol.context/with-compression hooks.datalevin/with-binding
-   datalevin.search/candidate-array hooks.datalevin/candidate-array
    datalevin.util/cond+ hooks.datalevin/cond-plus
-   datalevin.util/defcomp hooks.datalevin/defcomp
+   datalevin.util/defcomp hooks.datalevin/defn-like
+   datalevin.binding.cpp/def-native-env hooks.datalevin/deftype-plus
    datalevin.util/deftype+ hooks.datalevin/deftype-plus
    datalevin.util/import-macro hooks.datalevin/import-macro
    datalevin.interpret/inter-fn hooks.datalevin/inter-fn
-   datalevin.interpret/definterfn hooks.datalevin/definterfn
+   datalevin.interpret/definterfn hooks.datalevin/defn-like
    datalevin.conn/with-conn hooks.datalevin/with-binding
    datalevin.conn/with-kv hooks.datalevin/with-binding
    datalevin.conn/with-transaction hooks.datalevin/with-binding
    datalevin.conn/with-compatibility-transaction hooks.datalevin/with-binding
    datalevin.core/with-conn hooks.datalevin/with-binding
    datalevin.core/with-kv hooks.datalevin/with-binding
+   datalevin.core/with-read-transaction hooks.datalevin/with-binding
    datalevin.core/with-transaction hooks.datalevin/with-binding
    datalevin.core/with-transaction-kv hooks.datalevin/with-binding
    datalevin.lmdb/with-transaction-kv hooks.datalevin/with-binding
+   datalevin.lmdb/with-read-txn hooks.datalevin/with-binding
    datalevin.lmdb/with-compatibility-transaction-kv hooks.datalevin/with-binding
    datalevin.compression-test/with-kv hooks.datalevin/with-binding
    datalevin.compression-test/with-directory hooks.datalevin/with-binding
-   pod.huahaiy.datalevin/defpodfn hooks.datalevin/defpodfn
+   pod.huahaiy.datalevin/defpodfn hooks.datalevin/defn-like
    datalevin.test-adapter.client/with-transaction hooks.datalevin/with-binding
    datalevin.test-adapter.client/with-transaction-kv hooks.datalevin/with-binding
    pod.huahaiy.datalevin/with-transaction hooks.datalevin/with-binding
@@ -31,8 +33,9 @@
 
  :lint-as
  {datalevin.parser/deftrecord clojure.core/defrecord
-  datalevin.binding.cpp/def-native-env clojure.core/deftype
   datalevin.bits/with-serialized-bf clojure.core/let
+  datalevin.built-ins/defcompare clojure.core/def
+  datalevin.built-ins/defextreme clojure.core/def
   datalevin.db.tx.execute/scalar-loop clojure.core/let
   datalevin.test-adapter.bits/with-serialized-bf clojure.core/let
   datalevin.util/defrecord-updatable clojure.core/defrecord
@@ -42,6 +45,11 @@
 
  :linters
  {:datalog-syntax {:level :warning}
+  :discouraged-var
+  {clojure.core/with-redefs
+   {:level :error :message "Use real behavior or explicit dependencies."}
+   clojure.core/with-redefs-fn
+   {:level :error :message "Use real behavior or explicit dependencies."}}
   :unresolved-var
   {:exclude [taoensso.nippy/*freeze-serializable-allowlist*
              taoensso.nippy/*thaw-serializable-allowlist*

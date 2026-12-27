@@ -3283,6 +3283,13 @@
         (d/close conn))))
   (println "Done. Results are in " result-filename))
 
+(defn clear-plan-cache!
+  "Release comparisons also run this harness against older Datalevin jars."
+  []
+  (let [cache (or (resolve 'datalevin.query.plan-cache/*plan-cache*)
+                  (resolve 'datalevin.query/*plan-cache*))]
+    (.clear ^LRUCache @cache)))
+
 (defn grid [& _opts]
   (let [conn (d/get-conn "db")]
     (try
@@ -3294,7 +3301,7 @@
               (binding [c/init-exec-size-threshold v
                         c/query-pipe-batch-size    f
                         q/*cache?*                 false]
-                (.clear ^LRUCache q/*plan-cache*)
+                (clear-plan-cache!)
                 (let [start (System/currentTimeMillis)]
                   (d/q query (d/db conn))
                   (println q "took" (- (System/currentTimeMillis) start))))))

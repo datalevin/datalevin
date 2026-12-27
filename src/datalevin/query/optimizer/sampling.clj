@@ -11,19 +11,24 @@
   "Sampling helpers"
   (:require
    [datalevin.constants :as c]
+   [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.access :as qaccess]
    [datalevin.query.plan :as qplan]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost estimate-round materialized-output-cost
             relation-size]]
    [datalevin.storage :as storage]
+   [datalevin.storage.scan :as scans]
    [datalevin.util :as u])
   (:import
    [java.nio ByteBuffer]
    [datalevin.parser Function Variable Predicate]))
+
+(def ^:private ^:const entity-sample-limit 256)
 
 (defn estimated-entity-count
   "Estimate EAV keys with at most 256 rank probes, independent of ID density.
@@ -31,7 +36,7 @@
   contributes the inverse of its entity's value count. No rows are decoded."
   ^long [lmdb]
   (let [total (long (i/entries lmdb c/eav))
-        n     (min total 256)]
+        n     (min total entity-sample-limit)]
     (if (zero? n)
       0
       (let [entities (volatile! [])]
@@ -48,6 +53,28 @@
                    (fn [^double sum width]
                      (+ sum (/ 1.0 (max 1 (long width)))))
                    0.0 (storage/entity-widths lmdb @entities))))))))))
+
+(defn admit-aggregate-population?
+  "Reserve one anchor size. A grouped scan also estimates the entity
+  count from one EAV population and at most 256 ranks and widths."
+  [database attr scalar?]
+  (evidence/admit-positions?
+    database :aggregate-population {:attribute attr :scalar? scalar?}
+    (if scalar? 1 (+ 2 (* 2 entity-sample-limit)))))
+
+(defn initial-positions
+  "Reserve the inputs to init-sample. Open starts may need a posting length.
+  A whole scalar attribute draws entities then reads each entity's value."
+  ^long [database {:keys [attr val range know-e?]} ^long limit]
+  (cond
+    know-e? 1
+    (some? val) limit
+    (and (seq range)
+         (scans/measure-spans? range))
+    (let [open (count (filter #(= :open (ffirst %)) range))]
+      (+ limit (count range) (min limit open)))
+    (or range (db/multival? database attr)) limit
+    :else (inc (* 2 limit))))
 
 (defn -sample [step db source] (qplan/step-sample step db source))
 

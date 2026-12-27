@@ -16,34 +16,15 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
+   [datalevin.kv.snapshot :as snapshot]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [datalevin.io PosixFsync]
    [datalevin.interface IStore ILMDB]
    [datalevin.storage Store]
    [java.io File]
-   [java.nio.channels FileChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file AtomicMoveNotSupportedException Files Paths
-    StandardCopyOption StandardOpenOption]))
-
-(def ^"[Ljava.nio.file.StandardOpenOption;"
-  ha-sync-read-open-options
-  (into-array StandardOpenOption [StandardOpenOption/READ]))
-
-(defn ^:redef fsync-ha-snapshot-path!
-  [path]
-  (with-open [^FileChannel ch (FileChannel/open
-                               (Paths/get path (into-array String []))
-                               ha-sync-read-open-options)]
-    (PosixFsync/fsync ch)))
-
-(defn- fsync-ha-snapshot-parent-dir!
-  [^String path]
-  (when-let [^File parent (.getParentFile (File. path))]
-    (when (.exists parent)
-      (fsync-ha-snapshot-path! (.getPath parent)))))
+   [java.nio.file AtomicMoveNotSupportedException Paths]))
 
 (defn- payload-files [dir]
   ;; Closing even a second descriptor to a locked inode drops POSIX locks.
@@ -57,37 +38,25 @@
                            (payload-files dir))]
     (if (.isDirectory f)
       (sync-ha-snapshot-dir-tree! (.getPath f))
-      (fsync-ha-snapshot-path! (.getPath f))))
-  (fsync-ha-snapshot-path! dir))
+      (u/force-path! f)))
+  (u/force-path! dir))
 
-(defn ^:redef sync-ha-snapshot-install-target!
+(defn sync-ha-snapshot-install-target!
   [^String env-dir]
   (when (u/file-exists env-dir)
     (sync-ha-snapshot-dir-tree! env-dir)
-    (fsync-ha-snapshot-parent-dir! env-dir)))
+    (u/force-parent-directory! env-dir)))
 
 (defn copy-dir-contents!
   [src-dir dest-dir]
-  (u/create-dirs dest-dir)
-  (doseq [^File f (payload-files src-dir)]
-    (let [dst (str dest-dir u/+separator+ (.getName f))]
-      (if (.isDirectory f)
-        (copy-dir-contents! (.getPath f) dst)
-        (u/copy-file (.getPath f) dst)))))
-
-(defn ^:redef atomic-move-replace-existing-paths!
-  [src-path dst-path]
-  (Files/move src-path dst-path
-              (into-array java.nio.file.CopyOption
-                          [StandardCopyOption/REPLACE_EXISTING
-                           StandardCopyOption/ATOMIC_MOVE])))
+  (snapshot/copy-dir-contents! src-dir dest-dir payload-files))
 
 (defn move-path!
   [src dst]
   (let [src-path (Paths/get src (into-array String []))
         dst-path (Paths/get dst (into-array String []))]
     (try
-      (atomic-move-replace-existing-paths! src-path dst-path)
+      (u/atomic-replace-path! src-path dst-path)
       (catch AtomicMoveNotSupportedException e
         (raise "HA snapshot install requires atomic path moves"
                  e
@@ -100,11 +69,11 @@
   and both lock inodes. A partial backup can be moved back entry by entry."
   [src dst]
   (u/create-dirs dst)
-  (fsync-ha-snapshot-parent-dir! dst)
+  (u/force-parent-directory! dst)
   (doseq [^File file (payload-files src)]
     (move-path! (.getPath file) (.getPath (File. ^String dst (.getName file)))))
-  (fsync-ha-snapshot-path! src)
-  (fsync-ha-snapshot-path! dst))
+  (u/force-path! src)
+  (u/force-path! dst))
 
 (def ^:private ha-snapshot-install-marker-suffix
   ".ha-snapshot-install.edn")
@@ -156,7 +125,7 @@
   (let [marker-path (ha-snapshot-install-marker-path env-dir)]
     (when (u/file-exists marker-path)
       (u/delete-files marker-path)
-      (fsync-ha-snapshot-parent-dir! marker-path))))
+      (u/force-parent-directory! marker-path))))
 
 (defn- delete-ha-snapshot-install-stage-dir!
   [{:keys [stage-dir]}]
@@ -209,23 +178,17 @@
         nil))))
 
 (defn close-ha-local-store!
-  [m]
-  ;; HA store swaps must also retire write-side wrappers that share the same
-  ;; LMDB env; leaving them live can poison subsequent reader creation after a
-  ;; snapshot install or local reopen.
-  (let [stores         [(:wstore m) (:store m)]
-        datalog-owner? (or (:wdt-db m) (:dt-db m)
-                           (some #(instance? IStore %) stores))]
-    (doseq [database [(:wdt-db m) (:dt-db m)]]
-      (close-best-effort! db/close-db database))
-    (doseq [store stores :when (instance? IStore store)]
-      (close-best-effort! i/close store))
-    ;; Datalog writer handles borrow the owner's environment. Closing them
-    ;; independently bypasses sampler shutdown, even if owner cleanup failed.
-    (when-not datalog-owner?
-      (doseq [store [(:wstore m) (:wlmdb m) (:store m)]
-              :when (instance? ILMDB store)]
-        (close-best-effort! i/close-kv store)))))
+  [{:keys [wdt-db dt-db wstore store wlmdb]}]
+  ;; Only standalone KV stores own their writer handles. Datalog wrappers
+  ;; borrow the environment and must let its owner close it.
+  (if (or wdt-db dt-db (instance? IStore wstore) (instance? IStore store))
+    (do
+      (close-best-effort! db/close-db wdt-db)
+      (close-best-effort! db/close-db dt-db)
+      (doseq [s [wstore store] :when (instance? IStore s)]
+        (close-best-effort! i/close s)))
+    (doseq [s [wstore wlmdb store] :when (instance? ILMDB s)]
+      (close-best-effort! i/close-kv s))))
 
 (defn refresh-ha-local-dt-db
   [m]
@@ -267,24 +230,3 @@
           (i/open-dbi kv-store dbi-name dbi-opts)
           (i/open-dbi kv-store dbi-name)))))
   store)
-
-(defn ha-class-name
-  [x]
-  (some-> x class .getName))
-
-(defn ha-retrieved-like?
-  [x]
-  (= "datalevin.bits.Retrieved" (ha-class-name x)))
-
-(defn ha-reflect-field
-  [x field-name]
-  (when x
-    (let [^Class cls (class x)
-          field      (.getDeclaredField cls field-name)]
-      (.setAccessible field true)
-      (.get field x))))
-
-(defn ha-seq-like?
-  [x]
-  (or (sequential? x)
-      (instance? java.util.List x)))

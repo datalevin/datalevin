@@ -18,6 +18,12 @@
   (:import
    [java.util UUID]))
 
+(defn exec!
+  "Run a JSON API operation in this MCP session and return its result."
+  [state op args]
+  (get (shared/exec-request (:session-state @state) {"op" op "args" args})
+       "result"))
+
 (defn- gen-id
   [prefix]
   (str prefix "-" (UUID/randomUUID)))
@@ -113,16 +119,13 @@
                    (assoc-in [:kv-by-handle kv-handle] kv-id))))
       kv-id)))
 
-(defn- search-index-entry
-  [state search-index-id]
-  (or (get-in @state [:search-indexes search-index-id])
-      (raise (str "Unknown search index: " search-index-id)
-             {:code         :unknown-search-index
-              :search-index search-index-id})))
-
-(defn search-index-handle
-  [state search-index-id]
-  (:search-handle (search-index-entry state search-index-id)))
+(defn search-index
+  [state arguments]
+  (let [id (arg/require-string (get arguments "searchIndex") "searchIndex")]
+    (if-let [entry (get-in @state [:search-indexes id])]
+      [id (:search-handle entry)]
+      (raise (str "Unknown search index: " id)
+             {:code :unknown-search-index :search-index id}))))
 
 (defn- register-search-index!
   [state search-handle kv-id]
@@ -141,16 +144,13 @@
                              search-index-id))))
       search-index-id)))
 
-(defn- vector-index-entry
-  [state vector-index-id]
-  (or (get-in @state [:vector-indexes vector-index-id])
-      (raise (str "Unknown vector index: " vector-index-id)
-             {:code         :unknown-vector-index
-              :vector-index vector-index-id})))
-
-(defn vector-index-handle
-  [state vector-index-id]
-  (:vec-handle (vector-index-entry state vector-index-id)))
+(defn vector-index
+  [state arguments]
+  (let [id (arg/require-string (get arguments "vectorIndex") "vectorIndex")]
+    (if-let [entry (get-in @state [:vector-indexes id])]
+      [id (:vec-handle entry)]
+      (raise (str "Unknown vector index: " id)
+             {:code :unknown-vector-index :vector-index id}))))
 
 (defn- dependent-search-index-ids
   [state kv-id]
@@ -202,10 +202,7 @@
         op          (if (true? (get arguments "create"))
                       "create-conn"
                       "get-conn")
-        conn-handle (get (shared/exec-request (:session-state @state)
-                                              {"op"   op
-                                               "args" args})
-                         "result")
+        conn-handle (exec! state op args)
         database-id (register-database! state conn-handle {"dir" target})]
     {"database" database-id
      "created"  (= op "create-conn")
@@ -216,9 +213,7 @@
   [state arguments]
   (let [database-id (arg/require-string (get arguments "database") "database")
         conn-handle (database-handle state database-id)]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "close"
-                          "args" {"conn" conn-handle}})
+    (exec! state "close" {"conn" conn-handle})
     (swap! state
            (fn [current]
              (-> current
@@ -232,12 +227,9 @@
   (let [{:keys [target remote]}
         (require-open-target arguments)
         opts      (merge-open-opts arguments)
-        kv-handle (get (shared/exec-request (:session-state @state)
-                                            {"op"   "open-kv"
-                                             "args" (cond-> {"dir" target}
-                                                       opts
-                                                       (assoc "opts" opts))})
-                       "result")
+        args      (cond-> {"dir" target}
+                    opts (assoc "opts" opts))
+        kv-handle (exec! state "open-kv" args)
         kv-id     (register-kv! state kv-handle {"dir" target})]
     {"kv"     kv-id
      "target" target
@@ -253,9 +245,7 @@
       (close-search-index state {"searchIndex" search-index-id}))
     (doseq [vector-index-id vector-index-ids]
       (close-vector-index state {"vectorIndex" vector-index-id}))
-    (shared/exec-request (:session-state @state)
-                         {"op"   "close-kv"
-                          "args" {"kv" kv-handle}})
+    (exec! state "close-kv" {"kv" kv-handle})
     (swap! state
            (fn [current]
              (-> current
@@ -268,28 +258,16 @@
   [state arguments]
   (let [kv-id           (arg/require-string (get arguments "kv") "kv")
         kv-handle*      (kv-handle state kv-id)
-        args
-        (cond-> {"kv" kv-handle*}
-          (contains? arguments "opts")
-          (assoc "opts" (arg/decode-datavalue
-                          (arg/require-map (get arguments "opts")
-                                           "opts"))))
-        search-handle   (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "new-search-engine"
-                                                   "args" args})
-                             "result")
+        args            (arg/with-opts {"kv" kv-handle*} arguments)
+        search-handle   (exec! state "new-search-engine" args)
         search-index-id (register-search-index! state search-handle kv-id)]
     {"searchIndex" search-index-id
      "kv"          kv-id}))
 
 (defn- close-search-index
   [state arguments]
-  (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                            "searchIndex")
-        search-handle   (search-index-handle state search-index-id)]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "release-handle"
-                          "args" {"handle" search-handle}})
+  (let [[search-index-id search-handle] (search-index state arguments)]
+    (exec! state "release-handle" {"handle" search-handle})
     (swap! state
            (fn [current]
              (-> current
@@ -304,23 +282,16 @@
         kv-handle*      (kv-handle state kv-id)
         opts            (arg/decode-datavalue
                           (arg/require-map (get arguments "opts") "opts"))
-        vector-handle   (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "new-vector-index"
-                                                   "args" {"kv"   kv-handle*
-                                                           "opts" opts}})
-                             "result")
+        args            {"kv" kv-handle* "opts" opts}
+        vector-handle   (exec! state "new-vector-index" args)
         vector-index-id (register-vector-index! state vector-handle kv-id)]
     {"vectorIndex" vector-index-id
      "kv"          kv-id}))
 
 (defn- close-vector-index
   [state arguments]
-  (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")
-        vec-handle      (vector-index-handle state vector-index-id)]
-    (shared/exec-request (:session-state @state)
-                         {"op"   "close-vector-index"
-                          "args" {"vec" vec-handle}})
+  (let [[vector-index-id vec-handle] (vector-index state arguments)]
+    (exec! state "close-vector-index" {"vec" vec-handle})
     (swap! state
            (fn [current]
              (-> current

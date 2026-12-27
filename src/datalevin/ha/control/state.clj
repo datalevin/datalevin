@@ -11,6 +11,7 @@
   "Apply replicated lease and membership commands to the HA control state."
   (:require
    [datalevin.ha.lease :as lease]
+   [datalevin.ha.util :as hu]
    [datalevin.util :as u :refer [raise]]))
 
 (defn blank-state
@@ -21,11 +22,8 @@
 
 (defn require-non-blank-string!
   [x where]
-  (when-not (u/non-blank-string? x)
-    (raise "HA control value must be a non-blank string"
-           {:error :ha/control-invalid-request
-            :where where
-            :value x})))
+  (hu/require-non-blank-string!
+    x where :ha/control-invalid-request "HA control value"))
 
 (defn require-positive-int!
   [x where]

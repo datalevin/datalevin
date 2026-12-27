@@ -15,12 +15,14 @@
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :refer [column-var]]
-   [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.storage :as storage]
    [datalevin.query.optimizer.posting-sample :as sampling])
   (:import
@@ -71,6 +73,8 @@
                (= :link (qplan/step-type link))
                (symbol? (:var link))
                (nil? (:fidx link))
+               ;; A second input key cannot move with this single-key chain.
+               (nil? (:posting-guard-index link))
                (local-lookup? lookup width)
                (local-lookup? check (inc width)))
       (let [[_ ref-opts]   (first (:attrs-v lookup))
@@ -153,11 +157,16 @@
         root             (first (:steps (first prefix)))
         ;; The terminal EAV step caches the qualifying result by entity
         ;; within each pipeline. Charge each partition for the whole domain.
+        domain
+        (when-not (false? (get-in check [:attrs-v 0 1 :cache-eids?]))
+          (evidence/distinct-values database (ffirst (:attrs-v lookup))
+                                    :witness-checks))
+        workers (long (.availableProcessors (Runtime/getRuntime)))
         check-keys
-        (if (false? (get-in check [:attrs-v 0 1 :cache-eids?]))
-          Long/MAX_VALUE
-          (* (long (.availableProcessors (Runtime/getRuntime)))
-             (long (i/cardinality store (ffirst (:attrs-v lookup))))))]
+        (if (and domain
+                 (<= (long domain) (quot Long/MAX_VALUE workers)))
+          (* workers (long domain))
+          Long/MAX_VALUE)]
     (loop [i      0
            sample (sampling/initial-sample store root sampling/sample-limit)
            work   {}]
@@ -203,6 +212,7 @@
                           (not (:db/noindex props))
                           (not= :db.cardinality/many (:db/cardinality props)))))
                  [key-attr ref-attr])
+               (evidence/admit-positions? database :witness-scan check-attr 3)
                (= 1 (long (i/av-size store check-attr value))))
       (when-let [owner (:e (db/-first database [nil check-attr value]))]
         (let [witness    (:var link)
@@ -235,10 +245,15 @@
         store    (:store database)]
     (if (and (instance? Store store)
              (not (db/pending-tx-cache? database))
-             (not (pipeline/writing? database))
+             (not (db/writing? database))
              (<= (count prefix) 12)
              (<= (long c/hash-join-min-input-size)
-                 (long (:size (peek prefix)))))
+                 (long (:size (peek prefix))))
+             (evidence/admit-positions?
+               database :witness-sites key
+               (+ 1 (sampling/prefix-positions (mapcat :steps prefix)
+                                               sampling/sample-limit)
+                  (* sampling/sample-limit (count prefix)))))
       (let [sites     (witness-sites prefix key)
             evidence  (sample-sites database prefix sites chain)
             late-work (get evidence late)
@@ -258,7 +273,14 @@
                   (sort-by first evidence))]
         (if late-work
           (let [baseline (merge baseline late-work)
-                best     (first (sort-by (juxt :cost :access) alternatives))
+                demand   {:required-vars #{key} :quality :exact}
+                offer    (fn [option]
+                           (let [stage (nth prefix (:site option))
+                                 cols  (:cols (peek (:steps stage)))]
+                             {:plan option :cost (:cost option)
+                              :properties
+                              {:bindings (set (keys (qplan/cols->attrs cols)))
+                               :quality :exact :complete? true}}))
                 ;; Sampled prefixes can be thin after selective filters.
                 ;; Require more headroom on top of the ordinary cost margin.
                 margin   (+ min-cost-saving
@@ -266,9 +288,11 @@
                               (/ 2.0
                                  (Math/sqrt (double (:sample-rows baseline))))
                               0.0))
-                choice   (if (< (double (:cost best))
-                                (* (- 1.0 margin) (double (:cost baseline))))
-                           best baseline)]
+                ranked   (map offer (sort-by :access alternatives))
+                chosen   (memo/choose-realized
+                           demand (offer baseline) ranked
+                           (* margin (double (:cost baseline))))
+                choice   (or (:plan chosen) baseline)]
             (cond-> choice
               true                       (assoc :alternatives alternatives)
               (= :scan (:access choice)) (assoc :scan-steps (:steps scan))))
@@ -291,8 +315,8 @@
                            (not= ref-attr key-attr))
                       (assoc :column-refs [ref-attr key-attr])))
                   indexed)]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* update :witness-semijoin (fnil conj [])
+    (when qe/*explain*
+      (vswap! qe/*explain* update :witness-semijoin (fnil conj [])
               {:selected     (dissoc choice :scan-steps :alternatives)
                :alternatives alternatives}))
     (if (= site (dec (count prefix)))

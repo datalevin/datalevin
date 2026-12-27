@@ -12,13 +12,12 @@
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.db :as db]
-   [datalevin.interface :as i]
+   [datalevin.query.view :as view]
    [datalevin.kv :as kv]
+   [datalevin.query.optimizer.count :as counts]
    [datalevin.query.optimizer.count-anchor :as anchor]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
-   [datalevin.query.optimizer.plan-build.scan :as scan]
-   [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -28,6 +27,15 @@
 (def ^:private ^:const min-rows-per-worker 65536)
 (def ^:private ^:const max-scan-rows 1000000)
 
+(defn admit-partitions?
+  "Reserve both scans before starting either. Each worker gets one
+  presence range and two posting ranges."
+  [database {:keys [attr presence-attr workers]}]
+  (let [n (long workers)]
+    (evidence/admit-positions?
+      database :count-bitmap-partitions [presence-attr attr]
+      (+ (dec n) (dec (* 2 n))))))
+
 (defn- reference-to?
   [schema node target]
   (some
@@ -36,36 +44,35 @@
            (= :db.type/ref (:db/valueType (schema attr)))))
     (:free node)))
 
-(defn- bitmap-shapes
-  [schema nodes]
-  (let [vars (into {}
-                   (map
-                     (fn [[e node]]
-                       [e (anchor/scalar-node-vars schema e node)]))
-                   nodes)]
-    (when (every? some? (vals vars))
-      (for [[root node] nodes
-            dimension   (keys nodes)
-            :when       (and
-                          (not= root dimension)
-                          (reference-to? schema node dimension)
-                          (= #{dimension}
-                             (set/intersection (vars root) (vars dimension))))
-            :let        [fact (first (keys (dissoc nodes root dimension)))
-                         node (nodes fact)]
-            :when
-            (and (= 2 (count (:free node)))
-                 (empty? (:bound node))
-                 (every? #(and (nil? (:val %)) (nil? (:range %))) (:free node))
-                 (reference-to? schema node root)
-                 (= #{root} (set/intersection (vars root) (vars fact)))
-                 (empty? (set/intersection (vars dimension) (vars fact))))]
-        [root dimension fact]))))
+(defn shapes
+  "A scalar fact points to a root which references a dimension."
+  [^DB database schema nodes vars]
+  (when (and (= 3 (count nodes))
+             (not (.isVirtual (Thread/currentThread)))
+             (instance? CppLMDB
+                        (kv/raw-lmdb (.-lmdb ^Store (.-store ^DB database)))))
+    (for [[root node] nodes
+          dimension   (keys nodes)
+          :when       (and
+                        (not= root dimension)
+                        (reference-to? schema node dimension)
+                        (= #{dimension}
+                           (set/intersection (vars root) (vars dimension))))
+          :let        [fact (first (keys (dissoc nodes root dimension)))
+                       node (nodes fact)]
+          :when
+          (and (= 2 (count (:free node)))
+               (empty? (:bound node))
+               (every? #(and (nil? (:val %)) (nil? (:range %))) (:free node))
+               (reference-to? schema node root)
+               (= #{root} (set/intersection (vars root) (vars fact)))
+               (empty? (set/intersection (vars dimension) (vars fact))))]
+      [root dimension fact])))
 
 (defn- bitmap-access
-  [database schema nodes fact root]
+  [{:keys [schema] :as component} fact root]
   (when-let [{:keys [attr attrs-v] :as access}
-             (anchor/key-access database schema nodes fact root)]
+             (anchor/key-access component fact root)]
     (let [[[presence options]] attrs-v
           props                (schema presence)]
       (when (and (= 1 (count attrs-v))
@@ -74,18 +81,19 @@
                  (nil? (:fidx options))
                  (#{:db.type/long :db.type/ref} (:db/valueType props))
                  (not (:db/noindex props)))
-        (assoc access
-               :postings (select-keys (schema attr) [:db/aid :db/valueType])
-               :presence (select-keys props [:db/aid :db/valueType])
-               :presence-attr presence
-               :presence-rows (db/-count database [nil presence nil]))))))
+        (when-some [n (counts/attr-rows component :count-presence presence)]
+          (assoc access
+                 :postings (select-keys (schema attr) [:db/aid :db/valueType])
+                 :presence (select-keys props [:db/aid :db/valueType])
+                 :presence-attr presence
+                 :presence-rows n))))))
 
 (defn- price-plan
-  [database schema nodes estimates incumbent surviving-size
+  [{:keys [database nodes] :as component} estimates incumbent surviving-size
    [root dimension fact]]
   (when-let [{:keys [attr rows domain presence-attr presence-rows postings
                      presence]}
-             (bitmap-access database schema nodes fact root)]
+             (bitmap-access component fact root)]
     (let [rows          (long rows)
           presence-rows (long presence-rows)
           workers       (parallel/participants
@@ -106,8 +114,8 @@
               bases    (anchor/base-scans
                          database (select-keys nodes required) required)]
           (when-let [{:keys [steps branches cost work]}
-                     (anchor/price-shape
-                       database nodes required bases estimates {}
+                     (anchor/scan-pair
+                       database nodes required bases estimates
                        {:anchor [root] :keys {dimension dimension}})]
             (let [posting-work (* rows (+ init (* 2.0 cell)))
                   filter-work  (* (+ rows surviving) cell)
@@ -124,7 +132,6 @@
                   root-index   (cols/find-index root (:cols (peek steps)))
                   dim          (first branches)]
               (when (and (some? root-index)
-                         (< elapsed (* 0.8 (double incumbent)))
                          (< total-work (* 1.5 (double incumbent))))
                 {:steps         steps
                  :root-index    root-index
@@ -138,53 +145,20 @@
                  :workers       workers
                  :cost          elapsed}))))))))
 
-(defn choose-plan
-  "Consider scanning an indexed presence attribute once for a scalar count."
-  [database graph steps estimates anchored]
-  (let [entities (:out (peek steps))]
-    (when (and (= 3 (count entities))
-               (instance? DB database)
-               (instance? Store (.-store ^DB database))
-               (not (.isVirtual (Thread/currentThread)))
-               (not (scan/writing? database))
-               (not (db/pending-tx-cache? database))
-               (every?
-                 #(#{:init :merge :link :hash-join :identity}
-                   (plan/step-type %))
-                 steps))
-      (let [^Store store (.-store ^DB database)
-            nodes        (select-keys graph entities)]
-        (when (and (= 3 (count nodes))
-                   (instance? CppLMDB (kv/raw-lmdb (.-lmdb store))))
-          (let [schema (db/-schema database)]
-            (when-let [shapes (seq (bitmap-shapes schema nodes))]
-              (let [original
-                    (anchor/original-count
-                      database
-                      (filterv #(not= :identity (plan/step-type %)) steps)
-                      estimates)
-                    incumbent (or (:cost anchored) (:cost original))]
-                (when incumbent
-                  (let [nodes (scan/update-nodes database nodes)]
-                    (when (every? #(<= 1 (long (:mcount %)) max-scan-rows)
-                                  (vals nodes))
-                      (->> shapes
-                           (keep
-                             (fn [[root dimension :as shape]]
-                               (when-let [size
-                                          (some
-                                            (fn [[out estimate]]
-                                              (when (= #{root dimension}
-                                                       (set out))
-                                                (:size estimate)))
-                                            estimates)]
-                                 (price-plan
-                                   database schema nodes estimates
-                                   (double incumbent) (double size) shape))))
-                           (sort-by :cost)
-                           first
-                           (#(when %
-                               (let [snapshot (i/schema-snapshot store)]
-                                 (when (= schema (:schema snapshot))
-                                   (assoc % :schema-revision
-                                          (:revision snapshot))))))))))))))))))
+(defn plans
+  "Bind the schema revision only after pricing both scans."
+  [{:keys [schema database] :as component} estimates original shapes]
+  (let [offers
+        (keep
+          (fn [[root dimension :as shape]]
+            (when-let [size (some (fn [[out estimate]]
+                                    (when (= #{root dimension} (set out))
+                                      (:size estimate)))
+                                  estimates)]
+              (when-let [choice (price-plan component estimates
+                                            (:cost original) size shape)]
+                (assoc choice :entities shape))))
+          shapes)]
+    (when (seq offers)
+      (when-let [stamp (view/bind-schema (.-store ^DB database) schema)]
+        (map #(assoc % :stamp stamp) offers)))))

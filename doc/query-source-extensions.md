@@ -1,7 +1,6 @@
 # Query-source Extensions Appendix
 
-Status: implemented development extensions and separately gated proposals  
-Release placement: [roadmap source milestones](../roadmap.md#source-milestones)
+Status: implemented development extensions and separately gated proposals
 
 This appendix collects work beyond the [baseline query-source SPI](query-source-spi.md)
 and [companion plan](../../federation/federation.md). Extension negotiation follows
@@ -26,12 +25,12 @@ The [architectural layers and governing invariant](query-source-spi.md#architect
 apply to every extension: access capabilities determine how an admitted EAV
 operation executes while preserving its meaning.
 
-Prioritize extensions by the [F4–F7 roadmap](../roadmap.md#federation-optimization-follow-up):
-mixed-source evidence, joint native/external costing, supported binding/rule
-propagation and bounded adaptation, then derived-fact integration under the
-existing maintenance contracts. Additional connectors and delegated engines
-need a workload case and measured benefit. PostgreSQL JOB remains a regression
-baseline; connector count and maximum pushdown are not the optimization goal.
+The F4–F7 milestones prioritize mixed-source evidence, joint native/external
+costing, supported binding/rule propagation and bounded adaptation, then
+derived-fact integration under the existing maintenance contracts.
+Additional connectors and delegated engines need a workload case and
+measured benefit. PostgreSQL JOB remains a regression baseline. Evaluate
+workload performance independently of connector count and pushdown coverage.
 
 <a id="1-bulk-bindings"></a>
 
@@ -60,14 +59,14 @@ opens omit group IDs. The current contract supports bounded execution,
 deterministic structural EAV selection, and safe same-entity fusion; estimates
 may be entirely unknown. Current cardinality ranking and bounded elapsed-cost
 lookahead follow the [SPI selection contract](query-source-spi.md#estimates-and-selection).
-Joint native/external costing remains [F5 work](../roadmap.md#f5-joint-entity-graph-costing).
+Joint native/external costing remains planned for F5.
 This appendix adds no alternative envelope. The explicit anchor above remains
 for existing links.
 
 ### Additional conformance
 
-Run the [F1 execution suite](../roadmap.md#f1-core), adding
-batched-key association, multiplicity, snapshot, and request-limit checks.
+Run the F1 execution suite, adding batched-key association, multiplicity,
+snapshot, and request-limit checks.
 Measure request count under backend parameter limits,
 duplicate-heavy inputs, and skewed joins. Add scan-only and lookup-only
 providers, native/file/API inputs feeding lookups, absent or unseeded cyclic requirements,
@@ -88,7 +87,7 @@ backend where they pass conformance. Such a backend executes only the selected
 provider access or proven delegated fragment; it does not own Datalevin query
 meaning, cross-source joins, rules, or a replacement global optimizer. Pin the tested engine/provider/Arrow
 version set and upgrade it as a unit. Add Parquet discovery/execution and rerun
-the [F1 execution suite](../roadmap.md#f1-core).
+the F1 execution suite.
 
 ## 3. Conditioned planning evidence
 
@@ -121,7 +120,8 @@ Borrowed/columnar batches and any broader delegation need their own contracts
 and conformance gates. Eligible relational aggregation and result windows are
 already negotiated extensions in the development SPI, with PostgreSQL support.
 Specialized caches are not part of F4–F6; improve decisions over shared operators.
-Aggregate delegation follows the [shared aggregate contract](../analytics.md#6-shared-aggregate-semantics).
+Delegated aggregates must preserve Datalevin's
+[grouping and aggregation semantics](query.md#grouping-and-aggregation).
 These capabilities apply to any access shape that can implement their semantics.
 OLAP is a workload/cost profile, not an SPI source kind; a SQL or resource API
 label does not imply aggregate, ordering, or limit support. Capability contracts
@@ -158,7 +158,7 @@ Keep these extensions separately gated; naming them here does not enable them
 in the baseline or change their roadmap placement.
 
 Server, native-image, and language-binding modes need their own supported matrix.
-External CDC/IVM needs a separate change-data contract under the
-[IVM input scope](../IVM.md#23-non-goals-for-the-positive-core).
+External change data capture for incremental view maintenance needs a
+separate contract defining which changes a provider can supply.
 Distributed shuffle, arbitrary SQL/functions, automatic cross-system identity,
 and unrestricted streams remain separate future work.

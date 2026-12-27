@@ -15,15 +15,9 @@
 
  :aliases {:dev  {
                   :extra-paths ["target/classes"]
-                  :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                "--enable-native-access=ALL-UNNAMED"
-                                "-Dclojure.compiler.direct-linking=true"]}
+                  :jvm-opts    ["@../datalevin.jvmopts"]}
            :test {:extra-paths ["test"]
-                  :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                "--enable-native-access=ALL-UNNAMED"
-                                "-Dclojure.compiler.direct-linking=true"]
+                  :jvm-opts    ["@../datalevin.jvmopts"]
                   :extra-deps  {io.github.cognitect-labs/test-runner
                                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
                   :main-opts   ["-m" "cognitect.test-runner"]

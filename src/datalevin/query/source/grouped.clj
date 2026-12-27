@@ -17,7 +17,7 @@
    [datalevin.query.source.input-program :as input-program]
    [datalevin.query.source.normalize :as normalize]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :refer [fail!]])
+   [datalevin.query.source.value :refer [unsupported!]])
   (:import
    [java.math MathContext RoundingMode]
    [datalevin.parser Aggregate BindColl BindTuple Constant
@@ -30,7 +30,7 @@
 
 (defn- require-shape!
   [valid?]
-  (when-not valid? (fail! :query-source/unsupported :planning)))
+  (when-not valid? (unsupported!)))
 
 (defn- compatible-limits?
   [runtime options]
@@ -108,8 +108,7 @@
            (every? #(instance? SrcVar %) (next args))
            (instance? BindColl binding)
            (instance? BindTuple (:binding binding))))
-    (let [reservation (rt/charge! runtime form 2048 8)
-          _           (rt/own! runtime #(control/release! reservation))
+    (let [_           (rt/retain! runtime (rt/charge! runtime form 2048 8))
           qm          (context/grouped-query-map! runtime form)
           parsed      (input-program/parse!
                         parser/parse-query

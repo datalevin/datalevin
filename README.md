@@ -70,11 +70,11 @@ databases: when data are deleted, they are gone. Datalevin also follows the
 widely accepted principles of ACID, instead of introducing [unusual
 semantics](https://jepsen.io/analyses/datomic-pro-1.0.7075).
 
-In addition to support Datomic® flavor of Datalog query language, Datalevin has
-a [novel cost-based query optimizer](doc/query.md) with a much better query
-performance, which is competitive with SQL RDBMS such as
-[PostgreSQL and SQLite](benchmarks/JOB-bench) and graph databases such as
-[Neo4j](benchmarks/LDBC-SNB-bench).
+Datalevin supports [Datomic®-style Datalog queries](doc/query.md) and
+chooses indexes and join order automatically. For performance comparisons,
+see the [Join Order Benchmark](benchmarks/JOB-bench) with PostgreSQL and
+SQLite and the [LDBC Social Network Benchmark](benchmarks/LDBC-SNB-bench)
+with Neo4j.
 
 Datalevin provides robust ACID transaction features on the basis of [our
 fork](https://github.com/huahaiy/dlmdb) of
@@ -385,20 +385,17 @@ issue](https://github.com/datalevin/datalevin/issues/383).
 The goal of Datalevin is to simplify data storage and access. We aim to support
 diverse workloads and use cases.
 
-* 1.2.x Rule-head aggregation, federation, and query performance. Keep
-  upgrades in place. Client/server TLS and opt-in views can ship independently
-  when compatible.
-* 1.2.x candidate — [opt-in local sharding](roadmap.md#local-sharding)
-  for new databases. Existing databases keep their layout.
-* 1.2.x experiment — [route independent tenants](roadmap.md#distributed-routing)
-  across existing HA databases with different leaders.
-* 1.3 is reserved for a justified storage transition. Candidates include
-  native encryption at rest and the DLMDB page layout. See the
-  [upgrade criteria](roadmap.md#upgrade-criteria).
-* 2.0.0 Compression and KV TTL
-* 2.1.0 Entity-level security
-* 2.2.0 Provenance annotations
-* 3.1.0 Distributed snapshots, rebalancing and cross-database operations
+* 1.2.x Rule-head aggregation, federation, and query performance.
+* 1.2.x Additional benchmarks for graph queries, web analytics and time series.
+* 1.2.x Vastly expanded testing infrastructure.
+* 1.2.x Materialized views.
+* 1.2.x Client/server TLS.
+* 1.2.x candidate — Opt-in local sharding.
+* 1.3.0 Native encryption at rest (TDE) and DLMDB page layout change.
+* 2.0.0 Compression and KV TTL.
+* 2.1.0 Entity-level security.
+* 2.2.0 Provenance annotations.
+* 3.0.0 Distributed data, query, snapshots, rebalancing and cross-database operations.
 
 Completed milestones:
 

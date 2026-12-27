@@ -72,10 +72,10 @@
         static? (not (contains? dynamic-positions 1))
         index
         (delay (let [[token index] (membership-index! runtime (aget args 1))]
-                 (rt/own! runtime #(source/release! token)) index))
+                 (rt/retain! runtime token) index))
         member
         (fn [^objects values index]
-          (let [found (index (aget values 0))
+          (let [found (contains? index (aget values 0))
                 not?  (or (= f 'not-in)
                           (and (= 3 (alength values))
                                (aget values 2)))]
@@ -116,7 +116,7 @@
         static? (not (or (contains? dynamic-positions 1)
                          (contains? dynamic-positions 2)))
         matcher (delay (let [[token matcher] (like-matcher! runtime args)]
-                         (rt/own! runtime #(source/release! token)) matcher))
+                         (rt/retain! runtime token) matcher))
         match   (fn [^objects values ^LikeFSM matcher]
                   (let [result (.match matcher ^String (aget values 0))
                         not?   (or (= f 'not-like)

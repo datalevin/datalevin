@@ -18,9 +18,11 @@
    [taoensso.nippy :as nippy]
    [datalevin.async :as a]
    [datalevin.bits :as b]
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.util :as u :refer [raise]]
    [datalevin.constants :as c]
    [datalevin.interface
+    :as i
     :refer [close-kv list-dbis entries get-range open-dbi transact-kv clear-dbi
             env-dir copy open-transact-kv close-transact-kv abort-transact-kv
             stat env-opts dbi-opts kv-info]])
@@ -34,8 +36,20 @@
     DataInputStream IOException]
    [java.lang RuntimeException]
    [java.nio ByteBuffer]
+   [java.util IdentityHashMap]
+   [java.util.concurrent.locks ReentrantReadWriteLock]
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defn with-dbi-drop [kv dbi-name f]
+  (let [guard (.writeLock ^ReentrantReadWriteLock
+                          (:catalog-lock @(kv-info kv)))]
+    ;; A reader can be waiting for this writer. Never wait for it here.
+    (when-not (.tryLock guard)
+      (raise "Cannot drop a DBI while the database catalog is in use"
+             {:error :transaction/active-readers :dbi dbi-name}))
+    (try (f)
+         (finally (.unlock guard)))))
 
 (defprotocol IWriterContext
   (^WriterContext writer-context [view]
@@ -215,6 +229,130 @@
   (mark-write [db] "return a new db what uses write-txn")
   (reset-write [db] "Reset buffers for writing"))
 
+(defmacro with-read-txn
+  "Bind txn to the current writer or borrow a thread-local reader for body.
+  :reader always borrows a reader, including on query workers.
+  :snapshot pins a reader on read views and binds nil on writing views,
+  where callbacks can replace the writer. Only borrowed readers are returned."
+  [[txn db mode] & body]
+  (let [env    (gensym "env")
+        writer (case mode
+                 :reader false
+                 (nil :snapshot) `(writing? ~env))]
+    `(let [~env      ~db
+           writing?# ~writer
+           ~txn      (if writing?#
+                       ~(when (nil? mode) `@(write-txn ~env))
+                       (i/get-rtx ~env))]
+       (try
+         ~@body
+         (finally
+           (when (and (not writing?#)
+                      ~txn)
+             (i/return-rtx ~env ~txn)))))))
+
+;; A context can be shared by matching workers. Native readers stay on
+;; their owning thread. Aliases share the same environment identity.
+(defrecord ReadContext
+    [env lmdb ^long version cache ^long generation schema-view indexes
+     explicit?])
+
+(def ^:private ^ThreadLocal contexts (ThreadLocal.))
+
+(defn read-contexts [] (.get contexts))
+
+(defn read-context ^ReadContext [kv]
+  (loop [active (read-contexts)]
+    (when-let [^ReadContext ctx (first active)]
+      (if (or (identical? kv (.-lmdb ctx))
+              (and (identical? (kv-info kv) (.-env ctx))
+                   (= (writing? kv) (neg? (.-version ctx)))))
+        ctx
+        (recur (next active))))))
+
+(defn with-read-contexts [active f]
+  (let [previous (read-contexts)]
+    (.set contexts active)
+    (try (f)
+         (finally
+           (if previous (.set contexts previous) (.remove contexts))))))
+
+(defn read-index
+  "Share a snapshot of an index across nested reads and query workers."
+  [^ReadContext ctx key open release]
+  (let [^IdentityHashMap indexes @(.-indexes ctx)]
+    (locking indexes
+      (if-let [entry (.get indexes key)]
+        (first entry)
+        (let [index (open)]
+          (.put indexes key [index release])
+          index)))))
+
+(defn- release-read-resources! [resources primary]
+  ;; Snapshot the entries since closing a range removes it from the registry.
+  (let [entries (when (realized? resources)
+                  (.toArray (.values ^IdentityHashMap @resources)))
+        failure
+        (reduce
+          (fn [^Throwable error [resource release]]
+            (try
+              (release resource)
+              error
+              (catch Throwable t
+                (when error (u/suppress! error t))
+                (or error t))))
+          primary entries)]
+    (when failure (throw failure))))
+
+(defn- with-read-registry [f]
+  (let [resources (delay (IdentityHashMap.))
+        result    (try
+                    (f resources)
+                    (catch Throwable t
+                      (release-read-resources! resources t)))]
+    (when (realized? resources)
+      (release-read-resources! resources nil))
+    result))
+
+(def ^:private ^ThreadLocal cursor-scopes (ThreadLocal.))
+
+(defn read-cursors
+  "Return the innermost cursor registry for this thread and environment."
+  ^IdentityHashMap [kv]
+  (when-let [scopes (.get cursor-scopes)]
+    (let [env (kv-info kv)]
+      (some (fn [[owner cursors]] (when (identical? env owner) @cursors))
+            scopes))))
+
+(defn with-read-cursors
+  "Release any unclosed ranges before returning this thread's reader."
+  [lmdb f]
+  (with-read-registry
+    (fn [cursors]
+      (let [previous (.get cursor-scopes)]
+        (.set cursor-scopes (cons [(kv-info lmdb) cursors] previous))
+        (try (f)
+             (finally
+               (if previous
+                 (.set cursor-scopes previous)
+                 (.remove cursor-scopes))))))))
+
+(defn with-read-resources
+  "Protect the catalog from DBI drops for the lifetime of the outer reader."
+  [env f]
+  (with-read-registry
+    (fn [indexes]
+      (u/with-lock (.readLock ^ReentrantReadWriteLock (:catalog-lock @env))
+        (f indexes)))))
+
+(defn assert-writable! [kv]
+  (remote-read/assert-writable! kv)
+  (when (some #(and (.-explicit? ^ReadContext %)
+                    (identical? (kv-info kv) (.-env ^ReadContext %)))
+              (read-contexts))
+    (raise "Cannot write inside a read transaction"
+           {:error :transaction/read-only})))
+
 (deftype RangeContext [^boolean forward?
                        ^boolean include-start?
                        ^boolean include-stop?
@@ -244,6 +382,25 @@
     :open-closed       (RangeContext. true false true b1 b2)
     :open-closed-back  (RangeContext. false false true b1 b2)
     (raise "Unknown range type" range-type {})))
+
+(defn ^:no-doc resume-range
+  "Move the start of a scan to key, retaining its direction and stop bound."
+  [^RangeContext context key include-key?]
+  (let [forward? (.-forward? context)
+        stop     (.-stop-bf context)]
+    (if (some? stop)
+      [(if (.-include-stop? context)
+         (if include-key?
+           (if forward? :closed :closed-back)
+           (if forward? :open-closed :open-closed-back))
+         (if include-key?
+           (if forward? :closed-open :closed-open-back)
+           (if forward? :open :open-back)))
+       key stop]
+      [(if include-key?
+         (if forward? :at-least :at-most-back)
+         (if forward? :greater-than :less-than-back))
+       key])))
 
 (defprotocol IKVTxable (kv-txable? [_]))
 
@@ -347,6 +504,8 @@
     txs))
 
 (defn ->kv-tx-data
+  "Normalize a transaction row. With explicit types, the row omits the DBI
+  name. Supply it separately when combining rows from multiple DBIs."
   ([x]
    (if (kv-txable? x)
      x
@@ -365,11 +524,13 @@
                     (when (< 6 cnt) (.nth tx 6))))
        (raise "Invalid KV transaction data " x {}))))
   ([x kt vt]
+   (->kv-tx-data x nil kt vt))
+  ([x dbi-name kt vt]
    (if (vector? x)
      (let [tx  ^IPersistentVector x
            cnt (.length tx)]
        (KVTxData. (.nth tx 0)
-                  nil
+                  dbi-name
                   (.nth tx 1)
                   (when (< 2 cnt) (.nth tx 2))
                   kt
@@ -414,7 +575,7 @@
   (ensure-wal-open-kv-wrapper! db)
   (@open-kv-wrapper db))
 
-(defn- nippy-dbi [lmdb dbi]
+(defn- dbi-dump-data [lmdb dbi]
   [{:dbi dbi :entries (entries lmdb dbi) :opts (dbi-opts lmdb dbi)}
    (for [[k v] (get-range lmdb dbi [:all] :raw :raw)]
      [(b/encode-base64 k) (b/encode-base64 v)])])
@@ -433,31 +594,25 @@
     (requiring-resolve (symbol "datalevin.custom-kv-dump" (name operation)))
     args))
 
+(defn- write-dbi-dump
+  [lmdb dbi data-output section?]
+  (if (custom-dump? lmdb dbi)
+    (custom-dump-call :dump! lmdb dbi data-output section?)
+    (let [[header rows :as data] (dbi-dump-data lmdb dbi)]
+      (if data-output
+        (nippy/freeze-to-out! data-output data)
+        (do (p/pprint (if section?
+                        (into {:datalevin.dump/section :kv} header)
+                        header))
+            (run! p/pprint rows))))))
+
 (defn dump-dbi
-  ([lmdb dbi]
-   (if (custom-dump? lmdb dbi)
-     (custom-dump-call :dump! lmdb dbi nil false)
-     (do (p/pprint {:dbi dbi :entries (entries lmdb dbi)
-                   :opts (dbi-opts lmdb dbi)})
-         (doseq [[k v] (get-range lmdb dbi [:all] :raw :raw)]
-           (p/pprint [(b/encode-base64 k) (b/encode-base64 v)])))))
-  ([lmdb dbi data-output]
-   (if (custom-dump? lmdb dbi)
-     (custom-dump-call :dump! lmdb dbi data-output false)
-     (if data-output
-       (nippy/freeze-to-out! data-output (nippy-dbi lmdb dbi))
-       (dump-dbi lmdb dbi)))))
+  ([lmdb dbi] (dump-dbi lmdb dbi nil))
+  ([lmdb dbi data-output] (write-dbi-dump lmdb dbi data-output false)))
 
 (defn dump-dbi-section
   [lmdb dbi]
-  (if (custom-dump? lmdb dbi)
-    (custom-dump-call :dump! lmdb dbi nil true)
-    (do (p/pprint {:datalevin.dump/section :kv
-                  :dbi                    dbi
-                  :entries                (entries lmdb dbi)
-                  :opts                   (dbi-opts lmdb dbi)})
-        (doseq [[k v] (get-range lmdb dbi [:all] :raw :raw)]
-          (p/pprint [(b/encode-base64 k) (b/encode-base64 v)])))))
+  (write-dbi-dump lmdb dbi nil true))
 
 (defn dump-all
   ([lmdb]
@@ -471,8 +626,8 @@
      (if data-output
        (nippy/freeze-to-out!
          data-output
-         (conj (for [dbi (set (list-dbis lmdb))] (nippy-dbi lmdb dbi))
-               (nippy-dbi lmdb c/kv-info)))
+         (conj (for [dbi (set (list-dbis lmdb))] (dbi-dump-data lmdb dbi))
+               (dbi-dump-data lmdb c/kv-info)))
        (dump-all lmdb)))))
 
 (defn- load-kv
@@ -512,6 +667,19 @@
                                (take entries)
                                (map #(load-kv dbi %)))))))
 
+(defmacro with-load-errors
+  "Label text dump failures and retain the original exception as the cause."
+  [label & body]
+  `(try
+     ~@body
+     (catch Exception e#
+       (let [prefix#
+             (cond
+               (instance? IOException e#) "IO error while loading "
+               (instance? RuntimeException e#) "Parse error while loading "
+               :else "Error loading ")]
+         (throw (ex-info (str prefix# ~label ": " (ex-message e#)) {} e#))))))
+
 (defn load-dbi
   ([lmdb dbi in nippy?]
    (if nippy?
@@ -523,7 +691,7 @@
            (transact-kv lmdb (map #(load-kv dbi %) kvs)))))
      (load-dbi lmdb dbi in)))
   ([lmdb dbi in]
-   (try
+   (with-load-errors "raw data"
      (with-open [^PushbackReader r in]
        (let [read-form                         #(edn/read {:eof ::EOF} r)
              {:keys [entries opts] :as header} (read-form)]
@@ -535,13 +703,7 @@
                (transact-kv lmdb (->> (repeatedly read-form)
                                       (take-while #(not= ::EOF %))
                                       (take entries)
-                                      (map #(load-kv dbi %))))))))
-     (catch IOException e
-       (raise "IO error while loading raw data: " (ex-message e) {}))
-     (catch RuntimeException e
-       (raise "Parse error while loading raw data: " (ex-message e) {}))
-     (catch Exception e
-       (raise "Error loading raw data: " (ex-message e) {})))))
+                                      (map #(load-kv dbi %)))))))))))
 
 (declare load-all-forms)
 
@@ -559,17 +721,11 @@
              (transact-kv lmdb (map #(load-kv dbi %) kvs))))))
      (load-all lmdb in)))
   ([lmdb in]
-   (try
+   (with-load-errors "raw data"
      (with-open [^PushbackReader r in]
        (let [read-form #(edn/read {:eof ::EOF} r)]
          (load-all-forms lmdb (take-while #(not= ::EOF %)
-                                          (repeatedly read-form)))))
-     (catch IOException e
-       (raise "IO error while loading raw data: " (ex-message e) {}))
-     (catch RuntimeException e
-       (raise "Parse error while loading raw data: " (ex-message e) {}))
-     (catch Exception e
-       (raise "Error loading raw data: " (ex-message e) {})))))
+                                          (repeatedly read-form))))))))
 
 (defn load-all-forms
   [lmdb forms]
@@ -617,6 +773,7 @@
 
 (defn re-index*
   [db opts]
+  (assert-writable! db)
   (try
     (let [bk    (when (:backup? opts)
                   (u/tmp-dir
@@ -744,11 +901,11 @@
   (try
     (abort-transact-kv db)
     (catch Throwable abort-error
-      (.addSuppressed ^Throwable primary abort-error)))
+      (u/suppress! primary abort-error)))
   (try
     (close-transact-kv db)
     (catch Throwable close-error
-      (.addSuppressed ^Throwable primary close-error))))
+      (u/suppress! primary close-error))))
 
 (defn data-size
   "data size in bytes, excluding kv-info DBI"
@@ -842,6 +999,7 @@
   [[db orig-db opts] & body]
   `(let [orig-db# ~orig-db
          opts#    ~opts]
+     (assert-writable! orig-db#)
      (if-let [control# (some-> (kv-info orig-db#) deref :independent-control)]
        (do (datalevin.interface/check-ready orig-db#)
            (cond
@@ -950,5 +1108,6 @@
   ([this dbi-name txs k-type v-type]
    (transact-kv-async this dbi-name txs k-type v-type nil))
   ([this dbi-name txs k-type v-type callback]
+   (assert-writable! this)
    (a/exec (a/get-executor)
            (->AsyncKVTx this dbi-name txs k-type v-type callback))))

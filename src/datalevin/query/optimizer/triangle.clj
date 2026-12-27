@@ -11,7 +11,65 @@
   "Select indexed vertex domains and budget temporary neighbor sets."
   (:require
    [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.shape :as shape]))
+
+(def ^:const min-driver-rows 256)
+
+(defn- row-limit ^long [^long bytes]
+  (quot (quot (.maxMemory (Runtime/getRuntime)) 8) bytes))
+
+(defn hash-fits?
+  "A reversed closing edge needs a second index when also read forward."
+  [sizes [ab bc ac] cycle?]
+  (let [counts (vals sizes)
+        both?  (and cycle?
+                    (or (= ac ab) (= ac bc)))]
+    (runtime/fits? (row-limit 192)
+                   (if both? (cons (sizes ac) counts) counts))))
+
+(defn- within-factor?
+  "Test n <= factor * base for positive populations without overflow."
+  [^long n ^long factor ^long base]
+  (< (quot (dec n) factor) base))
+
+(defn index-sizes
+  "Admit the complete set of distinct edge counts on the index reader.
+  Repeated edges share the same observation. A refusal keeps binary joins."
+  [database attrs]
+  (when (admission/positions? database :cyclic-index
+                              {:attributes (vec attrs)} (count attrs))
+    (let [store (:store database)]
+      (into {} (map (fn [attr]
+                      (allowance/record! :cyclic-index :scan-count)
+                      [attr (i/a-size store attr)]))
+            attrs))))
+
+(defn accesses
+  "Offer both balanced reference traversals within their own memory limits.
+  Retain the old driver preference on a cost tie, including forced runs."
+  [props sizes [ab bc ac :as attrs] cycle? forced]
+  (let [n       (long (sizes ab))
+        largest (long (apply max (vals sizes)))
+        many?   #(= :db.cardinality/many (:db/cardinality (props %)))]
+    (when (and (<= min-driver-rows n)
+               (within-factor? n 4 (long (apply min (vals sizes))))
+               (some many? attrs))
+      (let [order (cond
+                    forced     [forced]
+                    (many? ab) [:hash :postings]
+                    :else      [:postings :hash])]
+        (filterv
+          (fn [access]
+            (case access
+              :hash (and (within-factor? largest 8 n)
+                         (hash-fits? sizes attrs cycle?))
+              :postings (runtime/fits? (row-limit 16) [(sizes bc) (sizes ac)])
+              false))
+          order)))))
 
 (defn selector
   "Only consume a standalone constant or an unprojected numeric leaf.
@@ -40,44 +98,58 @@
           [e attr])))))
 
 (defn domain-fits? [database attr ^long rows]
-  (let [size (long (db/-count database [nil attr nil]))]
-    (and (<= size rows)
-         (<= (* 128 size) (quot (.maxMemory (Runtime/getRuntime)) 8)))))
+  (when (admission/positions? database :cyclic-domain
+                              {:attribute attr :driver-rows rows} 1)
+    (allowance/record! :cyclic-domain :scan-count)
+    (let [size (long (db/-count database [nil attr nil]))
+          fits (<= 0 size (min rows (row-limit 128)))]
+      (allowance/record! :cyclic-domain (if fits :admitted :too-large))
+      fits)))
 
-(defn domain
-  "Use a vertex domain where it can skip whole adjacency lists. On a
-  single-relation cycle the outer vertex of a hash traversal is arbitrary."
-  [database {:keys [attrs access summary residual columns symbols] :as choice}
-   output]
-  (let [vars (set symbols)]
-    (when (and output
-               (= vars (set (:symbols output))))
-      (when-let [[vertex attr] (selector database residual vars)]
-        (let [cols    (zipmap symbols columns)
-              pos     (cols vertex)
-              rotate? (and (= :hash access)
-                           (= :cycle (:orientation summary))
-                           (apply = attrs))]
-          (when (and (or rotate?
-                         (and (= :hash access)
-                              (= 0 pos))
-                         (and (= :postings access)
-                              (= 1 pos)))
-                     (domain-fits? database attr (first (:input-rows summary))))
-            (let [order  (:symbols output)
-                  offset (if rotate? (long pos) 0)]
-              (-> choice
-                  (dissoc :residual)
-                  (assoc :selector residual :symbols order
-                         :columns (mapv #(mod (- (long (cols %)) offset) 3)
-                                        order))
-                  (update :summary dissoc :residual-clauses)
-                  (update :summary assoc :domain-variable vertex
-                          :operator (:operator output)
-                          :domain-clauses (vec residual))))))))))
+(defn- push-domain
+  "A hash traversal filters its first vertex, postings their middle one.
+  The same edge repeated around a cycle allows a hash rotation."
+  [{:keys [attrs access summary residual columns] :as choice}
+   vertex {:keys [symbols operator]}]
+  (let [cols    (zipmap (:symbols choice) columns)
+        pos     (cols vertex)
+        rotate? (and (= :hash access)
+                     (= :cycle (:orientation summary))
+                     (apply = attrs))]
+    (when (or rotate?
+              (= pos (if (= access :hash) 0 1)))
+      (let [offset (if rotate? (long pos) 0)]
+        (-> choice
+            (dissoc :residual)
+            (assoc :selector residual :symbols symbols
+                   :columns (mapv #(mod (- (long (cols %)) offset) 3)
+                                  symbols))
+            (update :summary dissoc :residual-clauses)
+            (update :summary assoc :domain-variable vertex
+                    :operator operator :domain-clauses (vec residual)))))))
+
+(defn plans
+  "Keep residual evaluation available alongside domain pushdown. All
+  methods share one observation of the same selector on the same driver."
+  [database {:keys [accesses residual symbols summary] :as choice} output]
+  (let [base    (dissoc choice :accesses)
+        methods (mapv #(-> base
+                           (assoc :access %)
+                           (assoc-in [:summary :access] %))
+                      accesses)
+        vars    (set symbols)
+        [vertex attr]
+        (when (and output
+                   (seq residual)
+                   (= vars (set (:symbols output))))
+          (selector database residual vars))
+        pushed  (when vertex (mapv #(push-domain % vertex output) methods))]
+    (if (and (some some? pushed)
+             (domain-fits? database attr (first (:input-rows summary))))
+      (into [] (comp cat (remove nil?)) (map vector pushed methods))
+      methods)))
 
 (defn fits?
   "Check the combined heap budget for distinct adjacency indexes."
   [sizes paths]
-  (let [cost (long (reduce + (map (comp sizes first) (distinct paths))))]
-    (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8))))
+  (runtime/fits? (row-limit 256) (map (comp sizes first) (distinct paths))))

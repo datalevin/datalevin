@@ -8,18 +8,25 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.point-lookup
-  "Recognition and execution of unique point-lookup projections."
+  "Bind and execute single-source point projections."
   (:refer-clojure :exclude [assoc])
   (:require
+   [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
+   [datalevin.db.tx.common :as tx]
    [datalevin.inline :refer [assoc]]
-   [datalevin.parser :as dp]
+   [datalevin.query.execute.bound-projection :as bound]
    [datalevin.query.execute.result
-    :refer [query-result-size result-explain tuple->persistent-vector]]
+    :refer [indexed-unique-result-set query-result-size result-explain
+            tuple->persistent-vector tuples->return-map]]
+   [datalevin.query.optimizer.direct :as direct]
+   [datalevin.query.optimizer.point-lookup :as point]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.read-encode :as enc]
    [datalevin.spill :as sp]
    [datalevin.storage :as storage]
+   [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
    [clojure.lang IPersistentCollection]
@@ -27,99 +34,43 @@
    [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent.atomic AtomicReference]
-   [datalevin.parser BindScalar Constant FindRel FindTuple
-    SrcVar Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def point-lookup-projection-key
   :datalevin.query.execute/point-lookup-projection)
 
-(defn- lookup-input [inputs]
-  (when (= 2 (count inputs))
-    (let [[source value] inputs]
-      (when (and (instance? BindScalar source)
-                 (instance? SrcVar (:variable source))
-                 (= '$ (:symbol (:variable source)))
-                 (instance? BindScalar value)
-                 (instance? Variable (:variable value)))
-        (:symbol (:variable value))))))
-
-(defn- projection-variables [{:keys [qfind qwhere qwith qreturn-map qhaving
-                                     qorder qlimit qoffset]}]
-  (when (and (nil? qwith)
-             (nil? qreturn-map)
-             (empty? qhaving)
-             (nil? qorder)
-             (nil? qlimit)
-             (nil? qoffset))
-    (let [elements (:elements qfind)
-          width    (count elements)]
-      (when (and (or (and (instance? FindRel qfind)
-                          (<= 2 width))
-                     (and (instance? FindTuple qfind)
-                          (pos? width)))
-                 (= (inc width) (count qwhere))
-                 (every? #(instance? Variable %) elements))
-        (mapv :symbol elements)))))
-
-(defn- projection-attributes [patterns entity]
-  (reduce
-    (fn [attrs clause]
-      (if-let [[e a v] (dp/variable-attribute-pattern clause)]
-        (let [value (:symbol ^Variable v)]
-          (if (and (= entity (:symbol ^Variable e))
-                   (not= entity value))
-            (assoc attrs value (:value ^Constant a))
-            (reduced nil)))
-        (reduced nil)))
-    {} patterns))
-
-(defn- recognize-projection [parsed-q]
-  (when-let [input (lookup-input (:qin parsed-q))]
-    (when-let [variables (projection-variables parsed-q)]
-      (let [patterns (:qwhere parsed-q)
-            entity   (-> patterns first :pattern first :symbol)
-            attrs    (projection-attributes patterns entity)]
-        (when-let [identity-attr (get attrs input)]
-          ;; There is one pattern per output plus the anchor. Covering that
-          ;; many distinct variables accounts for every pattern exactly once.
-          (when (and (apply distinct? input variables)
-                     (every? attrs variables))
-            {:find-type (if (instance? FindTuple (:qfind parsed-q)) :tuple
-                          :relation)
-             :entity entity :identity identity-attr :input input
-             :projections (mapv (fn [v] {:attr (attrs v) :value v})
-                                variables)}))))))
-
 (defn point-lookup-projection-shape
   "Read the parse-time decision, or recognize a query supplied directly by the
   parser."
   [parsed-q]
-  (let [shape (get (meta parsed-q) point-lookup-projection-key ::unprepared)]
-    (if (identical? shape ::unprepared)
+  (let [m     (meta parsed-q)
+        shape (get m point-lookup-projection-key ::unprepared)]
+    (if (or (identical? shape ::unprepared)
+            (and shape
+                 (not= parsed-q (::original m))))
       (or (get parsed-q point-lookup-projection-key)
-          (recognize-projection parsed-q))
+          (point/recognize-projection parsed-q))
       shape)))
 
-(defn prepare-query
-  "Record point-lookup eligibility on the parsed query, including a miss."
-  [parsed-q]
-  (vary-meta parsed-q assoc point-lookup-projection-key
-             (recognize-projection parsed-q)))
+(defn- input-value [shape inputs]
+  (cond
+    (= :bound (:lookup shape)) inputs
+    (contains? shape :literal) (:literal shape)
+    :else (second inputs)))
 
-(defn point-lookup-projection-db
-  [shape inputs]
-  (when (= 2 (count inputs))
-    (let [database        (first inputs)
-          schema          (when (db/db? database) (db/-schema database))
-          identity-schema (get schema (:identity shape))]
-      (when (and schema
-                 (not (db/pending-tx-cache? database))
-                 (:db/unique identity-schema)
-                 (not= :db.type/ref (:db/valueType identity-schema))
-                 (every? #(some? (get-in schema [(:attr %) :db/aid]))
-                         (:projections shape)))
-        database))))
+(defn- input-count [shape]
+  (or (:arity shape) (if (contains? shape :literal) 1 2)))
+
+(defn point-lookup-projection-db [shape inputs]
+  (when (= (input-count shape) (count inputs))
+    (let [database (first inputs)]
+      (when (and (db/db? database)
+                 (db/native-tuples? database))
+        (let [schema (db/-schema database)
+              value  (input-value shape inputs)]
+          (when (and (point/usable-schema? shape schema)
+                     (point/usable-input? shape schema value))
+            database))))))
 
 (defn- point-projection-row
   [^objects tuple ^ints result-indexes]
@@ -130,16 +81,30 @@
     (tuple->persistent-vector result)))
 
 (defn- point-projection-result
-  [{:keys [find-type]} ^List tuples ^ints result-indexes]
+  [{:keys [find-type batch lookup] :as shape} ^List tuples ^ints result-indexes]
   (let [size (.size tuples)]
     (case find-type
+      :scalar
+      (when (pos? size)
+        (aget ^objects (.get tuples 0) (aget result-indexes 0)))
+
+      :collection
+      (if batch
+        (mapv first (point-projection-result
+                      (assoc shape :find-type :relation) tuples result-indexes))
+        (let [col (aget result-indexes 0)]
+          (mapv #(aget ^objects % col) tuples)))
+
       :tuple
       (when (pos? size)
         (point-projection-row (.get tuples 0) result-indexes))
 
       :relation
-      (if (zero? size)
-        #{}
+      (cond
+        (zero? size) #{}
+        ;; A fixed attribute and value have at most one datom per entity.
+        (= lookup :value) (indexed-unique-result-set tuples)
+        :else
         (let [result (sp/new-spillable-set nil {:initial-capacity size})]
           (dotimes [i size]
             (.cons ^IPersistentCollection result
@@ -148,106 +113,147 @@
 
 (defn- begin-point-lookup-projection-explain!
   []
-  (when qplan/*explain*
-    (let [parsing-time (long (or (:parsing-time @qplan/*explain*) 0))]
-      (vswap! qplan/*explain* assoc
+  (when qe/*explain*
+    (let [parsing-time (long (or (:parsing-time @qe/*explain*) 0))]
+      (vswap! qe/*explain* assoc
               :building-time 0
               :planning-time (- (System/nanoTime)
                                 (+ ^long qplan/*start-time* parsing-time))))))
 
 (defn- point-lookup-projection-summary
   ([shape]
-   {:identity   (:identity shape)
-    :attributes (mapv :attr (:projections shape))
-    :find-type  (:find-type shape)})
+   (merge (select-keys shape [:identity :lookup :comparison :batch])
+          {:attributes (mapv :attr (:projections shape))
+           :find-type  (:find-type shape)}))
   ([shape output-tuples]
    (assoc (point-lookup-projection-summary shape)
           :output-tuples output-tuples)))
 
-(defn- explain-point-lookup-projection!
-  [parsed-q shape result]
-  (when qplan/*explain*
-    (let [actual-size (query-result-size parsed-q result)]
-      (result-explain {:run? true
-                       :graph {}
-                       :plan nil
-                       :result-set nil
-                       :opt-clauses []
-                       :late-clauses []
-                       :access-plans []
-                       :explain-actual-result-size actual-size}
-                      result)
-      (vswap! qplan/*explain* assoc
-              :point-lookup-projection
-              (point-lookup-projection-summary shape actual-size)
-              :executed-plan-alternative {:kind :point-lookup-projection}))))
+(defn- explain-projection! [shape memo run? n]
+  (when qe/*explain*
+    (result-explain {:run? run? :graph {} :property-memo memo
+                     :opt-clauses [] :late-clauses [] :access-plans []
+                     :explain-actual-result-size n})
+    (vswap! qe/*explain* assoc :point-lookup-projection
+            (if run?
+              (point-lookup-projection-summary shape n)
+              (point-lookup-projection-summary shape)))))
 
-(defn explain-point-lookup-projection-plan!
-  [shape]
-  (begin-point-lookup-projection-explain!)
-  (result-explain {:run? false
-                   :graph {}
-                   :plan nil
-                   :result-set nil
-                   :opt-clauses []
-                   :late-clauses []
-                   :access-plans []})
-  (let [summary {:kind :point-lookup-projection}]
-    (vswap! qplan/*explain* assoc
-            :point-lookup-projection (point-lookup-projection-summary shape)
-            :selected-plan-alternative summary
-            :recommended-plan-alternative summary)))
+(defn explain-point-lookup-projection-plan! [parsed shape]
+  (when-let [memo (direct/choose parsed :point-lookup-projection shape)]
+    (begin-point-lookup-projection-explain!)
+    (explain-projection! shape memo false 0)))
 
 (deftype ^:no-doc ProjectionLayout
-  [schema attrs-v ^ints result-indexes scan encode])
+  [schema attrs-v ^ints result-indexes scan read-tuple encode memo])
 
-(defn- projection-layout
-  [shape schema]
-  (let [scan-projections (vec
-                           (sort-by #(get-in schema [(:attr %) :db/aid])
-                                    (:projections shape)))
-        scan-indexes     (into {}
-                               (map-indexed
-                                 (fn [idx projection]
-                                   [(:value projection)
-                                    (unchecked-inc-int (int idx))]))
-                               scan-projections)
-        result-indexes   (int-array
-                           (map #(get scan-indexes (:value %))
-                                (:projections shape)))
-        attrs-v          (mapv (fn [{:keys [attr]}] [attr {:skip? false}])
-                               scan-projections)]
-    (ProjectionLayout.
-      schema attrs-v result-indexes
-      (storage/prepare-eav-scan-v-list schema attrs-v)
-      (when (= :tuple (:find-type shape))
-        (storage/prepare-tuple-writer schema
-                                      (mapv :attr (:projections shape)))))))
+(defn- identity-eid [database shape value]
+  ;; Layout binding proved uniqueness. The query already owns the reader.
+  (when (some? value)
+    (tx/lookup-ref-eid database (:identity shape) value)))
+
+(defn- tuple-reader [schema shape fields ^ints indexes]
+  (when (and (:identity shape)
+             (= :tuple (:find-type shape))
+             (nil? (:comparison shape)))
+    (when-let [read-row (scan/prepare-scalar-row schema (mapv :attr fields))]
+      ;; The batch layout reserves slot zero for the entity id.
+      (let [order (when-not (= fields (:projections shape))
+                    (int-array (map #(dec (long %)) indexes)))]
+        (fn [^DB database value]
+          (when-some [eid (identity-eid database shape value)]
+            (let [lmdb (.-lmdb ^Store (.-store database))]
+              (when-let [row (read-row lmdb eid)]
+                (if order
+                  (point-projection-row row order)
+                  (tuple->persistent-vector row))))))))))
+
+(defn- bind-projection [schema original memo encoded?]
+  (case (:lookup original)
+    :bound
+    (let [[scan indexes] (bound/prepare schema original (direct/layout memo))]
+      (ProjectionLayout. schema [] indexes scan nil nil memo))
+    :value (ProjectionLayout. schema [] (int-array [0]) nil nil nil memo)
+    (let [shape            (merge original (direct/layout memo))
+          scan-projections (vec
+                             (sort-by #(get-in schema [(:attr %) :db/aid])
+                                      (:projections shape)))
+          scan-indexes     (into {}
+                                 (map-indexed
+                                   (fn [idx projection]
+                                     [(:value projection)
+                                      (unchecked-inc-int (int idx))]))
+                                 scan-projections)
+          result-indexes   (int-array
+                             (map #(get scan-indexes (:value %))
+                                  (:projections shape)))
+          compare-fn       (built-ins/query-fns (:comparison shape))
+          pred             (when-let [f compare-fn]
+                             (let [bound (:bound shape)] #(f % bound)))
+          opts             (cond-> {:skip? false} pred (assoc :pred pred))
+          attrs-v          (mapv #(vector (:attr %) opts) scan-projections)
+          read-tuple       (when-not encoded?
+                             (tuple-reader schema shape scan-projections
+                                           result-indexes))]
+      (ProjectionLayout.
+        schema attrs-v result-indexes
+        (when-not read-tuple
+          (storage/prepare-eav-scan-v-list schema attrs-v))
+        read-tuple
+        (when encoded?
+          (storage/prepare-tuple-writer schema
+                                        (mapv :attr (:projections shape))))
+        memo))))
+
+(defn- projection-layout [parsed shape schema encoded?]
+  (when-let [memo (direct/choose parsed :point-lookup-projection shape)]
+    (bind-projection schema shape memo encoded?)))
+
+(defn- project-tuples
+  [database shape lookup-value ^ProjectionLayout layout]
+  (case (:lookup shape)
+    :bound ((.-scan layout) database lookup-value)
+    :value (db/-search-tuples database
+                              [nil (point/key-attr shape) lookup-value])
+    (when-some [eid (if (= :entity (:lookup shape))
+                      (if (vector? lookup-value)
+                        (db/entid database lookup-value)
+                        lookup-value)
+                      (identity-eid database shape lookup-value))]
+      (let [input (doto (FastList.) (.add (object-array [eid])))]
+        (db/-eav-scan-v-list
+          database input 0 (.-attrs-v layout) (.-scan layout))))))
+
+(defn- finish-projection [parsed-q shape rows ^ProjectionLayout layout]
+  (let [result (if-let [m (:qreturn-map parsed-q)]
+                 (tuples->return-map m rows)
+                 rows)]
+    (timeout/assert-time-left)
+    (when qe/*explain*
+      (explain-projection! shape (.-memo layout) true
+                           (query-result-size parsed-q result))
+      (vswap! qe/*explain* assoc :result result))
+    result))
+
+(def unsupported (Object.))
 
 (defn- execute-projection
   [parsed-q shape database lookup-value ^ProjectionLayout layout]
   (timeout/assert-time-left)
   (begin-point-lookup-projection-explain!)
-  (let [tuples
-        (if-some [eid (db/entid database [(:identity shape) lookup-value])]
-          (let [input (doto (FastList.) (.add (object-array [eid])))]
-            (or (db/-eav-scan-v-list
-                  database input 0 (.-attrs-v layout) (.-scan layout))
-                (FastList.)))
-          (FastList.))
-        result
-        (point-projection-result shape tuples (.-result-indexes layout))]
-    (timeout/assert-time-left)
-    (explain-point-lookup-projection! parsed-q shape result)
-    result))
-
-(defn execute-point-lookup-projection
-  [parsed-q shape database lookup-value]
-  (execute-projection
-    parsed-q shape database lookup-value
-    (projection-layout shape (db/-schema database))))
-
-(def unsupported (Object.))
+  (if-let [read-tuple (.-read-tuple layout)]
+    (finish-projection parsed-q shape (read-tuple database lookup-value) layout)
+    (let [rows (project-tuples database shape lookup-value layout)]
+      (if (and (nil? rows)
+               (or (= :bound (:lookup shape))
+                   (and (= :entity (:lookup shape))
+                        (vector? lookup-value))))
+        unsupported
+        (finish-projection
+          parsed-q shape
+          (point-projection-result shape (or rows (FastList.))
+                                   (.-result-indexes layout))
+          layout)))))
 
 (defn prepared-executor
   "Compile the projection layout by schema identity. General or transaction
@@ -255,46 +261,46 @@
   Encoded readers return a writer to run inside the query snapshot."
   ([parsed-q shape] (prepared-executor parsed-q shape false))
   ([parsed-q shape encoded?]
-   (if shape
-     (let [state (AtomicReference.)]
+   (if (and shape
+            (or (not encoded?)
+                (and (:identity shape)
+                     (not= :bound (:lookup shape))
+                     (= :tuple (:find-type shape))
+                     (nil? (:comparison shape))
+                     (nil? (:qtimeout parsed-q)))))
+     (let [state (AtomicReference.)
+           arity (input-count shape)]
        (fn [inputs]
          (let [database (first inputs)]
-           (if (and (= 2 (count inputs))
+           (if (and (= arity (count inputs))
                     (db/db? database)
                     (or (not encoded?)
-                        (and (instance? Store (.-store ^DB database))
-                             (nil? (:qtimeout parsed-q))
-                             (nil? timeout/*deadline*)
-                             (not qplan/*explain*)))
-                    (not (db/pending-tx-cache? database)))
+                        (and (nil? timeout/*deadline*)
+                             (not qe/*explain*)))
+                    (db/native-tuples? database))
              (let [schema                     (db/-schema database)
+                   value                      (input-value shape inputs)
                    ^ProjectionLayout previous (.get state)
                    ^ProjectionLayout layout
                    (if (and previous
                             (identical? schema (.-schema previous)))
                      previous
-                     (let [identity-schema (get schema (:identity shape))
-                           usable?
-                           (and (:db/unique identity-schema)
-                                (not= :db.type/ref
-                                      (:db/valueType identity-schema))
-                                (every?
-                                  #(some? (get-in schema [(:attr %) :db/aid]))
-                                  (:projections shape)))
-                           layout
-                           (if usable?
-                             (projection-layout shape schema)
-                             (ProjectionLayout. schema nil nil nil nil))]
+                     (let [layout
+                           (or (when (point/usable-schema? shape schema)
+                                 (projection-layout
+                                   parsed-q shape schema encoded?))
+                               (ProjectionLayout.
+                                 schema nil nil nil nil nil nil))]
                        (.set state layout)
                        layout))]
                (cond
-                 (nil? (.-attrs-v layout))
+                 (or (nil? (.-attrs-v layout))
+                     (not (point/usable-input? shape schema value)))
                  unsupported
                  (not encoded?)
-                 (execute-projection
-                   parsed-q shape database (second inputs) layout)
+                 (execute-projection parsed-q shape database value layout)
                  (.-encode layout)
-                 (let [lookup [(:identity shape) (second inputs)]
+                 (let [lookup [(:identity shape) value]
                        write  (.-encode layout)]
                    (fn [out]
                      ;; run-query refreshes the store for each write attempt.
@@ -306,3 +312,20 @@
                  :else unsupported))
              unsupported))))
      (constantly unsupported))))
+
+(defn prepare-query
+  "Ordinary and prepared calls share the same schema-checked reader.
+  Retain the reader with the parsed query, never its inputs or results."
+  [parsed-q]
+  (let [shape (point/recognize-projection parsed-q)]
+    (vary-meta parsed-q assoc point-lookup-projection-key shape
+               ::original (when shape parsed-q)
+               ::reader (when shape (prepared-executor parsed-q shape)))))
+
+(defn reader [parsed-q]
+  (let [m (meta parsed-q)]
+    (if (and (contains? m ::reader)
+             (or (nil? (::reader m)) (= parsed-q (::original m))))
+      (::reader m)
+      (when-let [shape (point-lookup-projection-shape parsed-q)]
+        (prepared-executor parsed-q shape)))))

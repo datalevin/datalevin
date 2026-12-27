@@ -18,17 +18,14 @@
          }
 
  :aliases {:datalevin {:exec-fn  datalevin.bench/-main
-                       :jvm-opts ["--add-opens" "java.base/java.nio=ALL-UNNAMED"
-                                  "--add-opens" "java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"
-                                  "-Dclojure.compiler.direct-linking=true"
-                                  "-Xmx24G"
-                                  "-Xms24G"]}
+                       :jvm-opts ["@../datalevin.jvmopts" "-Xmx24G" "-Xms24G"]}
            :lucene    {:exec-fn  lucene.bench/-main
                        :jvm-opts ["-Dclojure.compiler.direct-linking=true"
                                   "-Xmx24G"
                                   "-Xms24G"]}
-           :dev       {:extra-paths ["dev" "target/classes"]}
+           :dev       {:extra-paths ["dev" "target/classes"]
+                       :jvm-opts ["@../datalevin.jvmopts"]}
 
-           :test {:extra-paths ["test"]
+           :test {:jvm-opts ["@../datalevin.jvmopts"]
+                  :extra-paths ["test"]
                   :extra-deps  {}}}}

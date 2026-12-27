@@ -10,11 +10,14 @@
 (ns ^:no-doc datalevin.query.optimizer.reference-filters
   "Place reference filters using a bounded sample of their input."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.estimates
+    :refer [bound-posting-filter estimate-round posting-filter-cost]]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.posting-sample :as posting]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as p]
@@ -42,15 +45,21 @@
                              t))))))
 
 (defn- safe-merge?
-  [schema step scalar?]
+  "Crossing a literal string match leaves its evaluation to execution."
+  [schema step mode]
   (and (= :merge (p/step-type step))
-       (every? (fn [[attr opts]]
-                 (let [props (schema attr)]
-                   (and (safe-check? props opts)
-                        (or (not scalar?)
-                            (not= :db.cardinality/many
-                                  (:db/cardinality props))))))
-               (:attrs-v step))))
+       (every?
+         (fn [[attr opts]]
+           (let [props (schema attr)]
+             (case mode
+               :sample
+               (and (not= :db.cardinality/many (:db/cardinality props))
+                    (safe-check? props opts))
+               :cross
+               (or (safe-check? props opts)
+                   (and (:literal-like? opts)
+                        (= :db.type/string (:db/valueType props)))))))
+         (:attrs-v step))))
 
 (defn- binding-vars
   [col]
@@ -80,9 +89,13 @@
     (when (and (= :init (p/step-type initial))
                input
                (pos? (.size input))
-               (every? #(or (safe-merge? schema % true)
+               (every? #(or (safe-merge? schema % :sample)
                             (= :link (p/step-type %)))
-                       (next steps)))
+                       (next steps))
+               ;; The proposed check runs once more on the sampled prefix.
+               (evidence/admit-positions?
+                 db :reference-filter (mapv :attr steps)
+                 (+ 128 (posting/prefix-positions steps 128))))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]
@@ -106,7 +119,12 @@
         old-filter   (nth trace index)
         old-before   (nth trace (dec index))
         size         (long (:size prefix))
-        filter-cost  (estimate-round (estimate-scan-v-cost step size))
+        lookup-cost  (estimate-round (estimate-scan-v-cost step size))
+        access       (:posting-filter step)
+        build-cost   (when access (posting-filter-cost access size))
+        posting?     (and access
+                          (< (long build-cost) lookup-cost))
+        filter-cost  (if posting? (long build-cost) lookup-cost)
         crossed-cost (- (long (:cost old-before)) (long (:cost prefix)))
         ;; Charge the whole fused lookup to its late payload. A split must
         ;; pay for the extra check from savings in the crossed stages.
@@ -116,7 +134,10 @@
         added        (set/difference (set (:out step)) (set (:in step)))
         early
         (-> step
-            (dissoc :eav-provenance)
+            (dissoc :eav-provenance :posting-filter)
+            (cond-> posting?
+              (assoc :posting-filter
+                     (bound-posting-filter access size lookup-cost)))
             (assoc :in (:out previous)
                    :out (add-entities (:out previous) added))
             (merge (select-keys
@@ -179,7 +200,7 @@
     (when (and (nil? (:result step))
                (nil? (:sample step))
                (some (comp :skip? second) attrs)
-               (safe-merge? schema step true))
+               (safe-merge? schema step :sample))
       (if (empty? (:vars step))
         (when (every? (comp :skip? second) attrs) [step nil])
         (let [{checks true payload false} (group-by (comp boolean :skip? second)
@@ -211,7 +232,7 @@
        (not (:sample step))
        (if (= :link (p/step-type step))
          (contains? native-types (get-in schema [(:attr step) :db/valueType]))
-         (safe-merge? schema step false))))
+         (safe-merge? schema step :cross))))
 
 (defn- place-filter
   [db schema trace index]
@@ -315,8 +336,11 @@
                    (not= (:attr link) (:attr probe)))
                (dependencies-ready? probe (peek (:steps previous)))
                (every? #(and (nil? (:result %))
-                             (safe-merge? schema % true))
+                             (safe-merge? schema % :sample))
                        checks)
+               (evidence/admit-sample? db :posting-guard
+                                       [(:attr link) (:attr probe)])
+               (allowance/admit! :positions :posting-guard 256)
                (profitable-probe? (:store db) (peek (:steps (first trace)))
                                   link probe))
       (assoc-in trace [index :steps 0]

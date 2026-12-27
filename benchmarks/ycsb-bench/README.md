@@ -10,16 +10,16 @@ From this directory, using the Clojure CLI and the repository's supported JDK:
 
 ```sh
 # Quick check of all Datalevin workloads and modes.
-clojure -M:jvm:bench --api all --mode all --workload all \
+clojure -M:bench --api all --mode all --workload all \
   --records 100 --ops 200 --warmup 50 --threads 3
 
 # Run the benchmark with one and eight clients.
-clojure -J-Xms4g -J-Xmx4g -M:jvm:bench \
+clojure -J-Xms4g -J-Xmx4g -M:bench \
   --system datalevin --api all --mode all --workload all \
   --records 10000 --ops 100000 --warmup 20000 --client-counts 1,8 \
   --seed 17 --durability strict --output /tmp/datalevin-ycsb.edn
 
-clojure -M:jvm:bench --help
+clojure -M:bench --help
 ```
 
 Select individual cases with `--api kv|datalog`, `--mode embedded|remote`, and
@@ -37,7 +37,7 @@ SQLite is paired with embedded Datalevin; PostgreSQL with remote Datalevin.
 Use `--system all` to run both members of each pair, or select SQL alone:
 
 ```sh
-clojure -J-Xms4g -J-Xmx4g -M:jvm:bench \
+clojure -J-Xms4g -J-Xmx4g -M:bench \
   --system sqlite --api all --mode embedded --workload all \
   --records 10000 --ops 100000 --warmup 20000 --client-counts 1,8 \
   --seed 17 --durability strict --output /tmp/datalevin-ycsb-sqlite.edn
@@ -45,7 +45,7 @@ clojure -J-Xms4g -J-Xmx4g -M:jvm:bench \
 export YCSB_PG_URL=jdbc:postgresql://127.0.0.1:5432/ycsb
 export YCSB_PG_USER=benchmark
 # Set YCSB_PG_PASSWORD if needed.
-clojure -J-Xms4g -J-Xmx4g -M:jvm:bench \
+clojure -J-Xms4g -J-Xmx4g -M:bench \
   --system postgres --api all --mode remote --workload all \
   --records 10000 --ops 100000 --warmup 20000 --client-counts 1,8 \
   --seed 17 --durability strict --output /tmp/datalevin-ycsb-postgres.edn

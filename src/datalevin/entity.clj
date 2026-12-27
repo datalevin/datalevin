@@ -190,18 +190,22 @@
    (if (= attr :db/id)
      (.-eid this)
      (if (db/reverse-ref? attr)
-       (-lookup-backwards
-         (.-db this) (.-eid this) (db/reverse-ref attr) not-found)
+       (db/with-read-view (.-db this)
+         #(-lookup-backwards
+            (.-db this) (.-eid this) (db/reverse-ref attr) not-found))
        (if-some [v (@(.-cache this) attr)]
          v
          (if @(.-touched this)
            not-found
-           (if-some [datoms (not-empty (db/-search
-                                         (.-db this) [(.-eid this) attr]))]
-             (let [value (entity-attr (.-db this) attr datoms)]
-               (vreset! (.-cache this) (assoc @(.-cache this) attr value))
-               value)
-             not-found)))))))
+           (let [db (.-db this)]
+             (db/with-read-view db
+               (fn []
+                 (if-some [datoms
+                           (not-empty (db/-search db [(.-eid this) attr]))]
+                   (let [value (entity-attr db attr datoms)]
+                     (vswap! (.-cache this) assoc attr value)
+                     value)
+                   not-found))))))))))
 
 (defn touch-components
   [db a->v]
@@ -227,11 +231,14 @@
   [^Entity e]
   {:pre [(entity? e)]}
   (when-not @(.-touched e)
-    (when-let [datoms (not-empty (db/-search (.-db e) [(.-eid e)]))]
-      (vreset! (.-cache e) (->> datoms
-                                (datoms->cache (.-db e))
-                                (touch-components (.-db e))))
-      (vreset! (.-touched e) true)))
+    (let [db (.-db e)]
+      (db/with-read-view db
+        (fn []
+          (when-let [datoms (not-empty (db/-search db [(.-eid e)]))]
+            (vreset! (.-cache e) (->> datoms
+                                      (datoms->cache db)
+                                      (touch-components db)))
+            (vreset! (.-touched e) true))))))
   e)
 
 (defn entity-db

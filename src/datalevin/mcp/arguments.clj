@@ -11,7 +11,8 @@
   "Validate MCP arguments and decode Datalevin values."
   (:require
    [clojure.string :as str]
-   [clojure.walk :as walk]))
+   [clojure.walk :as walk]
+   [datalevin.json-convert :as jc]))
 
 (defn- invalid-field!
   [field message-suffix]
@@ -27,12 +28,8 @@
 
 (defn require-map
   [x field]
-  (cond
-    (nil? x)                    {}
-    (map? x)                    x
-    (instance? java.util.Map x) (into {} x)
-    :else
-    (invalid-field! field " must be an object.")))
+  (or (jc/argument-map x)
+      (invalid-field! field " must be an object.")))
 
 (defn require-vector
   [x field]
@@ -69,3 +66,11 @@
         (keyword (subs value 1))
         value))
     x))
+
+(defn with-opts
+  "Include decoded options only when the tool caller supplied them."
+  [args arguments]
+  (cond-> args
+    (contains? arguments "opts")
+    (assoc "opts" (decode-datavalue
+                    (require-map (get arguments "opts") "opts")))))

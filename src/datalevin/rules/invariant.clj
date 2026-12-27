@@ -11,7 +11,6 @@
   "Reuse a resolved fact prefix across stages of one bounded invocation."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.query.group :as group]
    [datalevin.query.parallel :as parallel]
@@ -27,11 +26,8 @@
    [java.util List]))
 
 (defn- snapshot [^DB source]
-  (let [lmdb (.-lmdb ^Store (.-store source))
-        rtx  (i/get-rtx lmdb)]
-    (try
-      (parallel/snapshot-id rtx)
-      (finally (i/return-rtx lmdb rtx)))))
+  (l/with-read-txn [rtx (.-lmdb ^Store (.-store source)) :reader]
+    (parallel/snapshot-id rtx)))
 
 (defn- eligible?
   [ctx source facts calls outputs]

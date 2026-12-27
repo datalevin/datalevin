@@ -20,6 +20,10 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
+   [datalevin.query.optimizer.bound-domain :as domain
+    :refer [bound-value-expansion contiguous-entity-presence-clauses
+            singleton-domain-candidate-clause? singleton-domain-plan]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.resolve.binding :as binding
@@ -28,9 +32,6 @@
    [datalevin.query.resolve.context :as context
     :refer [add-resolved-relation project-visible-distinct rel-prod-by-attrs
             rel-with-attr]]
-   [datalevin.query.resolve.domain :as domain
-    :refer [bound-value-expansion contiguous-entity-presence-clauses
-            singleton-domain-candidate-clause? singleton-domain-plan]]
    [datalevin.query.resolve.pattern :as pattern
     :refer [filter-bound-entity-presence lookup-pattern-domain-filtered-entity
             ;; Resolved here by query-not-test in the sibling test project.
@@ -60,17 +61,11 @@
 
 ;; Retain the existing entry points for query callers.
 (def ^Relation empty-rel binding/empty-rel)
-(def substitute-constant pattern/substitute-constant)
-(def substitute-constants pattern/substitute-constants)
 (def resolve-pattern-lookup-refs pattern/resolve-pattern-lookup-refs)
-(def lookup-pattern-db pattern/lookup-pattern-db)
-(def matches-pattern? pattern/matches-pattern?)
-(def lookup-pattern-coll pattern/lookup-pattern-coll)
 (def lookup-pattern pattern/lookup-pattern)
 (def collapse-rels context/collapse-rels)
 (def context-resolve-val context/context-resolve-val)
 (def dynamic-lookup-attrs pattern/dynamic-lookup-attrs)
-(def limit-rel context/limit-rel)
 (def limit-context context/limit-context)
 (def bound-vars context/bound-vars)
 (def check-bound context/check-bound)
@@ -195,21 +190,10 @@
   (in->rel
     ([binding coll] (in->rel binding coll timeout/*deadline*))
     ([binding coll deadline]
-     (cond
-       (not (u/seqable? coll))
-       (raise "Cannot bind value " coll " to tuple " (dp/source binding)
-              {:error :query/binding, :value coll,
-               :binding (dp/source binding)})
-
-       (< (count coll) (count (:bindings binding)))
-       (raise "Not enough elements in a collection " coll " to bind tuple "
-              (dp/source binding)
-              {:error :query/binding, :value coll,
-               :binding (dp/source binding)})
-
-       :else
+     (let [bindings (:bindings binding)]
+       (binding/check-tuple-value! binding coll (count bindings))
        (reduce #(j/hash-join %1 %2 deadline)
-               (map #(in->rel %1 %2 deadline) (:bindings binding) coll))))))
+               (map #(in->rel %1 %2 deadline) bindings coll))))))
 
 (defn- refresh-query-schemas
   [{:keys [sources] :as context}]
@@ -648,18 +632,7 @@
               (r/project-distinct vars)))))))
 
 (defn- clause-vars [clause]
-  (into #{} (filter shape/binding-var?) (nfirst clause)))
-
-(defn- clause-bindings-ready?
-  [bound clause]
-  (let [clause (shape/strip-clause-source clause)
-        {:keys [requires requires-any]}
-        (if (shape/call-clause? clause)
-          {:requires (shape/call-vars (first clause))}
-          (shape/logical-clause-deps clause))]
-    (and (set/subset? requires bound)
-         (or (empty? requires-any)
-             (some bound requires-any)))))
+  (shape/call-vars (first clause)))
 
 (defn- resolve-singleton-domain-plan
   [context {:keys [domain consumer]}]
@@ -761,12 +734,14 @@
    (resolve-clauses context clauses nil))
   ([context clauses selector]
    (loop [context           context
-          pending           (vec clauses)
+          todo              (req/clause-entries (bound-vars context)
+                                                context clauses)
           candidate-values  nil
           candidates-ready? false]
-     (if (empty? pending)
+     (if (empty? todo)
        context
-       (let [plan-candidates?
+       (let [pending (mapv :clause todo)
+             plan-candidates?
              (and *singleton-domain-scan?*
                   (not candidates-ready?)
                   (< 1 (count pending))
@@ -777,23 +752,7 @@
                candidate-values)
              candidates-ready? (or candidates-ready? plan-candidates?)
              bound             (bound-vars context)
-             ready
-             (into
-               []
-               (keep-indexed
-                 (if (::rule-clause/required-heads? (meta (:rules context)))
-                   (fn [i clause]
-                     (when (and (clause-bindings-ready? bound clause)
-                                (or (not (rule-clause/rule-call?
-                                           context clause))
-                                    (set/subset?
-                                      (rule-clause/required-rule-vars
-                                        context clause)
-                                      bound)))
-                       i))
-                   (fn [i clause]
-                     (when (clause-bindings-ready? bound clause) i))))
-               pending)
+             ready             (req/ready-clause-indices bound todo)
              selected          (when (and selector
                                           (seq ready))
                                  (selector context pending ready))
@@ -808,10 +767,10 @@
                           (resolve-singleton-domain-scan
                             context pending idx candidate-values)))]
              (recur next-context
-                    (u/remove-idxs (set consumed) pending)
+                    (u/remove-idxs (set consumed) todo)
                     candidate-values candidates-ready?)
              (recur (resolve-clause context (nth pending idx))
-                    (u/vec-remove pending idx)
+                    (u/vec-remove todo idx)
                     candidate-values candidates-ready?))
            ;; Preserve the resolver's detailed insufficient-binding error
            ;; when the conjunction has no clause capable of making progress.
@@ -925,7 +884,7 @@
      '[not *]
      (let [[_ & clauses] clause
            bound         (bound-vars context)
-           negation-vars (shape/collect-vars clauses)
+           negation-vars (:requires-any (req/clause-deps context clause))
            _             (when (empty? (u/intersection bound negation-vars))
                            (raise "Insufficient bindings: none of "
                                   negation-vars " is bound in " orig-clause
@@ -1052,19 +1011,21 @@
 
 (defn or-join-build-cached
   "Reuse an or-join build for the same input list and immutable link shape."
-  [^IdentityHashMap cache sources rules ^List tuples clause bound-var bound-idx
-   free-vars]
-  (let [^HashMap builds (or (.get cache tuples)
-                            (let [m (HashMap.)]
-                              (.put cache tuples m)
-                              m))
-        build-key       [clause bound-var bound-idx free-vars]]
-    (if (.containsKey builds build-key)
-      (.get builds build-key)
-      (let [built (or-join-build sources rules tuples clause bound-var
-                                 bound-idx free-vars)]
-        (.put builds build-key built)
-        built))))
+  ([cache sources rules tuples clause bound-var bound-idx free-vars]
+   (or-join-build-cached cache sources rules tuples clause bound-var
+                         bound-idx free-vars nil))
+  ([^IdentityHashMap cache sources rules tuples clause bound-var bound-idx
+    free-vars report!]
+   (let [^HashMap builds (u/get-or-put! cache tuples (HashMap.))
+         build-key       [clause bound-var bound-idx free-vars]
+         reuse?          (.containsKey builds build-key)]
+     (when report! (report! (if reuse? :or-reuse :or-build) 1))
+     (if reuse?
+       (.get builds build-key)
+       (let [built (or-join-build sources rules tuples clause bound-var
+                                  bound-idx free-vars)]
+         (.put builds build-key built)
+         built)))))
 
 (defn or-join-execute-link
   ([db sources rules ^List tuples clause bound-var bound-idx free-vars
@@ -1095,47 +1056,51 @@
      (FastList.))))
 
 (defn or-join-count-built
-  "Count target tuples from an existing or-join build."
-  [db ^List tuples bound-idx tgt-attr built]
-  (if-let [{:keys [or-by-bound free-var-idx]} built]
-    (let [size    (.size tuples)
-          fanouts (HashMap.)]
-      (loop [i     (long 0)
-             total (long 0)]
-        (if (< i size)
-          (let [^objects in-tuple (.get tuples i)
-                bv                (aget in-tuple bound-idx)
-                ^List matches     (.get ^HashMap or-by-bound bv)
-                total
-                (if matches
-                  (loop [j     (long 0)
-                         total (long total)]
-                    (if (< j (.size matches))
-                      (let [^objects match (.get matches j)
-                            fv             (aget match free-var-idx)
-                            cached         (.get fanouts fv)
-                            fanout         (if cached
-                                             (long cached)
-                                             (let [n (long
-                                                       (db/-count
-                                                         db [nil tgt-attr fv]
-                                                         Long/MAX_VALUE))]
-                                               (.put fanouts fv n)
-                                               n))]
-                        (recur (unchecked-inc j)
-                               (unchecked-add total fanout)))
-                      total))
-                  total)]
-            (recur (unchecked-inc i) (long total)))
-          total)))
-    0))
-
-(defn or-join-count-link
-  "Count linked or-join tuples without materializing the final target tuples."
-  [db sources rules ^List tuples clause bound-var bound-idx free-vars tgt-attr]
-  (or-join-count-built
-    db tuples bound-idx tgt-attr
-    (or-join-build sources rules tuples clause bound-var bound-idx free-vars)))
+  "Count target tuples from an existing or-join build. A caller may
+  supply posting sizes in a private map for this count only. Return nil
+  if repeated matches make the supplied posting total exceed a long."
+  ([db tuples bound-idx tgt-attr built]
+   (or-join-count-built db tuples bound-idx tgt-attr built nil))
+  ([db ^List tuples bound-idx tgt-attr built report!]
+   (or-join-count-built db tuples bound-idx tgt-attr built report! nil))
+  ([db ^List tuples bound-idx tgt-attr built report! sizes]
+   (if-let [{:keys [or-by-bound free-var-idx]} built]
+     (let [size             (.size tuples)
+           ^HashMap fanouts (or sizes (HashMap.))
+           supplied         (.size fanouts)]
+       (loop [i     (long 0)
+              total (long 0)]
+         (if (< i size)
+           (let [^objects in-tuple (.get tuples i)
+                 bv                (aget in-tuple bound-idx)
+                 ^List matches     (.get ^HashMap or-by-bound bv)
+                 total
+                 (if matches
+                   (loop [j     (long 0)
+                          total (long total)]
+                     (if (< j (.size matches))
+                       (let [^objects match (.get matches j)
+                             fv             (aget match free-var-idx)
+                             cached         (.get fanouts fv)
+                             fanout         (if cached
+                                              (long cached)
+                                              (let [n (long
+                                                        (db/-count
+                                                          db [nil tgt-attr fv]
+                                                          Long/MAX_VALUE))]
+                                                (.put fanouts fv n)
+                                                n))]
+                         (when-not (and sizes
+                                        (> fanout (- Long/MAX_VALUE total)))
+                           (recur (unchecked-inc j)
+                                  (Math/addExact total fanout))))
+                       total))
+                   total)]
+             (when total
+               (recur (unchecked-inc i) (long total))))
+           (do (when report! (report! :scalar (- (.size fanouts) supplied)))
+               total))))
+     (do (when report! (report! :scalar 0)) 0))))
 
 (defn or-join-execute-link-into
   ([db sources rules ^List tuples clause bound-var bound-idx free-vars tgt-attr

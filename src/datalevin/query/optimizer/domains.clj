@@ -15,14 +15,15 @@
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-link-cost materialized-output-cost]]
+    :refer [estimate-link-cost materialized-output-cost selective-anchor-cost]]
    [datalevin.query.optimizer.plan-cost :refer [final-plan-cost]]
+   [datalevin.query.optimizer.producer-trace :as trace]
+   [datalevin.query.optimizer.schedule :as schedule]
    [datalevin.query.plan :as qplan])
   (:import
-   [datalevin.db DB]
    [datalevin.parser Pattern]
-   [datalevin.storage Store]
    [java.nio.charset StandardCharsets]))
 
 (def ^:private ^:const max-domain-size 128)
@@ -43,17 +44,15 @@
 (defn- patterns
   [{:keys [parsed-q sources]}]
   (into []
-        (keep
-          (fn [[parsed form]]
+        (keep-indexed
+          (fn [idx [parsed form]]
             (when (and (instance? Pattern parsed)
                        (vector? form))
               (let [src    (dp/source-symbol (:source parsed))
                     source (get sources src)
                     [e a v :as pattern]
                     (shape/pattern-form form)
-                    schema (when (and (instance? DB source)
-                                      (instance? Store (:store source))
-                                      (not (db/pending-tx-cache? source)))
+                    schema (when (db/native-tuples? source)
                              (get (db/-schema source) a))]
                 (when (and (= 3 (count pattern))
                            (shape/binding-var? e)
@@ -68,7 +67,7 @@
                    :value-type (:db/valueType schema)
                    :unique? (boolean (:db/unique schema))
                    :many? (= :db.cardinality/many (:db/cardinality schema))
-                   :form form})))))
+                   :idx idx :form form})))))
         (map vector (:qwhere parsed-q) (:qorig-where parsed-q))))
 
 (defn- equality-classes
@@ -86,6 +85,10 @@
 (defn- representative [classes v]
   (if-let [members (classes v)] (first (sort members)) v))
 
+(defn- population ^long [source attr value]
+  (evidence/scan-size
+    (evidence/planner-population source nil {:attr attr :val value})))
+
 (defn- paths-from
   [patterns classes start]
   (let [canon #(representative classes %)
@@ -100,7 +103,7 @@
                       ;; Counts only gate admission; bounded reads still prove
                       ;; completeness if statistics underestimate the fanout.
                       (or unique?
-                          (<= (long (db/-count source [nil attr nil]))
+                          (<= (population source attr nil)
                               max-producer-rows))
                       (conj (assoc pattern :from (canon value)
                                    :to (canon entity)
@@ -183,9 +186,21 @@
             :downstream-cost downstream
             :equality-vars   (vec (sort (get classes (:value target)
                                              #{(:value target)})))})
-         ;; Prefer a short proof over exploring a longer route through facts.
-         (sort-by (juxt #(count (:path %))
-                        #(- (double (:downstream-cost %))))))))
+         (sort-by #(count (:path %))))))
+
+(defn next-trial
+  "Budget one trial among the shortest proofs. Compare their avoidable
+  work before reading any domain. Bind the anchor by clause position."
+  [planned]
+  (when-let [options (seq (candidates planned))]
+    (let [depth   (count (:path (first options)))
+          pending (get-in planned [:parsed-q :qorig-where])
+          choices (for [{:keys [anchor] :as option} options
+                        :while (= depth (count (:path option)))]
+                    (assoc option :idx (:idx anchor) :clause (:form anchor)))
+          price   (fn [{:keys [downstream-cost input-rows]}]
+                    {:cost (- (double downstream-cost)) :size input-rows})]
+      (schedule/next-clause :domain-trial pending choices price))))
 
 (defn- bounded-values
   [source direction attr inputs budget]
@@ -206,19 +221,27 @@
                            (db/-datoms source :ave attr input nil limit)
                            (db/-datoms source :eav input attr nil limit))
                   n      (count datoms)
-                  values
+                  result
                   (into values (map (if (= direction :ave) :e :v)) datoms)]
+              (when trace/*trial*
+                (trace/charge! n (- (count result) (count values))))
               (when (and (< n limit)
-                         (<= (count values) max-domain-size)
-                         (every? index-value? values))
-                (recur (next inputs) values (+ rows n) (inc probes))))))
+                         (<= (count result) max-domain-size)
+                         (every? index-value? result))
+                (recur (next inputs) result (+ rows n) (inc probes))))))
         {:values (vec (sort values)) :rows rows :probes probes}))))
+
+(defn seed-cost
+  "Price the known point lookup before discovering its dependent keys."
+  ^double [{{:keys [source attr value]} :anchor}]
+  (selective-anchor-cost (population source attr value)))
 
 (defn materialize
   "Produce a complete necessary domain within a fixed lookup/row budget.
   An overflowing prefix is discarded, never used as a membership restriction."
-  [{:keys [anchor path] :as candidate}]
-  (let [{:keys [source attr value]} anchor]
+  [{:keys [anchor path trial-budget] :as candidate}]
+  (let [{:keys [source attr value]} anchor
+        budget (double (or trial-budget Double/POSITIVE_INFINITY))]
     (when-let [seed (bounded-values source :ave attr [value] max-producer-rows)]
       (loop [values (:values seed)
              steps  path
@@ -226,16 +249,19 @@
              cost   (+ (double (estimate-link-cost (:probes seed) (:rows seed)))
                        (materialized-output-cost (:rows seed) 1))
              stages [(assoc (dissoc seed :values) :pattern (:form anchor))]]
-        (if-let [{:keys [direction attr form]} (first steps)]
-          (when-let [result (bounded-values source direction attr values
-                                            (- max-producer-rows rows))]
-            (recur (:values result) (next steps) (+ rows (long (:rows result)))
-                   (+ cost (double (estimate-link-cost
-                                     (:probes result) (:rows result)))
-                      (materialized-output-cost (:rows result) 1))
-                   (conj stages (assoc (dissoc result :values) :pattern form))))
-          (assoc candidate :values values :producer-cost cost
-                 :producer-rows rows :stages stages))))))
+        (when (< cost budget)
+          (if-let [{:keys [direction attr form]} (first steps)]
+            (when-let [result (bounded-values source direction attr values
+                                              (- max-producer-rows rows))]
+              (recur (:values result) (next steps)
+                     (+ rows (long (:rows result)))
+                     (+ cost (double (estimate-link-cost
+                                       (:probes result) (:rows result)))
+                        (materialized-output-cost (:rows result) 1))
+                     (conj stages (assoc (dissoc result :values)
+                                         :pattern form))))
+            (assoc candidate :values values :producer-cost cost
+                   :producer-rows rows :stages stages)))))))
 
 (defn profitable?
   "Use existing attribute counts to price membership and downstream savings.
@@ -245,10 +271,10 @@
         producer-cost         (double producer-cost)
         downstream-cost       (double downstream-cost)
         input-rows            (long input-rows)
-        total                 (long (db/-count source [nil attr nil]))
+        total                 (population source attr nil)
         matched
         (reduce (fn [^long n value]
-                  (+ n (long (db/-count source [nil attr value]))))
+                  (+ n (population source attr value)))
                 0 values)
         fraction              (if (pos? total)
                                 (min 1.0 (/ (double matched) total))

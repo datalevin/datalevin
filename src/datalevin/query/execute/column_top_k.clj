@@ -11,7 +11,9 @@
   "Rank primitive keys in complete projections and decode the final page."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
+   [datalevin.query.view :as view]
+   [datalevin.query.optimizer.plan-cost :as cost]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
@@ -59,6 +61,7 @@
         (let [tests (mapv #(scan/comparison slots types %) clauses)]
           (when (every? some? tests)
             {:attrs attrs :entity? entity? :filters tests
+             :slot-vars (vec fields)
              :join (when join (assoc join :slot (slots (:key join))))
              :sink {:op :top-k :outputs (mapv slots output)
                     :order (cond-> [[(slots primary) (or dir :asc)]]
@@ -132,8 +135,22 @@
                    :workers (if join 1 (min n cap)))
       join (assoc :access :column-join :build-path (:path join)))))
 
+(defn- run-page
+  [database version parts slots schema plan memo run? accept! rows]
+  (let [program (get-in memo [:selected :plan :physical-ir])]
+    (when-let [kernel (pipeline/prepare program slots parts)]
+      (when (or (nil? accept!) (accept! memo))
+        (let [summary (page-summary (:attrs plan) rows kernel)]
+          (cond
+            (not run?)   summary
+            (:join plan) (execute-join database version schema parts
+                                       kernel summary)
+            :else
+            (execute (.-lmdb ^Store (:store database)) version parts
+                     kernel summary)))))))
+
 (defn- attempt-local
-  [database parsed window run? planned!]
+  [database parsed window run? accept!]
   (let [store  ^Store (:store database)
         pool   (.-column-pool store)
         lmdb   (.-lmdb store)
@@ -147,24 +164,22 @@
             ;; Confirm the shape before any worker reads the projection.
             (when (and (< (long window) (long rows))
                        (or (nil? join) (join/worthwhile? database join rows))
-                       (scan/broad? database plan rows)
-                       (= schema (:schema (i/schema-snapshot store))))
+                       (cost/broad-column-scan? database plan rows)
+                       (view/bind-schema store schema))
               (when-let [physical (ir/terminal-plan schema attrs entity?
                                                     (:filters plan) join
                                                     (:sink plan))]
-                (when-let [kernel (pipeline/prepare physical slots parts)]
-                  (let [summary (page-summary attrs rows kernel)]
-                    (when planned! (planned!))
-                    (cond
-                      (not run?) summary
-                      join (execute-join database version schema parts
-                                         kernel summary)
-                      :else
-                      (execute lmdb version parts kernel summary))))))))))))
+                (let [choice (assoc plan :physical-ir physical :rows rows
+                                    :limit (:qlimit parsed)
+                                    :offset (:qoffset parsed)
+                                    :ordering (:qorder parsed))]
+                  (when-let [memo (direct/choose parsed :column-top-k choice)]
+                    (run-page database version parts slots schema plan memo
+                              run? accept! rows)))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."
-  [{:keys [qin qorder qlimit qoffset] :as parsed} inputs run? planned!]
+  [{:keys [qin qorder qlimit qoffset] :as parsed} inputs run? accept!]
   (let [database (first inputs)
         source   (first qin)
         limit    (long (or qlimit -1))
@@ -182,4 +197,4 @@
                (result/adaptive-limit-query? parsed)
                (db/standalone-local-kv database)
                (not (db/pending-tx-cache? database)))
-      (attempt-local database parsed (+ offset limit) run? planned!))))
+      (attempt-local database parsed (+ offset limit) run? accept!))))

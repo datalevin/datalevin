@@ -17,7 +17,7 @@
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
    [datalevin.native-value :as nv]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Set]
    [java.util.concurrent ConcurrentHashMap]
@@ -52,94 +52,116 @@
                 (not (contains? (ex-data e) :msg)))
         (throw e)))))
 
+(defn- checkout-current
+  "A concurrent renewal can retire the pool while checkout waits. Return nil
+  to retry against its replacement before sending a request."
+  [client pool read? {:keys [checkout get-pool]}]
+  (try
+    (checkout pool read?)
+    (catch Exception e
+      (cr/rethrow-interrupted! e)
+      (when (identical? (get-pool client) pool)
+        (throw e))
+      nil)))
+
+(defn- exchange!
+  [conn req host port {:keys [send-n-receive close reserve-reader?]}]
+  (try
+    (let [reply (send-n-receive conn req)]
+      ;; Older servers may accept the open but ignore the requested floor.
+      (when (and reserve-reader?
+                 (:ha-min-lsn req)
+                 (= :command-complete (:type reply)))
+        (let [lsn (get-in reply [:result :ha-snapshot-lsn])]
+          (when-not (and (pos-int? lsn)
+                         (<= (long (:ha-min-lsn req)) (long lsn)))
+            (raise "Server did not confirm the requested LSN floor"
+                   {:error :ha/read-unsupported}))))
+      (when (and reserve-reader?
+                 (not (#{:command-complete :error-response :reopen :reconnect}
+                        (:type reply))))
+        (raise "Unexpected data while opening a read transaction"
+               {:error :transaction/invalid-open}))
+      reply)
+    (catch Throwable t
+      (cr/cleanup-after-failure! t #(close conn))
+      (cr/failed-exchange! req)
+      (when-not (instance? Exception t) (throw t))
+      (ha/reject-unsafe-transport-replay! req (str host ":" port) t)
+      nil)))
+
+(defn- request-on-connection!
+  [conn req host port {:keys [close copy-out] :as ops}]
+  (when-let [{:keys [type] :as reply} (exchange! conn req host port ops)]
+    (try
+      (cr/response! req reply)
+      (case type
+        :copy-out-response
+        (let [result (copy-out conn req reply)]
+          (cr/response! req result)
+          result)
+        :reconnect (do (close conn) reply)
+        (:reopen :command-complete :error-response) reply)
+      (catch Exception e
+        (cr/failed-exchange! req)
+        (ha/reject-unsafe-transport-replay! req (str host ":" port) e)
+        (throw e)))))
+
 (defn request-bound!
   [client req host port
-   {:keys [get-pool checkout release-connection send-n-receive close copy-out
-           renew! open-database admin-support-for-pool? ensure-admin-support!]}]
-  (let [success? (volatile! false)
-        read?    (and (not (:writing? req))
-                      (cmd/read-only? (:type req)))]
+   {:keys [get-pool release-connection renew!
+           open-database admin-support-for-pool? ensure-admin-support!
+           reserve-reader?]
+    :as ops}]
+  (let [admin?    (:admin-required-capabilities req)
+        reserved? (when reserve-reader? (volatile! false))
+        read?     (and (not (:writing? req))
+                       (cmd/read-only? (:type req)))]
     (loop [busy-delay-ms 25]
       (cr/check! :request)
       (when (and file-copy/*receiver*
                  (= :copy (:type req)))
         (file-copy/reset-before-request! file-copy/*receiver*))
-      (when (:admin-required-capabilities req)
-        (ensure-admin-support! client req))
+      (when admin? (ensure-admin-support! client req))
       (let [pool' (get-pool client)
-            ;; A read can retry after EOF; mutations still probe idle
-            ;; sockets before sending anything with an ambiguous outcome.
-            conn
-            (try
-              (checkout pool' read?)
-              (catch Exception e
-                (cr/rethrow-interrupted! e)
-                ;; A concurrent renewal can retire the
-                ;; observed pool while checkout waits.
-                ;; No request was sent; use the new pool.
-                (when (identical? (get-pool client) pool')
-                  (throw e))
-                nil))
-            response
-            (when (and conn
-                       (or (nil? (:admin-required-capabilities req))
-                           (admin-support-for-pool? client req pool')))
-              (try
-                (send-n-receive conn req)
-                (catch Exception e
-                  (cr/failed-exchange! req)
-                  (cr/cleanup-after-failure! e #(close conn))
-                  (when (or (cr/interrupted? e)
-                            (nv/decoding-error? e)
-                            (ha/write-indeterminate? e)
-                            (not (ha/transport-replay-safe? req)))
-                    (release-connection pool' conn)
-                    (ha/reject-unsafe-transport-replay!
-                      req (str host ":" port) e))
-                  nil)))
+            conn  (checkout-current client pool' read? ops)
             res
             (try
-              (when-let [{:keys [type] :as result}
-                         response]
-                (cr/response! req result)
-                (vreset! success? true)
-                (case type
-                  :copy-out-response (copy-out conn req result)
-                  :command-complete  result
-                  :error-response    result
-                  :reopen
-                  (let [{:keys [db-name db-type]} result]
-                    (when (= :admin-status (:type req))
-                      (raise "Admin status cannot reopen a database"
-                             {:error   :admin/unexpected-reopen
-                              :db-name db-name}))
-                    (vreset! success? false)
-                    {:request-status :reopen
-                     :db-name        db-name
-                     :db-type        db-type})
-                  :reconnect
-                  (do
-                    (close conn)
-                    (vreset! success? false)
-                    {:request-status :reconnect})))
-              (catch Exception e
-                (cr/failed-exchange! req)
-                (ha/reject-unsafe-transport-replay!
-                  req (str host ":" port) e)
-                (throw e))
+              (when (and conn
+                         (or (not admin?)
+                             (admin-support-for-pool? client req pool')))
+                (let [reply (request-on-connection! conn req host port ops)]
+                  (if (and reserve-reader?
+                           (= :command-complete (:type reply)))
+                    (let [info   (select-keys (:result reply)
+                                              [:ha-snapshot-lsn :db-counters])
+                          reader (assoc info :pool pool' :connection conn)
+                          result (assoc reply :result reader)]
+                      (vreset! reserved? true)
+                      result)
+                    reply)))
               (finally
-                (when conn (release-connection pool' conn))))
+                ;; Recovery must be able to use a one-slot pool.
+                (when (and conn
+                           (not (and reserve-reader?
+                                     @reserved?)))
+                  (release-connection pool' conn))))
             res'
-            (case (:request-status res)
+            (case (:type res)
               :reconnect
               (do
                 (renew! client pool' (cr/deadline))
                 nil)
 
               :reopen
-              (let [{:keys [db-name db-type]} res]
+              (let [db-name (:db-name res)
+                    db-type (:db-type (if reserve-reader? req res))]
+                (when (= :admin-status (:type req))
+                  (raise "Admin status cannot reopen a database"
+                         {:error   :admin/unexpected-reopen
+                          :db-name db-name}))
                 (reopen-after-transport-failure
-                  #(if (:admin-required-capabilities req)
+                  #(if admin?
                      (open-database client db-name db-type nil nil false
                                     (assoc (select-keys
                                              req
@@ -151,34 +173,29 @@
                 nil)
 
               res)]
-        (when (= :command-complete (:type res)) (cr/response! req res))
         ;; The deadline limits retries, not an already completed response.
         (cond
-          (and (not (:admin-required-capabilities req))
+          ;; A reader may already be holding the last slot while it waits
+          ;; for this open. Preserve the explicit admission error.
+          (and (not reserve-reader?)
+               (not admin?)
                (retryable-server-busy? res'))
-          (do
-            (vreset! success? false)
-            (recur (wait-server-busy-retry busy-delay-ms)))
+          (recur (wait-server-busy-retry busy-delay-ms))
 
-          @success?
-          res'
+          res' res'
 
           :else
           (do (cr/check! :retry) (recur busy-delay-ms)))))))
 
 (defn copy-in!
   [client req data batch-size
-   {:keys [get-pool checkout send-n-receive close release-connection copy-in*
-           renew! open-database]}]
+   {:keys [get-pool send-n-receive close release-connection copy-in*
+           renew! open-database]
+    :as ops}]
   (loop [busy-delay-ms 25]
     (cr/check! :copy-in)
     (let [pool' (get-pool client)
-          conn  (try (checkout pool' false)
-                     (catch Exception e
-                       (cr/rethrow-interrupted! e)
-                       (when (identical? (get-pool client) pool')
-                         (throw e))
-                       nil))
+          conn  (checkout-current client pool' false ops)
           result
           (when conn
             (try
@@ -203,8 +220,7 @@
                          {:req req})))
               (catch Exception e
                 (cr/failed-exchange! req)
-                (cr/cleanup-after-failure! e #(close conn))
-                (throw e))
+                (u/close-on-failure e #(close conn)))
               (finally (release-connection pool' conn))))]
       (cond
         (retryable-server-busy? result)
@@ -324,10 +340,7 @@
     (doseq [cleanup cleanups]
       (try (cleanup)
            (catch Throwable t
-             (if-let [primary @failure]
-               (when-not (identical? primary t)
-                 (.addSuppressed ^Throwable primary t))
-               (vreset! failure t)))))
+             (u/record-failure! failure t))))
     (when-let [t @failure] (throw t))))
 
 (defn open-database!

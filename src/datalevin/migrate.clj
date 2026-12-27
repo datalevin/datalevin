@@ -21,8 +21,7 @@
   (:import
    [java.io BufferedInputStream DataInputStream File RandomAccessFile]
    [java.net URL]
-   [java.nio.file AtomicMoveNotSupportedException Files Paths Path
-    StandardCopyOption]
+   [java.nio.file Files Paths Path]
    [java.util UUID]))
 
 (def java-opts
@@ -36,15 +35,6 @@
       "https://github.com/juji-io/datalevin/releases/download/%s/datalevin-%"
       "s-standalone.jar")
     version version))
-
-(defn- move-path
-  [source target]
-  (try
-    (Files/move source target
-                (into-array StandardCopyOption
-                            [StandardCopyOption/ATOMIC_MOVE]))
-    (catch AtomicMoveNotSupportedException _
-      (Files/move source target (make-array StandardCopyOption 0)))))
 
 (defonce ^:private jar-download-lock (Object.))
 
@@ -64,7 +54,7 @@
                 (with-open [in  (io/input-stream source)
                             out (io/output-stream temp)]
                   (io/copy in out))
-                (move-path (.toPath temp) (.toPath jar))
+                (u/atomic-move-or-fallback! (.toPath temp) (.toPath jar))
                 (finally
                   (Files/deleteIfExists (.toPath temp))))))))))
   (.getAbsolutePath jar))
@@ -131,33 +121,19 @@
 
 (defn- start-export
   [jar dir ^File tmp-root resource target kv-types]
-  (let [_       (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"
-                                    "datalevin/migration_kv_codec.clj")
-
-        ^File script
-        (copy-export-script tmp-root resource target)
-        cmd     (-> ["java"]
-                    (into java-opts)
-                    (conj "-cp" (str jar File/pathSeparator
-                                     (.getAbsolutePath tmp-root))
-                          "clojure.main" (.getAbsolutePath script)
-                          dir (pr-str kv-types)))
-        process (.start (ProcessBuilder. ^java.util.List cmd))]
+  (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"
+                      "datalevin/migration_kv_codec.clj")
+  (let [^File script (copy-export-script tmp-root resource target)
+        cmd          (-> ["java"]
+                         (into java-opts)
+                         (conj "-cp" (str jar File/pathSeparator
+                                          (.getAbsolutePath tmp-root))
+                               "clojure.main" (.getAbsolutePath script)
+                               dir (pr-str kv-types)))
+        process      (.start (ProcessBuilder. ^java.util.List cmd))]
     {:cmd     cmd
      :process process
      :error   (future (slurp (io/reader (.getErrorStream process))))}))
-
-(defn- start-datalog-export
-  [jar dir tmp-root kv-types]
-  (start-export
-    jar dir tmp-root
-    "datalevin/migration_export.clj" "export-datalog.clj" kv-types))
-
-(defn- start-kv-export
-  [jar dir tmp-root kv-types]
-  (start-export
-    jar dir tmp-root
-    "datalevin/migration_kv_export.clj" "export-kv.clj" kv-types))
 
 (defn- await-export
   [{:keys [cmd process error]}]
@@ -192,20 +168,19 @@
   [dir]
   (let [src (.toAbsolutePath ^Path (path dir))
         dst (.toAbsolutePath ^Path (path (backup-path dir)))]
-    (move-path src dst)
+    (u/atomic-move-or-fallback! src dst)
     (.toFile ^Path dst)))
 
 (defn- restore-backup
   [^File backup dir]
   (when (.exists (io/file dir))
     (u/delete-files dir))
-  (move-path (.toPath backup) (.toPath (io/file dir))))
+  (u/atomic-move-or-fallback! (.toPath backup) (.toPath (io/file dir))))
 
 (def empty-db (delay (requiring-resolve 'datalevin.db/empty-db)))
 (def fill-db (delay (requiring-resolve 'datalevin.db/fill-db)))
 (def close-db (delay (requiring-resolve 'datalevin.db/close-db)))
 (def count-datoms (delay (requiring-resolve 'datalevin.db/-count)))
-(def analyze-db (delay (requiring-resolve 'datalevin.db/analyze)))
 
 (def mixed-stream-format :datalevin/mixed-migration-v1)
 (def kv-stream-format :datalevin/kv-migration-v1)
@@ -278,7 +253,6 @@
                        {:source-count source-count
                         :loaded-count loaded-count
                         :dir          dir}))
-              (@analyze-db @db)
               (let [db-to-close @db]
                 (vreset! db nil)
                 (@close-db db-to-close)
@@ -380,7 +354,7 @@
   (let [^File backup (backup-dir dir)
         backup-path  (.getAbsolutePath backup)]
     (try
-      (move-path (.toPath staged) (.toPath (io/file dir)))
+      (u/atomic-move-or-fallback! (.toPath staged) (.toPath (io/file dir)))
       (catch Throwable e
         (restore-backup backup dir)
         (throw e)))
@@ -388,48 +362,29 @@
              backup-path)
     backup-path))
 
-(defn- perform-datalog-migration
-  [jar dir ^File tmp-root kv-types]
-  (let [^File staged (io/file (str dir ".migrating-" (UUID/randomUUID)))
-        export       (start-datalog-export jar dir tmp-root kv-types)]
+(defn- migrate-store!
+  [jar dir ^File tmp-root kv-types datalog?]
+  (let [[resource target load-stream]
+        (if datalog?
+          ["datalevin/migration_export.clj" "export-datalog.clj"
+           load-datalog-stream]
+          ["datalevin/migration_kv_export.clj" "export-kv.clj" load-kv-stream])
+        ^File staged (io/file (str dir ".migrating-" (UUID/randomUUID)))
+        export       (start-export jar dir tmp-root resource target kv-types)]
     (try
       (let [{:keys [source-count dump-count loaded-count
-                    kv-source-count kv-dump-count kv-loaded-count]}
-            (load-datalog-stream (.getAbsolutePath staged)
-                                 (.getInputStream ^Process (:process export)))]
+                    kv-source-count kv-dump-count kv-loaded-count]
+             :as counts}
+            (load-stream (.getAbsolutePath staged)
+                         (.getInputStream ^Process (:process export)))]
         (await-export export)
         (when (or (not= source-count dump-count loaded-count)
-                  (not= kv-source-count kv-dump-count kv-loaded-count))
-          (raise "Migrated mixed-store count does not match source"
-                 {:source-count source-count
-                  :dump-count   dump-count
-                  :loaded-count loaded-count
-                  :kv-source-count kv-source-count
-                  :kv-dump-count   kv-dump-count
-                  :kv-loaded-count kv-loaded-count
-                  :dir          dir}))
-        (switch-databases dir staged))
-      (catch Throwable e
-        (throw-export-error e export))
-      (finally
-        (when (.exists staged)
-          (u/delete-files staged))))))
-
-(defn- perform-kv-migration
-  [jar dir ^File tmp-root kv-types]
-  (let [^File staged (io/file (str dir ".migrating-" (UUID/randomUUID)))
-        export       (start-kv-export jar dir tmp-root kv-types)]
-    (try
-      (let [{:keys [source-count dump-count loaded-count]}
-            (load-kv-stream (.getAbsolutePath staged)
-                            (.getInputStream ^Process (:process export)))]
-        (await-export export)
-        (when (not= source-count dump-count loaded-count)
-          (raise "Migrated KV entry count does not match source"
-                 {:source-count source-count
-                  :dump-count   dump-count
-                  :loaded-count loaded-count
-                  :dir          dir}))
+                  (and datalog?
+                       (not= kv-source-count kv-dump-count kv-loaded-count)))
+          (throw (ex-info (if datalog?
+                            "Migrated mixed-store count does not match source"
+                            "Migrated KV entry count does not match source")
+                          (assoc counts :dir dir))))
         (switch-databases dir staged))
       (catch Throwable e
         (throw-export-error e export))
@@ -462,8 +417,6 @@
                                         (UUID/randomUUID))))]
      (try
        (u/create-dirs (.getPath tmp-root))
-       (if datalog?
-         (perform-datalog-migration jar dir tmp-root kv-types)
-         (perform-kv-migration jar dir tmp-root kv-types))
+       (migrate-store! jar dir tmp-root kv-types datalog?)
        (finally
          (when (.exists tmp-root) (u/delete-files tmp-root)))))))

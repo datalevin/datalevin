@@ -15,6 +15,7 @@
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.direct :as direct]
    [datalevin.lmdb :as l]
    [datalevin.query.optimizer.ordered-minimum :as planner]
    [datalevin.storage.scan :as scan]
@@ -142,9 +143,7 @@
 
 (defn- native-reader
   [database]
-  (when (and (instance? DB database)
-             (instance? Store (.-store ^DB database))
-             (not (db/pending-tx-cache? database)))
+  (when (db/native-tuples? database)
     (let [kv (.-lmdb ^Store (.-store ^DB database))]
       (when-not (l/writing? kv) kv))))
 
@@ -176,6 +175,10 @@
                      attributes)]
     (planner/plan shape schema (constant-selectivity kv))))
 
+(defn- bind-walk [root steps]
+  (update root :steps
+          #(mapv (fn [pattern step] (assoc pattern :op (:op step))) % steps)))
+
 (defn probe
   "Inspect the referenced schema and run all witnesses on the same snapshot.
   Plan-only callers receive the eligible attributes without reading postings."
@@ -187,18 +190,19 @@
         (let [attributes   (distinct (map :attr (:patterns shape)))
               schema-seeks (count attributes)]
           (when (<= schema-seeks (long *work-limit*))
-            (let [rtx (i/get-rtx kv)]
-              (try
-                (when-let [roots (plan-at kv rtx shape attributes)]
-                  (timeout/assert-time-left)
-                  (when planned! (planned!))
+            (l/with-read-txn [rtx kv :reader]
+              (when-let [roots (plan-at kv rtx shape attributes)]
+                (timeout/assert-time-left)
+                (when-let [memo (direct/choose parsed :ordered-minimum
+                                               {:roots roots})]
+                  (when planned! (planned! memo))
                   (let [summary {:attributes    (mapv :attr roots)
                                  :prefix-size   prefix-size
                                  :posting-limit *work-limit*
                                  :seek-limit    *work-limit*
                                  :schema-seeks  schema-seeks}]
                     (if run?
-                      (merge summary (attempt kv roots schema-seeks))
-                      summary)))
-                (finally
-                  (i/return-rtx kv rtx))))))))))
+                      (let [walks (:walks (direct/layout memo))
+                            paths (mapv bind-walk roots walks)]
+                        (merge summary (attempt kv paths schema-seeks)))
+                      summary)))))))))))

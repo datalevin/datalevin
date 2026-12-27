@@ -84,11 +84,16 @@
 (defn- copy-tuple-list
   [^FastList xs depth]
   (let [n    (.size xs)
-        copy (FastList. n)]
+        copy (FastList. n)
+        d    (inc (long depth))]
     (loop [i 0]
       (if (= i n)
         copy
-        (let [item (copy-value (.get xs i) (inc (long depth)))]
+        (let [row  (.get xs i)
+              item (if (and (< d 128)
+                            (identical? object-array-class (class row)))
+                     (copy-array row d)
+                     (copy-value row d))]
           (if (identical? unsupported item)
             unsupported
             (do (.add copy item) (recur (inc i)))))))))

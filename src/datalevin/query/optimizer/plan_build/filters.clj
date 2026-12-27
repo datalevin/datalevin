@@ -10,32 +10,26 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build.filters
   "Place tuple predicates, semi joins, and existence checks in completed plans."
   (:require
+   [datalevin.query.view :as view]
    [clojure.set :as set]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
-   [datalevin.parser :as dp]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
-   [datalevin.query.plan :as qplan :refer [find-index]])
+   [datalevin.query.explain :as qe]
+   [datalevin.query.plan :as qplan :refer [find-index]]
+   [datalevin.query.plan.columns :as columns])
   (:import
    [datalevin.storage Store]))
 
-(defn required-plan-vars
-  [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]} src]
-  (set/union
-    (set (dp/find-vars (:qfind parsed-q)))
-    (set (map :symbol (:qwith parsed-q)))
-    (into #{} (mapcat (comp keys :attrs)) rels)
-    (shape/collect-vars late-clauses)
-    (shape/collect-vars optimizable-not-joins)
-    (reduce-kv (fn [vars other-src nodes]
-                 (if (= src other-src)
-                   vars
-                   (into vars (shape/collect-vars nodes))))
-               #{} graph)))
+(defn required-plan-vars [context src]
+  (:required (req/for-source context src)))
 
 (defn- component-binds-vars?
   [plans vars]
@@ -43,12 +37,12 @@
     (let [cols (:cols step)]
       (every? #(some? (find-index % cols)) vars))))
 
-(defn- insert-filter-step
-  "Insert after the first step that supplies every dependency."
-  [plans vars make-step]
+(defn filter-position
+  "First stage and step supplying every dependency, including aliases."
+  [plans vars]
   (loop [idx 0]
     (when (< idx (count plans))
-      (let [steps (vec (:steps (nth plans idx)))
+      (let [steps (:steps (nth plans idx))
             pos   (first
                     (keep-indexed
                       (fn [i step]
@@ -56,19 +50,23 @@
                                       vars)
                           i))
                       steps))]
-        (if (some? pos)
-          (let [pos (long pos)
-                pos (+ pos
-                       (count (take-while
+        (if (some? pos) [idx pos] (recur (inc idx)))))))
+
+(defn- insert-filter-step
+  [plans vars make-step]
+  (when-let [[idx pos] (filter-position plans vars)]
+    (let [steps (vec (:steps (nth plans idx)))
+          pos   (long pos)
+          pos   (+ pos (count (take-while
                                 #(#{:tuple-predicate :not-join}
                                    (qplan/step-type %))
                                 (subvec steps (inc pos)))))]
-            (assoc (vec plans) idx
-                   (update (nth plans idx) :steps
-                           (fn [_] (into (conj (subvec steps 0 (inc pos))
-                                              (make-step (nth steps pos)))
-                                        (subvec steps (inc pos)))))))
-          (recur (inc idx)))))))
+      ;; Later samples were computed before the filter was inserted.
+      (assoc-in (vec plans) [idx :steps]
+                (into (conj (subvec steps 0 (inc pos))
+                            (make-step (nth steps pos)))
+                      (map #(assoc % :result nil :sample nil))
+                      (subvec steps (inc pos)))))))
 
 (defn- plan-tuple-predicates
   [{:keys [plan late-clauses] :as context}]
@@ -96,25 +94,55 @@
           [plan []] late-clauses)]
     (assoc context :plan planned :late-clauses late)))
 
+(defn scalar-trace
+  "Use the executable insertion logic on a private trace for costing.
+  Reject a trial if any occurrence would remain unresolved."
+  [plans clauses]
+  (let [context (plan-tuple-predicates
+                  {:plan {'$ [plans]} :late-clauses clauses})]
+    (when (empty? (:late-clauses context))
+      (get-in context [:plan '$ 0]))))
+
+(defn checked-placement
+  "A cached or freshly priced schedule must place every occurrence at a
+  stage binding its keys. Grouping has already proved the last stage legal."
+  [plans clauses decision]
+  (let [sites (or (:placements decision)
+                  (repeat (count clauses) (:site decision)))]
+    (if (and (= (count clauses) (count sites))
+             (every? (fn [[site clause]]
+                       (and (nat-int? site)
+                            (component-binds-vars?
+                              [(get plans site)] (shape/not-join-vars clause))))
+                     (map vector sites clauses)))
+      decision
+      {:site (dec (count plans)) :strategy :late :reason :invalid-placement})))
+
 (defn- add-not-join-steps
   [place-existence {:keys [sources rules] :as context} src plans clauses]
   (let [plans    (vec plans)
-        decision (place-existence context src plans clauses)
-        plan-idx (:site decision)
-        selected (plans plan-idx)
-        previous (peek (:steps selected))
-        steps
-        (mapv
-          (fn [clause]
-            (qplan/->NotJoinStep
-              clause (shape/not-join-vars clause) sources rules
-              (:out previous) (:out previous) (:cols previous)
-              (:strata previous) (:seen-or-joins previous)))
-          clauses)]
-    (when qplan/*explain*
-      (vswap! qplan/*explain* update :existence-placement (fnil conj [])
+        decision (checked-placement
+                   plans clauses (place-existence context src plans clauses))
+        sites    (or (:placements decision)
+                     (repeat (count clauses) (:site decision)))
+        planned
+        (reduce
+          (fn [out [i clause]]
+            (let [prev (peek (:steps (out i)))
+                  step (qplan/->NotJoinStep
+                         clause (shape/not-join-vars clause) sources rules
+                         (:out prev) (:out prev) (:cols prev)
+                         (:strata prev) (:seen-or-joins prev))]
+              (update-in out [i :steps] conj step)))
+          plans (map vector sites clauses))]
+    (when qe/*explain*
+      (vswap! qe/*explain* update :existence-placement (fnil conj [])
               (assoc decision :clauses clauses)))
-    (assoc plans plan-idx (update selected :steps into steps))))
+    ;; Root comparison consumes the cost of the completed component.
+    (cond-> planned
+      (:cost decision)
+      (assoc-in [(dec (count plans)) :cost]
+                (estimate-round (:cost decision))))))
 
 (defn- attach-not-joins
   [{:keys [plan optimizable-not-joins] :as context} place-existence]
@@ -164,9 +192,7 @@
         (mapcat
           (fn [step]
             (case (qplan/step-type step)
-              :link            [(:index step) (:fidx step)]
-              :merge           (cons (:index step) (map (comp :fidx second)
-                                                        (:attrs-v step)))
+              (:link :merge)   (columns/lookup-inputs step)
               :tuple-predicate (map #(find-index % cols)
                                     (shape/collect-vars (:clause step)))))
           steps)))
@@ -228,8 +254,9 @@
 (def ^:dynamic *reference-membership?* true)
 
 (defn- reference-membership-step
-  [store snapshot stage previous]
-  (let [steps      (vec (:steps previous))
+  [database snapshot stage previous]
+  (let [store      (:store database)
+        steps      (vec (:steps previous))
         comparison (peek steps)
         projection (when (< 1 (count steps)) (nth steps (- (count steps) 2)))
         test-step  (first (:steps stage))]
@@ -269,9 +296,9 @@
                            (fn [v]
                              (some #(and (set? %) (contains? % v)) payload))
                            [x y])))))
-          (let [{:keys [schema revision]} @snapshot
-                props                     (mapv #(schema (first %)) fields)
-                target                    (schema attr)]
+          (let [{:keys [schema stamp]} @snapshot
+                props                  (mapv #(schema (first %)) fields)
+                target                 (schema attr)]
             (when (and (= :db.type/string (:db/valueType target))
                        (not (:db/noindex target))
                        (= :db.type/ref (:db/valueType (peek props)))
@@ -284,6 +311,8 @@
                     aids (mapv :db/aid props)]
                 (when (and (apply < aids)
                            (not (b/giant? key))
+                           (evidence/admit-positions?
+                             database :reference-membership attr 1)
                            ;; Price one posting scan against per-candidate
                            ;; lookups.
                            (< (long (i/av-size store attr value))
@@ -291,9 +320,10 @@
                   (qplan/->ReferenceMembershipStep
                     [projection comparison test-step]
                     {:key      key
+                     :attr     attr
                      :index    (:index projection)
                      :aids     (int-array aids)
-                     :revision revision}
+                     :stamp    stamp}
                     (:in projection)
                     (:out test-step)
                     (:cols test-step)
@@ -314,14 +344,14 @@
                    (if (and (instance? Store store)
                             (not (lmdb/writing? (.-lmdb ^Store store)))
                             (not (db/pending-tx-cache? database)))
-                     (let [snapshot (delay (i/schema-snapshot store))]
+                     (let [snapshot (delay (view/schema-snapshot store))]
                        (mapv
                          (fn [trace]
                            (reduce
                              (fn [stages stage]
                                (if-let [step (when-let [previous (peek stages)]
                                                (reference-membership-step
-                                                 store snapshot stage
+                                                 database snapshot stage
                                                  previous))]
                                  (let [previous (peek stages)
                                        prefix   (vec (:steps previous))

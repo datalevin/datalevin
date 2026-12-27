@@ -18,11 +18,14 @@
    [datalevin.query.source :as source]
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.binding :as binding]
+   [datalevin.query.source.common :refer [retain-all!]]
+   [datalevin.query.source.contract :refer [context-keys]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.diagnostics :as diagnostics]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value
+    :refer [ensure! fail! nonnegative-long? unsupported!]]
    [datalevin.relation :as relation])
   (:import
    [datalevin.utl QueryKey]
@@ -30,19 +33,7 @@
    [java.util BitSet Iterator List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:private common-keys
-  [:spi-version :features :query-id :authorization :consistency :control
-   :limits])
-
 (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
-
-(defn- ensure!
-  [ok phase]
-  (when-not ok
-    (fail! :query-source/invalid phase)))
-
-(defn- nonnegative? [x] (and (integer? x)
-                             (<= 0 x Long/MAX_VALUE)))
 
 (defn- matching-column? [column supplied]
   (when (and (value/plain-map? column)
@@ -81,14 +72,14 @@
                   (identical? (:consumption options) (:consumption group))
                   (inl/implements-protocol? source/IQuerySourceSession
                                             (:session group))
-                  (= context (select-keys request common-keys)))
+                  (= context (select-keys request context-keys)))
              :open)
     (let [{:keys [source-symbol region-id scope-id alternative-id]}
           options
           descriptor (:source-descriptor request)]
       (ensure! (and (= source-symbol (:source-symbol request))
                     (= region-id (:region-id request))
-                    (nonnegative? region-id)
+                    (nonnegative-long? region-id)
                     (= scope-id (:scope-id request) (:scope-id alternative)
                        (get-in descriptor [:scope :id]))
                     (= alternative-id (:id alternative))
@@ -169,7 +160,8 @@
       (let [cursor (rt/invoke
                      runtime :open
                      #(source/-open-cursor (:session group) request))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor) :open)
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
+                 :open)
         ;; Own the returned resource before checking a cancellation that won
         ;; the handoff race. Keep concurrency reserved through provider close.
         (vreset! close
@@ -502,10 +494,9 @@
                       output))]
         (charge!)
         (check!)
-        (let [held @tokens]
-          ;; Shared operators may retain these tuples after cursor/session
-          ;; close. Their independent reservations last through invocation.
-          (rt/own! runtime #(doseq [token held] (control/release! token))))
+        ;; Shared operators may retain these tuples after cursor/session
+        ;; close. Their independent reservations last through invocation.
+        (retain-all! runtime @tokens)
         (vreset! success? true)
         result)
       (finally
@@ -529,14 +520,11 @@
                           (fn [j v] (when-some [i (positions v)] [i j])))
                         returned)
         n         (.size tuples)
-        ctl       (:control runtime)
-        ;; One bit and at most one borrowed output slot per input. Reserve the
-        ;; output list, bitmap and key projection scratch before allocating.
-        token     (control/reserve!
-                    ctl {:retained-bytes
-                         (+ 2048 (* 16 n)
-                            (* 128 (+ (count input-cols) (count returned))))})]
-    (rt/own! runtime #(control/release! token))
+        ctl       (:control runtime)]
+    ;; One bit and at most one borrowed output slot per input. Reserve the
+    ;; output list, bitmap and key projection scratch before allocating.
+    (rt/retain-bytes!
+      runtime (+ 2048 (* 16 n) (* 128 (+ (count input-cols) (count returned)))))
     (let [matched (BitSet. n)]
       (lookup-keys!
         runtime group (captured! runtime group (:path plan) true) ids
@@ -574,7 +562,7 @@
   [runtime group ids]
   (reify
     access/IAccessMethod
-    (-access-plans [_ _] (fail! :query-source/unsupported :planning))
+    (-access-plans [_ _] (unsupported!))
     (-open-access [_ _ _ _ _ _] (fail! :query-source/unsupported :open))
     (-frontier-satisfies? [_ _ _ _ _] false)
     IWitnessLookup

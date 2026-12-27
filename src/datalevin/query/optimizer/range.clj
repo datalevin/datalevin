@@ -14,6 +14,8 @@
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.parser]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.shape :as shape]
    [datalevin.util :as u])
@@ -61,64 +63,48 @@
             (update-in g path #(f (first path) %)))
           graph paths))
 
-(defn- range-compare
-  ([r1 r2]
-   (range-compare r1 r2 true))
-  ([[p i] [q j] from?]
-   (case i
-     :db.value/sysMin -1
-     :db.value/sysMax 1
-     (case j
-       :db.value/sysMax -1
-       :db.value/sysMin 1
-       (let [res (compare i j)]
-         (if (zero? res)
-           (if from?
-             (cond
-               (identical? p q)       0
-               (identical? p :closed) -1
-               :else                  1)
-             (cond
-               (identical? p q)     0
-               (identical? p :open) -1
-               :else                1))
-           res))))))
+(defn- value-order ^long [x y]
+  (cond
+    (identical? x y) 0
+    (or (= x c/v0) (= y c/vmax)) -1
+    (or (= x c/vmax) (= y c/v0)) 1
+    :else (compare x y)))
 
-(def ^:private range-compare-to #(range-compare %1 %2 false))
+(defn- endpoint-order
+  "Closed starts precede open starts. Open ends precede closed ends."
+  ^long [[p x] [q y] first-edge]
+  (let [order (value-order x y)]
+    (cond
+      (not (zero? order)) order
+      (= p q)             0
+      (= p first-edge)    -1
+      :else               1)))
 
-(defn- combine-ranges*
-  [ranges]
-  (let [orig-from (sort range-compare (map first ranges))]
-    (loop [intervals (transient [])
-           from      (rest orig-from)
-           to        (sort range-compare-to (map peek ranges))
-           thread    (transient [(first orig-from)])]
-      (if (seq to)
-        (let [fc (first from)
-              tc (first to)]
-          (if (= (count from) (count to))
-            (recur (conj! intervals (persistent! thread))
-                   (rest from)
-                   to
-                   (transient [fc]))
-            (if fc
-              (if (< ^long (range-compare fc tc) 0)
-                (recur intervals (rest from) to (conj! thread fc))
-                (recur intervals from (rest to) (conj! thread tc)))
-              (recur intervals from (rest to) (conj! thread tc)))))
-        (mapv (fn [t] [(first t) (peek t)])
-              (persistent! (conj! intervals (persistent! thread))))))))
+(defn- nonempty-span? [[left lo] [right hi]]
+  (let [order (value-order lo hi)]
+    (or (neg? order)
+        (and (zero? order)
+             (= :closed left right)))))
 
 (defn combine-ranges
+  "Normalize a union into sorted, disjoint intervals. Touching intervals
+  can merge if at least one includes their shared endpoint."
   [ranges]
   (reduce
-   (fn [vs [[cl l] [cr r] :as n]]
-     (let [[[pcl pl] [pcr pr]] (peek vs)]
-       (if (and (= pr l)
-                (not (= pcr cl :open)))
-         (conj (pop vs) [[pcl pl] [cr r]])
-         (conj vs n))))
-   [] (combine-ranges* ranges)))
+    (fn [out [[left lo :as start] end :as span]]
+      (if (nonempty-span? start end)
+        (if-let [[prev [right hi :as finish]] (peek out)]
+          (let [order (value-order lo hi)]
+            (if (or (pos? order)
+                    (and (zero? order)
+                         (= :open left right)))
+              (conj out span)
+              (if (pos? (endpoint-order end finish :open))
+                (conj (pop out) [prev end])
+                out)))
+          [span])
+        out))
+    [] (sort-by first #(endpoint-order %1 %2 :closed) ranges)))
 
 (defn- flip [c]
   (if (identical? c :open) :closed :open))
@@ -137,42 +123,39 @@
      (assoc-in vs [(dec (count vs)) (count (peek vs))]
                [:closed vmax]))))
 
+(defn- intersect-pair [left right]
+  ;; Retain the longer span for the next overlap, even if this pair
+  ;; missed. A range can cross any number of points in an IN predicate.
+  (loop [xs  (seq left)
+         ys  (seq right)
+         out []]
+    (if (and xs
+             ys)
+      (let [[a b] (first xs)
+            [c d] (first ys)
+            ends  (endpoint-order b d :open)
+            start (if (neg? (endpoint-order a c :closed)) c a)
+            end   (if (pos? ends) d b)]
+        (recur (if (pos? ends) xs (next xs))
+               (if (neg? ends) ys (next ys))
+               (if (nonempty-span? start end) (conj out [start end]) out)))
+      out)))
+
 (defn intersect-ranges
+  "Intersect unions independently. Only a point closed on both sides
+  survives when the lower and upper bounds coincide."
   [& ranges]
-  (let [n         (count ranges)
-        ranges    (apply u/concatv ranges)
-        orig-from (sort range-compare (map first ranges))
-        res
-        (loop [res  []
-               from (rest orig-from)
-               fp   (first orig-from)
-               to   (sort range-compare-to (map peek ranges))
-               i    1
-               j    0]
-          (let [tc (first to)]
-            (if (seq from)
-              (let [fc (first from)]
-                (if (<= 0 ^long (range-compare fc tc))
-                  (if (= i (+ j n))
-                    (recur (conj res [fp tc]) (rest from) fc
-                           (drop n to) (inc i) i)
-                    (recur res (rest from) fc to (inc i) j))
-                  (recur res (rest from) fc to (inc i) j)))
-              (if (and (<= ^long (range-compare fp tc) 0)
-                       (= i (+ j n)))
-                (conj res [fp tc])
-                res))))]
-    (when (seq res) res)))
+  (when (seq ranges)
+    (let [result (reduce intersect-pair (map combine-ranges ranges))]
+      (when (seq result) result))))
 
 (defn- add-range
   [m & rs]
-  (let [old-range (:range m)]
-    (assoc m :range
-           (cond
-             (= old-range :empty-range) :empty-range
-             old-range                  (or (intersect-ranges old-range rs)
-                                            :empty-range)
-             :else                      (combine-ranges rs)))))
+  (let [old (:range m)]
+    (if (= old :empty-range)
+      m
+      (let [ranges (if old (intersect-ranges old rs) (combine-ranges rs))]
+        (assoc m :range (if (seq ranges) ranges :empty-range))))))
 
 (defn- prefix-successor
   "An exclusive upper bound for a string prefix in both UTF-8 index order and
@@ -251,6 +234,21 @@
                                                     (second (first %2)))
                                               encoded))))))))))
 
+(defn- prefix-lower-bound
+  "NUL suffixes can precede the bare prefix in AVE. Step back at the last
+  nonzero code point, staying below the prefix in both UTF-8 and UTF-16."
+  [^String prefix]
+  (loop [end (.length prefix)]
+    (if (zero? end)
+      [:closed c/v0]
+      (let [cp    (.codePointBefore prefix end)
+            start (- end (Character/charCount cp))]
+        (if (zero? cp)
+          (recur start)
+          (let [prev (case cp (0xE000 0x10000) 0xD7FF (dec cp))]
+            [:open (str (.substring prefix 0 start)
+                        (String. (Character/toChars (int prev))))]))))))
+
 (defn- literal-prefix-range
   [^String prefix]
   (when (and (pos? (.length prefix))
@@ -258,7 +256,8 @@
              (inline-string-bound? prefix))
     (let [upper (prefix-successor prefix)]
       (when (or (nil? upper) (inline-string-bound? upper))
-        [[:closed prefix] (if upper [:open upper] [:closed c/vmax])]))))
+        [(prefix-lower-bound prefix)
+         (if upper [:open upper] [:closed c/vmax])]))))
 
 (defn- like-convert-range
   "Restrict scans only where the literal pattern proves a safe bound.
@@ -350,20 +349,39 @@
                    (first ranges))))))
 
 (defn exact-inequality-range?
-  "Whether AVE ordering exactly implements Datalog inequality ordering for a
-  value type. BigDecimal values retain a residual predicate because their
-  index encoding starts with an inexact double approximation. Generic data
-  uses serialization order, which need not match logical value comparison."
+  "Whether AVE keys preserve the consumer's comparison across the domain.
+  UTF-8 and UTF-16 disagree on supplementary characters. UUID words are
+  unsigned in the index. Generic serialization and giant prefixes also
+  cannot certify a range or an ordered page."
   [value-type]
-  (not (contains? #{nil :data :db.type/data :db.type/bigdec} value-type)))
+  (case value-type
+    (:db.type/long :db.type/ref :db.type/float :db.type/double
+     :db.type/instant :db.type/boolean) true
+    false))
 
-(defn- inexact-inequality-range-attr?
-  [helpers source attr]
-  (when-let [attr-value-type (:attr-value-type helpers)]
-    (not (exact-inequality-range? (attr-value-type source attr)))))
+(defn exact-inequality-bound?
+  "An order-preserving index still needs a lossless endpoint. Coercing a
+  fractional bound to long or rounding a double to float moves the cut.
+  Keep mixed integer/floating comparisons on long keys in the predicate,
+  since adjacent large integers can compare equal to the same double."
+  [value-type x]
+  (case value-type
+    :db.type/long (int? x)
+    :db.type/ref (and (int? x)
+                      (not (neg? (long x))))
+    (:db.type/float :db.type/double)
+    (and (or (float? x)
+             (and (int? x)
+                  (<= -9007199254740992 (long x) 9007199254740992)))
+         (Double/isFinite (double x))
+         (or (= value-type :db.type/double)
+             (== (double x) (double (unchecked-float x)))))
+    :db.type/instant (= java.util.Date (class x))
+    :db.type/boolean (boolean? x)
+    false))
 
 (defn- optimize-like
-  [helpers m pred [input pattern {:keys [escape]}] v not?]
+  [helpers source m pred [input pattern {:keys [escape]} :as args] v not?]
   ;; Validate constant patterns before choosing a range. An empty scan may
   ;; never invoke the residual matcher that would otherwise reject them.
   (when (and (= input v)
@@ -374,10 +392,30 @@
     ;; it for NOT LIKE would discard valid rows before the predicate runs.
     ;; Keep negation as a residual filter, including alongside other ranges.
     (if (and (not not?)
+             ;; The fourth argument to like can invert the matcher.
+             (<= 2 (count args) 3)
              (= input v)
-             (string? pattern))
+             (string? pattern)
+             (:attr-value-type helpers)
+             (#{:string :db.type/string}
+              ((:attr-value-type helpers) source (:attr m))))
       (like-convert-range m' pattern escape)
       m')))
+
+(defn- exact-inequality-shape?
+  "Endpoints encode the whole comparison only for one bound or a pair of
+  bounds with the variable between them."
+  [v args]
+  (let [[a b c] args]
+    (case (count args)
+      2 (or (and (= a v)
+                 (not (shape/free-var? b)))
+            (and (= b v)
+                 (not (shape/free-var? a))))
+      3 (and (= b v)
+             (not (shape/free-var? a))
+             (not (shape/free-var? c)))
+      false)))
 
 (defn- inequality->range
   [m f args v]
@@ -416,10 +454,14 @@
       ;; A chained comparison can only represent matching endpoint kinds.
       :else [(list lower-op sc v) (list upper-op v ec)])))
 
-(defn- equality->range
-  [m args]
-  (let [c (some #(when-not (shape/free-var? %) %) args)]
-    (add-range m [[:closed c] [:closed c]])))
+(defn- equality-constant
+  "A single point can replace only a binary variable/constant comparison."
+  [v args]
+  (when (= 2 (count args))
+    (let [[left right] args
+          value        (cond (= left v) right (= right v) left)]
+      (when-not (or (shape/free-var? value) (QueryKey/containsBytes value))
+        value))))
 
 (defn ^:no-doc constant-predicate-ranges
   "Lower one admitted variable/constant predicate without metadata, reads or
@@ -431,15 +473,6 @@
       [[[:closed constant] [:closed constant]]]
       (:range (inequality->range {} operator args variable)))))
 
-(defn- in-convert-range
-  [m [_ coll] not?]
-  (assert (and (coll? coll)
-               (not (map? coll)))
-          "function `in` expects a collection")
-  (apply add-range m
-         (let [ranges (map (fn [v] [[:closed v] [:closed v]]) (sort coll))]
-           (if not? (flip-ranges ranges) ranges))))
-
 (defn- nested-pred
   [helpers f args v]
   (let [len      (count args)
@@ -448,7 +481,11 @@
         call     ((:make-call helpers) ((:resolve-pred helpers) f nil))]
     (dotimes [i len]
       (let [arg (aget args i)]
-        (when (list? arg)
+        (cond
+          (= arg v)
+          (aset fn-preds i (qpred/shareable-predicate identity))
+
+          (list? arg)
           (aset fn-preds i (if (some list? arg)
                              (nested-pred helpers (first arg) (rest arg) v)
                              (activate-var-pred helpers v arg))))))
@@ -495,38 +532,67 @@
                (when (every? some? values) (into [] cat values))))
         nil))))
 
-(defn- exact-equality-value?
+(defn exact-equality-value?
   [value-type value]
   (case value-type
-    (:db.type/long :db.type/ref) (int? value)
+    (:db.type/long :db.type/ref) (exact-inequality-bound? value-type value)
     :db.type/string (and (string? value)
-                         (inline-string-bound? value))
+                         (inline-string-bound? value)
+                         (.canEncode (.newEncoder StandardCharsets/UTF_8)
+                                     ^String value))
     :db.type/keyword (and (keyword? value)
+                          (not (#{c/v0 c/vmax} value))
                           (inline-string-bound? (str value)))
     :db.type/boolean (boolean? value)
     :db.type/uuid (uuid? value)
     :db.type/instant (= java.util.Date (class value))
     false))
 
-(defn- equality-union-range
-  "Use point ranges only for a complete equality union in an exact native
-  domain. Unknown branches, decimal scale, signed zero and serialized values
-  keep the original predicate; no inferred bound may discard their matches."
-  [helpers source m pred v]
-  (when-let [attr-value-type (:attr-value-type helpers)]
-    (when-let [values (equality-union-values pred v)]
-      (let [value-type (attr-value-type source (:attr m))]
-        (when (every? #(exact-equality-value? value-type %) values)
-          (in-convert-range m [v values] false))))))
+(defn- point-ranges
+  "Each point must preserve equality. Its complement also needs the same
+  ordering in AVE and in the decoded comparisons used by a merge scan."
+  [helpers source m values negate?]
+  (if (empty? values)
+    (if negate? m (assoc m :range :empty-range))
+    (when-let [type-of (:attr-value-type helpers)]
+      (let [vt (type-of source (:attr m))]
+        (when (and (or (not negate?) (exact-inequality-range? vt))
+                   (every? #(exact-equality-value? vt %) values))
+          (let [xs     (distinct (seq values))
+                points (map (fn [x] [[:closed x] [:closed x]])
+                            (if negate? (sort xs) xs))]
+            (apply add-range m (if negate? (flip-ranges points) points))))))))
 
 (defn- guarded-prefix-range
   [^String prefix]
-  ;; NUL suffixes can sort before the bare prefix in the AVE encoding.
-  ;; Widen the lower end and let the residual check the decoded string.
-  (let [last-index (dec (.length prefix))
-        lower      (str (.substring prefix 0 last-index)
-                        (char (dec (int (.charAt prefix last-index)))))]
-    [[:open lower] [:open (prefix-successor prefix)]]))
+  [(prefix-lower-bound prefix) [:open (prefix-successor prefix)]])
+
+(defn- contains-literal [v arm]
+  (when (and (seq? arm)
+             (= 3 (count arm))
+             (= 'like (first arm))
+             (= v (second arm))
+             (string? (nth arm 2)))
+    (when-let [[_ ^String s] (re-matches #"%([^!_%]{3,})%" (nth arm 2))]
+      (when (every? #(<= 32 (int %) 126) s)
+        (.getBytes s StandardCharsets/US_ASCII)))))
+
+(defn- like-union-filter
+  "Each arm must contain its literal. Never bypass an earlier residual
+  that could raise an error or call user code."
+  [{:keys [pred]} arms v]
+  (when (and (<= 2 (count arms) 4)
+             (or (nil? pred)
+                 (when-let [forms (::residuals (meta pred))]
+                   (every? #(and (seq? %)
+                                 (= 3 (count %))
+                                 (= 'not= (first %))
+                                 (= v (second %))
+                                 (string? (nth % 2)))
+                           forms))))
+    (let [literals (mapv #(contains-literal v %) arms)]
+      (when (every? some? literals)
+        (into-array (class (first literals)) literals)))))
 
 (defn- like-union-ranges
   "An OR can restrict a string scan only if every arm supplies a bound."
@@ -552,35 +618,69 @@
                 arms)]
       (when (every? some? ranges) (combine-ranges ranges)))))
 
+(defn- string-interval
+  "A short printable ASCII bound can restrict a scan without certifying
+  the order within it. Widen lower bounds for NUL suffixes and retain the
+  decoded comparison at both ends."
+  [op args v]
+  (when (every? #(or (= v %)
+                     (and (string? %)
+                          (<= 1 (count %) c/+val-bytes-trunc+)
+                          (every? (fn [ch] (<= 32 (int ch) 126)) %)))
+                args)
+    (let [ranges (:range (inequality->range {} op args v))]
+      (if (= :empty-range ranges)
+        :empty-range
+        (let [[lo hi] (first ranges)]
+          [(if (= c/v0 (second lo)) lo (prefix-lower-bound (second lo)))
+           hi])))))
+
 (defn- apply-scan-predicate
   [helpers source v m pred]
   (let [[f & args] pred]
     (if (some list? pred)
       (or (when (= f 'or)
-            (equality-union-range helpers source m pred v))
-          (let [m (push-residual m pred (nested-pred helpers f args v))]
-            (if-let [ranges (when (= f 'or)
-                              (like-union-ranges helpers source m args v))]
-              (apply add-range m ranges)
-              m)))
+            (when-let [values (equality-union-values pred v)]
+              (point-ranges helpers source m values false)))
+          (let [scan (push-residual m pred (nested-pred helpers f args v))]
+            (if (= f 'or)
+              (if-let [ranges (like-union-ranges helpers source m args v)]
+                (apply add-range scan ranges)
+                (if-let [literals (like-union-filter m args v)]
+                  (update scan :pred vary-meta assoc ::qpred/literals literals)
+                  scan))
+              scan)))
       (case f
         (< <= > >=)
-        (if (inexact-inequality-range-attr?
-              helpers source (:attr m))
-          (push-residual m pred
-                         (activate-var-pred helpers v pred))
-          (inequality->range m f args v))
+        (let [vt (when (exact-inequality-shape? v args)
+                   (when-let [type-of (:attr-value-type helpers)]
+                     (type-of source (:attr m))))]
+          (if (and vt
+                   (every? #(or (= % v) (exact-inequality-bound? vt %)) args))
+            (inequality->range m f args v)
+            (let [test (activate-var-pred helpers v pred)
+                  scan (push-residual m pred test)]
+              (if-let [interval (when (= vt :db.type/string)
+                                  (string-interval f args v))]
+                (if (= :empty-range interval)
+                  (assoc scan :range :empty-range)
+                  (add-range scan interval))
+                scan))))
         =
-        (if (some #(QueryKey/containsBytes %) args)
-          ;; Serialized data bounds are not logical equality
-          ;; bounds. Keep content equality in the scan filter.
-          (push-residual m pred
-                         (activate-var-pred helpers v pred))
-          (equality->range m args))
-        like     (optimize-like helpers m pred args v false)
-        not-like (optimize-like helpers m pred args v true)
-        in       (in-convert-range m args false)
-        not-in   (in-convert-range m args true)
+        (or (when-some [value (equality-constant v args)]
+              (point-ranges helpers source m [value] false))
+            (push-residual m pred (activate-var-pred helpers v pred)))
+        like     (optimize-like helpers source m pred args v false)
+        not-like (optimize-like helpers source m pred args v true)
+        (in not-in)
+        (let [[input values] args]
+          (or (when (and (= 2 (count args))
+                         (= input v)
+                         (coll? values)
+                         (not (map? values))
+                         (not (sorted? values)))
+                (point-ranges helpers source m values (= f 'not-in)))
+              (push-residual m pred (activate-var-pred helpers v pred))))
         (push-residual m pred
                        (activate-var-pred helpers v pred))))))
 
@@ -759,6 +859,8 @@
                           (= var (first args))
                           (coll? (second args))
                           (not (map? (second args)))
+                          ;; A sorted set can use a different equality.
+                          (not (sorted? (second args)))
                           (or (not complete?)
                               (vector? (second args)) (set? (second args)))
                           (<= (count (second args)) max-prefix-alternatives)
@@ -774,6 +876,10 @@
                             (every? some? domains))
                    (bounded (reduce set/union domains))))
            nil))))))
+
+(defn- unsafe-prefix-order? [[_ value]]
+  (and (string? value)
+       (some #(or (zero? (int %)) (<= 0xD800 (int %))) value)))
 
 (defn- prefix-output-ranges
   [^long length values]
@@ -797,7 +903,13 @@
           :else
           (when-let [range (literal-prefix-range value)]
             (recur (next values) (conj ranges range)))))
-      (if (seq ranges) (combine-ranges ranges) :empty-range))))
+      (cond
+        (empty? ranges) :empty-range
+        ;; A point inside a JVM interval may lie outside its AVE span
+        ;; across the surrogate boundary or at a NUL suffix.
+        (and (< 1 (count ranges))
+             (some #(some unsafe-prefix-order? %) ranges)) nil
+        :else (combine-ranges ranges)))))
 
 (defn- ascii-prefix-domain?
   [^long length values]
@@ -942,22 +1054,120 @@
           context producers))
       context)))
 
+(defn- total-scan-test?
+  "Prove each arm safe on its own scan. A nested expression or invalid
+  escape must still wait for its guard before reporting an error."
+  [graph sites type-of form]
+  (when (seq? form)
+    (let [[op v arg] form
+          typed? (fn [accept?]
+                   (and (= 3 (count form))
+                        (shape/binding-var? v)
+                        type-of
+                        (seq (get @sites v))
+                        (every? #(accept? (type-of (first %)
+                                                  (:attr (get-in graph %))))
+                                (get @sites v))))]
+      (case op
+        (and or) (and (next form)
+                      (every? #(total-scan-test? graph sites type-of %)
+                              (rest form)))
+        (= < <= > >=)
+        (typed? #(case %
+                   :db.type/string (string? arg)
+                   :db.type/long   (int? arg)
+                   :db.type/double (and (double? arg)
+                                        (Double/isFinite (double arg)))
+                   false))
+        (in not-in like not-like)
+        (and (typed? #{:string :db.type/string})
+             (if (#{'in 'not-in} op)
+               (and (or (vector? arg) (set? arg))
+                    (not (sorted? arg))
+                    (every? string? arg))
+               (and (string? arg)
+                    (try (LikeFSM/isValid ^String arg \!)
+                         (catch IllegalStateException _ false)))))
+        false))))
+
+(defn- safe-offset-comparison?
+  "A checked long offset can precede an independent scan filter if no
+  indexed value can overflow. Leave the comparison itself in place."
+  [{:keys [graph sources]} sites type-of [op lhs rhs :as form]]
+  (when (and (#{'< '<= '> '>= '=} op)
+             (= 3 (count form))
+             (seq? rhs)
+             (= 3 (count rhs))
+             (#{'+ '-} (first rhs))
+             (int? (last rhs))
+             type-of)
+    (let [[f v n] rhs
+          path    (fn [x]
+                    (let [[p & more] (get @sites x)]
+                      (when (and p
+                                 (nil? more)
+                                 (= :free (nth p 2))
+                                 (= :db.type/long
+                                    (type-of (first p)
+                                             (:attr (get-in graph p)))))
+                        p)))
+          p       (path v)]
+      (when (and p
+                 (path lhs)
+                 (not= n Long/MIN_VALUE))
+        (let [delta (if (= f '+) (long n) (- (long n)))
+              attr  (:attr (get-in graph p))
+              db    (get sources (first p))]
+          (cond
+            (pos? delta)
+            (evidence/empty-span? db attr (inc (- Long/MAX_VALUE delta))
+                                  Long/MAX_VALUE)
+            (neg? delta)
+            (evidence/empty-span? db attr Long/MIN_VALUE
+                                  (dec (- Long/MIN_VALUE delta)))
+            :else true))))))
+
+(defn- independent-prefix
+  "Prove the prefix once. A later filter must not suppress an error
+  from an earlier call, even when the later filter is itself total."
+  [{:keys [graph] :as context} sites helpers forms]
+  (let [type-of (:attr-value-type helpers)]
+    (count
+      (take-while
+        #(or (let [p (shape/pattern-form %)]
+               (and (vector? p)
+                    (<= 2 (count p) 3)
+                    (keyword? (second p))))
+             (shape/scalar-comparison-predicate? %)
+             (and (shape/predicate-clause? %)
+                  (or (total-scan-test? graph sites type-of (first %))
+                      (safe-offset-comparison? context sites type-of
+                                               (first %)))))
+        forms))))
+
 (defn pushdown-predicates
   "Push unary predicates and implied scalar restrictions into value scans.
   Multi-variable predicates remain late to enforce correlations between vars."
   [{:keys [parsed-q graph] :as context} helpers]
   (let [sites   (delay (predicate-sites graph))
+        forms   (:qorig-where parsed-q)
+        prefix  (delay (independent-prefix context sites helpers forms))
         context (pushdown-prefix-expressions context helpers sites)]
     (u/reduce-indexed
       (fn [c where i]
         (if (and (instance? Predicate where)
-                 (not (source-form? (:args where))))
+                 (not (source-form? (:args where)))
+                 (or (not (req/guarded-predicate? c i))
+                     (< (long i) (long @prefix))))
           (let [vars   (shape/collect-vars (:args where))
-                clause (nth (:qorig-where parsed-q) i)]
+                clause (nth forms i)]
             (case (count vars)
               0 c
               1 (let [v (first vars)]
-                  (if-let [paths (get @sites v)]
+                  ;; Reverse links can bypass the value scan entirely.
+                  ;; Keep entity predicates on the bound tuple.
+                  (if-let [paths (when-not (some #(contains? % v) (vals graph))
+                                   (get @sites v))]
                     (-> c
                         (update :late-clauses #(remove #{clause} %))
                         (update :opt-clauses conj clause)

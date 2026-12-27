@@ -12,10 +12,12 @@
   compiler supplies actual typed region interfaces before acquisition."
   (:require
    [datalevin.parser :as parser]
+   [datalevin.query.shape :as shape]
    [datalevin.query.source :as source]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.binding :as binding]
    [datalevin.query.source.collection :as collection]
+   [datalevin.query.source.common :refer [retain-all!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.cursor :as cursor]
    [datalevin.query.source.descriptor :as descriptor]
@@ -28,15 +30,14 @@
    [datalevin.query.source.scope-selection :as scopes]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.union-selection :as unions]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
+   [datalevin.util :as u])
   (:import
    [java.util IdentityHashMap]))
 
 (defrecord ^:private Compilation [runtime entries compiled prepared state
                                   close])
 (defrecord ^:private Planned [compilation groups schedules])
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
 (defn- own-syntax!
   [runtime syntax]
@@ -74,9 +75,8 @@
                   :else
                   (do (own! (rt/charge-copy! runtime x))
                       (value/owned-copy x check!))))]
-        (let [owned (copy syntax 0)
-              held  @tokens]
-          (rt/own! runtime #(doseq [token held] (control/release! token)))
+        (let [owned (copy syntax 0)]
+          (retain-all! runtime @tokens)
           (vreset! success? true)
           owned))
       (finally
@@ -92,21 +92,15 @@
     (control/cancel!
       (:control runtime)
       (control/reason (ex-data primary)))
-    (try
-      (close)
-      (catch Throwable secondary
-        (.addSuppressed ^Throwable primary secondary)))
-    (throw primary)))
+    (u/close-on-failure primary close)))
 
 (defn with-descriptors
   "Share accepted definitions across attempts, never sessions or plans.
   Each fresh ledger must account for the definitions it inherits."
   [runtime ^IdentityHashMap descriptors]
   (doseq [info (.values descriptors)]
-    (let [token (rt/charge-metadata! runtime info :descriptor 1024)]
-      (rt/own! runtime #(control/release! token)))
-    (let [token (rt/charge-copy! runtime info)]
-      (rt/own! runtime #(control/release! token))))
+    (rt/retain! runtime (rt/charge-metadata! runtime info :descriptor 1024))
+    (rt/retain-copy! runtime info))
   (assoc runtime ::descriptors descriptors))
 
 (defn- capture-descriptors!
@@ -122,7 +116,7 @@
                              (.put seen source info)
                              info))))]
           (assoc entry :descriptor info))
-        (do (ensure! (some? (:native entry))) entry)))
+        (do (ensure! (some? (:native entry)) :planning) entry)))
     entries))
 
 (defn capture!
@@ -149,31 +143,22 @@
                                 (try
                                   (cleanup)
                                   (catch Throwable e
-                                    (if-let [error @primary]
-                                      (.addSuppressed ^Throwable error e)
-                                      (vreset! primary e)))))
+                                    (u/record-failure! primary e))))
                               (reset! (:cleanup child) [])
                               (when-let [error @primary]
                                 (throw error)))))]
      (try
        (control/check-active! (:control runtime))
-       (ensure! (vector? entries))
+       (ensure! (vector? entries) :planning)
        (let [parsed   (own-syntax! child parsed)
              rules    (own-syntax! child rules)
              compiler-context
              (when compiler-context
-               (let [token (rt/charge-metadata!
-                             child compiler-context :planning)]
-                 (rt/own! child #(control/release! token))
-                 (value/owned-copy
-                   compiler-context
-                   #(control/check-active! (:control child)))))
-             token
-             (control/reserve!
-               (:control runtime)
-               {:retained-bytes (+ 2048 (* 1024 (count entries)))})
-
-             _        (rt/own! child #(control/release! token))
+               (rt/retain!
+                 child (rt/charge-metadata! child compiler-context :planning))
+               (value/owned-copy
+                 compiler-context #(control/check-active! (:control child))))
+             _        (rt/retain-bytes! child (+ 2048 (* 1024 (count entries))))
              _        (doseq [entry entries]
                         (ensure!
                           (and (value/plain-map? entry)
@@ -181,8 +166,8 @@
                                               :source
                                               :native)}
                                   (set (keys entry)))
-                               (symbol? (:symbol entry))
-                               (.startsWith (name (:symbol entry)) "$"))))
+                               (shape/source? (:symbol entry)))
+                          :planning))
 
              entries  (collection/capture-entries! child entries)
              seen     (or (::descriptors runtime) (IdentityHashMap.))
@@ -202,15 +187,217 @@
   [runtime compilation boundaries]
   (ensure!
     (and (instance? Compilation compilation)
-         (identical? (:control runtime) (get-in compilation
-                                                [:runtime :control]))
-         (= (:query-id runtime) (get-in compilation [:runtime :query-id]))
-         (= :captured @(:state compilation))))
+         (rt/same-query? runtime (:runtime compilation))
+         (= :captured @(:state compilation)))
+    :planning)
   (let [{:keys [runtime compiled close]} compilation]
     (try
       (assoc compilation
              :compiled (scope/refine-regions! runtime compiled boundaries))
       (catch Throwable e (close-after-error! runtime close e)))))
+
+(defn- seed-planning
+  [compiled planning rows]
+  (let [negated        (into {}
+                             (comp (filter #(= :negation (:kind %)))
+                                   (mapcat :branches)
+                                   (map #(vector % 2)))
+                             (:sites compiled))]
+    (cond-> planning
+      (and rows (< 1 (long rows)))
+      (assoc-in [:seed-rows (:region-id (first (:regions compiled)))] rows)
+      (seq negated)
+      (update :seed-rows #(merge negated %)))))
+
+(defn- groups-by-alias
+  [groups]
+  (into {}
+        (mapcat
+          (fn [group] (map #(vector % group) (:aliases group))))
+        groups))
+
+(defn- region-requests!
+  [runtime entries compiled prepared live interfaces prepared-groups]
+  (mapv
+    (fn [r]
+      (let [{:keys [inputs operators core] :as interface}
+            (interfaces (:region-id r))
+
+            _     (ensure!
+                    (and (value/plain-map? interface)
+                         (= #{:inputs :operators :core}
+                            (set (keys interface)))
+                         (value/plain-map? core)
+                         (vector? operators))
+                    :planning)
+
+            _     (rt/retain!
+                    runtime
+                    (rt/charge-metadata! runtime core :planning))
+            paths (into
+                    (set (map :path (:core-clauses r)))
+                    (comp (filter
+                         #(= (:region-id r) (:parent-region %)))
+                       (map :path))
+                    (:sites compiled))
+
+            _     (when-not (= paths (set (keys core)))
+                    (unsupported!))
+            _
+            (ensure! (every? (set (map :id operators)) (vals core))
+                     :planning)
+
+            available
+            (access/available-inputs! runtime r inputs operators)
+            ;; Shared operator outputs can be join keys for sibling
+            ;; accesses even when the final result omits them.
+            needed
+            (into (:required-vars r)
+                  (mapcat
+                    (fn [operator]
+                      (map
+                        :variable
+                        (concat
+                          (:requires operator)
+                          (:columns operator)
+                          (get-in operator
+                                  [:step :scope-bindings
+                                   :columns])))))
+                  operators)
+            requests
+            (region/requests!
+              runtime (assoc r :required-vars needed) entries
+              #(:request (prepared-groups (:symbol %))) available
+              (get-in prepared [:planning :max-alternatives]))
+            indexes
+            (mapv #(envelope/captured-request-index!
+                    runtime % entries)
+                  requests)]
+        {:region          r
+         :inputs          inputs
+         :operators       operators
+         :requests        requests
+         :request-indexes (into {}
+                                (map
+                                  (juxt (comp :source-symbol :request)
+                                        identity))
+                                indexes)}))
+    live))
+
+(defn- provider-responses!
+  [runtime regions by-alias]
+  (mapv
+    (fn [{:keys [requests request-indexes] :as r}]
+      (let [started (System/nanoTime)
+            regular
+            (mapv
+              (fn [request]
+                (let [alias (:source-symbol request)
+                      group (by-alias alias)
+                      index (request-indexes alias)
+                      entry (some
+                              #(when (= alias (:symbol %)) %)
+                              (:entries group))]
+                  (rt/with-context
+                    runtime {:source-symbol alias
+                             :region-id     (:region-id request)}
+                    (fn [runtime]
+                      {:request request
+                       :index   index
+                       :group   group
+                       :response
+                       (envelope/capture-indexed-response!
+                         runtime index
+                         (rt/invoke
+                           runtime :planning
+                           #(source/-plan-source
+                              (:source entry)
+                              (:session group)
+                              request))
+                         (:consumption group))})))) requests)
+            responses
+            (into regular (joins/plan! runtime r by-alias regular))]
+        (assoc r :responses responses
+               :provider-planning-ns
+               (- (System/nanoTime) started))))
+    regions))
+
+(defn- capture-candidates!
+  [runtime ids responses all-candidates]
+  (mapv
+    (fn [{:keys [region inputs operators requests request-indexes
+                responses provider-planning-ns]}]
+      (let [candidates
+            (into []
+                  (mapcat
+                    (fn [{:keys [index group response]}]
+                      (let [method (cursor/method runtime group ids)]
+                        (access/captured-candidates!
+                          runtime index response
+                          (:consumption group) method))))
+                  responses)]
+        (vswap! all-candidates into candidates)
+        {:region               region
+         :inputs               inputs
+         :requests             requests
+         :request-indexes      request-indexes
+         :candidates           candidates
+         :operators            operators
+         :provider-planning-ns provider-planning-ns})) responses))
+
+(defn- select-schedules!
+  [runtime compiled compilation planning groups estimate-work work]
+  (mapv
+    (fn [schedule w]
+      (-> schedule
+          (assoc :estimation
+                 (get estimate-work (:region-id schedule)))
+          (update :planning-time-ms
+                  + (/ (double (:provider-planning-ns w))
+                       1000000.0))))
+    (if (scopes/needed? work)
+      (scopes/select! runtime work planning)
+      (unions/select!
+        runtime work planning
+        (when (= 1 (:root-input-rows compilation))
+          {:compiled compiled :groups groups}))) work))
+
+(defn- audit-schedules!
+  [runtime ids responses all-candidates schedules demand all-schedules]
+  ;; A scoped workspace can be the first user of dependent access.
+  ;; Its temporary cleanup must not close the invocation's shared IDs.
+  (when (some #(seq (get-in % [:path :options :requires]))
+              (mapcat :plans all-schedules))
+    @ids)
+  (access/validate-query! runtime schedules)
+  (when demand (access/validate-query! runtime (:schedules demand)))
+  (let [identity-key
+        #(select-keys
+           (get-in % [:path :options])
+           [:source-symbol :region-id :alternative-id])
+        selected
+        (into #{} (map identity-key) (mapcat :plans all-schedules))]
+    (doseq [candidate @all-candidates
+            :when     (not (contains? selected (identity-key candidate)))]
+      (access/release-discarded! candidate)))
+  (doseq [{:keys [region responses]}       responses
+          {:keys [request index response]} responses]
+    (envelope/select!
+      runtime response
+      (into []
+            (comp
+              (filter
+                #(identical? request
+                             (get-in % [:path :options :capture
+                                        :request])))
+              (map #(get-in % [:path :options :alternative-id]))
+              (distinct))
+            (mapcat
+              :plans
+              (filter
+                #(= (:region-id region) (:region-id %))
+                all-schedules))))
+    ((:release! index))))
 
 (defn plan!
   "Plan every live source/region pair once, then audit selected coverage and
@@ -223,231 +410,54 @@
   compiler's responsibility. On failure all compilation resources close now."
   [runtime compilation interfaces!]
   (ensure! (and (instance? Compilation compilation)
-                (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime)
-                   (get-in compilation [:runtime :query-id]))))
+                (rt/same-query? runtime (:runtime compilation)))
+           :planning)
   (let [{:keys [runtime entries compiled prepared state close]} compilation]
     (control/check-active! (:control runtime))
-    (ensure! (compare-and-set! state :captured :planning))
+    (ensure! (compare-and-set! state :captured :planning) :planning)
     (try
       (let [live           (filterv :live? (:regions compiled))
             ;; The root region's input row count, when several: reads that
             ;; share none of its variables then wait for keys. A negation's
             ;; body is tested against all of its parent's rows, so it waits
             ;; for keys too.
-            rows           (:root-input-rows compilation)
-            negated        (into {}
-                                 (comp (filter #(= :negation (:kind %)))
-                                       (mapcat :branches)
-                                       (map #(vector % 2)))
-                                 (:sites compiled))
-            planning       (cond-> (:planning prepared)
-                             (and rows (< 1 (long rows)))
-                             (assoc-in [:seed-rows
-                                        (:region-id
-                                          (first (:regions compiled)))]
-                                       rows)
-                             (seq negated)
-                             (update :seed-rows #(merge negated %)))
+            planning       (seed-planning compiled (:planning prepared)
+                                          (:root-input-rows compilation))
             interfaces     (interfaces! runtime compiled)
 
             _              (ensure!
                              (and (value/plain-map? interfaces)
                                   (= (set (map :region-id live))
-                                     (set (keys interfaces)))))
+                                     (set (keys interfaces))))
+                             :planning)
 
             ;; Build and validate all requests while acquisition is still pure.
-            prepared-groups
-            (into {}
-                  (mapcat
-                    (fn [group] (map #(vector % group) (:aliases group))))
-                  (:groups prepared))
+            prepared-groups (groups-by-alias (:groups prepared))
             regions
-            (mapv
-              (fn [r]
-                (let [{:keys [inputs operators core] :as interface}
-                      (interfaces (:region-id r))
-
-                      _     (ensure!
-                              (and (value/plain-map? interface)
-                                   (= #{:inputs :operators :core}
-                                      (set (keys interface)))
-                                   (value/plain-map? core)
-                                   (vector? operators)))
-
-                      token (rt/charge-metadata! runtime core :planning)
-                      _     (rt/own! runtime #(control/release! token))
-                      paths (into
-                              (set (map :path (:core-clauses r)))
-                              (comp (filter
-                                   #(= (:region-id r) (:parent-region %)))
-                                 (map :path))
-                              (:sites compiled))
-
-                      _     (when-not (= paths (set (keys core)))
-                              (fail! :query-source/unsupported :planning))
-                      _
-                      (ensure! (every? (set (map :id operators)) (vals core)))
-
-                      available
-                      (access/available-inputs! runtime r inputs operators)
-                      ;; Shared operator outputs can be join keys for sibling
-                      ;; accesses even when the final result omits them.
-                      needed
-                      (into (:required-vars r)
-                            (mapcat
-                              (fn [operator]
-                                (map
-                                  :variable
-                                  (concat
-                                    (:requires operator)
-                                    (:columns operator)
-                                    (get-in operator
-                                            [:step :scope-bindings
-                                             :columns])))))
-                            operators)
-                      requests
-                      (region/requests!
-                        runtime (assoc r :required-vars needed) entries
-                        #(:request (prepared-groups (:symbol %))) available
-                        (get-in prepared [:planning :max-alternatives]))
-                      indexes
-                      (mapv #(envelope/captured-request-index!
-                              runtime % entries)
-                            requests)]
-                  {:region          r
-                   :inputs          inputs
-                   :operators       operators
-                   :requests        requests
-                   :request-indexes (into {}
-                                          (map
-                                            (juxt (comp :source-symbol :request)
-                                                  identity))
-                                          indexes)}))
-              live)
+            (region-requests!
+              runtime entries compiled prepared live interfaces
+              prepared-groups)
             ;; A deferred two-site placement can retain the ordinary plan after
             ;; inspecting real keys. Continue on the same authorized snapshots.
             groups         (or (:acquired-groups compilation)
                                (session/acquire! runtime prepared))
-            by-alias       (into {}
-                                 (mapcat
-                                   (fn [group]
-                                     (map #(vector % group) (:aliases group))))
-                                 groups)
+            by-alias       (groups-by-alias groups)
             estimate-work  (estimation/prepare!
                              runtime regions by-alias (:planning prepared))
             ids            (delay (binding/id-space! runtime))
             ;; Capture every returned candidate before running any selection.
-            responses
-            (mapv
-              (fn [{:keys [requests request-indexes] :as r}]
-                (let [started (System/nanoTime)
-                      regular
-                      (mapv
-                        (fn [request]
-                          (let [alias (:source-symbol request)
-                                group (by-alias alias)
-                                index (request-indexes alias)
-                                entry (some
-                                        #(when (= alias (:symbol %)) %)
-                                        (:entries group))]
-                            (rt/with-context
-                              runtime {:source-symbol alias
-                                       :region-id     (:region-id request)}
-                              (fn [runtime]
-                                {:request request
-                                 :index   index
-                                 :group   group
-                                 :response
-                                 (envelope/capture-indexed-response!
-                                   runtime index
-                                   (rt/invoke
-                                     runtime :planning
-                                     #(source/-plan-source
-                                        (:source entry)
-                                        (:session group)
-                                        request))
-                                   (:consumption group))})))) requests)
-                      responses
-                      (into regular (joins/plan! runtime r by-alias regular))]
-                  (assoc r :responses responses
-                         :provider-planning-ns
-                         (- (System/nanoTime) started))))
-              regions)
+            responses      (provider-responses! runtime regions by-alias)
             all-candidates (volatile! [])
             work
-            (mapv
-              (fn [{:keys [region inputs operators requests request-indexes
-                          responses provider-planning-ns]}]
-                (let [candidates
-                      (into []
-                            (mapcat
-                              (fn [{:keys [index group response]}]
-                                (let [method (cursor/method runtime group ids)]
-                                  (access/captured-candidates!
-                                    runtime index response
-                                    (:consumption group) method))))
-                            responses)]
-                  (vswap! all-candidates into candidates)
-                  {:region               region
-                   :inputs               inputs
-                   :requests             requests
-                   :request-indexes      request-indexes
-                   :candidates           candidates
-                   :operators            operators
-                   :provider-planning-ns provider-planning-ns})) responses)
+            (capture-candidates! runtime ids responses all-candidates)
             schedules
-            (mapv
-              (fn [schedule w]
-                (-> schedule
-                    (assoc :estimation
-                           (get estimate-work (:region-id schedule)))
-                    (update :planning-time-ms
-                            + (/ (double (:provider-planning-ns w))
-                                 1000000.0))))
-              (if (scopes/needed? work)
-                (scopes/select! runtime work planning)
-                (unions/select!
-                  runtime work planning
-                  (when (= 1 (:root-input-rows compilation))
-                    {:compiled compiled :groups groups}))) work)
+            (select-schedules!
+              runtime compiled compilation planning groups estimate-work
+              work)
             demand         (some :key-demand schedules)
             all-schedules  (into schedules (:schedules demand))]
-        ;; A scoped workspace can be the first user of dependent access.
-        ;; Its temporary cleanup must not close the invocation's shared IDs.
-        (when (some #(seq (get-in % [:path :options :requires]))
-                    (mapcat :plans all-schedules))
-          @ids)
-        (access/validate-query! runtime schedules)
-        (when demand (access/validate-query! runtime (:schedules demand)))
-        (let [identity-key
-              #(select-keys
-                 (get-in % [:path :options])
-                 [:source-symbol :region-id :alternative-id])
-              selected
-              (into #{} (map identity-key) (mapcat :plans all-schedules))]
-          (doseq [candidate @all-candidates
-                  :when     (not (contains? selected (identity-key candidate)))]
-            (access/release-discarded! candidate)))
-        (doseq [{:keys [region responses]}       responses
-                {:keys [request index response]} responses]
-          (envelope/select!
-            runtime response
-            (into []
-                  (comp
-                    (filter
-                      #(identical? request
-                                   (get-in % [:path :options :capture
-                                              :request])))
-                    (map #(get-in % [:path :options :alternative-id]))
-                    (distinct))
-                  (mapcat
-                    :plans
-                    (filter
-                      #(= (:region-id region) (:region-id %))
-                      all-schedules))))
-          (control/release! (:reservation index)))
+        (audit-schedules! runtime ids responses all-candidates schedules
+                          demand all-schedules)
         (reset! state :planned)
         (->Planned compilation groups schedules))
       (catch Throwable e (close-after-error! runtime close e)))))
@@ -457,10 +467,8 @@
   [runtime planned]
   (ensure!
     (and (instance? Planned planned)
-         (identical? (:control runtime)
-                     (get-in planned [:compilation :runtime :control]))
-         (= (:query-id runtime)
-            (get-in planned [:compilation :runtime :query-id]))
-         (= :planned @(get-in planned [:compilation :state]))))
+         (rt/same-query? runtime (get-in planned [:compilation :runtime]))
+         (= :planned @(get-in planned [:compilation :state])))
+    :planning)
   (control/check-active! (:control runtime))
   (:schedules planned))

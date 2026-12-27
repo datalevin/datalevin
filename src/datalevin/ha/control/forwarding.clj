@@ -169,129 +169,73 @@
                        :leader  leader-str})
             :datalevin.ha.control/invoke-failed))))))
 
+(defn- redirect [node]
+  {:ok?            false
+   :error          :not-leader
+   :leader-peer-id (raft/peer-id-string (raft/leader-peer-id node))})
+
+(defn- forward-error
+  [node {:keys [error status]} timeout-error failure-error]
+  (case error
+    :not-leader (assoc (redirect node) :status (some-> status raft/status-data))
+    :timeout    {:ok? false :error timeout-error}
+    {:ok? false :error failure-error :status (some-> status raft/status-data)}))
+
+(defn- forward-operation
+  [authority payload stamp-command apply-command! change-peers!]
+  (let [^Node node (raft/running-node! authority)]
+    (if-not (.isLeader node)
+      (redirect node)
+      (let [timeout (:operation-timeout-ms authority)
+            ;; Older command requests do not carry an explicit operation.
+            op      (or (:op payload)
+                        (when (contains? payload :command) :apply-command))]
+        (case op
+          :apply-command
+          (let [cmd (stamp-command authority (:command payload))
+                res (apply-command! node cmd timeout)]
+            (if (:ok? res)
+              {:ok? true :result (:result res)}
+              (forward-error node res :apply-timeout :apply-failed)))
+
+          :change-peers
+          (let [peers (raft/validated-peer-ids! (:voters payload)
+                                                :ha-control-plane-voters)
+                res   (change-peers! node peers timeout)]
+            (if (:ok? res)
+              {:ok? true :voters (raft/node-peer-ids node)}
+              (forward-error node res :change-peers-timeout
+                             :change-peers-failed)))
+
+          {:ok? false :error :unsupported-forward-op :op op})))))
+
+(defn- forward-reply
+  [^RpcRequests$ErrorResponse req handle!]
+  (if (not= forward-request-code (.getErrorCode req))
+    {:ok? false :error :unsupported-forward-code :code (.getErrorCode req)}
+    (let [payload (control-payload req)]
+      (if (= forward-request-tag (:tag payload))
+        (handle! payload)
+        {:ok? false :error :invalid-forward-tag}))))
+
 (defn forward-request-processor
   [authority stamp-command apply-command! change-peers!]
-  (reify RpcProcessor
-    (^void handleRequest [_ ^RpcContext rpc-context req]
-     (let [response
-           (try
-             (let [^RpcRequests$ErrorResponse req-msg req]
-               (if (not= forward-request-code (.getErrorCode req-msg))
-                 (control-message
-                   forward-response-code
-                   {:ok?   false
-                    :error :unsupported-forward-code
-                    :code  (.getErrorCode req-msg)})
-                 (let [payload (control-payload req-msg)]
-                   (if (not= forward-request-tag (:tag payload))
-                     (control-message
-                       forward-response-code
-                       {:ok?   false
-                        :error :invalid-forward-tag})
-                     (let [^Node node (raft/running-node! authority)]
-                       (if-not (.isLeader node)
-                         (control-message
-                           forward-response-code
-                           {:ok?   false
-                            :error :not-leader
-                            :leader-peer-id
-                            (raft/peer-id-string (raft/leader-peer-id node))})
-                         (let [op (or (:op payload)
-                                      (when (contains? payload :command)
-                                        :apply-command))]
-                           (case op
-                             :apply-command
-                             (let [cmd (stamp-command
-                                         authority
-                                         (:command payload))
-                                   res (apply-command!
-                                         node cmd
-                                         (:operation-timeout-ms authority))]
-                               (cond
-                                 (:ok? res)
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    true
-                                    :result (:result res)})
+  (let [handle! #(forward-operation authority % stamp-command
+                                    apply-command! change-peers!)]
+    (reify RpcProcessor
+      (^void handleRequest [_ ^RpcContext rpc-context req]
+        (let [response
+              (try
+                (control-message forward-response-code
+                                 (forward-reply req handle!))
+                (catch Exception e
+                  (log/warn e "HA control forward processor failed")
+                  (control-message
+                    forward-response-code
+                    {:ok?     false
+                     :error   :forward-processor-failed
+                     :message (.getMessage e)})))]
+          (.sendResponse rpc-context response)))
 
-                                 (= :not-leader (:error res))
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    false
-                                    :error  :not-leader
-                                    :leader-peer-id
-                                    (raft/peer-id-string
-                                      (raft/leader-peer-id node))
-                                    :status (some-> (:status res)
-                                                    raft/status-data)})
-
-                                 (= :timeout (:error res))
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?   false
-                                    :error :apply-timeout})
-
-                                 :else
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    false
-                                    :error  :apply-failed
-                                    :status (some-> (:status res)
-                                                    raft/status-data)})))
-
-                             :change-peers
-                             (let [peer-ids (raft/validated-peer-ids!
-                                              (:voters payload)
-                                              :ha-control-plane-voters)
-                                   res
-                                   (change-peers!
-                                     node peer-ids
-                                     (:operation-timeout-ms authority))]
-                               (cond
-                                 (:ok? res)
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    true
-                                    :voters (raft/node-peer-ids node)})
-
-                                 (= :not-leader (:error res))
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    false
-                                    :error  :not-leader
-                                    :leader-peer-id
-                                    (raft/peer-id-string
-                                      (raft/leader-peer-id node))
-                                    :status (some-> (:status res)
-                                                    raft/status-data)})
-
-                                 (= :timeout (:error res))
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?   false
-                                    :error :change-peers-timeout})
-
-                                 :else
-                                 (control-message
-                                   forward-response-code
-                                   {:ok?    false
-                                    :error  :change-peers-failed
-                                    :status (some-> (:status res)
-                                                    raft/status-data)})))
-
-                             (control-message
-                               forward-response-code
-                               {:ok?   false
-                                :error :unsupported-forward-op
-                                :op    op})))))))))
-             (catch Exception e
-               (log/warn e "HA control forward processor failed")
-               (control-message
-                 forward-response-code
-                 {:ok?     false
-                  :error   :forward-processor-failed
-                  :message (.getMessage e)})))]
-       (.sendResponse rpc-context response)))
-
-    (interest [_]
-      forward-interest)))
+      (interest [_]
+        forward-interest))))

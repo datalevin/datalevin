@@ -10,9 +10,11 @@
 (ns ^:no-doc datalevin.query.optimizer.terminal-probe
   "Bounded final-round comparison for a three-entity reverse-reference chain."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :refer [estimate-link-cost]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost point-scan-value]]
@@ -50,18 +52,23 @@
 (defn- ranked-entity
   "Read one (attribute, value) rank. A missing rank makes the walk abstain."
   [store attr value ^long rank]
+  (allowance/record! :terminal-walks :rank-read)
   (let [row   (ArrayList. 1)
         bound [:closed value]]
     (i/ave-tuples store row attr [[bound bound]] nil false (long-array [rank]))
     (when (= 1 (.size row))
       (aget ^objects (.get row 0) 0))))
 
+(defn- degree ^long [store attr key]
+  (allowance/record! :terminal-walks :degree-read)
+  (long (i/av-size store attr key)))
+
 (defn- all-walks-pass?
   [store root middle edge point threshold]
   (let [^List rows  (:result root)
         n           (long (if rows
                             (.size rows)
-                            (i/av-size store (:attr root) point)))
+                            (degree store (:attr root) point)))
         ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
                       (Random. (long seed))
                       (ThreadLocalRandom/current))]
@@ -71,7 +78,7 @@
         (let [rank (.nextLong rng n)
               a    (if rows (aget ^objects (.get rows (int rank)) 0)
                        (ranked-entity store (:attr root) point rank))
-              ab   (long (if a (i/av-size store (:attr middle) a) 0))
+              ab   (long (if a (degree store (:attr middle) a) 0))
               b    (when (pos? ab)
                      (ranked-entity store (:attr middle) a (.nextLong rng ab)))]
           ;; The root row and then one of its children were chosen uniformly.
@@ -80,10 +87,21 @@
           (when (and b
                      (> (* (double n)
                            ab
-                           (long (i/av-size store (:attr edge) b)))
+                           (degree store (:attr edge) b))
                         (double threshold)))
             (or (= walk 7)
                 (recur (inc walk)))))))))
+
+(defn- admit-walks!
+  "Claim the one-shot probe only after its index reads fit. A refusal
+  leaves the slot available to a cheaper walk with a materialized root."
+  [^AtomicBoolean budget root]
+  (locking budget
+    (when (and (.get budget)
+               (allowance/admit! :positions :terminal-walks
+                                 (if (:result root) 24 33)))
+      (.set budget false)
+      true)))
 
 (defn rival-finish
   "Return the cheapest retained different finish only if all eight walks clear
@@ -136,7 +154,12 @@
                   budget ^AtomicBoolean *budget*]
               (when (and (pos? unit)
                          (> (double (:cost winner)) fixed)
-                         (.compareAndSet budget true false))
+                         (evidence/admit-sample?
+                           database :terminal-walks
+                           {:root (:attr root) :point point
+                            :middle (:attr middle) :edge (:attr edge)
+                            :max-walks 8})
+                         (admit-walks! budget root))
                 ;; Each walk needs at most four index operations. The one
                 ;; uncached point count brings the per-query maximum to 33.
                 ;; Require a twofold modeled advantage after a 160-unit

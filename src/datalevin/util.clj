@@ -21,16 +21,21 @@
     IFn$OOL]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-   [java.util Random Arrays Iterator UUID]
+   [java.util Random Arrays HexFormat Iterator UUID]
    [java.util.concurrent Executors ExecutorService Future TimeUnit
     ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy ArrayBlockingQueue
     ThreadFactory]
-   [java.io File]
+   [java.util.concurrent.atomic AtomicLong]
+   [java.util.concurrent.locks Lock]
+   [java.io File OutputStream]
+   [java.lang AutoCloseable]
    [java.nio ByteBuffer]
-   [java.nio.channels FileChannel]
+   [java.nio.channels ClosedChannelException FileChannel]
    [java.nio.file Files Path Paths LinkOption AccessDeniedException
-    CopyOption OpenOption StandardCopyOption StandardOpenOption]
-   [java.nio.file.attribute PosixFilePermissions FileAttribute]))
+    AtomicMoveNotSupportedException CopyOption OpenOption StandardCopyOption
+    StandardOpenOption]
+   [java.nio.file.attribute PosixFilePermissions FileAttribute]
+   [java.security DigestOutputStream MessageDigest]))
 
 ;; for when we need to use datalevin specific print method
 (def ^:dynamic *datalevin-print* false)
@@ -61,6 +66,25 @@
       (.shutdownNow pool)
       (.awaitTermination pool 100 TimeUnit/MILLISECONDS))))
 
+(defn daemon-thread-factory
+  "Create daemon threads with a fixed name or a numbered prefix. Numbered
+  pools can share a counter and optionally include a label before the number."
+  (^ThreadFactory [thread-name]
+   (daemon-thread-factory thread-name nil nil))
+  (^ThreadFactory [prefix label ^AtomicLong counter]
+   (let [^String base (if label (str prefix "-" label) prefix)
+         ^ThreadFactory delegate
+         (when counter (Executors/defaultThreadFactory))]
+     (reify ThreadFactory
+       (newThread [_ task]
+         (let [thread (if delegate
+                        (.newThread delegate task)
+                        (Thread. ^Runnable task base))]
+           (when counter
+             (.setName thread (str base "-" (.incrementAndGet counter))))
+           (.setDaemon thread true)
+           thread))))))
+
 (defonce udf-callback-thread-pool-atom (atom nil))
 
 (defn get-udf-callback-thread-pool
@@ -71,10 +95,7 @@
       (if (or (nil? pool) (.isShutdown pool))
         (reset! udf-callback-thread-pool-atom
                 (Executors/newCachedThreadPool
-                  (reify ThreadFactory
-                    (newThread [_ runnable]
-                      (doto (Thread. ^Runnable runnable "datalevin-js-udf")
-                        (.setDaemon true))))))
+                  (daemon-thread-factory "datalevin-js-udf")))
         pool))))
 
 (defn shutdown-udf-callback-thread-pool
@@ -139,19 +160,114 @@
                          false))
                      false impls)))))
 
+(defn close-quietly!
+  "Close a nullable resource during best-effort cleanup. Suppress any
+  Throwable so cleanup can continue without masking an earlier failure."
+  [^AutoCloseable resource]
+  (when resource
+    (try
+      (.close resource)
+      (catch Throwable _ nil))))
+
+(defmacro with-lock
+  "Evaluate lock once, acquire it, and release it when body returns or throws."
+  [lock & body]
+  `(let [^Lock lock# ~lock]
+     (.lock lock#)
+     (try
+       ~@body
+       (finally (.unlock lock#)))))
+
+(defmacro get-or-put!
+  "Return the truthy value at k, or evaluate init, store it and return it.
+  Evaluates m and k once. Callers provide any required synchronization."
+  [m k init]
+  `(let [m# ~m
+         k# ~k]
+     (or (.get m# k#)
+         (let [v# ~init]
+           (.put m# k# v#)
+           v#))))
+
 (defmacro some-of
   ([] nil)
   ([x] x)
   ([x & more]
    `(let [x# ~x] (if (nil? x#) (some-of ~@more) x#))))
 
-(defmacro raise [& fragments]
-  (let [msgs (butlast fragments)
+(defn- message-fragment
+  [form]
+  (if (or (string? form)
+          (and (seq? form)
+               (contains? '#{str format clojure.core/str clojure.core/format}
+                          (first form))))
+    form
+    `(pr-str ~form)))
+
+(defmacro raise
+  "Throw ex-info with the final argument as data. Use literal strings and
+  str or format calls as text, and print other fragments with pr-str."
+  [& fragments]
+  (let [msgs (map message-fragment (butlast fragments))
         data (last fragments)]
-    `(throw
-       (ex-info
-         (str ~@(map (fn [m#] (if (string? m#) m# (list 'pr-str m#))) msgs))
-         ~data))))
+    `(throw (ex-info (str ~@msgs) ~data))))
+
+(defn cause-chain
+  "Return `e` followed by its causes, outermost first."
+  [e]
+  (take-while some? (iterate ex-cause e)))
+
+(defn suppress!
+  "Attach a secondary failure unless cleanup threw the primary itself."
+  [^Throwable primary ^Throwable secondary]
+  (when-not (identical? primary secondary)
+    (.addSuppressed primary secondary)))
+
+(defn record-failure!
+  "Keep the first failure in a caller-owned volatile and suppress later ones."
+  [failure t]
+  (if-let [primary @failure]
+    (suppress! primary t)
+    (vreset! failure t)))
+
+(defn close-suppressing!
+  "Attempt cleanup without replacing the original failure."
+  [^Throwable primary close]
+  (try
+    (close)
+    (catch Throwable secondary
+      (suppress! primary secondary))))
+
+(defn close-on-failure
+  "Run close once, suppress any cleanup failure and rethrow the primary."
+  [^Throwable primary close]
+  (close-suppressing! primary close)
+  (throw primary))
+
+(defn with-acquired
+  "Call f with (own! resource close!). On failure, close acquired resources
+  in reverse order. On success, ownership transfers to the caller."
+  [f]
+  (let [cleanups (volatile! ())]
+    (try
+      (f (fn [resource close!]
+           (vswap! cleanups conj #(close! resource))
+           resource))
+      (catch Throwable t
+        (doseq [close! @cleanups]
+          (close-suppressing! t close!))
+        (throw t)))))
+
+(defn connection-lost?
+  "Whether `cause` itself, not one of its causes, reports a closed or broken
+  socket."
+  [cause]
+  (let [message (ex-message cause)]
+    (or (instance? ClosedChannelException cause)
+        (and (string? message)
+             (or (s/includes? message "Socket channel is closed.")
+                 (s/includes? message "Connection reset by peer")
+                 (s/includes? message "Broken pipe"))))))
 
 (defmacro cond+ [& clauses]
   (when-some [[test expr & rest] clauses]
@@ -299,25 +415,45 @@
                            [StandardOpenOption/CREATE
                             StandardOpenOption/WRITE])))
 
-(defn force-parent-directory!
-  "Sync the directory entry for path on platforms that support directory
-  channels."
+(defn force-path!
+  "Sync a file or directory, skipping directory channels on Windows."
   [path]
-  ;; Windows FileChannel rejects directory paths with AccessDeniedException.
-  (when (and path
-             (not (windows?)))
-    (when-let [^File parent (.getParentFile (io/file path))]
-      (with-open [^FileChannel ch (FileChannel/open
-                                   (.toPath parent)
-                                   (into-array OpenOption
-                                               [StandardOpenOption/READ]))]
+  (let [^File f (io/file path)]
+    (when-not (and (windows?)
+                   (.isDirectory f))
+      (with-open [ch (FileChannel/open
+                       (.toPath f)
+                       (into-array OpenOption [StandardOpenOption/READ]))]
         (PosixFsync/fsync ch)))))
 
+(defn force-parent-directory!
+  "Sync the directory entry for path where directory channels are supported."
+  [path]
+  (when-let [parent (some-> path io/file .getParentFile)]
+    (force-path! parent)))
+
+(defn atomic-move-or-fallback!
+  "Request an atomic move. Only an unsupported atomic move may fall back.
+  Pass :fallback? false to require atomicity. :replace-existing? requests
+  replacement on both attempts. Atomic target handling is provider-specific."
+  ([from to] (atomic-move-or-fallback! from to {}))
+  ([^Path from ^Path to {:keys [replace-existing? fallback?]
+                         :or   {fallback? true}}]
+   (let [options (if replace-existing?
+                   [StandardCopyOption/REPLACE_EXISTING]
+                   [])
+         atomic  (conj options StandardCopyOption/ATOMIC_MOVE)]
+     (try
+       (Files/move from to (into-array CopyOption atomic))
+       (catch AtomicMoveNotSupportedException e
+         (if fallback?
+           (Files/move from to (into-array CopyOption options))
+           (throw e)))))))
+
 (defn atomic-replace-path!
+  "Replace the target atomically or propagate the filesystem error."
   [^Path from ^Path to]
-  (Files/move from to (into-array CopyOption
-                        [StandardCopyOption/ATOMIC_MOVE
-                         StandardCopyOption/REPLACE_EXISTING])))
+  (atomic-move-or-fallback! from to {:replace-existing? true :fallback? false}))
 
 (defn durably-replace-file!
   "Force the new file before atomic replacement and sync the containing
@@ -516,6 +652,22 @@
 (defn non-blank-string? [x] (and (string? x)
                                  (not (s/blank? x))))
 
+(defn parse-endpoint
+  "Split an endpoint at the last colon, preserving the host as supplied.
+  Return {:host ... :port ...} or nil. Validators can supply an error handler
+  that receives the failure reason and offending port, if available."
+  ([endpoint] (parse-endpoint endpoint (constantly nil)))
+  ([endpoint invalid]
+   (let [[_ host digits] (when (string? endpoint)
+                           (re-matches #"^(.+):([0-9]+)$" endpoint))]
+     (if (s/blank? host)
+       (invalid :format nil)
+       (if-some [port (parse-long digits)]
+         (if (<= 1 (long port) 65535)
+           {:host host :port port}
+           (invalid :range port))
+         (invalid :overflow digits))))))
+
 (defn positive-int? [x] (and (integer? x)
                              (pos? ^long x)))
 
@@ -579,19 +731,6 @@
               [res (inc idx)])))
         [init 0] xs))))
 
-(defn distinct-by
-  [f coll]
-  (peek (reduce (fn [[seen ^FastList res :as acc] el]
-                  (let [key (f el)]
-                    (if (contains? seen key)
-                      acc
-                      (do (.add res el)
-                          [(conj! seen key) res]))))
-                [(transient #{}) (FastList.)]
-                coll)))
-
-(defn list-add [^FastList lst item] (.add lst item) lst)
-
 (defn map-fl
   [f coll]
   (let [res (FastList. (count coll))]
@@ -600,6 +739,19 @@
 
 (defn long-inc ^long [^long x] (unchecked-inc x))
 (defn long-dec ^long [^long x] (unchecked-dec x))
+
+(defn nonneg-long
+  "Coerce a value to a long, treating nil and negative values as zero."
+  ^long [x]
+  (max 0 (long (or x 0))))
+
+(defn saturating-add
+  "Add two signed longs, clamping overflow to Long/MIN_VALUE or Long/MAX_VALUE."
+  ^long [^long x ^long y]
+  (try
+    (Math/addExact x y)
+    (catch ArithmeticException _
+      (if (neg? x) Long/MIN_VALUE Long/MAX_VALUE))))
 
 (def conjv (fnil conj []))
 (def conjs (fnil conj #{}))
@@ -703,25 +855,6 @@
                (conj! result (first xs))))
       (persistent! result))))
 
-(defn min-key-comp
-  "Similar to min-key, but use compare, so it is not limited to numbers"
-  ([k x] x)
-  ([k x y] (if (< (compare (k x) (k y)) 0) x y))
-  ([k x y & more]
-   (let [kx     (k x)
-         ky     (k y)
-         [v kv] (if (< (compare kx ky) 0) [x kx] [y ky])]
-     (loop [v    v
-            kv   kv
-            more more]
-       (if more
-         (let [w  (first more)
-               kw (k w)]
-           (if (<= (compare kw kv) 0)
-             (recur w kw (next more))
-             (recur v kv (next more))))
-         v)))))
-
 (defn intersection
   [^IEditableCollection s1 ^IPersistentSet s2]
   (if (< (count s2) (count s1))
@@ -751,8 +884,6 @@
       (and (> x 0)
            (> y 0))))
 
-(defn n-bits-mask ^long [^long n] (dec (bit-shift-left 1 n)))
-
 (def hex [\0 \1 \2 \3 \4 \5 \6 \7 \8 \9 \A \B \C \D \E \F])
 
 (defn hexify-byte
@@ -765,6 +896,30 @@
   "Convert bytes to hex string"
   [bs]
   (apply str (mapcat hexify-byte bs)))
+
+(def ^:private ^HexFormat upper-hex (.withUpperCase (HexFormat/of)))
+
+(defn sha256-hex
+  "Hash a byte array, the remaining bytes of a ByteBuffer, or a file path.
+  Buffers advance to their limit. Files are streamed. Hex is uppercase by
+  default. Use :lower for lowercase hex."
+  ([source] (sha256-hex source :upper))
+  ([source letter-case]
+   (let [^HexFormat fmt (case letter-case
+                          :upper upper-hex
+                          :lower (HexFormat/of))
+         md             (MessageDigest/getInstance "SHA-256")]
+     (cond
+       (bytes? source) (.update md ^bytes source)
+       (instance? ByteBuffer source) (.update md ^ByteBuffer source)
+       :else
+       (let [^Path path (if (instance? Path source)
+                          source
+                          (.toPath (io/file source)))]
+         (with-open [out (DigestOutputStream. (OutputStream/nullOutputStream)
+                                              md)]
+           (Files/copy path out))))
+     (.formatHex fmt (.digest md)))))
 
 (defn unhexify-2c
   "Convert two hex characters to a byte"
@@ -843,39 +998,24 @@
     (throw (IllegalArgumentException. "Invalid population or sample size")))
   (let [seed      *reservoir-sampling-seed*
         cache-key [::uniform-sample m n seed]]
-    (or (.get ^LRUCache sample-cache cache-key)
-        (let [res (cond
-                    (< n m)
-                    (let [chosen (LongHashSet. (int n))
-                          r      (if (some? seed)
-                                    (Random.
-                                      (mix-sampling-seed
-                                        (long seed) m n))
-                                    (Random.))]
-                      (loop [i (- m n)]
-                        (when (< i m)
-                          (when-not (.add chosen (.nextLong r (inc i)))
-                            (.add chosen i))
-                          (recur (inc i))))
-                      (doto (.toArray chosen) Arrays/sort))
-                    (= n m) (long-array (range n))
-                    :else   nil)]
-          (.put ^LRUCache sample-cache cache-key res)
-          res))))
+    (get-or-put! ^LRUCache sample-cache cache-key
+      (cond
+        (< n m)
+        (let [chosen (LongHashSet. (int n))
+              r      (if (some? seed)
+                        (Random.
+                          (mix-sampling-seed
+                            (long seed) m n))
+                        (Random.))]
+          (loop [i (- m n)]
+            (when (< i m)
+              (when-not (.add chosen (.nextLong r (inc i)))
+                (.add chosen i))
+              (recur (inc i))))
+          (doto (.toArray chosen) Arrays/sort))
+        (= n m) (long-array (range n))
+        :else   nil))))
 
-(defn factorial
-  [^long n]
-  {:pre [(integer? n) (not (neg? n))]}
-  (loop [acc 1
-         n   n]
-    (if (zero? n) acc (recur (* acc n) (dec n)))))
-
-(defn n-permutations
-  [^long n ^long r]
-  {:pre [(<= r n)]}
-  (/ ^long (factorial n) ^long (factorial (- n r))))
-
-#_(def map+ map)
 (defn map+
   "parallel map using worker-thread-pool"
   ([f coll]

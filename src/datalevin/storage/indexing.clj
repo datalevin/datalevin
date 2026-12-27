@@ -13,14 +13,15 @@
    [datalevin.idoc :as idoc]
    [datalevin.interface :refer [add-doc remove-doc add-vec remove-vec]]
    [datalevin.search :as s]
-   [datalevin.vector :as v])
+   [datalevin.vector :as v]
+   [datalevin.util :as u])
   (:import
    [java.util HashMap IdentityHashMap]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]))
 
 (defn- op-ref
-  "Extract the document reference from a fulltext or idoc index operation."
+  "Extract the shared reference for a fulltext, vector or IDoc operation."
   [op]
   (let [kind (nth op 0)
         d    (nth op 1)]
@@ -133,18 +134,12 @@
 
 (defn- engine-state
   [^IdentityHashMap engines engine]
-  (or (.get engines engine)
-      (let [state (HashMap.)]
-        (.put engines engine state)
-        state)))
+  (u/get-or-put! engines engine (HashMap.)))
 
 (defn- add-engine-entry!
   [^IdentityHashMap batches engine entry]
   (let [^FastList entries
-        (or (.get batches engine)
-            (let [entries (FastList.)]
-              (.put batches engine entries)
-              entries))]
+        (u/get-or-put! batches engine (FastList.))]
     (.add entries entry)))
 
 (defn- fulltext-batches
@@ -208,22 +203,13 @@
                                      (when add? (peek (nth op 1)))))))))
         batches))))
 
-(defn- add-fulltext-batches!
-  [engine ^FastList entries]
+(defn- apply-fulltext-batches!
+  [write! engine ^FastList entries]
   (let [n (long (.size entries))]
     (loop [start (long 0)]
       (when (< start n)
         (let [end (long (min n (+ start max-fulltext-batch-size)))]
-          (s/add-docs engine (.subList entries (int start) (int end)))
-          (recur end))))))
-
-(defn- transact-fulltext-batches!
-  [engine ^FastList entries]
-  (let [n (long (.size entries))]
-    (loop [start (long 0)]
-      (when (< start n)
-        (let [end (long (min n (+ start max-fulltext-batch-size)))]
-          (s/transact-docs engine (.subList entries (int start) (int end)))
+          (write! engine (.subList entries (int start) (int end)))
           (recur end))))))
 
 (defn fulltext-index
@@ -239,22 +225,19 @@
                               (not add-only?))
                        (coalesced-fulltext-batches search-engines ft-ds)
                        (fulltext-batches search-engines ft-ds add-only?))
-           apply!    (if add-only? add-fulltext-batches!
-                       transact-fulltext-batches!)]
+           write!    (if add-only? s/add-docs s/transact-docs)]
        (doseq [[engine entries] batches]
-         (apply! engine entries))))))
+         (apply-fulltext-batches! write! engine entries))))))
 
 (defn- apply-vector-op!
   [vector-indices res]
-  (let [op (peek res)
-        d  (nth op 1)]
+  (let [op  (peek res)
+        ref (op-ref op)]
     (doseq [domain (nth res 0)
             :let   [index (vector-indices domain)]]
       (case (nth op 0)
-        :a (add-vec index d (peek d))
-        :d (remove-vec index d)
-        :g (add-vec index [:g (nth d 2) (nth d 0) (nth d 1)] (peek d))
-        :r (remove-vec index [:g (nth d 2) (nth d 0) (nth d 1)])))))
+        (:a :g) (add-vec index ref (peek (nth op 1)))
+        (:d :r) (remove-vec index ref)))))
 
 (defn vector-index
   ([vector-indices vi-ds]
@@ -271,10 +254,7 @@
                domain domains
                :let   [index (vector-indices domain)
                        ^FastList entries
-                       (or (.get batches index)
-                           (let [entries (FastList.)]
-                             (.put batches index entries)
-                             entries))]]
+                       (u/get-or-put! batches index (FastList.))]]
          (.add entries (index-entry ref value)))
        (doseq [[index entries] batches]
          (v/add-vecs index entries)))
@@ -359,15 +339,9 @@
             path-plans (IdentityHashMap.)
             doc-plans  (IdentityHashMap.)
             path-plan  (fn [index]
-                         (or (.get path-plans index)
-                             (let [m (HashMap.)]
-                               (.put path-plans index m)
-                               m)))
+                         (u/get-or-put! path-plans index (HashMap.)))
             doc-plan   (fn [index]
-                         (or (.get doc-plans index)
-                             (let [m (HashMap.)]
-                               (.put doc-plans index m)
-                               m)))]
+                         (u/get-or-put! doc-plans index (HashMap.)))]
         (doseq [res  id-ds
                 :let [op     (peek res)
                       d      (nth op 1)

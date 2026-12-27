@@ -16,6 +16,8 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.storage.scan :as scan])
   (:import
@@ -74,26 +76,30 @@
                          fields))
           props  (schema attr)
           vt     (:db/valueType props)]
-      (when (#{:db.type/long :db.type/ref} vt)
+      (when (and (#{:db.type/long :db.type/ref} vt)
+                 (evidence/admit-positions? database :group-order attr 1))
         (let [store      (.-store database)
               lmdb       (.-lmdb ^Store store)
               population (long (i/a-size store attr))
               n          (min population (max 2 (long *sample-size*)))
               entities   (volatile! [])]
-          (when (pos? population)
+          (allowance/record! :group-order :scan-count)
+          (when (and (< 1 n)
+                     (allowance/admit! :positions :group-order n))
             (scan/ave-tuples-scan*
               lmdb (:db/aid props) vt
               [[[:closed c/v0] [:closed c/vmax]]] (ranks population n)
               (fn [entry]
+                (allowance/record! :group-order :rank-read)
                 (vswap! entities conj (.getLong ^ByteBuffer (lmdb/v entry) 0))))
-            (when (and (< 1 (count @entities))
+            (when (and (= n (count @entities))
                        (apply < @entities))
               {:attribute        attr
                :aid              (:db/aid props)
                :value-type       vt
                :sampled-entities (count @entities)})))))))
 
-(defn partitions
+(defn- sampled-partitions
   "Choose entity boundaries at the first entity of sampled AVE groups, inside
   the caller's pinned snapshot. Each partition also carries its required group
   interval; checking both order and interval prevents splitting a group even
@@ -113,11 +119,13 @@
                          (long participants)))
                (range 1 participants)))
         (fn [entry]
+          (allowance/record! :group-partitions :rank-read)
           (vswap! values conj (idx/avg-buffer->v lmdb (lmdb/k entry))))))
     (let [boundaries
           (mapv
             (fn [value]
               (let [key (b/indexable nil aid value value-type c/g0)]
+                (allowance/record! :group-partitions :boundary-read)
                 [(second (i/list-range-first
                            lmdb c/ave [:closed key key] :avg [:all] :id))
                  value]))
@@ -129,3 +137,19 @@
           (fn [[[start lower] [end upper]]]
             {:entity-range [start end] :lower lower :upper upper})
           (partition 2 1 (concat [[0 nil]] boundaries [[nil nil]])))))))
+
+(defn partitions
+  "A cached ordered plan can run with no partition evidence. One complete
+  range still verifies ordering and falls back on an order violation."
+  [database lmdb {:keys [attribute] :as plan} ^long participants]
+  (if (and (< 1 participants)
+           (evidence/admit-positions?
+             database :group-partitions
+             {:attribute attribute :workers participants}
+             (inc (* 2 (dec participants)))))
+    (do
+      (allowance/record! :group-partitions :scan-count)
+      (sampled-partitions lmdb plan participants))
+    (do
+      (allowance/record! :group-partitions :serial)
+      [{:entity-range [0 nil] :lower nil :upper nil}])))

@@ -133,12 +133,10 @@
                     :let [alias  (get-in plan [:request :sources 0 :symbol])
                           values (relational/rows!
                                    runtime (assoc plan :group (acquired alias)))
-                          token  (control/reserve!
-                                   (:control runtime)
-                                   {:retained-bytes
-                                    (* (count values)
-                                       (+ 128 (* 16 (count vars))))})
-                          _      (rt/own! runtime #(control/release! token))]
+                          _      (rt/retain-bytes!
+                                   runtime
+                                   (* (count values)
+                                      (+ 128 (* 16 (count vars)))))]
                     row  values]
               (control/check-active! (:control runtime))
               (.add rows (object-array (conj row (:tag-value plan)))))
@@ -179,11 +177,8 @@
                    (disjoint-tags branches witnesses)]
           (let [pattern-count (long
                                 (reduce + (map #(count (:patterns %)) regions)))
-                reservation   (control/reserve!
-                                (:control runtime)
-                                {:retained-bytes (+ 8192
-                                                    (* 2048 pattern-count))})
-                _             (rt/own! runtime #(control/release! reservation))
+                _             (rt/retain-bytes!
+                                runtime (+ 8192 (* 2048 pattern-count)))
                 groups        (session/groups-by-alias (:groups prepared))
                 with          (disj witnesses tag)
                 required      (into with wanted)

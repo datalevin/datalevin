@@ -14,7 +14,8 @@
    [clojure.set :as set]
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
-   [datalevin.query.shape :as shape]
+   [datalevin.query.explain :as qe]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.util :refer [raise]])
@@ -73,6 +74,9 @@
                          (filter #(rel-contains-attrs? % attrs))
                          (:rels context))
         production (reduce r/prod-rel rels)]
+    ;; A selective predicate can hide the full size of its input product.
+    (when (next rels)
+      (qe/note-intermediate-size! (count (:tuples production))))
     [(update context :rels #(remove rels %)) production]))
 
 (defn limit-rel
@@ -112,7 +116,7 @@
 
 (defn check-free-same
   [bound branches form]
-  (let [free (mapv #(set/difference (shape/collect-vars %) bound) branches)]
+  (let [free (mapv #(set/difference (req/branch-vars %) bound) branches)]
     (when-not (apply = free)
       (raise "All clauses in 'or' must use same set of free vars, had " free
              " in " form
@@ -123,7 +127,7 @@
   (let [free (into #{} (remove bound) vars)]
     (doseq [branch branches]
       (when-some [missing (not-empty
-                            (set/difference free (shape/collect-vars branch)))]
+                            (set/difference free (req/branch-vars branch)))]
         (raise "All clauses in 'or' must use same set of free vars, had "
                missing " not bound in " branch
                {:error :query/where :form branch :vars missing})))))

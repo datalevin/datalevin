@@ -250,12 +250,12 @@
         (.shutdownNow executor)))))
 
 (defn- final-leader-stabilization
-  [cluster-id]
-  (let [result (call-with-timeout-ms
-                default-final-leader-stabilize-timeout-ms
-                #(local/maybe-wait-for-single-leader
-                  cluster-id
-                  default-final-leader-stabilize-timeout-ms))]
+  [cluster-id test]
+  (let [timeout-ms (get test ::stabilize-timeout-ms
+                        default-final-leader-stabilize-timeout-ms)
+        probe      (get test ::probe local/maybe-wait-for-single-leader)
+        result     (call-with-timeout-ms timeout-ms
+                                         #(probe cluster-id timeout-ms))]
     (if (= :timeout (:status result))
       {:leader nil
        :status :leader-timeout}
@@ -289,9 +289,9 @@
    :data (ex-data e)})
 
 (defn- restore-quorum-nodes!
-  [cluster-id logical-nodes]
+  [cluster-id logical-nodes timeout-ms restart!]
   (let [logical-nodes   (->> logical-nodes distinct vec)
-        base-timeout-ms (long (local/workload-setup-timeout-ms cluster-id))
+        base-timeout-ms (long timeout-ms)
         deadline        (+ (System/currentTimeMillis)
                            (* (max 1 (count logical-nodes))
                               base-timeout-ms))]
@@ -305,7 +305,7 @@
         (let [[pending* restarted* errors*]
               (reduce (fn [[pending-acc restarted-acc errors-acc] logical-node]
                         (let [outcome (try
-                                        (local/restart-node!
+                                        (restart!
                                           cluster-id logical-node)
                                         {:ok? true}
                                         (catch Throwable e
@@ -501,7 +501,7 @@
                 (info-op op :noop))
 
               :stabilize-leader
-              (info-op op (final-leader-stabilization cluster-id))
+              (info-op op (final-leader-stabilization cluster-id test))
 
               :pause-leader
               (if (seq @paused-nodes)
@@ -823,7 +823,10 @@
               (if (seq @quorum-stopped-nodes)
                 (let [nodes-to-restart @quorum-stopped-nodes
                       {:keys [restarted pending errors]}
-                      (restore-quorum-nodes! cluster-id nodes-to-restart)]
+                      (restore-quorum-nodes!
+                        cluster-id nodes-to-restart
+                        (local/workload-setup-timeout-ms cluster-id)
+                        local/restart-node!)]
                   (reset! quorum-stopped-nodes (vec pending))
                   (when (seq pending)
                     (throw (ex-info "Timed out restoring quorum"

@@ -153,6 +153,12 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
     "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
   (sh "clojure" "-T:build" "compile-java")
 
+  (println "\n\n[ Comparing query answers with" baseline "]\n")
+  (sh "clojure" "-M:test" "script/release_queries.clj" baseline)
+
+  (println "\n\n[ Checking query answers against Datahike ]\n")
+  (sh "clojure" "-M:bench" "--check" :dir "benchmarks/datahike-bench")
+
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
   (run-postgres-tests "benchmarks/tpcc-bench" "TPCC_TEST_PG_URL")
 
@@ -160,14 +166,20 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
 
   (println "\n\n[ Running DSB query tests ]\n")
-  (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/tpcds-bench")
+
+  (println "\n\n[ Checking RDF benchmarks ]\n")
+  (sh "python3" "-B" "-m" "unittest" "test_prepare"
+      :dir "benchmarks/rdf-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/rdf-bench")
 
   (println "\n\n[ Running federation tests ]\n")
   (run-postgres-tests federation-dir "POSTGRES_TEST_URL")
 
   (println "\n\n[ Checking benchmark performance against" baseline "]\n")
-  (doseq [suite ["math" "job" "ldbc" "openrulebench" "pokec" "temporel"
-                 "idoc" "write" "ycsb" "tpcc" "tpch"]]
+  (doseq [suite ["math" "job" "datahike" "ldbc" "openrulebench" "pokec"
+                 "temporel" "idoc" "write" "ycsb" "tpcc" "tpch"
+                 "watdiv" "wdbench"]]
     (sh "python3" "script/release-perf.py" baseline suite))
 
   ;; These checks also time each binding using their freshly verified fixtures.
@@ -180,6 +192,22 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
 
   (println "\n\n[ Checking all 146 STATS-CEB bindings against SQL counts ]\n")
   (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/stats-ceb"))
+
+(defn- test-native-cli []
+  (println "\n\n[ Testing native dtlv ]\n")
+  (let [banner (str "Datalevin (version: " (current-version) ")")
+        repl   (sh "./dtlv" :in "(exit)\n")]
+    (when-not (str/includes? repl banner)
+      (throw (ex-info "Unexpected dtlv REPL banner" {:expected banner}))))
+  (let [code
+        '(let [conn (create-conn nil {} {:kv-opts {:inmemory? true}})]
+           (try
+             (transact! conn [{:db/id 1 :answer 42}])
+             (q '[:find ?x . :where [_ :answer ?x]] @conn)
+             (finally (close conn))))
+        result (str/trim (sh "./dtlv" "exec" (pr-str code)))]
+    (when-not (= "42" result)
+      (throw (ex-info "Unexpected dtlv query result" {:result result})))))
 
 (defn run-tests []
   (println "\n\n[ Running lein tests ]\n")
@@ -213,7 +241,7 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (sh "clojure" "-M:test" :dir "benchmarks/temporel-bench")
 
   (println "\n\n[ Running YCSB benchmark tests ]\n")
-  (sh "clojure" "-M:jvm:test" :dir "benchmarks/ycsb-bench")
+  (sh "clojure" "-M:test" :dir "benchmarks/ycsb-bench")
 
   (println "\n\n[ Running write benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/write-bench")
@@ -233,6 +261,7 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
 
   (println "\n\n[ Running native tests ]\n")
   (sh "script/compile-native")
+  (test-native-cli)
   (sh "./dtlv-test0")
   (sh "./script/compile-native-test1" :dir dtlvtest-dir)
   (sh "./dtlv-test1" :dir dtlvtest-dir)

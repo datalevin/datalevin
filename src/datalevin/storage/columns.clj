@@ -11,7 +11,9 @@
   "Store-local, snapshot-bound column groups for broad scalar scans."
   (:require
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
    [datalevin.query.predicate :as pred])
   (:import
    [datalevin.cpp ColumnInput ColumnScan EavColumns EavProjection$EntityCell]
@@ -19,8 +21,8 @@
    [java.util.concurrent.atomic AtomicLong]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *observe-lookup*
-  "Before a join miss, return the current query's recorder for this pool."
+(def ^:dynamic *lookup-policy*
+  "Query callbacks for pricing a covering group and observing misses."
   nil)
 
 (defn- budget [opts]
@@ -64,22 +66,29 @@
       (reset! pool (update state :reserved - bytes)))))
 
 (defn layout
-  "Choose fixed-width values and short, bounded string dictionaries."
-  [schema attrs ^ints capacities entity?]
-  (let [kinds
-        (map-indexed
-          (fn [j attr]
-            (case (:db/valueType (schema attr))
-              (:db.type/ref :db.type/long) EavColumns/LONG
-              :db.type/instant EavColumns/INSTANT
-              :db.type/double EavColumns/DOUBLE
-              :db.type/string (when (and capacities
-                                         (pos? (aget capacities (int j))))
-                                (aget capacities (int j)))
-              nil))
-          attrs)]
-    (when (every? some? kinds)
-      (int-array (if entity? (cons EavColumns/LONG kinds) kinds)))))
+  "Choose fixed-width values and short, bounded string dictionaries.
+  A lookup can also retain short immutable values directly."
+  ([schema attrs capacities entity?]
+   (layout schema attrs capacities entity? nil))
+  ([schema attrs ^ints capacities entity? direct?]
+   (let [kinds
+         (map-indexed
+           (fn [j attr]
+             (let [vt (:db/valueType (schema attr))]
+               (if (and direct?
+                        (direct? vt))
+                 EavColumns/OBJECT
+                 (case vt
+                   (:db.type/ref :db.type/long) EavColumns/LONG
+                   :db.type/instant EavColumns/INSTANT
+                   :db.type/double EavColumns/DOUBLE
+                   :db.type/string (when (and capacities
+                                              (pos? (aget capacities (int j))))
+                                     (aget capacities (int j)))
+                   nil))))
+           attrs)]
+     (when (every? some? kinds)
+       (int-array (if entity? (cons EavColumns/LONG kinds) kinds))))))
 
 (defn- covering
   "All requested attributes are distinct scalars. An exact group has the
@@ -105,10 +114,8 @@
     (when (some #(and (not (:lookup? %))
                       (enough? % minimum)
                       (every? (:slots %) attrs)) entries)
-      (let [rtx (i/get-rtx lmdb)]
-        (try
-          (= version (parallel/snapshot-id rtx))
-          (finally (i/return-rtx lmdb rtx)))))))
+      (lmdb/with-read-txn [rtx lmdb :reader]
+        (snapshot/matches? rtx version)))))
 
 (defn- promote [entries entry]
   (if (identical? (first entries) entry)
@@ -214,10 +221,9 @@
    (with-input pool store lmdb attrs true
      (fn [parts slots rows _] (consume parts slots rows))))
   ([pool store lmdb attrs entity? consume]
-   (let [{:keys [version entries]} @pool
-         rtx (i/get-rtx lmdb)]
-     (try
-       (when (= version (parallel/snapshot-id rtx))
+   (let [{:keys [version entries]} @pool]
+     (lmdb/with-read-txn [rtx lmdb :reader]
+       (when (snapshot/matches? rtx version)
          (when-let [hit (covering (filter #(full-input? entity? %) entries)
                                   store attrs attrs)]
            (when (acquire! pool version nil hit nil)
@@ -229,8 +235,7 @@
                              cols)]
                  (consume (:ordered-parts hit) (int-array cols)
                           (:rows hit) version))
-               (finally (release! pool version nil))))))
-       (finally (i/return-rtx lmdb rtx))))))
+               (finally (release! pool version nil))))))))))
 
 (defn project
   "Assemble matching tuples or a flat entity vector in partition order.
@@ -250,8 +255,8 @@
   "Serve a sorted batch only if every requested ID has every column.
   Validate and lease the group on the calling worker's read snapshot."
   [pool lmdb ^List batch key attrs predicates equal skips width]
-  (let [entries (:entries @pool)
-        n       (.size batch)]
+  (let [{:keys [entries version demand]} @pool
+        n (.size batch)]
     (when (and (pos? n)
                (seq entries))
       (let [low  (long (aget ^objects (.get batch 0) (int key)))
@@ -260,20 +265,21 @@
                                    (EavColumns/covers
                                      (:ordered-parts %) low high))
                           %)
-                       entries)]
+                       entries)
+            reuse? (:reuse? *lookup-policy*)]
         (when hit
-          (let [rtx (i/get-rtx lmdb)]
-            (try
-              (let [snapshot (parallel/snapshot-id rtx)]
-                (when (acquire! pool snapshot nil hit nil)
-                  (try
-                    (EavColumns/join
-                      (:ordered-parts hit) batch key
-                      (int-array (map (:slots hit) attrs))
-                      (pred/fork-predicates predicates) equal skips width
-                      parallel/check!)
-                    (finally (release! pool snapshot nil)))))
-              (finally (i/return-rtx lmdb rtx)))))))))
+          (lmdb/with-read-txn [rtx lmdb :reader]
+            (let [snapshot (parallel/snapshot-id rtx)]
+              (when (and (= version snapshot)
+                         (or (nil? reuse?) (reuse? attrs n (get demand attrs)))
+                         (acquire! pool snapshot nil hit nil))
+                (try
+                  (EavColumns/join
+                    (:ordered-parts hit) batch key
+                    (int-array (map (:slots hit) attrs))
+                    (pred/fork-predicates predicates) equal skips width
+                    parallel/check!)
+                  (finally (release! pool snapshot nil)))))))))))
 
 (defn- build!
   [pool snapshot shape attrs fields ranges layout columns available

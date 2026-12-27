@@ -10,17 +10,16 @@
 (ns ^:no-doc datalevin.query.optimizer.predicate-probe
   "Identify hash targets whose known join keys can restrict the initial scan."
   (:require
+   [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.range :as qr]
    [datalevin.query.optimizer.reference-filters :as filters]
    [datalevin.query.plan :as plan]
-   [datalevin.query.plan.hash-join :as hj]
+   [datalevin.query.optimizer.hash-probe :as probe]
    [datalevin.query.predicate :as qpred])
   (:import
-   [datalevin.db DB]
-   [datalevin.storage Store]
    [java.nio.charset StandardCharsets]))
 
 (defn- entity-merge-on?
@@ -66,8 +65,7 @@
 
 (defn- posting-lookup
   [database tgt-steps attr]
-  (when (and (instance? DB database)
-             (instance? Store (:store database))
+  (when (and (db/local-db? database)
              (= 2 (count tgt-steps)))
     (let [[init merge-step] tgt-steps]
       (when (and (not= attr (:attr init))
@@ -83,11 +81,22 @@
                      (not= :db.cardinality/many (:db/cardinality value)))
             (value-lookup init (:db/valueType value))))))))
 
-(defn target-lookup
-  "Reproduce a late SIP target initialization by reading each matching entity."
-  [database {:keys [link in-size tgt-size tgt-steps]}]
-  (when (hj/late-sip? link in-size tgt-size)
-    (posting-lookup database tgt-steps (:attr link))))
+(defn- bitmap-points?
+  "After posting-lookup has proved exact point equality, require inline
+  indexed strings so each literal identifies one complete AVE posting."
+  [database {:keys [attr range mcount]}]
+  (and (vector? range)
+       (<= 1 (count range) (long c/hash-join-max-probe-keys))
+       (>= (long mcount) (long c/hash-join-min-input-size))
+       (let [props (get (db/-schema database) attr)
+             aid   (:db/aid props)]
+         (and (= :db.type/string (:db/valueType props))
+              (not (:db/noindex props))
+              (every?
+                (fn [[[_ value]]]
+                  (not (b/giant? (b/indexable nil aid value
+                                             :db.type/string c/g0))))
+                range)))))
 
 (defn- filtered-posting-target
   [database {:keys [link link-e in-cols tgt-steps]}]
@@ -110,16 +119,20 @@
                 {:attr         attr
                  :index        index
                  :initial-rows (:mcount init)
+                 :bitmap?      (bitmap-points? database init)
                  :lookup       lookup}))))))))
 
 (defn annotate-target
   "After join ordering, offer a posting lookup on a shared scalar column.
   Compare its actual domain with the filtered initialization at execution."
   [database {:keys [link tgt-steps in-size tgt-size sip-target-attr] :as step}]
-  (if (or sip-target-attr (hj/late-sip? link in-size tgt-size))
+  (if (or sip-target-attr (probe/late-sip? link in-size tgt-size))
     (if-let [lookup (posting-lookup database tgt-steps
                                    (or sip-target-attr (:attr link)))]
-      (assoc-in step [:tgt-steps 0 :sip-lookup] lookup)
+      (update-in step [:tgt-steps 0]
+                 (fn [init]
+                   (assoc init :sip-lookup lookup
+                          :bitmap? (bitmap-points? database init))))
       step)
     (if-let [target (filtered-posting-target database step)]
       (assoc step :posting-target target)

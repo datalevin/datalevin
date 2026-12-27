@@ -14,20 +14,20 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :as est]
    [datalevin.query.optimizer.posting-sample :as sample]
+   [datalevin.query.optimizer.sampling :as sampling]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as p]
    [datalevin.query.plan.columns :as cols]
-   [datalevin.query.plan.pipeline :as pipeline]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
    [datalevin.util :as u])
   (:import
-   [datalevin.db DB]
    [datalevin.parser BindScalar Constant DefaultSrc Pattern PlainSymbol
     Predicate SrcVar Variable]
-   [datalevin.storage Store]
    [java.util List]))
 
 (def ^:dynamic *enabled?* true)
@@ -81,17 +81,8 @@
   (and (= 1 (count plan))
        (= 1 (count (get plan '$)))
        (not-any? seq [rels late-clauses access-plans])
-       (instance? DB database)
-       (instance? Store (:store database))
-       (not (db/pending-tx-cache? database))
-       (not (pipeline/writing? database))))
-
-(defn- step-inputs
-  [step]
-  (case (p/step-type step)
-    :link     [(:index step) (:fidx step)]
-    :merge    (cons (:index step) (map (comp :fidx second) (:attrs-v step)))
-    :identity []))
+       (db/native-tuples? database)
+       (not (db/writing? database))))
 
 (defn- stable-layout?
   [before after]
@@ -119,7 +110,7 @@
               (let [live
                     (into (sorted-set)
                           (filter #(and (some? %) (< (long %) (count input))))
-                          (concat live (step-inputs step)))
+                          (concat live (cols/lookup-inputs step)))
                     candidate? (and (= :_ref (:type step))
                                     (= type :link)
                                     (nil? (:fidx step))
@@ -192,9 +183,15 @@
 (defn- measurements
   [database steps sites limit]
   (let [schema (db/-schema database)
-        end    (apply max (keys sites))]
+        end    (long (apply max (keys sites)))
+        root   (first steps)
+        cost   (+ (if (or (:result root) (:sample root)) 0 1)
+                  (sample/prefix-positions (subvec steps 0 (inc end)) limit)
+                  (* 2 (long limit) (count sites)))]
     (loop [i      0
-           cohort (root-sample database (first steps) limit)
+           cohort (when (evidence/admit-positions?
+                          database :live-projection (keys sites) cost)
+                    (root-sample database root limit))
            out    {}]
       (if (and cohort
                (seq (first cohort)))
@@ -229,8 +226,13 @@
         (if (and (pos? (long (or (:sample-size init) 0)))
                  (nil? (:val init))
                  (nil? (:sample init))
+                 (nil? (:result init))
                  (>= (long (or (:mcount init) 0))
-                     (long c/init-exec-size-threshold)))
+                     (long c/init-exec-size-threshold))
+                 (evidence/admit-positions?
+                   database :projection-root (:attr init)
+                   (sampling/initial-positions
+                     database init (long c/init-exec-size-threshold))))
           (assoc-in steps [0 :sample] (p/step-sample init database nil))
           steps)
         first-pass (measurements database steps sites sample/sample-limit)
@@ -273,6 +275,8 @@
           (cond-> (update step :cols layout)
             (some? (:index step)) (update :index idx)
             (some? (:fidx step))  (update :fidx idx)
+            (some? (:posting-guard-index step))
+            (update :posting-guard-index idx)
             (:attrs-v step)
             (update :attrs-v
                     #(mapv
@@ -320,8 +324,8 @@
                          (partial safe-clause? (db/-schema database))
                          (:qwhere parsed-q)))
               (when-let [choice (choose database steps sites)]
-                (when p/*explain*
-                  (vswap! p/*explain* assoc :live-projection choice))
+                (when qe/*explain*
+                  (vswap! qe/*explain* assoc :live-projection choice))
                 (assoc-in context [:plan '$ 0]
                           (place stages choice steps))))))))
     context))

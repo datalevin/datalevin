@@ -18,7 +18,7 @@
    [datalevin.constants :as c]
    [datalevin.native-value :as nv]
    [datalevin.prepared]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.prepared Request]
    [java.util Collections Set WeakHashMap]
@@ -36,10 +36,7 @@
 (defn- known-ha-db-endpoint-cache
   ^ConcurrentHashMap [client]
   (locking ha-known-db-endpoints
-    (or (.get ha-known-db-endpoints client)
-        (let [cache (ConcurrentHashMap.)]
-          (.put ha-known-db-endpoints client cache)
-          cache))))
+    (u/get-or-put! ha-known-db-endpoints client (ConcurrentHashMap.))))
 
 (defn known-ha-db-endpoints
   [client db-name]
@@ -82,10 +79,8 @@
 (defn- retry-client-open-target-set
   ^Set [retry-client]
   (locking ha-retry-open-targets
-    (or (.get ha-retry-open-targets retry-client)
-        (let [targets (Collections/newSetFromMap (ConcurrentHashMap.))]
-          (.put ha-retry-open-targets retry-client targets)
-          targets))))
+    (u/get-or-put! ha-retry-open-targets retry-client
+      (Collections/newSetFromMap (ConcurrentHashMap.)))))
 
 (defn- clear-retry-client-open-targets!
   [retry-client]
@@ -110,10 +105,7 @@
   (locking client
     (check-retry-parent-open! client)
     (locking ha-retry-clients
-      (or (.get ha-retry-clients client)
-          (let [cache (ConcurrentHashMap.)]
-            (.put ha-retry-clients client cache)
-            cache)))))
+      (u/get-or-put! ha-retry-clients client (ConcurrentHashMap.)))))
 
 (defn cached-retry-client
   [client endpoint]
@@ -268,7 +260,7 @@
           (prepare-retry-client
             req retry-context host port disconnect-fn new-client-fn ops)]
       (try
-        (let [{:keys [type message result err-data] :as response}
+        (let [{:keys [type message err-data] :as response}
               (request-fn client req)]
           (cr/response! req response)
           (if (= type :error-response)
@@ -276,12 +268,7 @@
              :message  message
              :err-data err-data}
             {:kind   :success
-             ;; Copy-out transaction metadata lives outside :result. Decode
-             ;; it before the retry API discards the response envelope.
-             :result (if (#{:tx-data :tx-data+db-info :tx-data-ack
-                            :tx-data-prepared} (:type req))
-                       (response/decode-tx-response response)
-                       result)}))
+             :result (response/request-result req response)}))
         (catch Exception e
           (cr/failed-exchange! req)
           (when cached?
@@ -301,6 +288,25 @@
       (when (or (nv/decoding-error? e) (ha/write-indeterminate? e)) (throw e))
       {:kind      :exception
        :exception e})))
+
+(defn other-endpoints [{:keys [host port]} endpoints]
+  (let [self (ha/endpoint-key host port)]
+    (filterv #(not= self %) endpoints)))
+
+(defn retry-transport-failure
+  "Retry on other known endpoints and preserve transaction reply metadata."
+  [context endpoints throwable retry!]
+  (let [targets (other-endpoints context endpoints)]
+    (when (seq targets)
+      (let [result (retry! (or (ex-message throwable)
+                               "HA write target became unavailable")
+                           {:error              :ha/write-rejected
+                            :reason             :endpoint-unreachable
+                            :retryable?         true
+                            :ha-retry-endpoints targets})]
+        (cond-> {:type :command-complete :result result}
+          (map? result)
+          (merge (select-keys result [:db-info :new-attributes])))))))
 
 (defn try-preferred-write
   [client req retry-context request-fn disconnect-fn new-client-fn retry-fn
@@ -466,17 +472,11 @@
 
       (and preferred-endpoint
            routing-context)
-      (let [{:keys [host port]} (ha/parse-ha-endpoint preferred-endpoint)
-            outcome             (and host
-                                     port
-                                     (attempt-ha-endpoint-request
-                                       req
-                                       routing-context
-                                       host
-                                       port
-                                       request
-                                       disconnect
-                                       new-client-for-endpoint))]
+      (let [outcome (when-let [{:keys [host port]}
+                               (ha/parse-ha-endpoint preferred-endpoint)]
+                      (attempt-ha-endpoint-request
+                        req routing-context host port
+                        request disconnect new-client-for-endpoint))]
         (case (:kind outcome)
           :success
           (:result outcome)

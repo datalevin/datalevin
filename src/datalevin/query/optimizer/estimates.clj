@@ -10,26 +10,18 @@
 (ns ^:no-doc datalevin.query.optimizer.estimates
   "Cost estimation"
   (:require
-   [clojure.core.reducers :as rd]
    [clojure.walk :as w]
    [datalevin.constants :as c]
-   [datalevin.util :as u]
-   [datalevin.db :as db]
-   [datalevin.custom-datalog :as cd]
-   [datalevin.interface :refer [av-size]]
-   [datalevin.lmdb :as lmdb]
-   [datalevin.storage :as storage]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
-   [datalevin.pipe :as p]
+   [datalevin.query.optimizer.degree :as degree]
+   [datalevin.query.optimizer.lookup :as lookup]
+   [datalevin.query.optimizer.pricing :as pricing]
+   [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-util :as qu])
   (:import
-   [java.util BitSet HashMap IdentityHashMap List Random]
-   [java.util.concurrent ThreadLocalRandom]
-   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-   [datalevin.db DB]
-   [datalevin.storage Store]
+   [java.util List]
    [datalevin.parser Variable ]))
 
 (declare estimate-hash-join-cost estimate-link-cost)
@@ -86,6 +78,9 @@
                           (relation-size new-rel)
                           (relation-size joined)
                           (count (:attrs joined)))]
+          (when trace/*trial*
+            (trace/charge! (+ (relation-size rel) (relation-size new-rel))
+                           (relation-size joined)))
           (recur (next rels) joined (:attrs joined)
                  (+ cost (double join-cost)) acc))
         (recur (next rels) new-rel new-rel-attrs cost (conj! acc rel)))
@@ -101,6 +96,8 @@
         output-cost      (materialized-output-cost
                            tuple-count (count (:attrs rel)))
         [rels join-cost] (collapse-rels-with-cost (:rels context) rel)]
+    (when trace/*trial*
+      (trace/charge! tuple-count tuple-count))
     {:context (assoc context :rels rels)
      :cost    (+ (double lookup-cost) (double output-cost) (double join-cost))
      :stage   {:pattern      pattern
@@ -110,29 +107,24 @@
                :output-cost  output-cost
                :join-cost    join-cost}}))
 
-(defn- projected-bound-lookup-cost
-  ^double [source attr ^long probe-count ^long output-count]
-  (if (= 1 probe-count)
-    (double (estimate-link-cost probe-count output-count))
-    (let [scan-count (long (db/-count source [nil attr nil]))
-          multi-cost (+ (* (double probe-count)
-                           (double c/magic-cost-link-probe))
-                        (* (double output-count)
-                           (double c/magic-cost-link-retrieval))
-                        (* (+ (double probe-count) (double output-count))
-                           (double c/magic-cost-hash-join)))
-          full-cost  (+ (* (double scan-count)
-                           (double c/magic-cost-init-scan-e))
-                        (* (+ (double probe-count) (double scan-count))
-                           (double c/magic-cost-hash-join)))]
-      (min multi-cost full-cost))))
+(defn bound-scan-cost
+  "Price the scan once when comparing several probe output estimates."
+  ^double [source attr ^long probes]
+  (if-some [n (when (not= 1 probes)
+                (lookup/scan-size source [nil attr nil] probes))]
+    (lookup/scan-cost probes (long n))
+    Double/POSITIVE_INFINITY))
 
 (defn projected-pattern-materialization-cost
-  ^double [source attr ^long probe-count ^long output-count]
-  (+ (projected-bound-lookup-cost
-       source attr probe-count output-count)
-     ;; At least the newly produced entity/value column must be allocated.
-     (materialized-output-cost output-count 1)))
+  (^double [source attr ^long probes ^long rows]
+   (projected-pattern-materialization-cost
+     (bound-scan-cost source attr probes) probes rows))
+  (^double [^double scan-cost ^long probes ^long rows]
+   (+ (if (= 1 probes)
+        (double (estimate-link-cost probes rows))
+        (min scan-cost (lookup/probe-cost probes rows)))
+      ;; At least the newly produced entity/value column must be allocated.
+      (materialized-output-cost rows 1))))
 
 (defn cap-output-count
   ^long [^long count ^long cap]
@@ -223,8 +215,9 @@
 (defn n-costly-preds
   [attrs-v]
   (reduce
-    (fn [^long c [_ {:keys [pred range-pred?]}]]
+    (fn [^long c [_ {:keys [pred range-pred? comparison-range?]}]]
       (if (and pred
+               (not comparison-range?)
                (not range-pred?)) (inc c) c))
     0 attrs-v))
 
@@ -266,6 +259,21 @@
          (/ (Math/log (double retained)) (Math/log 2.0))))
     0.0))
 
+(defn group-completion
+  "Charge one group key per unordered witness, then sort the groups.
+  A filter that can reorder batches must budget for ordinary replay."
+  [^long rows {:keys [consumer estimated-groups reorder?]} ordered?]
+  (let [runs?  (and ordered?
+                    (not reorder?))
+        groups (min rows (long (or estimated-groups rows)))]
+    {:grouping (if runs?
+                 0.0
+                 (* (double rows) (double c/magic-cost-hash-join-output-cell)))
+     :enforcer (if (and runs?
+                        (= [(:key-column consumer) :asc] (:ordering consumer)))
+                 0.0
+                 (double (top-k-enforcer-cost groups consumer)))}))
+
 (defn selective-anchor-cost
   ^double [^long fanout]
   (+ (double (estimate-link-cost 1 fanout))
@@ -286,24 +294,17 @@
               :datalevin.query-optimizer/selective-preplanned?)))
 
 (defn conventional-access-cost
-  [access-plans]
-  (reduce
-    +
-    0.0
-    (vals
-      (reduce
-        (fn [costs {:keys [expr estimate]}]
-          (if-some [cost (:conventional-cost estimate)]
-            (let [logical-key (or (:covered-originals expr)
-                                  (:covers expr))]
-              (update costs logical-key
-                      (fn [previous]
-                        (if (some? previous)
-                          (min (double previous) (double cost))
-                          (double cost)))))
-            costs))
-        {}
-        access-plans))))
+  "Charge each logical function call once, independent of how many paths
+  implement it or how cheaply they can execute a prefix."
+  [expressions]
+  (reduce + 0.0
+          (vals (into {}
+                      (keep (fn [{:keys [covered-originals covers
+                                         conventional-cost]}]
+                              (when conventional-cost
+                                [(or covered-originals covers)
+                                 conventional-cost])))
+                      expressions))))
 
 (defn estimated-fragment-join-cost
   [joins operators initial-size]
@@ -324,210 +325,73 @@
       [0.0 (max 0 (long initial-size))]
       (map vector joins operators))))
 
-(defn recount-node
-  [{:keys [bound free] :as node}]
-  (let [clauses (concat (map-indexed (fn [i clause] [:bound i clause]) bound)
-                        (map-indexed (fn [i clause] [:free i clause]) free))]
-    (if-let [[k i clause]
-             (when (seq clauses)
-               (apply min-key (fn [[_ _ clause]]
-                                (long (or (:count clause) Long/MAX_VALUE)))
-                      clauses))]
-      (assoc node :mpath [k i]
-                  :mcount (long (or (:count clause) Long/MAX_VALUE)))
-      (assoc node :mpath nil :mcount Long/MAX_VALUE))))
+(defn count-init-follows [db tuples attr index]
+  (degree/total db tuples attr index nil))
 
-(defn count-init-follows
-  [^DB db tuples attr index]
-  (let [store      (.-store db)
-        ^List rows (p/remove-end-scan tuples)]
-    (if-let [degrees (when (instance? Store store)
-                       (storage/long-key-batch-counts store attr rows index))]
-      (areduce degrees i total 0 (+ total (aget degrees i)))
-      (let [counts (rd/map #(av-size store attr (aget ^objects % index)) rows)]
-        ;; A write transaction belongs to the calling thread.
-        (if (and (instance? Store store)
-                 (lmdb/writing? (.-lmdb ^Store store)))
-          (reduce + 0 counts)
-          (rd/fold + counts))))))
+(defn count-init-follows-summary-cached
+  ([db cache tuples attr index]
+   (degree/summary-cached db cache tuples attr index nil nil))
+  ([db cache tuples attr index floor]
+   (degree/summary-cached db cache tuples attr index floor nil)))
 
-(defn- repeated-probes?
-  "The sample cursor already shares adjacent probes. Prefer native grouping
-  only when the first 32 rows show substantial nonadjacent reuse."
-  [^List rows index]
-  (let [seen (LongHashSet. 32)]
-    (loop [i       0
-           prev    0
-           repeats 0]
-      (cond
-        (>= repeats 6) true
-        (= i 32)       false
-        :else
-        (let [v (aget ^objects (.get rows i) index)]
-          (when (instance? Long v)
-            (let [k (long v)]
-              (recur (inc i) k
-                     (if (or (.add seen k) (= k prev))
-                       repeats
-                       (inc repeats))))))))))
-
-(defn- count-init-follows-summary
-  [^DB db ^List rows attr index]
-  (let [store   (.-store db)
-        n       (.size rows)
-        local?  (instance? Store store)
-        degrees (when (and local?
-                           (storage/batch-count-size? n)
-                           (repeated-probes? rows index))
-                  (storage/long-key-batch-counts store attr rows index))]
-    (or (when (and local?
-                   (>= n 32)
-                   (nil? degrees))
-          (storage/long-key-fanout-summary store attr rows index))
-        (loop [i    0
-               hits 0
-               sum  0.0]
-          (if (< i n)
-            (let [degree (if degrees
-                           (aget degrees i)
-                           (let [^objects row (.get rows i)]
-                             (long (av-size store attr (aget row index)))))]
-              (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
-                     (+ sum degree)))
-            {:n n :sum sum :hits hits})))))
+(defn sampled-match-upper
+  "One-sided 95% Wilson upper match rate for a nonempty sample."
+  ^double [^long n ^long hits]
+  (let [p (/ (double hits) n)
+        z 1.645
+        q (/ (* z z) n)]
+    (/ (+ p (* 0.5 q)
+          (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
+       (+ 1.0 q))))
 
 (defn sampled-link-ratio
   "Floor the observed mean by the one-sided 95% Wilson upper match rate
   times the attribute-wide mean degree of a matching key."
   ^double [^long n ^long hits ^double mean ^double matching-degree]
-  (let [p     (/ (double hits) n)
-        z     1.645
-        q     (/ (* z z) n)
-        upper (/ (+ p (* 0.5 q)
-                    (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
-                 (+ 1.0 q))]
-    (max mean (* upper matching-degree))))
-
-(defn- stable-fanout?
-  [n population sum bound floor]
-  ;; Two-sided Hoeffding–Serfling interval, sharing 5% error across
-  ;; the interim looks. Compare the guarded estimate at 10% tolerance.
-  (let [n          (long n)
-        population (long population)
-        bound      (double bound)
-        floor      (double floor)
-        mean       (/ (double sum) n)
-        radius     (* bound
-                      (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
-                                       (if (> population 128) (Math/log 80.0)
-                                         (Math/log 40.0)))
-                                    (* 2.0 n))))
-        ratio      (max floor mean)]
-    (and (>= (max floor (- mean radius)) (* 0.90 ratio))
-         (<= (max floor (min bound (+ mean radius))) (* 1.10 ratio)))))
-
-(defn- bounded-fanout-summary
-  [^DB db ^List rows attr index bound floor]
-  (let [store       (.-store db)
-        bound       (long bound)
-        size        (.size rows)
-        last-look   (if (> size 128) 128 32)
-        seen        (BitSet. size)
-        ;; Separate the target draws from the seeded source-row sampler.
-        ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
-                      (Random. (bit-xor (long seed) 0x67cf529d))
-                      (ThreadLocalRandom/current))]
-    (loop [n   0
-           sum 0.0]
-      (let [rank         (loop [i (.nextInt rng size)]
-                           (if (.get seen i) (recur (.nextInt rng size)) i))
-            ^objects row (.get rows rank)
-            d            (long (av-size store attr (aget row index)))
-            count'       (inc n)
-            total        (+ sum d)]
-        (.set seen rank)
-        (cond
-          (and (<= d bound)
-               (or (= count' 32) (= count' 128))
-               (stable-fanout? count' size total bound floor))
-          {:n count' :sum total}
-
-          ;; Finish in source order after the last look or a contradicted bound.
-          (or (> d bound) (= count' last-look))
-          (loop [i   (.nextClearBit seen 0)
-                 sum total]
-            (if (< i size)
-              (let [^objects t (.get rows i)]
-                (recur (.nextClearBit seen (inc i))
-                       (+ sum (double (av-size store attr (aget t index))))))
-              {:n size :sum sum}))
-
-          :else (recur count' total))))))
-
-(defn- sampled-fanout-summary
-  [^DB db ^List rows attr index floor]
-  (cond
-    (nil? floor) (count-init-follows-summary db rows attr index)
-
-    ;; For a unique AV, every possible mean is already at or below the floor.
-    (and (>= (double floor) 1.0)
-         (:db/unique ((db/-schema db) attr)))
-    {:n 0 :sum 0.0}
-
-    :else
-    (let [snapshot (db/runtime-opt db :sample-fanout-bounds)
-          bound    (get (:attributes snapshot) attr)
-          store    (.-store db)]
-      (if (and (integer? bound)
-               (<= 0 bound 4)
-               (or (<= (long bound) (double floor)) (> (.size rows) 32))
-               (= (:max-tx snapshot) (.-max-tx db))
-               (instance? Store store)
-               (not (db/pending-tx-cache? db))
-               (not (lmdb/writing? (.-lmdb ^Store store))))
-        (let [kv (.-lmdb ^Store store)]
-          ;; A retained DB can share a live index with a newer DB. Read the
-          ;; durable revision and the degree lookups in one native snapshot.
-          (cd/with-snapshot kv
-            (cond
-              (not= (.-max-tx db) (storage/transaction-max-tx kv))
-              (count-init-follows-summary db rows attr index)
-              (<= (long bound) (double floor)) {:n 0 :sum 0.0}
-              :else (bounded-fanout-summary db rows attr index bound floor))))
-        (count-init-follows-summary db rows attr index)))))
-
-(defn count-init-follows-summary-cached
-  "Cache fanout probes by sample identity. Ordinary samples also report the
-  number of matching keys. The bounded shortcut is certified for the
-  guarded ratio and omits hits so its caller retains that guard."
-  ([db cache tuples attr index]
-   (count-init-follows-summary-cached db cache tuples attr index nil))
-  ([^DB db ^IdentityHashMap cache tuples attr index floor]
-   (let [^HashMap entries (or (.get cache tuples)
-                              (let [m (HashMap.)]
-                                (.put cache tuples m)
-                                m))
-         k                [::link-follow-summary attr index floor]]
-     (or (.get entries k)
-         (let [summary (sampled-fanout-summary
-                         db (p/remove-end-scan tuples) attr index floor)]
-           (.put entries k summary)
-           summary)))))
-
-(defn count-or-join-follows
-  "Count the linked output of an or-join sample."
-  [db sources rules ^IdentityHashMap build-cache tuples
-   {:keys [clause bound-var free-vars tgt-attr]} bound-idx]
-  (qresolve/or-join-count-built
-    db tuples bound-idx tgt-attr
-    (qresolve/or-join-build-cached build-cache sources rules tuples clause
-                                   bound-var bound-idx free-vars)))
+  (max mean (* (sampled-match-upper n hits) matching-degree)))
 
 (defn estimate-link-cost
   [^long outer-size ^long result-size]
   (estimate-round
-    (+ (* outer-size ^double c/magic-cost-link-probe)
+    (+ (pricing/setup)
+       (* outer-size ^double c/magic-cost-link-probe)
        (* result-size ^double c/magic-cost-link-retrieval))))
+
+(defn posting-limit
+  "Unbatched pipelines only support ordinary EAV lookups."
+  ^long []
+  (if (pos? (long c/query-pipe-batch-size))
+    (long c/posting-membership-limit)
+    0))
+
+(defn- posting-work
+  ^long [^long keys ^long entries ^long rows]
+  (add-plan-cost
+    (estimate-link-cost keys entries)
+    (estimate-round
+      (+ (* entries (double c/magic-cost-init-scan-e))
+         (* rows (double c/magic-cost-link-probe))))))
+
+(defn posting-filter-cost
+  "Pay once to read the postings and build a set, then probe it per row."
+  ^long [{:keys [values entries]} ^long rows]
+  (posting-work (count values) entries rows))
+
+(defn bound-posting-filter
+  "Keep the largest build that still beats the alternative on this prefix.
+  Search only for a selected filter, using the same rounded costs as DEO."
+  [access ^long rows ^double lookup-cost]
+  (let [keys  (count (:values access))
+        limit (posting-limit)
+        bound (loop [lo 0
+                     hi limit]
+                (if (< lo hi)
+                  (let [mid (- hi (quot (- hi lo) 2))]
+                    (if (< (double (posting-work keys mid rows)) lookup-cost)
+                      (recur mid hi)
+                      (recur lo (dec mid))))
+                  lo))]
+    (assoc access :max-entries bound)))
 
 (defn estimate-hash-join-cost
   "Price a hash join by its dominating input or output work. The legacy input

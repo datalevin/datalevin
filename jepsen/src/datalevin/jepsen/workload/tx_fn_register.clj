@@ -379,10 +379,10 @@
     [(long (key v)) (val v)]))
 
 (defn- write-via-tx-fn!
-  [conn payload-bytes k version]
+  [transact! conn payload-bytes k version]
   (let [version (long version)
         payload (payload-for k version payload-bytes)]
-    (d/transact! conn [[:txreg/write (long k) version payload]])
+    (transact! conn [[:txreg/write (long k) version payload]])
     ;; Linearizability should reflect the requested write value, not a stale
     ;; or overlapping value observed by an immediate readback after failover.
     {:version        version
@@ -390,12 +390,12 @@
      :payload-bytes  (long payload-bytes)}))
 
 (defn- cas-via-tx-fn!
-  [conn payload-bytes k [expected new-value]]
+  [transact! conn payload-bytes k [expected new-value]]
   (let [expected  (long expected)
         new-value (long new-value)
         payload   (payload-for k new-value payload-bytes)]
     (try
-      (d/transact! conn [[:txreg/cas
+      (transact! conn [[:txreg/cas
                           (long k)
                           expected
                           new-value
@@ -409,11 +409,11 @@
           (throw e))))))
 
 (defn- execute-op!
-  [conn payload-bytes op]
+  [transact! conn payload-bytes op]
   (let [[k v] (keyed-value op)]
     (case (:f op)
       :write
-      (let [state (write-via-tx-fn! conn payload-bytes k v)]
+      (let [state (write-via-tx-fn! transact! conn payload-bytes k v)]
         {:tuple          (independent/tuple k (:version state))
          :payload-valid? (:payload-valid? state)
          :payload-bytes  (:payload-bytes state)})
@@ -425,7 +425,7 @@
          :payload-bytes  (:payload-bytes state)})
 
       :cas
-      (let [state (cas-via-tx-fn! conn payload-bytes k v)]
+      (let [state (cas-via-tx-fn! transact! conn payload-bytes k v)]
         (if (= ::cas-failed state)
           ::cas-failed
           {:tuple          (independent/tuple k [(first v) (:version state)])
@@ -538,7 +538,10 @@
                       (let [conn (workload.util/*open-leader-conn* test schema)]
                         (reset! conn* conn)
                         (try
-                          (result-op op (execute-op! conn payload-bytes op))
+                          (result-op
+                            op
+                            (execute-op! (get test ::transact! d/transact!)
+                                         conn payload-bytes op))
                           (finally
                             (close-conn-quietly! conn))))))]
     (if (= :timeout (:status result))

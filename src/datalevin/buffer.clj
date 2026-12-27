@@ -10,8 +10,7 @@
 (ns ^:no-doc datalevin.buffer
   "ByteBuffer operations"
   (:require
-   [datalevin.constants :as c]
-   [datalevin.util :as u])
+   [datalevin.constants :as c])
   (:import
    [java.util.concurrent ArrayBlockingQueue]
    [java.nio ByteBuffer]
@@ -132,8 +131,3 @@
   (if (> (.capacity bf) max-pooled-buffer-capacity)
     (do (release-buffer! bf) false)
     (return-buffer! direct-buffers bf)))
-
-(defn hex-buffer [^ByteBuffer sb]
-  (let [sa (byte-array (.remaining sb))]
-    (.get sb sa)
-    (u/hexify sa)))

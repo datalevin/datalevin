@@ -147,10 +147,11 @@
   (.clear stage)
   (if (inl/implements-protocol? IBoundedAsyncWork first-work)
     (let [limit      (bounded-max-batch-weight first-work)
-          window     (if (inl/implements-protocol? ICoalescingAsyncWork first-work)
-                       (.toNanos TimeUnit/MILLISECONDS
-                                 (max 0 (long (coalesce-window-ms first-work))))
-                       0)
+          window
+          (if (inl/implements-protocol? ICoalescingAsyncWork first-work)
+            (.toNanos TimeUnit/MILLISECONDS
+                      (max 0 (long (coalesce-window-ms first-work))))
+            0)
           started-at (System/nanoTime)]
       (loop [weight 0]
         (if-let [^WorkItem item (.peek items)]

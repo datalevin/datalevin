@@ -17,14 +17,14 @@
    [datalevin.inline
     :refer [assoc]]
    [datalevin.parser :as dp]
+   [datalevin.query.access :refer [finite-limit?]]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.execute.result
     :refer [adaptive-limit-query?]])
   (:import
-   [datalevin.db DB]
-   [datalevin.parser BindTuple FindRel Variable]
-   [datalevin.storage Store]))
+   [datalevin.parser BindTuple FindRel Variable]))
 
 (def ^:dynamic *aggregate-enrichment?* true)
 
@@ -36,9 +36,7 @@
             (when-let [{:keys [source attr] :as pattern}
                        (shape/variable-eav-pattern-parts form '$)]
               (let [database (get sources source)
-                    props    (when (and (instance? DB database)
-                                        (instance? Store (:store database))
-                                        (not (db/pending-tx-cache? database)))
+                    props    (when (db/native-tuples? database)
                                (get (db/-schema database) attr))]
                 (when (and (:db/aid props)
                            (not (:db/noindex props))
@@ -230,8 +228,7 @@
                        (seq attrs)
                        (every? keyword? attrs)
                        (instance? BindTuple (dp/parse-binding output)))
-              ;; shape/clause-deps returns distinct sets of inputs and outputs.
-              (let [{:keys [requires provides]} (shape/clause-deps clause)]
+              (let [{:keys [requires provides]} (req/clause-deps {} clause)]
                 (when (and (every? #{entity} requires)
                            (seq provides))
                   {:clause clause :function f :source source :entity entity
@@ -288,8 +285,7 @@
         limit     (:qlimit parsed-q)]
     (if (and (adaptive-limit-query? parsed-q)
              (seq (:qorder parsed-q))
-             (some? limit)
-             (not= -1 limit)
+             (finite-limit? limit)
              (pos? (long limit))
              (= (count find-vars) (count (distinct find-vars))))
       (let [projected     (set find-vars)

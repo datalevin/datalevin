@@ -1,5 +1,53 @@
 # Change Log
 
+## WIP
+
+### Added
+- [Storage] `d/with-read-transaction` to ensure all reads are against a
+  consistent snapshot, used across read calls.
+- [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
+  optimizer framework that considers the cost of evidence acquisition.
+- [Test] invariant based query testing infrastructure.
+- [Test] reproducible failures and replay.
+- [Test] systematic fault injection and resource leak detection.
+
+### Fixed
+- [CLI] broken dtlv binary.
+- [Datalog] `or-join` missing constraints
+[#400](https://github.com/datalevin/datalevin/issues/400).
+- [Datalog] a number of query correctness issues
+[#402](https://github.com/datalevin/datalevin/issues/402).
+- [Datalog] preserve the scope of variables in `not` when reordering clauses,
+  including inside `or` and `or-join`
+  [#403](https://github.com/datalevin/datalevin/issues/403).
+- [Datalog] exclude rows equal to a strict lower bound when splitting a
+  parallel index scan [#404](https://github.com/datalevin/datalevin/issues/404).
+- [Datalog] keep all matching rows when combining `in` with a range comparison,
+  another `in`, or `not-in` on the same variable
+  [#405](https://github.com/datalevin/datalevin/issues/405).
+- [Datalog] join relations through a ready function binding before evaluating
+  a predicate over their Cartesian product
+  [#406](https://github.com/datalevin/datalevin/issues/406).
+- [Datalog] check rule arity
+  [#407](https://github.com/datalevin/datalevin/issues/407) [Thx @AnshulDesai].
+- [Datalog] allow constants and scalar inputs to constrain function results
+  in rule calls [#408](https://github.com/datalevin/datalevin/issues/408).
+- [Datalog] accept integer literals and Clojure `BigInt` values in queries
+  against `:db.type/bigint` attributes
+  [#409](https://github.com/datalevin/datalevin/issues/409).
+
+### Changed
+- [Datalog] removed background sampler, collecting during txn instead.
+
+### Improved
+- [Datalog] avoid slow down when transacting values containing
+`clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
+- [Datalog] port applicable fixes from Datascript up to 1.8.1.
+- [Datalog] invariants and property based test suites to generalize regression
+  tests for query bug fixes.
+- [Datalog] faster EAV projected scan.
+- [Bench] add Datahike and RDF benchmarks.
+
 ## 1.2.13 (2026-12-16)
 
 ### Added

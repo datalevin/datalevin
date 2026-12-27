@@ -42,7 +42,7 @@ public final class LlamaEmbedder implements AutoCloseable {
                          int ctxSize,
                          int batchSize,
                          int threads) {
-        this.modelPath = requireNonBlank(modelPath, "modelPath");
+        this.modelPath = LlamaSupport.modelPath(modelPath);
         this.gpuLayers = gpuLayers;
         this.ctxSize = ctxSize;
         this.batchSize = batchSize;
@@ -60,7 +60,7 @@ public final class LlamaEmbedder implements AutoCloseable {
             // Native creation clears the output on failure; destroy accepts null.
             DTLV.dtlv_llama_embedder_destroy(handle);
         }
-        checkRc(rc, "initialize llama embedder");
+        LlamaSupport.checkRc(rc, "initialize llama embedder");
 
         int dims = DTLV.dtlv_llama_embedder_n_embd(handle);
         if (dims <= 0) {
@@ -68,25 +68,6 @@ public final class LlamaEmbedder implements AutoCloseable {
             throw new IllegalStateException("llama.cpp returned invalid embedding dimensions: " + dims);
         }
         this.dimensions = dims;
-    }
-
-    private static String requireNonBlank(String value, String name) {
-        Objects.requireNonNull(value, name);
-        if (value.isBlank()) {
-            throw new IllegalArgumentException(name + " must not be blank");
-        }
-        return value;
-    }
-
-    private static void checkRc(int rc, String action) {
-        if (rc == 0) {
-            return;
-        }
-        throw new IllegalStateException("Failed to " + action + " (rc=" + rc + ")");
-    }
-
-    private static int nextBufferSize(int currentSize, int requiredSize) {
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(requiredSize, 2L * currentSize));
     }
 
     private static int initialDetokenizeBufferSize(int tokenCount) {
@@ -169,7 +150,7 @@ public final class LlamaEmbedder implements AutoCloseable {
         Objects.requireNonNull(text, "text");
         float[] result = new float[dimensions];
         int rc = DTLV.dtlv_llama_embed(handle, text, result, dimensions);
-        checkRc(rc, "embed text");
+        LlamaSupport.checkRc(rc, "embed text");
         return result;
     }
 
@@ -180,19 +161,13 @@ public final class LlamaEmbedder implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(text, "text");
         int count = DTLV.dtlv_llama_token_count(handle, text);
-        if (count < 0) {
-            throw new IllegalStateException("Failed to count tokens (rc=" + count + ")");
-        }
-        return count;
+        return LlamaSupport.tokenCount(count);
     }
 
     /**
      * Tokenizes the input string using the model tokenizer.
      */
     public synchronized int[] tokenize(String text) {
-        ensureOpen();
-        Objects.requireNonNull(text, "text");
-
         int expectedCount = tokenCount(text);
         if (expectedCount == 0) {
             return new int[0];
@@ -206,11 +181,8 @@ public final class LlamaEmbedder implements AutoCloseable {
                 return actualCount == bufferSize ? tokens : Arrays.copyOf(tokens, actualCount);
             }
 
-            int requiredSize = Math.abs(actualCount);
-            if (requiredSize <= bufferSize) {
-                throw new IllegalStateException("Failed to tokenize text (rc=" + actualCount + ")");
-            }
-            bufferSize = nextBufferSize(bufferSize, requiredSize);
+            bufferSize = LlamaSupport.nextBufferSize(
+                    bufferSize, actualCount, "tokenize");
         }
 
         throw new IllegalStateException("Failed to tokenize text after resizing token buffer");
@@ -234,11 +206,8 @@ public final class LlamaEmbedder implements AutoCloseable {
                 return new String(bytes, 0, actualSize, StandardCharsets.UTF_8);
             }
 
-            int requiredSize = Math.abs(actualSize);
-            if (requiredSize <= bufferSize) {
-                throw new IllegalStateException("Failed to detokenize text (rc=" + actualSize + ")");
-            }
-            bufferSize = nextBufferSize(bufferSize, requiredSize);
+            bufferSize = LlamaSupport.nextBufferSize(
+                    bufferSize, actualSize, "detokenize");
         }
 
         throw new IllegalStateException("Failed to detokenize text after resizing text buffer");

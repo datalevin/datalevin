@@ -5,34 +5,21 @@
    [clojure.set :as set]
    [datalevin.relation :as relation]
    [datalevin.rules.relation :as rule-relation]
-   [datalevin.query.source.access :as access]
-   [datalevin.query.source.contract :as contract]
+   [datalevin.query.source.common
+    :refer [canonical canonical-columns retain-all!]]
+   [datalevin.query.source.contract :refer [by-variable columns!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
   (:import
    [datalevin.utl QueryKey]
    [java.util AbstractList List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defn- ensure! [ok]
-  (when-not ok (fail! :query-source/invalid :planning)))
-
 (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
 
-(defn- unsupported! [] (fail! :query-source/unsupported :planning))
-
-(defn- columns! [columns check!]
-  (ensure! (vector? columns))
-  (when (seq columns) (contract/binding-columns! columns check!))
-  columns)
-
-(defn- by-variable [columns] (into {} (map (juxt :variable identity)) columns))
 (defn- clean [columns] (mapv #(select-keys % [:variable :type :nullable?])
                              columns))
-
-(defn- canonical [variables check!]
-  (vec (sort #(access/compare-keys %1 %2 check!) variables)))
 
 (defn- projected [columns variables empty? check!]
   (let [columns (by-variable columns)]
@@ -60,7 +47,7 @@
     (mapv (fn [v]
             (check!)
             (let [columns (mapv #(get (by-variable (:outputs %)) v) live)]
-              (ensure! (every? some? columns))
+              (ensure! (every? some? columns) :planning)
               {:variable v
                :type (if (and (seq columns)
                               (apply = (map :type columns)))
@@ -74,7 +61,8 @@
     (some (fn [{:keys [variable type]}]
             (check!)
             (ensure! (and (contains? (:literal-vars region) variable)
-                          (contains? (:bindings region) variable)))
+                          (contains? (:bindings region) variable))
+                     :planning)
             (value/disjoint-constant? type (get (:bindings region) variable)
                                       check!)) constraints)))
 
@@ -129,7 +117,7 @@
                                               (intersect-column
                                                 (get m actual) column))) m)))
                                {} head-columns))
-        variables    (canonical (:exports site) check!)]
+        variables    (canonical check! (:exports site))]
     {:region-id (:region-id region) :empty? empty?
      :inputs inputs :bindings constants
      ;; Projection is before call-argument unification, including `_` positions.
@@ -142,7 +130,7 @@
 (defn- ordinary-branch [site region body-columns constraints parent check!]
   (let [restore   (if (= :attribute (:kind site))
                     (get-in region [:patterns 0 :restore]) {})
-        variables (canonical (:exports site) check!)
+        variables (canonical check! (:exports site))
         inputs
         (->> (vals parent)
              (filter #(contains? (:input-vars region) (:variable %)))
@@ -152,14 +140,14 @@
                       ;; partition, so the routed keyword is known here.
                       (assoc column :type :keyword :nullable? false)
                       column)))
-             (sort #(access/compare-keys (:variable %1) (:variable %2)
-                                         check!)) vec)
+             (canonical-columns check!))
         restored  (mapv (fn [v] {:variable v :type :keyword :nullable? false})
                         (keys restore))
         body      (reduce (fn [m column]
                             (check!)
                             (when-let [before (get m (:variable column))]
-                              (ensure! (#{:keyword :data} (:type before))))
+                              (ensure! (#{:keyword :data} (:type before))
+                                       :planning))
                             (assoc m (:variable column)
                                    (intersect-column (get m (:variable column))
                                                      column)))
@@ -188,7 +176,7 @@
         captured-owner (volatile! nil)
         check!         #(do (control/check-active! ctl)
                             (when-let [owner @captured-owner]
-                              (ensure! (not @(:closed? owner)))))
+                              (ensure! (not @(:closed? owner)) :planning)))
         tokens         (volatile! [])
         success?       (volatile! false)
         own!           #(do (vswap! tokens conj %) %)]
@@ -199,18 +187,21 @@
       (ensure! (and (integer? site-index)
                     (not (value/at-most? site-index -1))
                     (value/at-most? site-index (dec (count (:sites compiled))))
-                    (vector? branch-outputs)))
+                    (vector? branch-outputs))
+               :planning)
       (let [site          (nth (:sites compiled) site-index)
             parent-region (nth (:regions compiled) (:parent-region site))
             owner         (:owner parent-region)]
         (ensure! (and (identical? ctl (:control owner))
                       (= (:query-id runtime) (:query-id owner))
                       (not @(:closed? owner))
-                      (#{:rule :union :attribute :negation} (:kind site))))
+                      (#{:rule :union :attribute :negation} (:kind site)))
+                 :planning)
         (vreset! captured-owner owner)
         (columns! parent-columns check!)
         (ensure! (set/subset? (set (map :variable parent-columns))
-                              (:available-vars parent-region)))
+                              (:available-vars parent-region))
+                 :planning)
         (doseq [{:keys [region-id columns constant-constraints]
                  :as output} branch-outputs]
           (check!)
@@ -221,10 +212,11 @@
                                      #{:region-id :columns
                                        :constant-constraints})
                         (integer? region-id)
-                        (not (value/at-most? region-id -1))))
+                        (not (value/at-most? region-id -1)))
+                   :planning)
           (columns! columns check!)
           (when constant-constraints
-            (ensure! (vector? constant-constraints))
+            (ensure! (vector? constant-constraints) :planning)
             ;; Several scalar producers may constrain the same literal.
             (doseq [column constant-constraints] (columns! [column] check!))))
         (own! (control/reserve! ctl
@@ -243,18 +235,21 @@
               constraints (into {} (map (juxt :region-id :constant-constraints))
                                 branch-outputs)]
           (ensure! (and (= expected (set (keys by-id)))
-                        (= (count by-id) (count branch-outputs))))
+                        (= (count by-id) (count branch-outputs)))
+                   :planning)
           (doseq [[id columns] by-id]
             (check!)
             (ensure! (and (value/at-most? id (dec (count (:regions compiled))))
                           (set/subset? (set (map :variable columns))
                                        (get-in compiled [:regions id
-                                                         :available-vars])))))
+                                                         :available-vars])))
+                     :planning))
           (doseq [[id columns] constraints]
             (check!)
             (ensure! (set/subset? (set (map :variable columns))
                                  (get-in compiled
-                                         [:regions id :literal-vars]))))
+                                         [:regions id :literal-vars]))
+                     :planning))
           (let [parent-columns
                 (clean parent-columns)
                 parent  (by-variable parent-columns)
@@ -273,7 +268,7 @@
                                                      (constraints id) parent
                                                      check!)))) branches)
                 variables
-                (canonical (:exports site) check!)
+                (canonical check! (:exports site))
                 columns (union-columns outputs variables check!)
                 call-args
                 (when (= :rule (:kind site))
@@ -352,7 +347,8 @@
                             (get-in boundary [:owner :control]))
                 (= (:query-id runtime) (get-in boundary [:owner :query-id]))
                 (not @(:closed? boundary))
-                (not @(get-in boundary [:owner :closed?]))))
+                (not @(get-in boundary [:owner :closed?])))
+           :planning)
   boundary)
 
 (defn refine-regions!
@@ -365,7 +361,7 @@
   (let [active! #(control/check-active! (:control runtime))
         regions (:regions compiled)
         sites   (:sites compiled)]
-    (ensure! (vector? boundaries))
+    (ensure! (vector? boundaries) :planning)
     (let [token (control/reserve! (:control runtime)
                   {:retained-bytes (+ 2048 (* 2048 (count regions))
                                       (* 1024 (count boundaries)))})]
@@ -378,7 +374,8 @@
                               (ensure! (and (integer? index)
                                             (not (value/at-most? index -1))
                                             (value/at-most?
-                                              index (dec (count sites)))))
+                                              index (dec (count sites))))
+                                       :planning)
                               site     (nth sites index)
                               owner    (get-in regions
                                                [(:parent-region site) :owner])
@@ -391,7 +388,8 @@
                                              [:kind :parent-region :path]))
                                         (= (mapv child-id (:branches site))
                                            (mapv :region-id
-                                                 (:branches boundary)))))
+                                                 (:branches boundary))))
+                                   :planning)
                           (into ids (comp (filter :empty?) (map :region-id))
                                 (:branches boundary))))
                       #{} boundaries)
@@ -429,7 +427,7 @@
                                                  result
                                                  parent))))))))
                       [] regions)]
-          (rt/own! runtime #(control/release! token))
+          (rt/retain! runtime token)
           (assoc compiled :regions refined))
         (catch Throwable e (control/release! token) (throw e))))))
 
@@ -454,17 +452,20 @@
         width   (count columns)]
     (ensure! (and (instance? datalevin.relation.Relation body)
                   (value/plain-map? attrs)
-                  (instance? List tuples)))
+                  (instance? List tuples))
+             :planning)
     (let [n (.size tuples)
-          _ (ensure! (not (neg? n)))
+          _ (ensure! (not (neg? n)) :planning)
           max-index
           (reduce (fn [maximum {:keys [variable]}]
                     (if-let [entry (find attrs variable)]
                       (let [index (val entry)]
                         (ensure! (and (integer? index)
-                                      (not (value/at-most? index -1))))
+                                      (not (value/at-most? index -1)))
+                                 :planning)
                         (if (pos? (compare index maximum)) index maximum))
-                      (do (ensure! (or (zero? n) (contains? restore variable)))
+                      (do (ensure! (or (zero? n) (contains? restore variable))
+                                   :planning)
                           maximum)))
                   -1 columns)
           _ (check!)
@@ -478,7 +479,8 @@
           (try
             (ensure! (and (instance? object-array-class tuple)
                            (value/at-most? max-index
-                                           (dec (alength ^objects tuple)))))
+                                           (dec (alength ^objects tuple))))
+                     :planning)
             (let [row   (mapv (fn [column]
                                 (let [v (:variable column)]
                                   (if (contains? attrs v)
@@ -489,10 +491,12 @@
               (doseq [[column x] (map vector columns row)]
                 (check!)
                 (ensure! (if (nil? x) (:nullable? column)
-                             (value/matches-type? (:type column) x check!)))
+                             (value/matches-type? (:type column) x check!))
+                         :planning)
                 (when (contains? restore (:variable column))
                   (ensure! (QueryKey/equals x
-                                            (get restore (:variable column))))))
+                                            (get restore (:variable column)))
+                           :planning)))
               (.add output (object-array (value/owned-copy row check!))))
             (finally (control/release! scratch)))))
       (relation/relation! (zipmap (map :variable columns) (range)) output))))
@@ -535,7 +539,7 @@
         tokens   (volatile! [])
         success? (volatile! false)]
     (try
-      (ensure! (vector? branch-results))
+      (ensure! (vector? branch-results) :planning)
       (admit-container! runtime tokens (count branch-results) 0)
       ;; Exported attribute names can outlive the compiler/boundary owner, even
       ;; for empty results. Keep an independent metadata lease through cleanup.
@@ -547,12 +551,14 @@
         (active!)
         (ensure! (and (value/plain-map? result)
                       (= #{:region-id :relation}
-                         (set (keys result))))))
+                         (set (keys result))))
+                 :planning))
       (let [branches (filterv (complement :empty?) (:branches boundary))
             results  (into {} (map (juxt :region-id :relation)) branch-results)
             _        (ensure! (and (= (count results) (count branch-results))
                                    (= (set (map :region-id branches))
-                                      (set (keys results)))))
+                                      (set (keys results))))
+                              :planning)
             canonical-head
             (:projection (first (:branches boundary)))
             union
@@ -605,10 +611,9 @@
                   (checked-op active! #(relation/project-distinct
                                         % (:public-projection boundary))
                               mapped)))
-              union)
-            held     @tokens]
+              union)]
         (active!)
-        (rt/own! runtime #(doseq [token held] (control/release! token)))
+        (retain-all! runtime @tokens)
         (vreset! success? true)
         output)
       (finally (when-not @success? (doseq [token @tokens]

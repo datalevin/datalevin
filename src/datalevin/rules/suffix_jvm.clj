@@ -13,7 +13,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.jvm :as jvm :refer [argument local]]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.timeout :as timeout])
   (:import
@@ -101,7 +101,8 @@
         locals
         (reduce-kv
           (fn [slots i var]
-            (assoc slots var [:local (argument gen (+ 4 i) object-type)]))
+            (let [slot (argument gen (+ 4 (long i)) object-type)]
+              (assoc slots var [:local slot])))
           {} captures)]
     (reduce-kv
       (fn [slots i var]
@@ -223,7 +224,7 @@
           (let [row (local gen array-type)]
             (.loadLocal gen row)
             (.ifNull gen skip)
-            (fields env (dissoc (layouts (inc i)) entity) row)))
+            (fields env (dissoc (layouts (inc (long i))) entity) row)))
         slots tables))))
 
 (defn- guard-inputs
@@ -240,14 +241,14 @@
   then apply sums and averages in head order. Witnesses have already served
   their purpose in the uniqueness proof."
   [^GeneratorAdapter gen tuple slots sink output outputs ops]
-  (doseq [[i var] (map-indexed vector outputs)
-          :when (or (nil? ops)
-                    (and (< i (count ops))
-                         (nil? (ops i))))]
-    (.loadLocal gen (int output))
-    (.push gen (int i))
-    (load-value gen tuple slots var false)
-    (.arrayStore gen object-type))
+  (dotimes [i (count outputs)]
+    (when (or (nil? ops)
+              (and (< i (count ops))
+                   (nil? (ops i))))
+      (.loadLocal gen (int output))
+      (.push gen (int i))
+      (load-value gen tuple slots (nth outputs i) false)
+      (.arrayStore gen object-type)))
   (.loadLocal gen (int sink))
   (.loadLocal gen (int output))
   (if ops
@@ -306,7 +307,7 @@
         sink   (argument gen 1 sink-type)
         slow   (when-not join (argument gen 2 fn-type))
         tables (when join
-                 (mapv #(argument gen (+ 2 %) table-type)
+                 (mapv #(argument gen (+ 2 (long %)) table-type)
                        (range (dec (count (:layouts join))))))
         base   (if join
                  (+ 2 (count tables))
@@ -314,7 +315,7 @@
         slots  (reduce-kv
                  (fn [s i x]
                    (let [t (if (symbol? x) fn-type object-type)]
-                     (assoc s x [:local (argument gen (+ base i) t)])))
+                     (assoc s x [:local (argument gen (+ base (long i)) t)])))
                  (if join {} (input-slots gen inputs)) constants)
         output (.newLocal gen array-type)]
     (.push gen (int (count outputs)))
@@ -444,7 +445,7 @@
                       :interpreter
                       (pipeline/interpret-rule input analysis
                                                (guard-types guards nil)))]
-        (when-let [report qplan/*explain*]
+        (when-let [report qe/*explain*]
           (locking report
             (vswap! report update :rule-pipelines (fnil conj [])
                     {:rules rules :physical-ir plan :pipeline backend

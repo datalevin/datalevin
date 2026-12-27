@@ -32,7 +32,7 @@
 (defn- receive-messages* [^bytes bytes]
   (loop [buffer bytes
          messages []]
-    (let [{:keys [message buffer]} (try-receive* buffer)]
+    (let [{:keys [message ^bytes buffer]} (try-receive* buffer)]
       (if (nil? message)
         (do (when (seq buffer)
               (throw (ex-info "incomplete trailing frame"

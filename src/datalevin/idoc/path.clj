@@ -87,37 +87,49 @@
                                  position
                                  (decode-string-seg seg)))))))))))))
 
-(defn- path-selector->segments
-  [selector k]
-  (let [segments (cond
-                   (keyword? selector) [selector]
-                   (string? selector)  [selector]
-                   (vector? selector)  selector
-                   :else
-                   (raise
-                     "Idoc path selector must be a keyword, string, or vector"
-                     {:key k :selector selector}))]
-    (doseq [seg segments]
-      (when-not (or (keyword? seg) (string? seg)
-                    (and (integer? seg)
-                         (not (neg? ^long seg))))
-        (raise
-          "Idoc path selector segments must be keywords, strings, or "
-          "non-negative integers"
-          {:key k :selector selector :segment seg})))
-    segments))
+(defn selector-segments
+  "Return the segments of an idoc path selector for option `k`. Raise when
+  the selector is malformed, merging `data` into the error data."
+  ([selector k] (selector-segments selector k nil))
+  ([selector k data]
+   (let [segments (cond
+                    (keyword? selector) [selector]
+                    (string? selector)  [selector]
+                    (vector? selector)  selector
+                    :else
+                    (raise
+                      "Idoc path selector must be a keyword, string, or vector"
+                      (assoc data :key k :selector selector)))]
+     (doseq [seg segments]
+       (when-not (or (keyword? seg) (string? seg)
+                     (and (integer? seg)
+                          (not (neg? ^long seg))))
+         (raise
+           "Idoc path selector segments must be keywords, strings, or "
+           "non-negative integers"
+           (assoc data :key k :selector selector :segment seg))))
+     segments)))
+
+(defn check-selectors
+  "Check the selectors given for option `k` and return them. Raise when
+  they are malformed, merging `data` into the error data."
+  ([k selectors] (check-selectors k selectors nil))
+  ([k selectors data]
+   (when-not (sequential? selectors)
+     (raise "Idoc path selector option must be a sequential collection"
+            (assoc data :key k :value selectors)))
+   (doseq [selector selectors]
+     (selector-segments selector k data))
+   selectors))
 
 (defn- normalize-selector
   [format selector k]
-  (mapv #(document/normalize-seg format %) (path-selector->segments
-                                             selector k)))
+  (mapv #(document/normalize-seg format %) (selector-segments selector k)))
 
 (defn- compile-path-prefixes
   [format k selectors]
   (when (some? selectors)
-    (when-not (sequential? selectors)
-      (raise "Idoc path selector option must be a sequential collection"
-             {:key k :value selectors}))
+    (check-selectors k selectors)
     (vec (distinct (map #(normalize-selector format % k)
                         selectors)))))
 
@@ -293,10 +305,7 @@
     :else
     (do
       (when (indexed-path? path-filter path)
-        (let [^HashSet s (or (.get acc path)
-                             (let [s (HashSet.)]
-                               (.put acc path s)
-                               s))]
+        (let [^HashSet s (u/get-or-put! acc path (HashSet.))]
           (.add s node)))
       acc)))
 
@@ -312,10 +321,7 @@
   ([old new path0 path-filter]
    (letfn [(add-leaf [^HashMap acc ^String path v]
              (when (indexed-path? path-filter path)
-               (let [^HashSet s (or (.get acc path)
-                                    (let [s (HashSet.)]
-                                      (.put acc path s)
-                                      s))]
+               (let [^HashSet s (u/get-or-put! acc path (HashSet.))]
                  (.add s v)))
              acc)
            (collect! [^HashMap acc node ^String path]

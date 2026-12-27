@@ -23,8 +23,7 @@
    [java.io ByteArrayInputStream]
    [java.nio ByteBuffer]
    [java.nio.file Files Paths]
-   [java.security MessageDigest]
-   [java.util HashSet HexFormat UUID]
+   [java.util HashSet UUID]
    [datalevin.hu HuTucker]
    [datalevin.utl BitOps]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -111,9 +110,7 @@
                     :stream stream :file (str file)}))
         ;; Hash and construct from the same bytes, not two reads of the path.
         (let [bytes (Files/readAllBytes (.toPath file))
-              hash  (.formatHex (HexFormat/of)
-                                (.digest (MessageDigest/getInstance "SHA-256")
-                                         bytes))]
+              hash  (u/sha256-hex bytes :lower)]
           (when (and sha256
                      (not= sha256 hash))
             (raise "Compression dictionary checksum does not match the "

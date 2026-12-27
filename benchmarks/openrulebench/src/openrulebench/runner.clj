@@ -270,10 +270,6 @@
     (mapv vector supported)
     [supported]))
 
-(defn- run-child-groups
-  [system opts task-groups]
-  (mapv #(run-child system opts %) task-groups))
-
 (defn- nonzero-child-exit
   [children]
   (some (fn [{:keys [child-exit]}]
@@ -298,11 +294,11 @@
       benchmarks)))
 
 (defn- run-system
-  [system {:keys [benchmarks] :as opts}]
+  [child! system {:keys [benchmarks] :as opts}]
   (let [supported  (filterv #(supported? system %) benchmarks)
         children   (when (seq supported)
-                     (run-child-groups
-                       system opts (child-task-groups system supported)))
+                     (mapv #(child! system opts %)
+                           (child-task-groups system supported)))
         child-exit (nonzero-child-exit children)
         results    (order-results
                      system benchmarks
@@ -330,7 +326,7 @@
         (mapv
           (fn [system]
             (println "Running" (name system) "...")
-            (run-system system opts))
+            (run-system run-child system opts))
           systems)
         results       (vec (mapcat :results system-reports))
         mismatches    (input-mismatches results)

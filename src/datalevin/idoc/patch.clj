@@ -149,7 +149,7 @@
           (raise "Idoc patch :dec requires an integer" {:value current}))
         (dec ^long n)))))
 
-(defn- update-in-idoc*
+(defn- update-in-idoc
   [doc path f]
   (letfn [(step [node segs]
             (if (empty? segs)
@@ -185,11 +185,7 @@
 
 (defn- assoc-in-idoc
   [doc path value]
-  (update-in-idoc* doc path (constantly value)))
-
-(defn- update-in-idoc
-  [doc path f]
-  (update-in-idoc* doc path f))
+  (update-in-idoc doc path (constantly value)))
 
 (defn- unset-in-idoc
   [doc path]

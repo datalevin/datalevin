@@ -180,9 +180,16 @@
   (add-batch [this tuples]
     "Add a tuple batch without copying. The caller must not mutate it while the
      pipe is consuming it.")
-  (drain-to [this sink] "pour all remaining content into sink")
   (reset [this] "reset the pipe for next round of operation")
   (total [this] "return the total number of tuples pass through the pipe"))
+
+(defn drain-to
+  "Consume all remaining tuples into sink."
+  [source ^Collection sink]
+  (loop []
+    (when-let [tuple (produce source)]
+      (.add sink tuple)
+      (recur))))
 
 (extend-type Object
   ITuplePipe
@@ -194,41 +201,20 @@
   (pipe? [_] false)
   (add-batch [_ _] false))
 
-(deftype TuplePipe [^BatchedQueue state]
-  ITuplePipe
-  (pipe? [_] true)
-  (finish [_] (-finish state))
-  (produce [_] (-produce state))
-  (add-batch [_ tuples] (-add-all state tuples))
-  (drain-to [this sink]
-    (loop [tuple (produce this)]
-      (when tuple
-        (.add ^Collection sink tuple)
-        (recur (produce this)))))
-  (reset [_] (-reset state))
-  (total [_] 0)
-
-  Collection
-  (add [_ o] (-add state o))
-  (addAll [_ l]
-    (-add-all state (FastList. ^Collection l))))
-
-(deftype CountedTuplePipe [^BatchedQueue state
-                           ^:unsynchronized-mutable ^long total]
+(deftype TuplePipe [^BatchedQueue state
+                    ^boolean counted?
+                    ^:unsynchronized-mutable ^long total]
   ITuplePipe
   (pipe? [_] true)
   (finish [_] (-finish state))
   (produce [_]
     (let [o (-produce state)]
-      (when o
-        (set! total (u/long-inc total))
+      (if counted?
+        (when o
+          (set! total (u/long-inc total))
+          o)
         o)))
   (add-batch [_ tuples] (-add-all state tuples))
-  (drain-to [this sink]
-    (loop [tuple (produce this)]
-      (when tuple
-        (.add ^Collection sink tuple)
-        (recur (produce this)))))
   (reset [_] (-reset state))
   (total [_] total)
 
@@ -240,12 +226,12 @@
 (defn tuple-pipe
   "Create a tuple pipe with a deadline fixed for its lifetime."
   ([] (tuple-pipe timeout/*deadline*))
-  ([deadline] (->TuplePipe (batched-queue deadline))))
+  ([deadline] (->TuplePipe (batched-queue deadline) false 0)))
 
 (defn counted-tuple-pipe
   "Create a tuple pipe that counts consumed tuples under a fixed deadline."
   ([] (counted-tuple-pipe timeout/*deadline*))
-  ([deadline] (->CountedTuplePipe (batched-queue deadline) 0)))
+  ([deadline] (->TuplePipe (batched-queue deadline) true 0)))
 
 (defprotocol IListInput
   (-take-list! [source]))
@@ -271,11 +257,6 @@
         tuple)))
   (add-batch [_ _]
     (raise "Cannot add tuples to a list input pipe" {}))
-  (drain-to [this sink]
-    (loop [tuple (produce this)]
-      (when tuple
-        (.add ^Collection sink tuple)
-        (recur (produce this)))))
   (reset [_]
     (set! i 0))
   (total [_] 0))
@@ -345,11 +326,6 @@
                   (recur))))))))
   (add-batch [_ _]
     (raise "Cannot add tuples to an or-join input pipe" {}))
-  (drain-to [this sink]
-    (loop [t (produce this)]
-      (when t
-        (.add ^Collection sink t)
-        (recur (produce this)))))
   (reset [_]
     (set! i 0)
     (set! current nil)

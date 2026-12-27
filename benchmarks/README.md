@@ -3,6 +3,12 @@
 Measurements used a 12-core Apple M3 Pro with 36 GB of memory. See each
 benchmark for the versions tested and results from earlier runs.
 
+Run each benchmark's Clojure CLI commands from its own directory. Datalevin
+aliases load [shared JVM options](datalevin.jvmopts) through Java's
+`@../datalevin.jvmopts` argument file. These match the root `:dev` alias
+for module access, native access, and direct linking. Each benchmark sets
+its own heap options.
+
 The current benchmark suite includes:
 
 * [Write](write-bench) compares Datalevin's Datalog and SQLite write paths in
@@ -30,6 +36,10 @@ The current benchmark suite includes:
   complex graph queries over a synthetic social-network data set.
 * [LDBC SNB BI](LDBC-SNB-bench#ldbc-snb-bi-sf1) runs 75 analytical query
   bindings at SF1 and checks the answers against the reference SQL.
+* [WatDiv](rdf-bench#watdiv) compares Datalog with Apache Jena TDB2 on
+  star, linear, snowflake and complex RDF query templates.
+* [WDBench](rdf-bench#wdbench) compares Datalevin with Virtuoso and checks
+  Wikidata query patterns against Jena. The default fixture is synthetic.
 * [Pokec](Pokec-bench) compares Datalevin and Cozo on social graph reads
   and exercises Datalevin rules for friends of friends, aggregation and
   PageRank.
@@ -51,6 +61,9 @@ The current benchmark suite includes:
   queries.
 * [Math Genealogy](math-bench)  compares Datascript, Datomic and Datalevin on
   Datalog rule processing using a realistic Math Genealogy data set.
+* [Datahike](datahike-bench) compares Datalevin and Datahike on 33 in-memory
+  Datalog reads. It checks complete answers for queries, reference joins,
+  aggregates, and recursive rules before timing each case.
 * [Datascript](datascript-bench) is the benchmark inherited from Datascript,
   that compares Datascript, Datomic and Datalevin on Datalog transaction and
   queries, as well as rule processing using a synthetic data set.

@@ -57,12 +57,6 @@
    :ha-clock-skew-hook
    :ha-membership-hash])
 
-(def ^:private non-persistable-ha-option-keys
-  [:ha-node-id
-   :ha-client-credentials
-   :ha-fencing-hook
-   :ha-clock-skew-hook])
-
 (def raw-persist-open-opts-key
   :datalevin.storage/raw-persist-open-opts?)
 
@@ -102,14 +96,16 @@
       (contains? opts :kv-opts)
       (assoc :kv-opts compact-kv-opts))))
 
-(defn- persistable-ha-control-plane-opts
+(defn persistable-ha-control-plane-opts
+  "Remove node-local fields before storing shared control-plane options."
   [cp]
-  (cond-> (or cp {})
-    (map? cp) (dissoc :local-peer-id :raft-dir)))
+  (if (map? cp)
+    (reduce dissoc cp c/ha-local-control-plane-option-keys)
+    (or cp {})))
 
 (defn- persistable-ha-opts
   [opts]
-  (let [opts (apply dissoc (or opts {}) non-persistable-ha-option-keys)]
+  (let [opts (reduce dissoc (or opts {}) c/ha-local-option-keys)]
     (cond-> opts
       (contains? opts :ha-control-plane)
       (update :ha-control-plane persistable-ha-control-plane-opts))))
@@ -149,15 +145,10 @@
     true c/canonicalize-wal-opts
     true encode-legacy-ha-nil-sentinels)))
 
-(defn ^:no-doc transact-opts
-  "Internal persistence API for storage mutations and server option rollback.
-  Takes the store's LMDB handle and an option map. Upserts normalized,
-  persistable
-  options and :last-modified in one regular KV transaction only when values
-  differ. Keys omitted from opts are not deleted; runtime-only options are not
-  persisted. Does not refresh a Store's cached options: rollback callers must
-  reopen the store after this call."
-  [lmdb opts]
+(defn- write-opts!
+  "Upsert normalized, persistable opts and :last-modified with transact!,
+  only when values differ."
+  [lmdb opts transact!]
   (locking (lmdb/write-txn lmdb)
     (let [opts    (persistable-opts opts)
           current (some-> (load-opts lmdb) persistable-opts)]
@@ -167,38 +158,30 @@
             (when (and (not (contains? flags :nosync))
                        (not (contains? flags :rdonly)))
               (set-env-flags lmdb #{:nosync} true))))
-        (transact-kv
+        (transact!
           lmdb (conj (for [[k v] opts]
                        (lmdb/kv-tx :put c/opts k v :attr :data))
                      (lmdb/kv-tx :put c/meta :last-modified
                                  (metadata/next-last-modified lmdb) :attr
                                  :long)))))))
 
-(defn- raw-lmdb
-  [db]
-  db)
+(defn ^:no-doc transact-opts
+  "Internal persistence API for storage mutations and server option rollback.
+  Takes the store's LMDB handle and an option map. Upserts normalized,
+  persistable options and :last-modified in one regular KV transaction only
+  when values differ. Keys omitted from opts are not deleted; runtime-only
+  options are not persisted. Does not refresh a Store's cached options:
+  rollback callers must reopen the store after this call."
+  [lmdb opts]
+  (write-opts! lmdb opts transact-kv))
 
 (defn transact-opts-raw
+  "Like `transact-opts`, but writes without recording a txlog entry."
   [lmdb opts]
-  (locking (lmdb/write-txn lmdb)
-    (let [opts    (persistable-opts opts)
-          current (some-> (load-opts lmdb) persistable-opts)
-          raw-db  (raw-lmdb lmdb)]
-      (when (not= current opts)
-        (when (true? (:wal? opts))
-          (let [flags (or (get-env-flags raw-db) #{})]
-            (when (and (not (contains? flags :nosync))
-                       (not (contains? flags :rdonly)))
-              (set-env-flags raw-db #{:nosync} true))))
-        (kv/transact-kv-without-txlog!
-          raw-db
-          (conj (for [[k v] opts]
-                  (lmdb/kv-tx :put c/opts k v :attr :data))
-                (lmdb/kv-tx :put c/meta :last-modified
-                            (metadata/next-last-modified raw-db) :attr
-                            :long)))))))
+  (write-opts! lmdb opts kv/transact-kv-without-txlog!))
 
-(defn- normalize-legacy-ha-nil-sentinels
+(defn normalize-legacy-ha-nil-sentinels
+  "Decode legacy HA options from the options DBI or a Nippy dump."
   [opts]
   (reduce
     (fn [m k]
@@ -330,9 +313,7 @@
     force-ha-wal-opts
 
     (= :consensus-lease (:ha-mode opts))
-    ;; Background sampling performs follower-local metadata writes. In HA mode
-    ;; that extra local write traffic obscures replicated progress and can race
-    ;; with follower replay. Keep it disabled on consensus-lease stores.
+    ;; Keep the option disabled for older HA clients.
     (assoc :background-sampling? false)))
 
 (defn- txlog-dir-path

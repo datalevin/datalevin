@@ -14,29 +14,14 @@
    [datalevin.constants :as c]
    [datalevin.ha.client-cache :as cache]
    [datalevin.ha.util :as hu
-    :refer [ha-request-timeout-ms ha-thread-label saturated-long-add
-            shutdown-ha-executor!]]
+    :refer [ha-request-timeout-ms ha-thread-label shutdown-ha-executor!]]
    [datalevin.remote :as r]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.net ConnectException URI]
-   [java.nio.channels ClosedChannelException]
    [java.util.concurrent Callable ExecutorCompletionService
-    ExecutorService Executors ForkJoinPool Future ThreadFactory TimeUnit]
+    ExecutorService Executors ForkJoinPool Future TimeUnit]
    [java.util.concurrent.atomic AtomicLong]))
-
-(def ^:private endpoint-pattern
-  #"^(.+):([0-9]+)$")
-
-(defn- parse-endpoint
-  [endpoint]
-  (when-let [[_ host port-str] (and (string? endpoint)
-                                    (re-matches endpoint-pattern endpoint))]
-    (let [port (parse-long port-str)]
-      (when (and (not (s/blank? host))
-                 (integer? port)
-                 (<= 1 (long port) 65535))
-        {:host host :port (long port)}))))
 
 (defn- ha-client-credentials
   [m]
@@ -46,7 +31,7 @@
 
 (defn ha-endpoint-uri
   [db-name endpoint m]
-  (when-let [{:keys [host port]} (parse-endpoint endpoint)]
+  (when-let [{:keys [host port]} (hu/parse-endpoint endpoint)]
     (let [{:keys [username password]} (ha-client-credentials m)]
       (str (URI. "dtlv"
                  (str username ":" password)
@@ -151,20 +136,6 @@
 (def ^:private ^AtomicLong ha-probe-thread-seq
   (AtomicLong. 0))
 
-(defn- new-ha-probe-thread-factory
-  ([] (new-ha-probe-thread-factory nil))
-  ([label]
-   (let [^ThreadFactory delegate (Executors/defaultThreadFactory)]
-     (reify ThreadFactory
-       (newThread [_ runnable]
-         (doto (.newThread delegate runnable)
-           (.setName
-            (str "datalevin-ha-probe"
-                 (when label (str "-" label))
-                 "-"
-                 (.incrementAndGet ^AtomicLong ha-probe-thread-seq)))
-           (.setDaemon true)))))))
-
 (def ^:private ^ExecutorService default-ha-probe-executor
   (ForkJoinPool/commonPool))
 
@@ -179,8 +150,9 @@
 (defn new-ha-probe-executor
   [db-name]
   (Executors/newFixedThreadPool
-   (int ha-probe-max-threads)
-   (new-ha-probe-thread-factory (ha-thread-label db-name))))
+    (int ha-probe-max-threads)
+    (u/daemon-thread-factory
+      "datalevin-ha-probe" (ha-thread-label db-name) ha-probe-thread-seq)))
 
 (defn- ha-probe-executor-for
   [m]
@@ -217,7 +189,7 @@
             completed                 (boolean-array n)
             timeout-ms                (long (round-timeout-ms m))
             deadline-nanos
-            (saturated-long-add
+            (u/saturating-add
               (long (hu/ha-now-nanos))
               (.toNanos TimeUnit/MILLISECONDS timeout-ms))]
         (dotimes [idx n]
@@ -258,34 +230,15 @@
                                   :item          item
                                   :failure-count failure-count}
                                  error)))))
-                (record-completion [^long remaining
-                                    ^long first-failure
-                                    ^Future completed-future]
-                  (let [idx (int ^Integer (.get completed-future))]
-                    (if (aget completed idx)
-                      [remaining first-failure]
-                      (do
-                        (aset completed idx true)
-                        (when-not (some? (aget errors idx))
-                          (aset results idx (aget values idx)))
-                        [(unchecked-dec remaining)
-                         (if (and (neg? first-failure)
-                                  (some? (aget errors idx)))
-                           (long idx)
-                           first-failure)]))))
-                (drain-ready [^long remaining ^long first-failure]
-                  (loop [remaining     remaining
-                         first-failure first-failure]
-                    (if-let [completed-future (.poll completion)]
-                      (let [[next-remaining next-first-failure]
-                            (record-completion
-                              remaining
-                              first-failure
-                              completed-future)
-                            remaining     (long next-remaining)
-                            first-failure (long next-first-failure)]
-                        (recur remaining first-failure))
-                      [remaining first-failure])))
+                (await-completion []
+                  ;; A timed poll observes interruption even if a result
+                  ;; is already queued.
+                  (or (.poll completion 0 TimeUnit/NANOSECONDS)
+                      (let [nanos (unchecked-subtract
+                                    (long deadline-nanos)
+                                    (long (hu/ha-now-nanos)))]
+                        (when (pos? nanos)
+                          (.poll completion nanos TimeUnit/NANOSECONDS)))))
                 (timeout-items []
                   (loop [idx 0
                          acc (transient [])]
@@ -295,59 +248,46 @@
                                acc
                                (conj! acc (nth items idx))))
                       (persistent! acc))))
-                (assign-timeout-results! []
-                  (dotimes [idx n]
-                    (when-not (aget completed idx)
-                      (aset results idx
-                            (timeout-value-fn (nth items idx))))))
-                (cancel-pending! []
+                (finish-timeout [^long remaining ^long first-failure]
                   (dotimes [idx n]
                     (when-not (aget completed idx)
                       (when-let [^Future future (aget futures idx)]
-                        (.cancel future true)))))]
+                        (.cancel future true))))
+                  (when-not timeout-value-fn
+                    (raise "HA parallel probe timed out"
+                           {:error         :ha/parallel-probe-timeout
+                            :timeout-ms    timeout-ms
+                            :pending-count remaining
+                            :items         (timeout-items)}))
+                  (dotimes [idx n]
+                    (when-not (aget completed idx)
+                      (aset results idx (timeout-value-fn (nth items idx)))))
+                  (finish first-failure))]
           (loop [remaining     (long n)
-                 first-failure (long -1)]
-            (let [remaining     (long remaining)
-                  first-failure (long first-failure)]
-              (if (zero? remaining)
-                (finish first-failure)
-                ;; A zero-duration timed poll also observes interruption when
-                ;; a result is already queued, just like the blocking wait.
-                (let [completed-future
-                      (or (.poll completion 0 TimeUnit/NANOSECONDS)
-                          (let [remaining-nanos
-                                (unchecked-subtract (long deadline-nanos)
-                                                    (long (hu/ha-now-nanos)))]
-                            (when (pos? remaining-nanos)
-                              (.poll completion remaining-nanos
-                                     TimeUnit/NANOSECONDS))))]
-                  (if completed-future
-                    (let [[next-remaining next-first-failure]
-                          (record-completion
-                            remaining
-                            first-failure
-                            completed-future)
-                          remaining     (long next-remaining)
-                          first-failure (long next-first-failure)]
-                      (recur remaining first-failure))
-                    (let [[next-remaining next-first-failure]
-                          (drain-ready remaining first-failure)
-                          remaining     (long next-remaining)
-                          first-failure (long next-first-failure)]
-                      (if (zero? remaining)
-                        (finish first-failure)
-                        (do
-                          (cancel-pending!)
-                          (if timeout-value-fn
-                            (do
-                              (assign-timeout-results!)
-                              (finish first-failure))
-                            (raise
-                              "HA parallel probe timed out"
-                              {:error         :ha/parallel-probe-timeout
-                               :timeout-ms    timeout-ms
-                               :pending-count remaining
-                               :items         (timeout-items)})))))))))))))))
+                 first-failure (long -1)
+                 draining?     false]
+            (if (zero? remaining)
+              (finish first-failure)
+              (if-let [^Future future (if draining?
+                                        (.poll completion)
+                                        (await-completion))]
+                (let [idx (int ^Integer (.get future))]
+                  (if (aget completed idx)
+                    (recur remaining first-failure draining?)
+                    (let [error (aget errors idx)]
+                      (aset completed idx true)
+                      (when (nil? error)
+                        (aset results idx (aget values idx)))
+                      (recur (unchecked-dec remaining)
+                             (if (and (neg? first-failure)
+                                      (some? error))
+                               (long idx)
+                               first-failure)
+                             draining?))))
+                ;; Collect any completions queued at the deadline.
+                (if draining?
+                  (finish-timeout remaining first-failure)
+                  (recur remaining first-failure true))))))))))
 
 (defn normalize-leader-watermark-result
   [lease result]
@@ -435,13 +375,10 @@
    (some
     (fn [cause]
       (let [message (ex-message cause)]
-        (or (instance? ClosedChannelException cause)
+        (or (u/connection-lost? cause)
             (instance? ConnectException cause)
             (and (string? message)
-                 (or (s/includes? message "Socket channel is closed.")
-                     (s/includes? message "ClosedChannelException")
+                 (or (s/includes? message "ClosedChannelException")
                      (s/includes? message "Unable to connect to server:")
-                     (s/includes? message "Connection refused")
-                     (s/includes? message "Connection reset by peer")
-                     (s/includes? message "Broken pipe"))))))
-    (take-while some? (iterate ex-cause e)))))
+                     (s/includes? message "Connection refused"))))))
+    (u/cause-chain e))))

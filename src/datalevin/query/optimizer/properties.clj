@@ -8,72 +8,96 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.properties
-  "Physical properties and selection of conventional and access
-  alternatives in the property memo."
+  "Compare physical alternatives within one logical subset. Preserve
+  the bindings and scoped contributions needed by downstream consumers."
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
-   [datalevin.query-util :as qu]
+   [datalevin.parser :as dp]
    [datalevin.query.access :as qaccess]
-   [datalevin.query.optimizer.access-plan
-    :refer [access-join-from-bound]]
+   [datalevin.query.optimizer.access-plan :as access
+    :refer [access-join-from-bound check-access-bindings]]
+   [datalevin.query.optimizer.delivery :as delivery]
    [datalevin.query.optimizer.estimates
     :refer [conventional-access-cost estimate-hash-join-cost
             estimate-link-cost estimate-round estimated-fragment-join-cost
             estimated-plan-size top-k-enforcer-cost]]
+   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
-   [datalevin.query.plan :as qplan]))
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.plan :as qplan]
+   [datalevin.query.plan.alternative-ir :as alternative]
+   [datalevin.query.plan.root-ir :as root]))
 
-(defn- logical-plan-key
+(defn logical-plan-key
   [graph]
   (into #{}
         (mapcat (fn [[src nodes]]
                   (map #(vector src %) (keys nodes))))
         graph))
 
-(defn- conventional-alternative
-  [context logical-key demand access-plans]
+(defn- conventional-price
+  [context properties demand observations]
   (let [plan-size     (estimated-plan-size context)
         base-cost     (estimated-plan-cost context)
-        late          (estimated-late-cost context plan-size access-plans)
+        late          (estimated-late-cost context plan-size observations)
         size          (:output-size late)
         late-cost     (:cost late)
-        access-cost   (conventional-access-cost access-plans)
+        access-cost   (conventional-access-cost (map :expr observations))
         effective-late-cost
         (max (double late-cost) (double access-cost))
-        properties    (qplan/->PhysicalProperties
-                        (:ordering demand) false true :exact
-                        #{:complete :top-k-enforced})
         enforcer-cost (top-k-enforcer-cost size demand)
         cost          (+ (double base-cost)
                          effective-late-cost
                          (double enforcer-cost))
         plan          (qplan/->ConventionalRootPlan
                         context properties cost size)]
-    (assoc
-      (qplan/->PlanAlternative
-        :conventional logical-key properties plan
-        cost size nil)
-      :cost-breakdown {:base              base-cost
-                       :late              late-cost
-                       :access-expression access-cost
-                       :effective-late    effective-late-cost
-                       :late-stages       (:stages late)
-                       :enforcer          enforcer-cost})))
+    {:plan plan :cost cost :size size
+     :cost-breakdown {:base              base-cost
+                      :late              late-cost
+                      :access-expression access-cost
+                      :effective-late    effective-late-cost
+                      :late-stages       (:stages late)
+                      :enforcer          enforcer-cost}}))
+
+(defn- access-mode
+  [{:keys [ordering capabilities]} {:keys [demand correlated?]}]
+  (cond
+    correlated? :correlated-complete
+    (qaccess/adaptive-top-k-properties? ordering capabilities demand)
+    :adaptive-top-k
+    (qaccess/adaptive-limit-properties? capabilities demand)
+    :adaptive-limit
+    :else :complete))
+
+(defn- adaptive-mode? [mode]
+  (or (= mode :adaptive-top-k) (= mode :adaptive-limit)))
 
 (defn- root-access-properties
-  [fragment-properties demand]
-  (let [ordered? (seq (:ordering demand))]
-    (qplan/->PhysicalProperties
-      (when ordered? (:ordering demand))
-      false
-      true
-      (:quality fragment-properties)
-      (cond-> (set/difference (:capabilities fragment-properties)
-                              qaccess/top-k-proof-capabilities)
-        true     (conj :complete)
-        ordered? (conj :top-k-enforced)))))
+  "Cursor capabilities belong to the fragment. An adaptive root applies
+  its own window even when it exhausts the cursor or restarts."
+  [fragment mode {:keys [demand] :as path}]
+  (let [adaptive? (adaptive-mode? mode)
+        complete? (and (not adaptive?)
+                       (:complete? fragment))
+        order     (:ordering demand)
+        bindings  (into (:bindings fragment)
+                        (:remaining-vars (::access/boundary path)))
+        caps      (set/difference (:capabilities fragment)
+                                  qaccess/top-k-proof-capabilities)
+        props     (qplan/->PhysicalProperties
+                    (when (seq order) order) false (boolean complete?)
+                    (:quality fragment)
+                    (cond-> (disj caps :complete)
+                      complete?   (conj :complete)
+                      (seq order) (conj :top-k-enforced)))]
+    (cond-> (assoc props :bindings
+                   (set/intersection bindings (:required-vars demand)))
+      adaptive? (assoc :window [(or (:offset demand) 0) (:limit demand)])
+      (and adaptive?
+           (::output-columns path))
+      (assoc :tuple-columns (::output-columns path)))))
 
 (defn- fragment-output-cols
   [step joins]
@@ -83,8 +107,8 @@
     (vec (:cols step))
     joins))
 
-(defn- access-alternative
-  [logical-key fallback access-plan fragment]
+(defn- access-price
+  [logical-key fallback properties access-plan fragment mode]
   (let [{:keys [step demand work estimate
                 correlated? outer-query outer-estimate]}
         access-plan
@@ -101,17 +125,7 @@
                                    :fragment-properties fragment-properties
                                    :fragment-cost (:cost fragment)
                                    :fragment-size (:size fragment))
-        adaptive-top-k?
-        (and (not correlated?)
-             (qaccess/adaptive-top-k-properties?
-               (:ordering fragment-properties)
-               (:capabilities fragment-properties)
-               demand))
-        adaptive-limit?
-        (and (not correlated?)
-             (qaccess/adaptive-limit-properties?
-               (:capabilities fragment-properties) demand))
-        adaptive?           (or adaptive-top-k? adaptive-limit?)
+        adaptive?           (adaptive-mode? mode)
         per-open-cost
         (double
           (if adaptive?
@@ -153,22 +167,20 @@
                  (double unmodeled-join-cost)
                  physical-adjustment)))
         rows                (long (* outer-rows per-open-rows))
-        properties          (root-access-properties fragment-properties demand)
         estimated-size
         (estimate-round
           (* (double rows)
              (double (or (:yield estimate) 1.0))))
         size                (max 0 (long estimated-size))
         enforcer-cost       (top-k-enforcer-cost size demand)
-        cost                (+ (double access-cost) (double enforcer-cost))
+        restart             (if (and (= mode :adaptive-top-k)
+                                     (access/forced-restart? access-plan))
+                              (double (:cost fallback)) 0.0)
+        cost                (+ (double access-cost) (double enforcer-cost)
+                               restart)
         plan                (assoc
                               (qplan/->AccessRootPlan
-                                (cond
-                                  correlated?     :correlated-complete
-                                  adaptive-top-k? :adaptive-top-k
-                                  adaptive-limit? :adaptive-limit
-                                  :else           :complete)
-                                step nil demand work properties
+                                mode step nil demand work properties
                                 cost size fallback)
                               :access-plan access-plan
                               :outer-query outer-query
@@ -177,123 +189,104 @@
                               :operators operators
                               :fragment-cols fragment-cols
                               :fragment-properties fragment-properties)]
-    (assoc
-      (qplan/->PlanAlternative
-        :access logical-key properties plan cost size nil)
-      :cost-breakdown
-      {:point               (:point-cost estimate)
-       :upper-bound         (:upper-cost estimate)
-       :required-count      (:required-count demand)
-       :outer               (when correlated? outer-estimate)
-       :access              access-cost
-       :fragment            (:cost fragment)
-       :unmodeled-joins     unmodeled-join-cost
-       :physical-adjustment physical-adjustment
-       :enforcer            enforcer-cost
-       :selected            cost
-       :stages              (:join-stages estimate)})))
+    {:plan plan :size size :cost cost
+     :cost-breakdown
+     {:point               (:point-cost estimate)
+      :upper-bound         (:upper-cost estimate)
+      :required-count      (:required-count demand)
+      :outer               (when correlated? outer-estimate)
+      :access              access-cost
+      :fragment            (:cost fragment)
+      :unmodeled-joins     unmodeled-join-cost
+      :physical-adjustment physical-adjustment
+      :restart             restart
+      :enforcer            enforcer-cost
+      :selected            cost
+      :stages              (:join-stages estimate)}}))
 
-(defn- quality-satisfies?
-  [provided required]
-  (or (nil? required)
-      (= provided required)
-      (and (= required :approximate)
-           (= provided :exact))))
+(def properties-satisfy? memo/properties-satisfy?)
+(def alternative-satisfies? memo/alternative-satisfies?)
+(def retain-property-alternative memo/retain-property-alternative)
 
-(defn- ordering-satisfies?
-  [provided required]
-  (let [provided (qu/ordering-terms provided)
-        required (qu/ordering-terms required)]
-    (or (empty? required)
-        (and (<= (count required) (count provided))
-             (= required (subvec provided 0 (count required)))))))
-
-(defn properties-satisfy?
-  "Return true when provided physical properties are a superset of required
-   properties for one logical subset."
-  [provided required]
-  (and (ordering-satisfies? (:ordering provided) (:ordering required))
-       (or (not (:resumable? required)) (:resumable? provided))
-       (or (not (:complete? required)) (:complete? provided))
-       (quality-satisfies? (:quality provided) (:quality required))
-       (set/subset? (:capabilities required) (:capabilities provided))))
-
-(defn- alternative-dominates?
-  [left right]
-  (and (<= (double (:cost left)) (double (:cost right)))
-       (<= (long (:size left)) (long (:size right)))
-       (properties-satisfy? (:properties left) (:properties right))))
-
-(defn retain-property-alternative
-  "Retain a bounded Pareto frontier for alternatives implementing one logical
-   subset. Cheaper alternatives with a property superset dominate."
-  [alternatives candidate]
-  (if (some #(alternative-dominates? % candidate) alternatives)
-    (vec alternatives)
-    (conj
-      (into []
-            (remove #(alternative-dominates? candidate %))
-            alternatives)
-      candidate)))
+(defn- transfer-order
+  [properties {:keys [type preserves-outer-order? ordering]}]
+  (if (or (= type :filter)
+          (and (= type :index-join)
+               preserves-outer-order?))
+    properties
+    ;; A new order can establish its own groups. Never inherit groups,
+    ;; predictions or continuation proofs across a reorder.
+    (let [sort? (= type :sort)
+          caps  (set/difference (or (:capabilities properties) #{})
+                                qaccess/top-k-proof-capabilities)]
+      (-> properties
+          (dissoc :grouping :opportunity)
+          (assoc :ordering (when sort? ordering)
+                 :resumable? false
+                 :capabilities (if sort?
+                                 (conj caps :top-k-enforced)
+                                 (disj caps :top-k-enforced)))))))
 
 (defn propagate-physical-properties
-  "Transfer physical properties through an access-aware physical operator."
-  [properties {:keys [type preserves-outer-order? ordering]}]
-  (case type
-    :filter properties
+  "Index and hash joins extend their input bindings. Only an ordered
+  implementation can keep the input's ordering and resumability."
+  [properties {:keys [type produces] :as operator}]
+  (cond-> (transfer-order properties operator)
+    (and (#{:index-join :hash-join} type)
+         (seq produces))
+    (update :bindings (fnil into #{}) produces)))
 
-    :index-join
-    (if preserves-outer-order?
-      properties
-      (assoc properties
-             :ordering nil
-             :resumable? false
-             :capabilities
-             (set/difference (:capabilities properties)
-                             qaccess/top-k-proof-capabilities)))
+(defn aggregate-price
+  [demand {:keys [smallest attrs scan-size grouped? selector-rows]}]
+  (let [;; Even an empty selector pays for the seek.
+        inputs    (max 1 (long (or selector-rows smallest)))
+        checks    (* (double inputs) (count attrs))
+        rows      (if grouped? inputs 1)
+        sort-cost (double (top-k-enforcer-cost rows demand))
+        work      {:visits (if selector-rows
+                             (min checks (double scan-size))
+                             (double scan-size))
+                   :states (min (long smallest) inputs)}]
+    {:size rows
+     :cost (reduce (fn [^double c x] (+ c (double x))) sort-cost (vals work))
+     :cost-breakdown (assoc work :enforcer sort-cost)}))
 
-    :hash-join
-    (assoc properties
-           :ordering nil
-           :resumable? false
-           :capabilities
-           (set/difference (:capabilities properties)
-                           qaccess/top-k-proof-capabilities))
-
-    :sort
-    (assoc properties
-           :ordering ordering
-           :resumable? false
-           :capabilities
-           (-> (:capabilities properties)
-               (set/difference qaccess/top-k-proof-capabilities)
-               (conj :top-k-enforced)))
-
-    properties))
-
-(defn alternative-satisfies?
-  [{:keys [properties]} demand]
-  (and (quality-satisfies? (:quality properties) (:quality demand))
-       (or (:complete? properties)
-           (and (= (:ordering properties) (:ordering demand))
-                (set/subset? qaccess/top-k-proof-capabilities
-                             (:capabilities properties))))))
-
-(defn- choose-alternative
-  [alternatives demand]
-  (first
-    (sort-by
-      (juxt :cost #(if (= :conventional (:kind %)) 0 1))
-      (filter #(alternative-satisfies? % demand) alternatives))))
+(defn bind-aggregate
+  "Allocate only the winning layout. Schema IDs stay out of the program."
+  [{:keys [schema] :as plan}
+   {:keys [width slots order numeric offsets columns grouped?]}]
+  (let [branches (mapv #(assoc (schema %)
+                               :offset (slots %)
+                               :numeric? (boolean (numeric %)))
+                       order)]
+    (-> plan
+        (dissoc :schema :order :numeric)
+        (assoc-in [:summary :physical-ir] (:physical-ir plan))
+        (assoc :branches branches :columns columns :grouped? grouped?
+               :checks (long-array (map slots order))
+               :width width :offsets (long-array offsets)))))
 
 (defn- access-fragment-properties
-  [path]
-  (qplan/->PhysicalProperties
-    (:ordering path)
-    (contains? (:capabilities path) :resumable)
-    (contains? (:capabilities path) :complete)
-    (:quality path)
-    (:capabilities path)))
+  [path step]
+  (assoc (qplan/->PhysicalProperties
+           (:ordering path)
+           (contains? (:capabilities path) :resumable)
+           (contains? (:capabilities path) :complete)
+           (:quality path)
+           (:capabilities path))
+         :bindings (set (:cols step))))
+
+(defn- conventional-evidence?
+  "Only a legal source can supply logical work or observed residual yield.
+  A physical path's estimated execution cost belongs to that path alone."
+  [demand {:keys [expr estimate path step] :as source}]
+  (and (or (:conventional-cost expr)
+           (= :sampled (:confidence estimate)))
+       (let [props (access-fragment-properties path step)
+             mode  (access-mode props source)]
+         (memo/alternative-satisfies?
+           {:properties (root-access-properties props mode source)}
+           demand))))
 
 (defn- add-subset-alternative
   [subsets alternative]
@@ -303,7 +296,7 @@
 (defn- access-subset-alternatives
   [{:keys [access-id expr path demand estimate step joins join-candidates]}]
   (let [joins       (vec (or join-candidates joins))
-        properties  (access-fragment-properties path)
+        properties  (access-fragment-properties path step)
         source-key  (set (:covers expr))
         adaptive?   (qaccess/adaptive-demand? path demand)
         estimated-source-size
@@ -374,7 +367,9 @@
                                     (qplan/->PlanAlternative
                                       :access-fragment logical-key
                                       (propagate-physical-properties
-                                        properties operator)
+                                        properties
+                                        (assoc operator
+                                               :produces (:produces-cols join)))
                                       (-> plan
                                           (update :joins conj join)
                                           (update :operators conj operator))
@@ -419,36 +414,132 @@
          (sort-by #(count (:logical-key %)) >)
          vec)))
 
+(defn- access-candidates
+  [_demand {:keys [baseline executable subsets]}]
+  (into [(memo/->Candidate :conventional baseline nil)]
+        (mapcat
+          (fn [path]
+            (map (fn [{:keys [properties] :as fragment}]
+                   (let [mode (access-mode properties path)]
+                     (memo/->Candidate
+                       :access
+                       (root-access-properties properties mode path)
+                       [path fragment mode])))
+                 (executable-access-fragments subsets path))))
+        executable))
+
+(defn- price-root
+  [{:keys [payload properties]} _ {:keys [key conventional]}]
+  (if payload
+    (let [[path fragment mode] payload]
+      (access-price key (:plan @conventional) properties path fragment mode))
+    @conventional))
+
+(defn- bind-access
+  "Reconstruct the root guarantee from the cursor and the bound join
+  schedule. A hash step must invalidate the cursor's order proof."
+  [{:keys [mode access-plan fragment-cols] :as plan}
+   {:keys [kernel columns steps] :as program}]
+  (let [{:keys [path step joins query]} access-plan]
+    (when (and (= :access-fragment kernel)
+               (= columns (:cols step))
+               (= (count steps) (count joins))
+               (= fragment-cols (:columns (peek steps) columns))
+               (every? (fn [[join {:keys [clause]}]]
+                         (and (= clause (:clause-idx join))
+                              (or (nil? query)
+                                  (= (:clause join)
+                                     (get (:qwhere query) clause)))))
+                       (map vector joins steps)))
+      (let [fragment
+            (reduce (fn [props {:keys [op columns]}]
+                      (propagate-physical-properties
+                        props {:type op :produces columns
+                               :preserves-outer-order? (= :index-join op)}))
+                    (access-fragment-properties path step) steps)]
+        (when (= mode (access-mode fragment access-plan))
+          (-> plan
+              (assoc-in [:access-plan :program] program)
+              (assoc :delivery
+                     (root-access-properties fragment mode access-plan))))))))
+
+(def ^:private access-family
+  {:generate access-candidates
+   :price    price-root
+   :lower    alternative/access
+   :bind     bind-access
+   :bound-properties :delivery})
+
+(def ^:private fallback-family
+  {:lower (comp root/ordinary :context)
+   :bind  (fn [plan program]
+            (assoc-in plan [:context :components] (:components program)))})
+
+(defn- bind-access-root
+  "The incumbent is also the restart target of every adaptive access path.
+  Bind its component schedule once after selection and share that plan."
+  [{:keys [selected] :as memo}]
+  (let [plan     (:plan selected)
+        fallback (memo/bind-plan (or (:fallback plan) plan) fallback-family)
+        attach   (fn [alternative]
+                   (if (= :conventional (:kind alternative))
+                     (assoc alternative :plan fallback)
+                     (assoc-in alternative [:plan :fallback] fallback)))]
+    (assoc memo :selected (attach selected)
+           :alternatives (mapv attach (:alternatives memo))
+           :frontier (mapv attach (:frontier memo)))))
+
+(defn- prepare-access [parsed path]
+  ;; The residual query projects in find order. Derive its layout once per
+  ;; path, independently of the consumer and of the cursor's column order.
+  (let [path (dissoc (check-access-bindings parsed path) ::output-columns)]
+    (cond-> path
+      parsed (assoc :query parsed)
+      (and parsed
+           (get-in path [:demand :required-count]))
+      (assoc ::output-columns (vec (dp/find-vars (:qfind parsed)))))))
+
 (defn build-property-memo
   "For access queries, retain conventional and physical access alternatives
-   under one logical root until the query's ordering/quality demand is applied."
+   until the query's binding, ordering and quality demands are applied."
   [{:keys [access-plans access-demand graph] :as context}]
   (if (seq access-plans)
     (let [logical-key  (logical-plan-key graph)
-          demand       (or access-demand (:demand (first access-plans)))
+          parsed       (or (:access-query context)
+                           (:parsed-q context)
+                           (:query (first access-plans)))
+          request      (or access-demand (:demand (first access-plans)))
+          demand       (if (and (:required-count request)
+                                parsed)
+                         (req/with-result-processor request parsed)
+                         request)
           executable   (into []
                              (comp
+                               (map #(prepare-access parsed %))
                                (filter #(and (:step %)
                                              (not (:unavailable? %))))
                                (map-indexed #(assoc %2 :access-id %1)))
                              access-plans)
-          conventional (conventional-alternative
-                         context logical-key demand access-plans)
+          bindings     (if (= #{} (:result-set context))
+                         (:required-vars demand)
+                         (:bindings (delivery/ordinary-rows context)))
+          baseline
+          (assoc (qplan/->PhysicalProperties
+                   (:ordering demand) false true :exact
+                   #{:complete :top-k-enforced})
+                 :bindings (set/intersection bindings (:required-vars demand)))
+          observations (filterv #(conventional-evidence? demand %) executable)
           subsets      (access-subset-memo executable)
-          alternatives
-          (into [conventional]
-                (mapcat
-                  (fn [access-plan]
-                    (map #(access-alternative
-                            logical-key (:plan conventional) access-plan %)
-                         (executable-access-fragments subsets access-plan))))
-                executable)
-          selected     (choose-alternative alternatives demand)]
-      (assoc context
-             :access-plans executable
-             :property-memo
-             (qplan/->PropertyMemo
-               logical-key demand alternatives selected subsets)))
+          evidence     {:key logical-key :executable executable
+                        :baseline baseline :subsets subsets
+                        :conventional
+                        (delay (conventional-price context baseline demand
+                                                   observations))}
+          memo         (memo/optimize logical-key demand evidence
+                                      access-family)]
+      (cond-> (assoc context :access-plans executable)
+        memo (assoc :property-memo
+                    (assoc (bind-access-root memo) :subsets subsets))))
     context))
 
 (defn selected-alternative
@@ -456,21 +547,25 @@
   (get-in context [:property-memo :selected]))
 
 (defn property-memo-summary
-  [{:keys [logical-key demand alternatives selected subsets]}]
+  [{:keys [logical-key demand alternatives selected subsets rejected]}]
   (let [summary (fn [{:keys [kind properties cost size cost-breakdown plan]}]
-                  {:kind       kind
-                   :properties properties
-                   :fragment-properties (:fragment-properties plan)
-                   :cost       cost
-                   :size       size
-                   :mode       (:mode plan)
-                   :operators  (:operators plan)
-                   :fragment-cols (:fragment-cols plan)
-                   :cost-breakdown cost-breakdown})]
+                  (let [vertex (get-in plan [:choice :summary
+                                             :domain-variable])]
+                    (cond-> {:kind kind :properties properties
+                             :fragment-properties (:fragment-properties plan)
+                             :cost cost :size size :mode (:mode plan)
+                             :operators (:operators plan)
+                             :fragment-cols (:fragment-cols plan)
+                             :cost-breakdown cost-breakdown}
+                      vertex (assoc :domain-variable vertex))))]
     {:logical-key  logical-key
      :demand       demand
      :alternatives (mapv summary alternatives)
-     :selected     (some-> selected summary)
+     :rejected     rejected
+     :selected     (when selected
+                     (let [program (get-in selected [:plan :physical-ir])]
+                       (cond-> (summary selected)
+                         program (assoc :physical-ir program))))
      :subsets
      (into {}
            (map (fn [[logical-key alternatives]]

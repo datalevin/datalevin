@@ -3,22 +3,16 @@
   scheduler. Possible caller outputs never become unproved execution seeds."
   (:require
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :refer [fail!]]))
+   [datalevin.query.source.value :refer [fail! unsupported!]]))
 
 (def ^:private max-variants 4096)
 
 (defn needed? [work]
   (boolean (some (fn [w] (some #(get-in % [:step :scope-bindings :optional?])
                                (:operators w))) work)))
-
-(defn- feasible [f]
-  (try (f)
-       (catch clojure.lang.ExceptionInfo e
-         (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                        (= :planning (:phase (ex-data e))))
-           (throw e)))))
 
 (defn select!
   "Compile feasible scoped interfaces before choosing the enclosing schedule.
@@ -35,9 +29,7 @@
                  (when (>= (long @variants) (long max-variants))
                    (fail! :query-source/limit :planning))
                  (vreset! variants (inc (long @variants)))
-                 (let [token (control/reserve! (:control runtime)
-                               {:retained-bytes (+ 2048 (* 256 width))})]
-                   (rt/own! runtime #(control/release! token))))]
+                 (rt/retain-bytes! runtime (+ 2048 (* 256 width))))]
     (letfn [(keys! [columns]
               (reduce (fn [sets column]
                         (into sets (map (fn [keys]
@@ -63,7 +55,7 @@
                                 choices
                                 (into []
                                   (keep (fn [keys]
-                                          (feasible
+                                          (optional-plan
                                             (fn []
                                               (admit! (count keys))
                                               (let [{:keys [boundary step]}
@@ -101,19 +93,9 @@
                                                               0
                                                               (map
                                                                 count
-                                                                children)))
-                                                    token (control/reserve!
-                                                            (:control runtime)
-                                                            {:retained-bytes
-                                                             (+
-                                                               1024
-                                                               (*
-                                                                 64
-                                                                 size))})]
-                                                (rt/own!
-                                                  runtime
-                                                  #(control/release!
-                                                     token))
+                                                                children)))]
+                                                (rt/retain-bytes!
+                                                  runtime (+ 1024 (* 64 size)))
                                                 (assoc
                                                   choice
                                                   :scope-plans
@@ -122,7 +104,7 @@
                                                       children))))))))
                                   (keys! columns))]
                             (when (empty? choices)
-                              (fail! :query-source/unsupported :planning))
+                              (unsupported!))
                             (assoc (first choices) :scope-alternatives choices))
                           operator)) (:operators w))
                     schedule (access/schedule-work! runtime w inputs operators

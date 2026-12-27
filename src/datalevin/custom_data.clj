@@ -16,7 +16,7 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.udf :as udf]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :refer [cause-chain raise]])
   (:import
    [datalevin NativeValue]
    [java.lang AutoCloseable]
@@ -369,7 +369,7 @@
             ;; Java interface proxies can wrap host exceptions in an exception
             ;; without a message. Preserve the host error in the public error.
             message (or (some #(not-empty (ex-message %))
-                              (take-while some? (iterate ex-cause e)))
+                              (cause-chain e))
                         (.getName (class e)))]
         (throw (ex-info (str "Custom type " type-name " " (name kind)
                              " failed: " message)

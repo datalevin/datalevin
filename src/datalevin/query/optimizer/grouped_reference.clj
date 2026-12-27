@@ -10,12 +10,14 @@
 (ns ^:no-doc datalevin.query.optimizer.grouped-reference
   "Cost grouping a ranged reference before joining its owner."
   (:require
+   [datalevin.query.view :as view]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.storage.columns :as columns])
@@ -97,6 +99,7 @@
                      (scalar-indexed? ref #{:db.type/ref})
                      (scalar-indexed? owner-props #{:db.type/ref}))
             {:date-attr date-attr :date date :window window
+             :output-vars [owner root fact]
              :ref-attr (:attr link) :reference ref
              :owner-attr (:attr field)}))))))
 
@@ -147,6 +150,56 @@
       (assoc pruned :scan-range bounded)
       (assoc original :scan-range full))))
 
+(defn choose-access
+  "Use the exact ID domain for both methods. Sample only when the scan
+  could win. A declined sample leaves the complete lookup available."
+  [{:keys [database ref-attr root-keys reference-rows]} ^long n bounds sample]
+  (let [full    {:window [[:closed c/v0] [:closed c/vmax]]
+                 :root-keys root-keys :reference-rows reference-rows}
+        bounded (when (and *range-pruning?*
+                           (pos? n)
+                           (evidence/admit-positions?
+                             database :group-bounds ref-attr 2))
+                  (bounds))
+        floor   (scan-costs full bounded n 0.0 0.0)
+        scope   (or bounded full)
+        draws   (min 128 (long (:reference-rows scope)))
+        ;; Each distinct sampled root also needs its posting length.
+        ;; Only the bounded range counted keys on the execution reader.
+        degrees (if bounded (min draws (long (:root-keys bounded))) draws)]
+    (cond
+      (or (zero? n)
+          (zero? (long reference-rows))
+          (<= (double (:lookup-upper-bound floor)) (double (:scan floor))))
+      [(assoc floor :access :lookup :scan-lower-bound? true)]
+
+      (not (evidence/admit-positions?
+             database :group-postings ref-attr (+ draws degrees)))
+      [(assoc floor :access :lookup :sample-declined? true)]
+
+      :else
+      (let [[keys postings samples] (sample scope draws)
+            costs (scan-costs full bounded n keys postings)]
+        [(assoc costs :estimated-live-keys keys :estimated-postings postings
+                :access (if (< (double (:scan costs)) (double (:lookup costs)))
+                          :scan :lookup))
+         (when (= scope (:scan-range costs)) samples)]))))
+
+(def ^:private ^:const ranges-per-reader 16)
+
+(defn partition-count
+  "Reserve one rank per interior boundary. A single range needs no sample."
+  ^long [{:keys [database ref-attr ordered?]} choice]
+  (let [workers (long (:scan-workers choice))
+        rows    (long (get-in choice [:scan-range :reference-rows]))
+        n       (min rows (if ordered? (* workers ranges-per-reader) workers))]
+    (if (and (< 1 workers)
+             (< 1 n)
+             (evidence/admit-positions?
+               database :group-reference-partitions ref-attr (dec n)))
+      n
+      1)))
+
 (defn dynamic-ranges?
   "Estimate the busiest round-robin reader's share of qualifying roots.
   Samples are in posting order. Repeated observations of a root each
@@ -178,14 +231,17 @@
   "Building requires a separate EAV scan. At SF1 it cost roughly as
   much as the savings on two populations of qualifying rows. Require
   that much prior work on this snapshot before paying for the scan."
-  [^Store store attrs schema population fraction]
-  (let [population (long population)
+  [^DB database attrs schema population fraction]
+  (let [^Store store (.-store database)
+        population (long population)
         fields     (vec (sort-by #(:db/aid (schema %)) attrs))
         layout     (columns/layout schema fields nil true)
         workers    (parallel/participants
                      population parallel/*scan-rows-per-worker*)
         limit      (long (get @(.-column-pool store) :limit 0))]
     (when (and (<= (columns/full-bytes layout population workers) limit)
+               (evidence/admit-positions?
+                 database :grouped-column (last attrs) 1)
                (>= (long (i/a-size store (last attrs))) population))
       {:attrs attrs :workers workers :column-layout layout
        :observation-weight (* 0.5 (double fraction))
@@ -229,7 +285,7 @@
                    (>= (long refs) population)
                    (pos? (long (get @pool :limit 0)))
                    (EavProjection/selectiveAvailable))
-              (build-plan store attrs schema population fraction))]
+              (build-plan database attrs schema population fraction))]
         (when plan
           (assoc plan :physical-ir (column-program schema attrs window)))))))
 
@@ -239,7 +295,8 @@
                                              (second (first window))
                                              (second (second window))))
         refs     (long (db/-count database [nil ref-attr nil]))
-        root-keys (long (db/-cardinality database ref-attr))
+        domain   (evidence/distinct-values database ref-attr :grouped-reference)
+        root-keys (long (or domain refs))
         date-size (max 1 (long (db/-count database [nil date-attr nil])))
         fraction  (min 1.0 (/ (double n) date-size))
         live-keys (* root-keys fraction)
@@ -299,9 +356,12 @@
         (when (and (instance? CppLMDB (kv/raw-lmdb lmdb))
                    (not (lmdb/writing? lmdb)))
           (let [store (.-store ^DB database)
-                {:keys [schema revision]} (i/schema-snapshot store)]
+                {:keys [schema stamp]} (view/schema-snapshot store)]
             (when-let [shape (query-shape parsed-q (get graph '$) schema)]
-              (when-let [choice (price-plan database shape (peek plans)
-                                            schema)]
-                (assoc choice :database database :lmdb lmdb
-                       :schema schema :schema-revision revision)))))))))
+              (when (evidence/admit-positions?
+                      database :grouped-population
+                      (select-keys shape [:date-attr :window :ref-attr]) 3)
+                (when-let [choice (price-plan database shape (peek plans)
+                                              schema)]
+                  (assoc choice :database database :lmdb lmdb
+                         :schema schema :stamp stamp))))))))))

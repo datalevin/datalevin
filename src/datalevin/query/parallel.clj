@@ -11,14 +11,41 @@
   "Execute independent read partitions and drain them before releasing a query."
   (:require
    [datalevin.client.request :as request]
-   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.timeout :as timeout])
   (:import
    [java.util ArrayList]
-   [java.util.concurrent Callable ForkJoinPool Future]))
+   [java.util.concurrent Callable ForkJoinPool ForkJoinWorkerThread Future]))
 
 (def ^:dynamic *failure* nil)
+
+(defn- common-pool-slots
+  "Common-pool workers free to help the current thread, which occupies one
+  of them when it is itself a common-pool worker."
+  ^long []
+  (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
+        ^Thread thread     (Thread/currentThread)
+        parallelism        (long (.getParallelism pool))]
+    (if (and (instance? ForkJoinWorkerThread thread)
+             (identical? pool (.getPool ^ForkJoinWorkerThread thread)))
+      (max 0 (dec parallelism))
+      parallelism)))
+
+(defn participant-capacity
+  "Participants, including the caller, for `n` units of work split into
+  chunks of `target-size`, given the CPU count and free pool workers."
+  ^long [^long n ^long cpu-count ^long pool-slots ^long target-size]
+  (let [cpu-capacity      (max 1 cpu-count)
+        executor-capacity (inc (max 0 pool-slots))
+        useful-work       (max 1 (quot (+ n (dec target-size)) target-size))]
+    (long (min cpu-capacity executor-capacity useful-work))))
+
+(defn participant-count
+  "`participant-capacity` for this machine and the current thread."
+  ^long [^long n ^long target-size]
+  (participant-capacity n (.availableProcessors (Runtime/getRuntime))
+                        (common-pool-slots) target-size))
 
 (defn check!
   "Cooperatively stop sibling work after failure, cancellation, or timeout."
@@ -48,12 +75,9 @@
           (with-bindings bindings
             (try
               (check!)
-              (let [rtx (i/get-rtx lmdb)]
-                (try
-                  (when (= (long snapshot-id)
-                           (datalevin.query.parallel/snapshot-id rtx))
-                    (snapshot/on-worker active #(f input) (constantly nil)))
-                  (finally (i/return-rtx lmdb rtx))))
+              (lmdb/with-read-txn [rtx lmdb :reader]
+                (when (snapshot/matches? rtx snapshot-id)
+                  (snapshot/on-worker active #(f input) (constantly nil))))
               (catch Throwable error
                 (compare-and-set! failure nil error)
                 nil))))

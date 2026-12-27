@@ -11,6 +11,7 @@ package datalevin.cpp;
 
 import clojure.lang.AFn;
 import clojure.lang.IFn;
+import clojure.lang.Keyword;
 import clojure.lang.RT;
 import datalevin.cpp.EavProjection.DoubleCell;
 import datalevin.utl.QueryKey;
@@ -70,8 +71,11 @@ public final class EavColumns implements ColumnInput {
 
     private static long blockBytes(int[] layout) {
         long width = 0;
-        for (int kind : layout)
-            width += kind < 0 ? 8 : kind <= 256 ? 1 : 2;
+        for (int kind : layout) {
+            // Charge each short immutable object as if it were distinct.
+            if (kind == OBJECT) width += 256;
+            else width += kind < 0 ? 8 : kind <= 256 ? 1 : 2;
+        }
         return ROWS * width + 128L + 64L * layout.length;
     }
 
@@ -113,6 +117,7 @@ public final class EavColumns implements ColumnInput {
             block[c] = switch (kind) {
                 case LONG, INSTANT -> new long[ROWS];
                 case DOUBLE -> new double[ROWS];
+                case OBJECT -> new Object[ROWS];
                 default -> kind <= 256 ? new byte[ROWS] : new short[ROWS];
             };
         }
@@ -139,6 +144,14 @@ public final class EavColumns implements ColumnInput {
             } else if (kind == INSTANT) {
                 if (!(value instanceof Date date)) return false;
                 ((long[]) block[c])[i] = date.getTime();
+            } else if (kind == OBJECT) {
+                if (value instanceof Keyword k) {
+                    String ns = k.getNamespace();
+                    int n = ns == null ? 0 : ns.length();
+                    if (n + k.getName().length() > MAX_CHARS) return false;
+                } else if (!(value instanceof String s)
+                           || s.length() > MAX_CHARS) return false;
+                ((Object[]) block[c])[i] = value;
             } else if (kind == DOUBLE) {
                 if (value instanceof DoubleCell cell) {
                     ((double[]) block[c])[i] = cell.value;
@@ -210,6 +223,7 @@ public final class EavColumns implements ColumnInput {
         if (kind == DOUBLE) return ((double[]) vector)[i];
         if (kind == LONG) return ((long[]) vector)[i];
         if (kind == INSTANT) return new Date(((long[]) vector)[i]);
+        if (kind == OBJECT) return ((Object[]) vector)[i];
         int code = kind <= 256
             ? ((byte[]) vector)[i] & 255 : ((short[]) vector)[i] & 65535;
         return strings[c][code];
@@ -288,7 +302,9 @@ public final class EavColumns implements ColumnInput {
                     int c = sources[j];
                     int dest = columns[j];
                     int kind = layout[c];
-                    if (kind == DOUBLE) {
+                    if (kind == OBJECT) {
+                        row[dest] = ((Object[]) block[c])[i];
+                    } else if (kind == DOUBLE) {
                         double v = ((double[]) block[c])[i];
                         DoubleCell cell = cells[j];
                         if (cell == null) row[dest] = v;

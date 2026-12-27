@@ -7,18 +7,11 @@
          org.xerial/sqlite-jdbc {:mvn/version "3.51.1.0"}
          org.mongodb/mongodb-driver-sync {:mvn/version "4.11.1"}}
 
- :aliases {:bench {:jvm-opts   ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                "--enable-native-access=ALL-UNNAMED"
-                                "-Dclojure.compiler.direct-linking=true"]
+ :aliases {:bench {:jvm-opts   ["@../datalevin.jvmopts"]
                    :main-opts  ["-m" "idoc-bench.core"]
                    :ns-default idoc-bench.core}
-           :server {:jvm-opts  ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                "--enable-native-access=ALL-UNNAMED"]
+           :server {:jvm-opts  ["@../datalevin.jvmopts"]
                     :main-opts ["-m" "idoc-bench.server"]}
            :test   {:extra-paths ["test"]
-                    :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                                  "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                                  "--enable-native-access=ALL-UNNAMED"]
+                    :jvm-opts    ["@../datalevin.jvmopts"]
                     :main-opts   ["-m" "idoc-bench.test-runner"]}}}

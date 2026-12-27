@@ -6,10 +6,10 @@
    [clojure.tools.cli :refer [parse-opts]]
    [datalevin.constants :as c]
    [datalevin.core :as d]
-   [datalevin.ha :as dha]
    [datalevin.ha.control :as ctrl]
    [datalevin.jepsen.core :as core]
    [datalevin.jepsen.local :as local]
+   [datalevin.jepsen.local.cluster :as cluster]
    [datalevin.jepsen.remote :as remote]
    [datalevin.server :as srv]
    [datalevin.util :as u])
@@ -123,40 +123,6 @@
              :root (:root node)}
       verbose?
       (assoc :verbose true))))
-
-(defn- with-local-peer-id
-  [peer-id f]
-  (PartitionFaults/setCurrentLocalPeerId peer-id)
-  (try
-    (f)
-    (finally
-      (PartitionFaults/clearCurrentLocalPeerId))))
-
-(defn- with-control-backend
-  [control-backend f]
-  (with-redefs [srv/*start-ha-authority-fn*
-                (fn [db-name' ha-opts]
-                  (let [ha-opts'         (assoc-in ha-opts
-                                                   [:ha-control-plane :backend]
-                                                   control-backend)
-                        local-peer-id    (get-in ha-opts'
-                                                 [:ha-control-plane
-                                                  :local-peer-id])
-                        start-authority! ctrl/start-authority!]
-                    ;; The partition-aware Raft SPI only needs the local peer
-                    ;; identity while the control authority creates its RPC
-                    ;; client/server. Keeping it bound through the rest of
-                    ;; `start-ha-authority` makes init-membership-hash forward
-                    ;; requests run under the wrong Jepsen partition context.
-                    (with-redefs [ctrl/start-authority!
-                                  (fn [authority]
-                                    (with-local-peer-id
-                                      local-peer-id
-                                      #(start-authority! authority)))]
-                      (dha/start-ha-authority db-name' ha-opts'))))
-                srv/*stop-ha-authority-fn*
-                dha/stop-ha-authority]
-    (f)))
 
 (defn- register-control-peers!
   [config topology]
@@ -452,9 +418,8 @@
 
 (defn- start-data-node!
   [{:keys [config node topology workload join-timeout-ms verbose? print-edn?]}]
-  (let [base-runtime-fn  (var-get #'srv/*server-runtime-opts-fn*)
-        runtime-opts-fn  (runtime-opts-wrapper
-                          base-runtime-fn
+  (let [runtime-opts-fn  (runtime-opts-wrapper
+                          local/server-runtime-opts
                           (:datalevin/server-runtime-opts-fn workload))
         server           (atom nil)
         conn             (atom nil)
@@ -468,8 +433,6 @@
                              (unregister-control-peers! config)
                              (safe-close-conn! @conn)
                              (safe-stop-server! @server)
-                             (alter-var-root #'srv/*server-runtime-opts-fn*
-                                             (constantly base-runtime-fn))
                              (delete-if-exists! (pid-file node))
                              (when-not @keep-state-file?
                                (delete-if-exists! (state-file node)))))
@@ -485,13 +448,11 @@
                         :state-file (state-file node)})
     (.addShutdownHook (Runtime/getRuntime) shutdown-hook)
     (try
-      (alter-var-root #'srv/*server-runtime-opts-fn*
-                      (constantly runtime-opts-fn))
-      (with-control-backend
+      (cluster/with-control-backend
         (:control-backend config)
         (fn []
           (reset! server
-                  (binding [c/*db-background-sampling?* false]
+                  (binding [srv/*server-runtime-opts-fn* runtime-opts-fn]
                     (srv/create (server-options node verbose?))))
           (binding [c/*db-background-sampling?* false]
             (srv/start @server))
@@ -564,7 +525,7 @@
       (let [opts (control-authority-opts node base-opts)]
         (u/create-dirs (:raft-dir opts))
         (reset! authority (ctrl/new-authority opts))
-        (with-local-peer-id
+        (cluster/with-local-peer-id
           (:local-peer-id opts)
           #(ctrl/start-authority! @authority)))
       (let [details (running-summary {:kind :control-only-node

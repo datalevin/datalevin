@@ -11,10 +11,12 @@
   "Datom and KV write path for the native LMDB binding."
   (:require
    [datalevin.binding.cpp.buffer]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.kv.encoding :as encoding]
    [datalevin.lmdb :as l]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.txlog.codec :as tcodec]
    [datalevin.util :refer [raise]]
    [datalevin.validate :as vld])
@@ -55,20 +57,54 @@
   (when-let [f @write-flags-observer-reader*]
     (f)))
 
+(defn require-dbi
+  "Resolve an already open handle without creating or reopening a DBI."
+  ^DBI [^HashMap dbis name]
+  (or (.get dbis name) (raise name " is not open" {})))
+
+(defn- kv-tx-target
+  "Resolve and validate a row that names its own DBI. Physical WAL rows
+  carry encoded bytes and require storage validation."
+  ([dbis row] (kv-tx-target dbis row false))
+  ([dbis row storage?]
+   (let [^KVTxData tx (l/->kv-tx-data row)
+         dbi          (require-dbi dbis (.-dbi-name tx))
+         validate?    (.-validate-data? dbi)]
+     (if storage?
+       (vld/validate-storage-tx-data tx validate?)
+       (vld/validate-kv-tx-data tx validate?))
+     [dbi tx])))
+
+(defn- typed-kv-tx
+  "Normalize a row for a DBI resolved once for the whole batch."
+  ^KVTxData [^DBI dbi row kt vt]
+  (let [tx (l/->kv-tx-data row kt vt)]
+    (vld/validate-kv-tx-data tx (.-validate-data? dbi))
+    tx))
+
 (defn- put-tx
   [^DBI dbi txn ^KVTxData tx]
   (case (.-op tx)
-    :clear    (Util/checkRc (DTLV/mdb_drop (.get ^Txn txn)
-                                        (.get ^Dbi (.-db dbi)) 0))
+    :clear    (do (Util/checkRc (DTLV/mdb_drop (.get ^Txn txn)
+                                               (.get ^Dbi (.-db dbi)) 0))
+                  (when (= c/ave (.dbi-name dbi))
+                    (card/clear-counts! (.-lmdb dbi) txn)))
     :put      (do (.put-key dbi (.-k tx) (.-kt tx))
+                  (when (= c/ave (.dbi-name dbi))
+                    (card/before-add! dbi txn))
                   (.put-val dbi (.-v tx) (.-vt tx))
                   (if-let [f (.-flags tx)]
                     (.put dbi txn f)
                     (.put dbi txn)))
     :del      (do (.put-key dbi (.-k tx) (.-kt tx))
-                  (.del dbi txn))
+                  (if (= c/ave (.dbi-name dbi))
+                    (card/delete! dbi txn true)
+                    (.del dbi txn)))
     :put-list (let [vs (.-v tx)]
                 (.put-key dbi (.-k tx) (.-kt tx))
+                (when (and (= c/ave (.dbi-name dbi))
+                           (seq vs))
+                  (card/before-add! dbi txn))
                 (doseq [v vs]
                   (.put-val dbi v (.-vt tx))
                   (.put dbi txn)))
@@ -78,9 +114,12 @@
                 (.put-key dbi (.-k tx) (.-kt tx))
                 (doseq [v vs]
                   (.put-val dbi v vt)
-                  (.del dbi txn false)
-                  ;; mdb_del may mutate the native key if value is missing
-                  (.reset kp)))))
+                  (if (= c/ave (.dbi-name dbi))
+                    (card/delete! dbi txn false)
+                    (do
+                      (.del dbi txn false)
+                      ;; A missing value may replace the native key pointer.
+                      (.reset kp)))))))
 
 (declare transact-datom-list*)
 
@@ -200,24 +239,24 @@
   "Consume a KV row or a contiguous run of owned EAV-only writes. These
   rows are barriers between indexed datom runs, including in scalar order."
   [^List rows i ^HashMap dbis txn validate? row]
-  (let [i        (long i)
-        tx       (if validate? (l/->kv-tx-data row) row)
-        compact? (instance? FrozenEAV tx)
-        name     (if compact? c/eav (.-dbi-name ^KVTxData tx))
-        ^DBI dbi (or (.get dbis name) (raise name " is not open" {}))]
-    (when validate?
-      (vld/validate-kv-tx-data tx (.-validate-data? dbi)))
-    (if (and (not validate?)
-             (<= (+ i 4) (.size rows))
-             (eav-row-run? rows i))
-      (put-eav-rows! rows i dbi txn)
-      (do
-        (if (or compact? (and (not validate?) (eav-kv-row? tx)))
-          (put-eav-row! dbi txn nil tx
-                        (when (< (inc i) (.size rows))
-                          (.get rows (inc i))))
-          (put-tx dbi txn tx))
-        (unchecked-inc i)))))
+  (let [i (long i)]
+    (if validate?
+      (let [[dbi tx] (kv-tx-target dbis row)]
+        (put-tx dbi txn tx)
+        (unchecked-inc i))
+      (let [compact? (instance? FrozenEAV row)
+            name     (if compact? c/eav (.-dbi-name ^KVTxData row))
+            dbi      (require-dbi dbis name)]
+        (if (and (<= (+ i 4) (.size rows))
+                 (eav-row-run? rows i))
+          (put-eav-rows! rows i dbi txn)
+          (do
+            (if (or compact? (eav-kv-row? row))
+              (put-eav-row! dbi txn nil row
+                            (when (< (inc i) (.size rows))
+                              (.get rows (inc i))))
+              (put-tx dbi txn row))
+            (unchecked-inc i)))))))
 
 (defn- transact-kv-rows*
   "Apply the KV portion of a row list after any datom index passes. Only
@@ -254,6 +293,7 @@
     :put
     (do
       (.put-key dbi (.-k tx) (.-kt tx))
+      (when (= c/ave (.dbi-name dbi)) (card/before-add! dbi txn))
       (.put-val dbi (.-v tx) (.-vt tx))
       (let [row (encoding/capture batch tx
                                   (.encodedKeyInput ^IEncodedInput dbi)
@@ -265,7 +305,9 @@
       (.put-key dbi (.-k tx) (.-kt tx))
       (let [row (encoding/capture
                   batch tx (.encodedKeyInput ^IEncodedInput dbi) nil)]
-        (.del dbi txn)
+        (if (= c/ave (.dbi-name dbi))
+          (card/delete! dbi txn true)
+          (.del dbi txn))
         row))
     ;; List operations encode a collection in WAL and individual elements in
     ;; LMDB. Preserve that format and their existing per-element write behavior.
@@ -276,10 +318,7 @@
   (let [^List rows        (.-rows batch)
         ^FastList encoded (.-encoded batch)]
     (dotimes [index (.size rows)]
-      (let [^KVTxData tx (.get rows index)
-            name         (.-dbi-name tx)
-            ^DBI dbi     (or (.get dbis name) (raise name " is not open" {}))]
-        (vld/validate-kv-tx-data tx (.-validate-data? dbi))
+      (let [[dbi tx] (kv-tx-target dbis (.get rows index))]
         (.add encoded (put-captured-tx dbi txn tx batch))))))
 
 (defn- encoded-metadata-key
@@ -297,8 +336,7 @@
   [^CommitMetadata metadata ^HashMap dbis txn]
   ;; Reuse the open DBI and its input buffers; kv-info is never compressed.
   ;; Resolve once from the handle cache so drop/reopen cannot leave a stale DBI.
-  (let [^DBI dbi      (or (.get dbis c/kv-info)
-                          (raise c/kv-info " is not open" {}))
+  (let [^DBI dbi      (require-dbi dbis c/kv-info)
         ^longs fields (.-fields metadata)
         revision      (aget fields 0)]
     (.put-key dbi payload-lsn-key :raw)
@@ -324,40 +362,14 @@
                  (== (.-e tx) (.-e following)))
         (.-avg following)))))
 
-(defn- put-datom-tx
-  [^DBI ave ^DBI eav txn ^DatomKVTxData tx following]
-  (let [e   (.-e tx)
-        avg (.-avg tx)]
-    (if (.-added? tx)
-      (do
-        (.put-key ave avg :raw)
-        (.putValId ave e)
-        (.put ave txn)
-        (.putKeyId eav e)
-        (.put-val eav avg :raw)
-        (.put eav txn))
-      (do
-        (let [^BufVal kp (.-kp ave)]
-          (.put-key ave avg :raw)
-          (.putValId ave e)
-          (.del ave txn false)
-          ;; mdb_del may mutate the native key if value is missing
-          (.reset kp))
-        (.putKeyId eav e)
-        (.put-val eav avg :raw)
-        (delete-eav! eav txn (datom-replacement tx following))))))
-
 (defn- put-ave-datom-tx
   [^DBI ave txn ^DatomKVTxData tx]
-  (let [e   (.-e tx)
-        avg (.-avg tx)]
-    (.put-key ave avg :raw)
-    (.putValId ave e)
-    (if (.-added? tx)
-      (.put ave txn)
-      (let [^BufVal kp (.-kp ave)]
-        (.del ave txn false)
-        (.reset kp)))))
+  (.put-key ave (.-avg tx) :raw)
+  (when (.-added? tx) (card/before-add! ave txn))
+  (.putValId ave (.-e tx))
+  (if (.-added? tx)
+    (.put ave txn)
+    (card/delete! ave txn false)))
 
 (defn- put-eav-datom-tx
   [^DBI eav txn ^DatomKVTxData tx following]
@@ -368,6 +380,11 @@
     (if (.-added? tx)
       (.put eav txn)
       (delete-eav! eav txn (datom-replacement tx following)))))
+
+(defn- put-datom-tx
+  [ave eav txn tx following]
+  (put-ave-datom-tx ave txn tx)
+  (put-eav-datom-tx eav txn tx following))
 
 (defn- put-eav-datom-append-tx
   [^DBI eav ^Cursor cur ^DatomKVTxData tx ^long flags]
@@ -426,14 +443,12 @@
             i))))))
 
 (defn- put-ave-multiple-chunk!
-  [^DBI ave ^Cursor cur ^objects datoms start item-count flags ^BufVal values]
-  (let [start                   (long start)
-        item-count              (long item-count)
-        flags                   (long flags)
-        end                     (+ start item-count)
-        ^DatomKVTxData first-tx (aget datoms (int start))
-        ^ByteBuffer bf          (.inBuf values)]
-    (.put-key ave (.-avg first-tx) :raw)
+  [^Cursor cur ^objects datoms start item-count flags ^BufVal values]
+  (let [start          (long start)
+        item-count     (long item-count)
+        flags          (long flags)
+        end            (+ start item-count)
+        ^ByteBuffer bf (.inBuf values)]
     (.clear bf)
     (loop [i start]
       (when (< i end)
@@ -448,7 +463,7 @@
                {:expected item-count :written written})))))
 
 (defn- put-ave-multiple-run!
-  [^DBI ave ^Cursor cur ^objects datoms start end flags ^BufVal values
+  [^Cursor cur ^objects datoms start end flags ^BufVal values
    observer flags-observer]
   (let [start (long start)
         end   (long end)
@@ -457,7 +472,7 @@
       (when (< i end)
         (let [item-count (long
                            (min (long ave-multiple-max-items) (- end i)))]
-          (put-ave-multiple-chunk! ave cur datoms i item-count flags values)
+          (put-ave-multiple-chunk! cur datoms i item-count flags values)
           (when observer (observer item-count))
           (when flags-observer (flags-observer item-count flags))
           (recur (+ i item-count)))))))
@@ -468,7 +483,6 @@
         flags (if (.-no-overwrite? tx)
                 (bit-or flags DTLV/MDB_NOOVERWRITE)
                 flags)]
-    (.put-key ave (.-avg tx) :raw)
     (.putValId ave (.-e tx))
     (if (.-no-overwrite? tx)
       (when-not (.tryPut cur (int flags))
@@ -492,40 +506,45 @@
           ;; AVE values are fixed-width entity IDs, so one sorted
           ;; (attribute, value) segment crosses JNI in one MDB_MULTIPLE call.
           (put-ave-multiple-run!
-            ave cur datoms start end flags values observer flags-observer))
+            cur datoms start end flags values observer flags-observer))
         (loop [i start]
           (when (< i end)
             (put-ave-added-datom!
               ave cur ^DatomKVTxData (aget datoms (int i)) flags)
             (recur (unchecked-inc i))))))))
 
-(defn- ave-last-existing-eid
-  [^DBI ave ^Cursor cur ^DatomKVTxData first-tx]
-  (.put-key ave (.-avg first-tx) :raw)
-  (when (.seek cur DTLV/MDB_SET)
-    (when-not (.seek cur DTLV/MDB_LAST_DUP)
-      (raise "Unable to read the last AVE duplicate" {}))
-    (.getLong ^ByteBuffer (.outBuf ^BufVal (.val cur)))))
-
-(defn- ave-appenddup-start
-  [^DBI ave ^Cursor cur ^objects datoms start end
-   ^Boolean all-new-entities?]
-  (let [start (long start)
-        end   (long end)]
-    (if all-new-entities?
-      start
-      (if-let [last-e (ave-last-existing-eid
-                        ave cur ^DatomKVTxData (aget datoms (int start)))]
-        (let [last-e (long last-e)]
-          (loop [i start]
-            (if (and (< i end)
-                     (<= (.-e ^DatomKVTxData (aget datoms (int i))) last-e))
-              (recur (unchecked-inc i))
-              i)))
-        start))))
+(defn- prepare-ave-run!
+  "Encode the shared key once. Reuse the duplicate boundary lookup for
+  counting when the run is eligible for an append-only tail."
+  [^DBI ave ^Cursor cur txn ^objects datoms start end all-new-entities?]
+  (let [start             (long start)
+        end               (long end)
+        ^DatomKVTxData tx (aget datoms (int start))]
+    (.put-key ave (.-avg tx) :raw)
+    (if (or all-new-entities?
+            (< (- end start) (long ave-multiple-min-items)))
+      (do
+        (card/before-add! ave txn)
+        (if all-new-entities? start end))
+      (if (.seek cur DTLV/MDB_SET)
+        (do
+          (card/record! ave txn 0)
+          (when-not (.seek cur DTLV/MDB_LAST_DUP)
+            (raise "Unable to read the last AVE duplicate" {}))
+          (let [last-e (.getLong ^ByteBuffer (.outBuf ^BufVal (.val cur)))]
+            (.reset ^BufVal (.key cur))
+            (.reset ^BufVal (.val cur))
+            (loop [i start]
+              (if (and (< i end)
+                       (<= (.-e ^DatomKVTxData (aget datoms (int i))) last-e))
+                (recur (unchecked-inc i))
+                i))))
+        (do
+          (card/record! ave txn 1)
+          start)))))
 
 (defn- put-ave-add-only-runs!
-  [^DBI ave ^Cursor cur ^objects datoms n
+  [^DBI ave ^Cursor cur txn ^objects datoms n
    ^Boolean all-new-entities? observer flags-observer]
   (let [n (long n)]
     (loop [i 0]
@@ -535,13 +554,8 @@
             ;; Unique keys were inserted before the EAV pass.
             (recur (unchecked-inc i))
             (let [end          (ave-multiple-run-end datoms i n)
-                  item-count   (- end i)
-                  append-start (if (or all-new-entities?
-                                       (>= item-count
-                                           (long ave-multiple-min-items)))
-                                 (ave-appenddup-start
-                                   ave cur datoms i end all-new-entities?)
-                                 end)]
+                  append-start (prepare-ave-run! ave cur txn datoms i end
+                                                 all-new-entities?)]
               (put-ave-added-segment!
                 ave cur datoms i append-start (int 0) observer flags-observer)
               (put-ave-added-segment!
@@ -576,11 +590,8 @@
 
 (defn transact1*
   [txs ^DBI dbi txn kt vt]
-  (let [validate? (.-validate-data? dbi)]
-    (doseq [t txs]
-      (let [tx (l/->kv-tx-data t kt vt)]
-        (vld/validate-kv-tx-data tx validate?)
-        (put-tx dbi txn tx)))))
+  (doseq [row txs]
+    (put-tx dbi txn (typed-kv-tx dbi row kt vt))))
 
 (defn- transact-datom-seq*
   [xs ^HashMap dbis txn]
@@ -590,18 +601,11 @@
     (when xs
       (let [t (first xs)]
         (if (instance? DatomKVTxData t)
-          (let [^DBI ave* (or ave (.get dbis c/ave)
-                              (raise c/ave " is not open" {}))
-                ^DBI eav* (or eav (.get dbis c/eav)
-                              (raise c/eav " is not open" {}))]
+          (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                ^DBI eav* (or eav (require-dbi dbis c/eav))]
             (put-datom-tx ave* eav* txn t nil)
             (recur (next xs) ave* eav*))
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (vld/validate-kv-tx-data tx validate?)
+          (let [[dbi tx] (kv-tx-target dbis t)]
             (put-tx dbi txn tx)
             (recur (next xs) ave eav)))))))
 
@@ -641,7 +645,9 @@
           (let [^DatomKVTxData tx (aget datoms i)]
             (when (.-no-overwrite? tx)
               (try
+                (.put-key ave (.-avg tx) :raw)
                 (put-ave-added-datom! ave cur tx (int 0))
+                (card/record! ave txn 1)
                 (catch Exception e
                   (when (l/blind-unique-collision? e)
                     (dotimes [j i]
@@ -683,8 +689,8 @@
 
 (defn- transact-datom-index-passes*
   [^objects datoms n ^HashMap dbis txn ^Boolean add-only?]
-  (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-        ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))
+  (let [^DBI ave (require-dbi dbis c/ave)
+        ^DBI eav (require-dbi dbis c/eav)
         n        (int n)]
     (Arrays/sort datoms 0 n datom-eav-comparator)
     (let [fused?
@@ -734,32 +740,31 @@
       (with-open [^Cursor cur (.multipleWriteCursor ^IMultipleBuffer ave txn)]
         (if add-only?
           (put-ave-add-only-runs!
-            ave cur datoms n all-new-entities? observer flags-observer)
+            ave cur txn datoms n all-new-entities? observer flags-observer)
           (loop [i 0]
             (when (< i n)
               (let [^DatomKVTxData tx (aget datoms i)]
                 (if (and (.-dupfixed? ave)
                          (.-added? tx)
                          (not (.-no-overwrite? tx)))
-                  (let [end (ave-added-run-end datoms i n)]
-                    (if (= end (inc i))
-                      (put-ave-added-datom! ave cur tx (int 0))
-                      (let [append-start (ave-appenddup-start
-                                           ave cur datoms i end false)]
-                        ;; Existing duplicates are idempotent scalar puts. The
-                        ;; strictly increasing tail contains only fresh IDs.
-                        (loop [j i]
-                          (when (< j (long append-start))
-                            (put-ave-added-datom! ave cur (aget datoms j)
-                                                  (int 0))
-                            (recur (unchecked-inc j))))
-                        (put-ave-added-segment!
-                          ave cur datoms append-start end DTLV/MDB_APPENDDUP
-                          observer flags-observer)))
+                  (let [end          (ave-added-run-end datoms i n)
+                        append-start (prepare-ave-run! ave cur txn datoms i
+                                                       end false)]
+                    ;; Existing duplicate IDs need idempotent scalar puts.
+                    (loop [j i]
+                      (when (< j (long append-start))
+                        (put-ave-added-datom! ave cur (aget datoms j) (int 0))
+                        (recur (unchecked-inc j))))
+                    (put-ave-added-segment!
+                      ave cur datoms append-start end DTLV/MDB_APPENDDUP
+                      observer flags-observer)
                     (recur end))
                   (do
                     (if (.-added? tx)
-                      (put-ave-added-datom! ave cur tx (int 0))
+                      (do
+                        (.put-key ave (.-avg tx) :raw)
+                        (card/before-add! ave txn)
+                        (put-ave-added-datom! ave cur tx (int 0)))
                       (put-ave-datom-tx ave txn tx))
                     (recur (unchecked-inc i))))))))))))
 
@@ -810,14 +815,14 @@
          end   (datom-run-end rows start)
          n     (- end start)]
      (if (and (>= n datom-run-min-items)
-              (.-dupfixed? ^DBI (.get dbis c/ave))
+              (.-dupfixed? (require-dbi dbis c/ave))
               (wide-datom-run? (.get rows start) (.get rows (inc start))
                                (.get rows (+ start 2))))
        (let [datoms (object-array n)]
          (dotimes [j n] (aset datoms j (.get rows (+ start j))))
          (transact-datom-index-passes* datoms n dbis txn false))
-       (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-             ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
+       (let [^DBI ave (require-dbi dbis c/ave)
+             ^DBI eav (require-dbi dbis c/eav)]
          (dotimes [j n]
            (let [i (+ start j)]
              (put-datom-tx ave eav txn (.get rows i)
@@ -828,14 +833,14 @@
          end   (datom-run-end ops start (long n))
          count (quot (- end start) 2)]
      (if (and (>= count datom-run-min-items)
-              (.-dupfixed? ^DBI (.get dbis c/ave))
+              (.-dupfixed? (require-dbi dbis c/ave))
               (wide-datom-run? (aget ops (inc start)) (aget ops (+ start 3))
                                (aget ops (+ start 5))))
        (let [datoms (object-array count)]
          (dotimes [j count] (aset datoms j (aget ops (+ start (* 2 j) 1))))
          (transact-datom-index-passes* datoms count dbis txn false))
-       (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
-             ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
+       (let [^DBI ave (require-dbi dbis c/ave)
+             ^DBI eav (require-dbi dbis c/eav)]
          (dotimes [j count]
            (let [i (+ start (* 2 j) 1)]
              (put-datom-tx ave eav txn (aget ops i)
@@ -863,10 +868,8 @@
               (if (and (<= (+ i datom-run-min-items) n)
                        (unconditional-datom? t))
                 (recur (long (transact-datom-run* txs i dbis txn)) ave eav)
-                (let [^DBI ave* (or ave (.get dbis c/ave)
-                                    (raise c/ave " is not open" {}))
-                      ^DBI eav* (or eav (.get dbis c/eav)
-                                    (raise c/eav " is not open" {}))]
+                (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                      ^DBI eav* (or eav (require-dbi dbis c/eav))]
                   (put-datom-tx ave* eav* txn t
                                 (when (< (inc i) n) (.get txs (inc i))))
                   (recur (unchecked-inc i) ave* eav*)))
@@ -886,46 +889,36 @@
         (transact-kv-rows* txs dbis txn validate?)))
     (transact-datom-rows-scalar* txs dbis txn validate?))))
 
-(defn ^:redef transact*
+(defn- datom-first?
+  "Only a leading datom selects a mixed datom and KV batch."
+  [rows]
+  (instance? DatomKVTxData
+             (if (instance? List rows)
+               (when-not (.isEmpty ^List rows) (.get ^List rows 0))
+               (first rows))))
+
+(defn transact*
   [txs ^HashMap dbis txn]
+  (phase/phase! :before-native-write txs)
   (let [storage? (instance? StorageRows txs)
         txs      (if storage? (.-rows ^StorageRows txs) txs)]
-   (cond
-    (instance? CommitMetadata txs)
-    (transact-commit-metadata* txs dbis txn)
+    (cond
+      (instance? CommitMetadata txs)
+      (transact-commit-metadata* txs dbis txn)
 
-    (instance? WriteBatch txs)
-    (transact-captured* txs dbis txn)
+      (instance? WriteBatch txs)
+      (transact-captured* txs dbis txn)
 
-    (instance? java.util.List txs)
-    (let [^java.util.List tx-list txs]
-      (if (and (pos? (.size tx-list))
-               (instance? DatomKVTxData (.get tx-list 0)))
-        (transact-datom-list* tx-list dbis txn)
-        (doseq [t tx-list]
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (if storage?
-              (vld/validate-storage-tx-data tx validate?)
-              (vld/validate-kv-tx-data tx validate?))
-            (put-tx dbi txn tx)))))
-    :else
-    (let [xs (seq txs)]
-      (if (instance? DatomKVTxData (first xs))
-        (transact-datom-seq* xs dbis txn)
-        (doseq [t xs]
-          (let [^KVTxData tx (l/->kv-tx-data t)
-                dbi-name     (.-dbi-name tx)
-                ^DBI dbi     (or (.get dbis dbi-name)
-                                 (raise dbi-name " is not open" {}))
-                validate?    (.-validate-data? dbi)]
-            (if storage?
-              (vld/validate-storage-tx-data tx validate?)
-              (vld/validate-kv-tx-data tx validate?))
-            (put-tx dbi txn tx))))))))
+      :else
+      (let [list? (instance? List txs)
+            rows  (if list? txs (seq txs))]
+        (if (datom-first? rows)
+          (if list?
+            (transact-datom-list* rows dbis txn)
+            (transact-datom-seq* rows dbis txn))
+          (doseq [row rows]
+            (let [[dbi tx] (kv-tx-target dbis row storage?)]
+              (put-tx dbi txn tx))))))))
 
 (defn- prepared-add-only-datoms?
   [^objects ops]
@@ -979,10 +972,8 @@
             (if (and (<= (+ i (* 2 datom-run-min-items)) n)
                      (unconditional-datom? tx))
               (recur (long (transact-datom-run* ops i dbis txn n)) ave eav)
-              (let [^DBI ave* (or ave (.get dbis c/ave)
-                                  (raise c/ave " is not open" {}))
-                    ^DBI eav* (or eav (.get dbis c/eav)
-                                  (raise c/eav " is not open" {}))]
+              (let [^DBI ave* (or ave (require-dbi dbis c/ave))
+                    ^DBI eav* (or eav (require-dbi dbis c/eav))]
                 (put-datom-tx ave* eav* txn tx
                               (when (< (+ i 2) n) (aget ops (+ i 3))))
                 (recur (+ i 2) ave* eav*)))
@@ -1019,89 +1010,35 @@
           (put-prepared-kv! ops i txn)
           (recur (+ i 2)))))))
 
+(defn- store-op!
+  "Write a pair directly into the final array or the growing sequence buffer."
+  [out ^long i dbi tx]
+  (if (instance? FastList out)
+    (do (.add ^FastList out dbi) (.add ^FastList out tx))
+    (do (aset ^objects out i dbi) (aset ^objects out (inc i) tx))))
+
 (defn prepare-kvtx-ops
+  "Build alternating DBI and transaction slots. Datoms use a nil DBI.
+  Allocate the final array directly when the row count is cheap to obtain."
   [txs ^HashMap dbis dbi-name kt vt]
-  (if (and (instance? List txs)
-           (instance? RandomAccess txs))
-    (let [^List tx-list txs
-          n             (.size tx-list)
-          ^objects out  (object-array (* 2 n))]
-      (if dbi-name
-        (let [^DBI dbi  (or (.get dbis dbi-name)
-                            (raise dbi-name " is not open" {}))
-              validate? (.-validate-data? dbi)]
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [^KVTxData tx (l/->kv-tx-data (.get tx-list i) kt vt)]
-                (vld/validate-kv-tx-data tx validate?)
-                (aset out j dbi)
-                (aset out (unchecked-inc j) tx)
-                (recur (unchecked-inc i) (+ j 2))))))
-        (if (and (pos? n)
-                 (instance? DatomKVTxData (.get tx-list 0)))
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [t (.get tx-list i)]
-                (if (instance? DatomKVTxData t)
-                  (do
-                    (aset out j nil)
-                    (aset out (unchecked-inc j) t))
-                  (let [^KVTxData tx (l/->kv-tx-data t)
-                        dbi-name*    (.-dbi-name tx)
-                        ^DBI dbi     (or (.get dbis dbi-name*)
-                                         (raise dbi-name* " is not open" {}))
-                        validate?    (.-validate-data? dbi)]
-                    (vld/validate-kv-tx-data tx validate?)
-                    (aset out j dbi)
-                    (aset out (unchecked-inc j) tx)))
-                (recur (unchecked-inc i) (+ j 2)))))
-          (loop [i 0
-                 j 0]
-            (when (< i n)
-              (let [^KVTxData tx (l/->kv-tx-data (.get tx-list i))
-                    dbi-name*    (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis dbi-name*)
-                                     (raise dbi-name* " is not open" {}))
-                    validate?    (.-validate-data? dbi)]
-                (vld/validate-kv-tx-data tx validate?)
-                (aset out j dbi)
-                (aset out (unchecked-inc j) tx)
-                (recur (unchecked-inc i) (+ j 2)))))))
-      out)
-    (let [^FastList out (FastList.)]
-      (if dbi-name
-        (let [^DBI dbi  (or (.get dbis dbi-name)
-                            (raise dbi-name " is not open" {}))
-              validate? (.-validate-data? dbi)]
-          (doseq [t txs]
-            (let [^KVTxData tx (l/->kv-tx-data t kt vt)]
-              (vld/validate-kv-tx-data tx validate?)
-              (.add out dbi)
-              (.add out tx))))
-        (let [xs (seq txs)]
-          (if (instance? DatomKVTxData (first xs))
-            (doseq [t xs]
-              (if (instance? DatomKVTxData t)
-                (do
-                  (.add out nil)
-                  (.add out t))
-                (let [^KVTxData tx (l/->kv-tx-data t)
-                      dbi-name*    (.-dbi-name tx)
-                      ^DBI dbi     (or (.get dbis dbi-name*)
-                                       (raise dbi-name* " is not open" {}))
-                      validate?    (.-validate-data? dbi)]
-                  (vld/validate-kv-tx-data tx validate?)
-                  (.add out dbi)
-                  (.add out tx))))
-            (doseq [t xs]
-              (let [^KVTxData tx (l/->kv-tx-data t)
-                    dbi-name*    (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis dbi-name*)
-                                     (raise dbi-name* " is not open" {}))
-                    validate?    (.-validate-data? dbi)]
-                (vld/validate-kv-tx-data tx validate?)
-                (.add out dbi)
-                (.add out tx))))))
-      (.toArray out))))
+  (let [dbi      (when dbi-name (require-dbi dbis dbi-name))
+        indexed? (and (instance? List txs)
+                      (instance? RandomAccess txs))
+        rows     (if indexed? txs (seq txs))
+        datoms?  (and (not dbi)
+                      (datom-first? rows))
+        out      (if indexed? (object-array (* 2 (count rows))) (FastList.))
+        it       (clojure.lang.RT/iter rows)]
+    (loop [i 0]
+      (if (.hasNext it)
+        (let [row (.next it)]
+          (cond
+            dbi (store-op! out i dbi (typed-kv-tx dbi row kt vt))
+            (and datoms?
+                 (instance? DatomKVTxData row))
+            (store-op! out i nil row)
+            :else
+            (let [[target tx] (kv-tx-target dbis row)]
+              (store-op! out i target tx)))
+          (recur (+ i 2)))
+        (if indexed? out (.toArray ^FastList out))))))

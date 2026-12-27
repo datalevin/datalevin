@@ -37,6 +37,18 @@
   [^GeneratorAdapter gen locals [kind op x y] box?]
   (let [^Type t (primitive kind)]
     (case op
+      :subs
+      (let [string-type (Type/getType String)
+            [start end] y
+            signature   (if end
+                          "(II)Ljava/lang/String;"
+                          "(I)Ljava/lang/String;")]
+        (load-slot gen x)
+        (.checkCast gen string-type)
+        (.push gen (int start))
+        (when end (.push gen (int end)))
+        (.invokeVirtual gen string-type
+                        (Method. "substring" ^String signature)))
       :choice
       (let [[cmp left right] x
             other (.newLabel gen)

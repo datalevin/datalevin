@@ -16,6 +16,7 @@
    [datalevin.util :as u :refer [raise]]
    [datalevin.core :as d]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.udf :as udf]
    [datalevin.custom-data :as custom]
    [datalevin.native-value :as nv]
@@ -26,21 +27,23 @@
    [datalevin.binding.cpp :as cpp]
    [datalevin.binding.cpp.lifecycle :as kv-lifecycle]
    [datalevin.protocol :as p]
-   [datalevin.tx-state.protocol :as lease]
    [datalevin.storage :as st]
    [datalevin.storage.options :as store-opts]
-   [datalevin.storage.schema :as store-schema]
    [datalevin.ha :as dha]
-   [datalevin.ha.replication :as drep]
+   [datalevin.ha.replication.store :as store]
    [datalevin.server.auth :as auth]
    [datalevin.server.connection :as connection]
-   [datalevin.server.copy :as scopy]
    [datalevin.server.deps :as sdeps]
    [datalevin.server.dispatch :as sdisp]
+   [datalevin.server.event-loop :as event]
    [datalevin.server.handlers :as sh]
    [datalevin.server.ha :as sha]
+   [datalevin.server.replica :as sync]
    [datalevin.server.resources :as resources]
    [datalevin.server.session :as sess]
+   [datalevin.server.store-open :as open
+    :refer [close-store db-dir ensure-ha-client-op-dbi-open! open-owned-kv
+            open-owned-store runtime-db-store store-closed? usable-store]]
    [datalevin.kv :as kv]
    [datalevin.replica :as replica]
    [datalevin.constants :as c]
@@ -51,10 +54,10 @@
    [taoensso.timbre :as log]
    [clojure.string :as s])
   (:import
-   [java.nio.channels Selector SelectionKey ClosedSelectorException
+   [java.nio.channels Selector SelectionKey
     ServerSocketChannel SocketChannel]
    [java.net InetAddress InetSocketAddress]
-   [java.util Iterator Map Set]
+   [java.util Map Set]
    [java.util.function BiFunction]
    [java.util.concurrent.atomic AtomicBoolean]
    [java.util.concurrent Executors ExecutorService
@@ -71,44 +74,13 @@
   (stop [srv] "Release server resources, including before the first start.
   Repeated calls are harmless. Concurrent lifecycle calls are serialized."))
 
-;; system db management
-
-(def server-schema auth/server-schema)
-
-(def permission-actions auth/permission-actions)
-
-(def permission-objects auth/permission-objects)
+;; Public authentication exports. Internal calls go to server.auth.
 
 (def salt auth/salt)
 
 (def password-hashing auth/password-hashing)
 
 (def password-matches? auth/password-matches?)
-
-(def ^:private pull-user auth/pull-user)
-(def ^:private pull-db auth/pull-db)
-(def ^:private user-eid auth/user-eid)
-(def ^:private db-eid auth/db-eid)
-(def ^:private user-roles auth/user-roles)
-(def ^:private perm-tgt-name auth/perm-tgt-name)
-(def ^:private user-permissions auth/user-permissions)
-(def ^:private user-role-key auth/user-role-key)
-(def ^:private transact-new-db auth/transact-new-db)
-(defn- close-store
-  [store]
-  (cond
-    (instance? IStore store) (i/close store)
-    (instance? ILMDB store)  (i/close-kv store)
-    :else                    (raise "Unknown store" {})))
-
-(declare store-closed?)
-(declare ensure-ha-client-op-dbi-open!)
-
-(defn- open-owned-store [dir schema opts]
-  (binding [lease/*exclusive-native-open?* true] (st/open dir schema opts)))
-
-(defn- open-owned-kv [dir opts]
-  (binding [lease/*exclusive-native-open?* true] (l/open-kv dir opts)))
 
 (defn- reopen-store
   [store]
@@ -131,8 +103,7 @@
           (close-store store)
           (catch Throwable _
             nil)))
-      (ensure-ha-client-op-dbi-open!
-        (open-owned-kv env-dir env-opts)))
+      (open-owned-kv env-dir env-opts))
 
     :else
     (raise "Unknown store" {})))
@@ -156,14 +127,6 @@
                         "Invalid argument"))))
 
 (declare get-store get-kv-store add-store)
-
-(defn- ensure-ha-client-op-dbi-open!
-  [lmdb]
-  (try
-    (i/get-dbi lmdb c/ha-client-ops false)
-    (catch Exception _
-      (i/open-dbi lmdb c/ha-client-ops)))
-  lmdb)
 
 (defn- open-write-txn-with-retry
   [server db-name]
@@ -203,8 +166,6 @@
               (recur (inc attempt)))
             (throw t)))))))
 
-(def ^:private has-permission? auth/has-permission?)
-
 (defn- privileged-server-options
   [opts]
   (not-empty
@@ -214,7 +175,7 @@
 (defn- require-control-for-privileged-server-options!
   [permissions opts]
   (when-let [options (privileged-server-options opts)]
-    (when-not (has-permission? ::control ::server nil permissions)
+    (when-not (auth/has-permission? ::control ::server nil permissions)
       (raise
        "Server control permission is required to configure consensus HA or s"
        "erver-local options"
@@ -228,24 +189,20 @@
          ~'ch                    (~'.channel ~'skey)
          {:keys [~'permissions]} (get-client ~'server ~'client-id)]
      (if ~'permissions
-       (if (has-permission? ~req-act ~req-obj ~req-tgt ~'permissions)
+       (if (auth/has-permission? ~req-act ~req-obj ~req-tgt ~'permissions)
          (do ~@body)
          (raise ~message {}))
        (do
-         (remove-client ~'server ~'client-id)
+         (sess/remove-client session-deps ~'server ~'client-id)
          (connection/write-message ~'skey ~'write-bf
                                    {:type :reconnect} ~'wire-opts)))))
 
-(declare run-event-loop! run-session-maintenance! run-connection-maintenance!
-         close-conn store->db-name
-         session-lmdb remove-store
-         with-db-runtime-store-swap
-         halt-run abort-run cleanup-connection-transactions!
+(declare start-server!
+         remove-store with-db-runtime-store-swap
+         abort-run cleanup-connection-transactions!
          cleanup-abandoned-transaction!
-         session-deps copy-deps
-         dispatch-deps ha-deps
-         stop-ha-background-loops! shutdown-server!
-         ensure-ha-renew-loop ensure-ha-follower-sync-loop)
+         session-deps dispatch-deps ha-deps
+         stop-ha-background-loops! shutdown-server!)
 
 (def session-dbi sess/session-dbi)
 
@@ -313,9 +270,6 @@
                  ^Selector selector
                  ^ConcurrentLinkedQueue register-queue
                  ^ExecutorService dispatcher
-                 ;; Legacy constructor slot; production uses the background
-                 ;; executor here. Requests run on their connection threads.
-                 ^ExecutorService work-executor
                  sys-conn
                  ;; client session data, a map of
                  ;; client-id -> { ip, uid, username, roles, permissions,
@@ -337,32 +291,7 @@
                  execution]
   IServer
   (start [server]
-    (letfn [(init []
-              (log/info "Datalevin server started on port" port)
-              (run-event-loop! server))]
-      (locking lifecycle
-        (when (= :stopped @lifecycle)
-          (raise "Cannot start a stopped server; create a new server instance"
-                 {:error :server/stopped :port port :root root}))
-        (when (= :created @lifecycle)
-          (.set running true)
-          (reset! lifecycle :running)
-          (try
-            (kv-lifecycle/register-shutdown-root! root server #(stop server))
-            (doseq [db-name (keys dbs)]
-              (ensure-ha-renew-loop server db-name)
-              (ensure-ha-follower-sync-loop server db-name))
-            (.submit ^ExecutorService (:session-maintenance execution)
-                     ^Runnable #(run-session-maintenance! server))
-            (.submit ^ExecutorService (:connection-maintenance execution)
-                     ^Runnable #(run-connection-maintenance! server))
-            (.submit dispatcher ^Callable init)
-            (catch Throwable t
-              (.set running false)
-              (.countDown ^CountDownLatch (:event-loop-stop execution))
-              (reset! lifecycle :stopped)
-              (resources/close-suppressing! t #(shutdown-server! server))
-              (throw t)))))))
+    (start-server! server {}))
 
   (stop [server]
     (locking lifecycle
@@ -372,36 +301,30 @@
         (.countDown ^CountDownLatch (:event-loop-stop execution))
         (shutdown-server! server)))))
 
-#_{:clj-kondo/ignore [:redefined-var]}
-(defn ^:no-doc ->Server
-  "Preserve the constructor used by server fixtures."
-  ([running port root idle-timeout server-socket selector register-queue
-    dispatcher work-executor sys-conn clients dbs]
-   (->Server running port root idle-timeout server-socket selector
-             register-queue
-             dispatcher work-executor sys-conn clients dbs
-             {:routing work-executor :transactions work-executor
-              :background work-executor :lock-timeout-ms 1000}))
-  ([^AtomicBoolean running port root idle-timeout server-socket selector
-    register-queue dispatcher work-executor sys-conn clients dbs execution]
-   (Server. running port root idle-timeout server-socket selector register-queue
-            dispatcher work-executor sys-conn clients dbs
-            (atom (if (.get running) :running :created))
-            (assoc execution
-                   :session-maintenance
-                   (or (:session-maintenance execution)
-                       (Executors/newSingleThreadExecutor))
-                   :connection-maintenance
-                   (or (:connection-maintenance execution)
-                       (Executors/newSingleThreadExecutor))
-                   :connection-limits
-                   (or (:connection-limits execution) (connection/limits {}))
-                   :event-loop-stop (CountDownLatch. 1)
-                   :connections (ConcurrentHashMap/newKeySet)
-                   :connection-keys (ConcurrentHashMap.)
-                   :connection-threads (ConcurrentHashMap.)
-                   :db-open-locks (ConcurrentHashMap.)
-                   :db-runtime-locks (ConcurrentHashMap.)))))
+(defn ^:no-doc make-server
+  "Assemble a server from its resources and initialize per-server state."
+  [{:keys [running? port root idle-timeout server-socket selector dispatcher
+           sys-conn clients dbs execution]
+    :or   {port 0 idle-timeout 0}}]
+  (->Server
+    (AtomicBoolean. (boolean running?)) port root idle-timeout
+    server-socket selector (ConcurrentLinkedQueue.) dispatcher sys-conn
+    clients dbs (atom (if running? :running :created))
+    (assoc execution
+           :session-maintenance
+           (or (:session-maintenance execution)
+               (Executors/newSingleThreadExecutor))
+           :connection-maintenance
+           (or (:connection-maintenance execution)
+               (Executors/newSingleThreadExecutor))
+           :connection-limits
+           (or (:connection-limits execution) (connection/limits {}))
+           :event-loop-stop (CountDownLatch. 1)
+           :connections (ConcurrentHashMap/newKeySet)
+           :connection-keys (ConcurrentHashMap.)
+           :connection-threads (ConcurrentHashMap.)
+           :db-open-locks (ConcurrentHashMap.)
+           :db-runtime-locks (ConcurrentHashMap.))))
 
 (defn- shutdown-server!
   [^Server server]
@@ -414,10 +337,7 @@
                                (catch Throwable t
                                  (when (instance? InterruptedException t)
                                    (vreset! interrupted? true))
-                                 (if-let [^Throwable first-error @failure]
-                                   (when-not (identical? first-error t)
-                                     (.addSuppressed first-error t))
-                                   (vreset! failure t)))
+                                 (u/record-failure! failure t))
                                (finally
                                  ;; Carry executor-wait interrupts through the
                                  ;; rest of cleanup without cancelling storage
@@ -440,7 +360,7 @@
         #(when (.isOpen selector)
            (doseq [skey (.keys selector)]
              (cleanup! (fn [] (cleanup-connection-transactions! server skey)))
-             (cleanup! (fn [] (close-conn skey))))))
+             (cleanup! (fn [] (connection/close! skey))))))
       (cleanup! #(.close ^ServerSocketChannel (.-server-socket server)))
       (cleanup! #(.close selector))
       (cleanup! #(shutdown-executor! (.-dispatcher server) "Server dispatcher"))
@@ -453,7 +373,7 @@
       ;; close; each owner aborts its native transaction in its read-loop
       ;; finally.
       (doseq [key (vals (:connection-keys (.-execution server)))]
-        (cleanup! #(close-conn key)))
+        (cleanup! #(connection/close! key)))
       (doseq [^Thread thread (vals (:connection-threads (.-execution server)))]
         (cleanup!
           #(loop []
@@ -472,14 +392,8 @@
                                             (.-register-queue server))]
           (cleanup! #(.close ch))
           (recur)))
-      (cleanup! #(shutdown-executor! (.-work-executor server)
-                                    "Server worker executor"))
-      (doseq [executor (distinct (vals (select-keys (.-execution server)
-                                                  [:routing :transactions
-                                                   :background])))
-              :when (not (identical? executor (.-work-executor server)))]
-        (cleanup! #(shutdown-executor! executor
-                                       "Server routing/runner executor")))
+      (cleanup! #(shutdown-executor! (:background (.-execution server))
+                                    "Server background executor"))
       (doseq [db-name (keys (.-dbs server))]
         (cleanup! #(remove-store server db-name)))
       (cleanup! #(sess/flush-sessions! session-deps server))
@@ -494,38 +408,6 @@
 
 (defn- get-client [^Server server client-id]
   (sess/get-client (.-clients server) client-id))
-
-(defn- touch-client [server client-id]
-  (sess/touch-client session-deps server client-id))
-
-(defn- remove-client
-  [^Server server client-id]
-  (sess/remove-client session-deps server client-id))
-
-(defn- update-client
-  [^Server server client-id f]
-  (sess/update-client session-deps server client-id f))
-
-(declare get-store store-closed?)
-(declare current-runtime-opts new-runtime-db)
-
-(defn- usable-store
-  [store]
-  (when-not
-    (try
-      (cond
-        (nil? store) true
-        (instance? IStore store) (i/closed? store)
-        (instance? ILMDB store) (i/closed-kv? store)
-        :else true)
-      (catch Throwable _
-        true))
-    store))
-
-(defn- runtime-db-store
-  [dt-db]
-  (when (instance? DB dt-db)
-    (usable-store (.-store ^DB dt-db))))
 
 (defn- get-stores
   [^Server server]
@@ -561,49 +443,30 @@
                     new))))
     @new-v))
 
-(defn- replace-db-state-if-current
-  [^Server server db-name expected-state guard-fn new-state]
-  (let [^ConcurrentHashMap dbs (.-dbs server)
-        present?               (volatile! false)
-        updated?               (volatile! false)
-        final-v                (volatile! nil)]
-    (.computeIfPresent dbs db-name
-                       (reify BiFunction
-                         (apply [_ _ state]
-                           (vreset! present? true)
-                           (let [next (if (and (identical? state expected-state)
-                                               (guard-fn state))
-                                        (do
-                                          (vreset! updated? true)
-                                          new-state)
-                                        state)]
-                             (vreset! final-v next)
-                             next))))
-    {:updated? @updated?
-     :state (when @present? @final-v)}))
-
 (defn- transform-db-state-when
   [^Server server db-name guard-fn f]
   (let [^ConcurrentHashMap dbs (.-dbs server)
-        present?               (volatile! false)
         updated?               (volatile! false)
-        final-v                (volatile! nil)]
-    (.computeIfPresent dbs db-name
-                       (reify BiFunction
-                         (apply [_ _ state]
-                           (vreset! present? true)
-                           (let [next (if (guard-fn state)
-                                        (do
-                                          (vreset! updated? true)
-                                          (f state))
-                                        state)]
-                             (vreset! final-v next)
-                             next))))
-    {:updated? @updated?
-     :state (when @present? @final-v)}))
+        state
+        (.computeIfPresent dbs db-name
+          (reify BiFunction
+            (apply [_ _ state]
+              (if (guard-fn state)
+                (do (vreset! updated? true) (f state))
+                state))))]
+    {:updated? @updated? :state state}))
 
-(def ^:dynamic *server-runtime-opts-fn*
-  (fn [_ _ _ _] nil))
+(defn- replace-db-state-if-current
+  [^Server server db-name expected-state guard-fn new-state]
+  (transform-db-state-when
+    server db-name
+    #(and (identical? % expected-state)
+          (guard-fn %))
+    (constantly new-state)))
+
+(defn- default-runtime-opts [_ _ _ _] nil)
+
+(def ^:dynamic *server-runtime-opts-fn* default-runtime-opts)
 
 (defn- current-runtime-opts
   [m]
@@ -612,10 +475,14 @@
       (some-> (:wdt-db m) db/runtime-opts)
       {}))
 
+(defn- runtime-opts-provider [^Server server]
+  ;; Session restore runs before the Server has been constructed.
+  (or (some-> server .-execution :runtime-opts-fn) *server-runtime-opts-fn*))
+
 (defn- resolved-runtime-opts
   [server db-name store m]
   (let [current  (current-runtime-opts m)
-        resolved (*server-runtime-opts-fn* server db-name store m)
+        resolved ((runtime-opts-provider server) server db-name store m)
         opts     (cond
                    (and (map? current)
                         (map? resolved)) (merge current resolved)
@@ -741,38 +608,11 @@
              (= :leader (:ha-role m))
              (udf-readiness-required? m)
              (false? (:udf-ready? m)))
-    (let [owner-node-id  (:ha-authority-owner-node-id m)
-          owner-endpoint (or (get-in m [:ha-authority-lease :leader-endpoint])
-                             (some->> (:ha-members m)
-                                      (filter #(= owner-node-id
-                                                  (:node-id %)))
-                                      first
-                                      :endpoint))
-          ordered-endpoints
-          (into []
-                (comp
-                 (map :endpoint)
-                 (remove nil?)
-                 (remove s/blank?))
-                (sort-by :node-id (:ha-members m)))
-          retry-endpoints
-          (->> (cond-> []
-                 (and (string? owner-endpoint)
-                      (not (s/blank? owner-endpoint)))
-                 (conj owner-endpoint)
-                 :always
-                 (into ordered-endpoints))
-               distinct
-               vec)]
-      {:error                        :ha/write-rejected
-       :reason                       :udf-not-ready
-       :retryable?                   false
-       :db-name                      db-name
-       :ha-role                      (:ha-role m)
-       :ha-retry-endpoints           retry-endpoints
-       :ha-authoritative-leader-endpoint owner-endpoint
-       :ha-authoritative-leader-node-id owner-node-id
-       :udf-missing                  (:udf-missing m)})))
+    (dha/ha-write-rejection db-name m
+                            {:reason      :udf-not-ready
+                             :retryable?  false
+                             :ha-role     (:ha-role m)
+                             :udf-missing (:udf-missing m)})))
 
 (def ^:private udf-admission-exempt-write-types
   #{:txlog-update-snapshot-floor!
@@ -787,325 +627,44 @@
 (def ^:dynamic *consensus-ha-opts-fn*
   consensus-ha-opts)
 
-(def ^:private ha-runtime-option-key-set sha/ha-runtime-option-key-set)
-(def ^:private start-ha-authority sha/start-ha-authority)
-(def ^:private stop-ha-authority sha/stop-ha-authority)
-
 (def ^:dynamic *ha-renew-step-fn*
   dha/ha-renew-step)
 
 (def ^:dynamic *ha-follower-sync-step-fn*
   dha/ha-follower-sync-step)
 
-(defn- ha-renew-step
-  [db-name m]
-  (*ha-renew-step-fn* db-name m))
+(defn- server-background-executor [^Server server]
+  (:background (.-execution server)))
 
-(defn- ha-follower-sync-step
-  [db-name m]
-  (*ha-follower-sync-step-fn* db-name m))
-
-(declare get-lock
-         db-write-admission-lock
-         with-db-runtime-store-read-access
-         with-db-runtime-store-swap)
-
-(def ^:private ha-loop-sleep-ms sha/ha-loop-sleep-ms)
-(def ^:private ha-follower-loop-sleep-ms sha/ha-follower-loop-sleep-ms)
-(def ^:private sleep-ha-loop! sha/sleep-ha-loop!)
-(def ^:private ha-loop-error-backoff! sha/ha-loop-error-backoff!)
-
-(declare log-ha-loop-crash!)
-
-(declare execute)
-
-(defn- ensure-ha-renew-loop
+(defn- replica-context
   [^Server server db-name]
-  (sha/ensure-ha-renew-loop ha-deps server db-name))
-
-(defn- ensure-ha-follower-sync-loop
-  [^Server server db-name]
-  (sha/ensure-ha-follower-sync-loop ha-deps server db-name))
-
-(defn- stop-ha-renew-loop
-  [m]
-  (sha/stop-ha-renew-loop m))
-
-(defn- stop-ha-follower-sync-loop
-  [m]
-  (sha/stop-ha-follower-sync-loop m))
-
-(defn- store-open-opts
-  [store]
-  (cond
-    (instance? IStore store) (i/opts store)
-    (instance? ILMDB store)  (i/env-opts store)
-    :else                    nil))
-
-(defn- replica-runtime-opts
-  [m]
-  (replica/normalized-opts
-   (or (:replica-opts m)
-       (some-> (:store m) store-open-opts)
-       (current-runtime-opts m))))
-
-(defn- mark-replica-status!
-  [^Server server db-name status]
-  (update-db server db-name
-             #(merge %
-                     (assoc status
-                            :replica-last-status-ms
-                            (System/currentTimeMillis)))))
-
-(defn- replica-status-error
-  [^Throwable e]
-  {:replica-degraded-reason (or (:type (ex-data e))
-                                (:error (ex-data e))
-                                :replica/sync-error)
-   :replica-last-error      (or (ex-message e) (str e))})
-
-(defn- refresh-replica-dt-db
-  [m]
-  (let [store (:store m)]
-    (cond-> m
-      (instance? IStore store)
-      (assoc :dt-db (new-runtime-db store (current-runtime-opts m))))))
-
-(defn- apply-replica-record!
-  [^Server server db-name record]
-  (with-db-runtime-store-swap
-    server
-    db-name
-    (fn []
-      (let [next-state
-            (binding [drep/*ha-current-state-fn*
-                      #(get (.-dbs server) db-name)
-                      drep/*ha-with-local-store-swap-fn*
-                      (fn [f] (f))
-                      drep/*ha-with-local-store-read-fn*
-                      (fn [f] (f))]
-              (drep/apply-ha-follower-txlog-record!
-               (get (.-dbs server) db-name)
-               record))
-            applied-lsn (long (:lsn record))
-            next-state  (-> next-state
-                            refresh-replica-dt-db
-                            (assoc :replica-applied-lsn applied-lsn
-                                   :replica-last-sync-ms
-                                   (System/currentTimeMillis)
-                                   :replica-degraded-reason nil
-                                   :replica-last-error nil))]
-        (update-db server db-name (constantly next-state))
-        applied-lsn))))
-
-(defn- report-replica-floor-if-needed!
-  [^Server server db-name source opts applied-lsn force?]
-  (let [m             (get (.-dbs server) db-name)
-        now           (System/currentTimeMillis)
-        last-report   (long (or (:replica-last-floor-report-ms m) 0))
-        report-every  (long (:replica/report-ms opts))
-        should-report (or force?
-                          (>= (- now last-report) report-every))]
-    (when (and (pos? (long applied-lsn))
-               should-report)
-      (replica/report-floor! source opts applied-lsn)
-      (update-db server db-name
-                 #(assoc %
-                         :replica-last-floor-report-ms now
-                         :replica-last-floor-reported-lsn
-                         (long applied-lsn))))))
-
-(defn- sync-replica-once!
-  [^Server server db-name source]
-  (let [m          (get (.-dbs server) db-name)
-        opts       (replica-runtime-opts m)
-        store      (:store m)
-        local-kv   (if (instance? Store store) (.-lmdb ^Store store) store)
-        source-wm  (replica/source-watermarks source)
-        durable    (long (replica/durable-lsn source-wm))
-        source-max (long (or (:last-committed-lsn source-wm) durable))
-        applied    (long (or (:replica-applied-lsn m)
-                             (replica/local-applied-lsn local-kv)))
-        next-lsn   (unchecked-inc applied)
-        batch-size (long (:replica/batch-records opts))
-        upto-lsn   (let [limit (unchecked-add
-                                 next-lsn
-                                 (unchecked-dec batch-size))]
-                     (if (< durable limit) durable limit))]
-    (mark-replica-status!
-     server db-name
-     {:replica/source (:replica/source opts)
-      :replica/id (:replica/id opts)
-      :replica-source-durable-lsn durable
-      :replica-source-committed-lsn source-max
-      :replica-applied-lsn applied
-      :replica-lag-lsn (let [lag (unchecked-subtract durable applied)]
-                         (if (pos? lag) lag 0))})
-    (if (> next-lsn upto-lsn)
-      (do
-        (report-replica-floor-if-needed! server db-name source opts
-                                         applied false)
-        applied)
-      (let [records (replica/fetch-records source next-lsn upto-lsn)]
-        (replica/validate-contiguous-records! records next-lsn upto-lsn)
-        (let [applied' (long (reduce (fn [_ record]
-                                      (apply-replica-record!
-                                       server db-name record))
-                                    applied
-                                    records))]
-          (report-replica-floor-if-needed! server db-name source opts
-                                           applied' true)
-          (mark-replica-status!
-           server db-name
-           {:replica/source (:replica/source opts)
-            :replica/id (:replica/id opts)
-            :replica-source-durable-lsn durable
-            :replica-source-committed-lsn source-max
-            :replica-applied-lsn applied'
-            :replica-lag-lsn (let [lag (unchecked-subtract durable applied')]
-                               (if (pos? lag) lag 0))
-            :replica-degraded-reason nil
-            :replica-last-error nil})
-          applied')))))
-
-(defn- sleep-replica-loop!
-  [^AtomicBoolean running? poll-ms]
-  (let [deadline (+ (System/currentTimeMillis) (long poll-ms))]
-    (loop []
-      (when (and (.get running?)
-                 (< (System/currentTimeMillis) deadline))
-        (Thread/sleep (min 50 (max 1 (- deadline
-                                        (System/currentTimeMillis)))))
-        (recur)))))
-
-(defn- run-replica-sync-loop
-  [^Server server db-name ^AtomicBoolean running? ^CountDownLatch stopped-latch]
-  (try
-    (loop [source nil]
-      (if-not (.get running?)
-        (when source
-          (replica/close-source-kv! source))
-        (let [m    (get (.-dbs server) db-name)
-              opts (replica-runtime-opts m)]
-          (if-not opts
-            (do
-              (when source
-                (replica/close-source-kv! source))
-              (.set running? false))
-            (let [poll-ms (long (:replica/poll-ms opts))
-                  source' (or source
-                              (try
-                                (replica/open-source-kv opts)
-                                (catch Throwable e
-                                  (mark-replica-status!
-                                   server db-name (replica-status-error e))
-                                  nil)))]
-              (if-not source'
-                (do
-                  (sleep-replica-loop! running? poll-ms)
-                  (recur nil))
-                (let [next-source
-                      (try
-                        (sync-replica-once! server db-name source')
-                        source'
-                        (catch Throwable e
-                          (log/warn e "Replica sync failed"
-                                    {:db-name db-name})
-                          (mark-replica-status!
-                           server db-name (replica-status-error e))
-                          (replica/close-source-kv! source')
-                          nil))]
-                  (sleep-replica-loop! running? poll-ms)
-                  (recur next-source))))))))
-    (finally
-      (.countDown stopped-latch))))
-
-(defn- stop-replica-sync-loop
-  [m]
-  (when-let [^AtomicBoolean running? (:replica-loop-running? m)]
-    (.set running? false))
-  (when-let [^CountDownLatch stopped (:replica-loop-stopped-latch m)]
-    (try
-      (.await stopped 5000 TimeUnit/MILLISECONDS)
-      (catch Throwable _
-        nil))))
-
-(defn- ensure-replica-sync-loop
-  [^Server server db-name]
-  (let [m (get (.-dbs server) db-name)]
-    (when (and (replica-runtime-opts m)
-               (not (some-> ^AtomicBoolean (:replica-loop-running? m) .get)))
-      (let [running?      (AtomicBoolean. true)
-            stopped-latch (CountDownLatch. 1)]
-        (update-db server db-name
-                   #(assoc %
-                           :replica-loop-running? running?
-                           :replica-loop-stopped-latch stopped-latch))
-        (try
-          (execute server #(run-replica-sync-loop server db-name
-                                                running? stopped-latch))
-          (catch Throwable t
-            (.set running? false)
-            (.countDown stopped-latch)
-            (throw t)))))))
+  {:db-name              db-name
+   :state                #(get (.-dbs server) db-name)
+   :executor             (server-background-executor server)
+   :update-db!           #(update-db server db-name %)
+   :with-store-swap      #(with-db-runtime-store-swap server db-name %)
+   :current-runtime-opts current-runtime-opts
+   :new-runtime-db       new-runtime-db})
 
 (defn- stop-ha-background-loops!
   [^Server server]
   (doseq [db-name (keys (.-dbs server))]
     (when-let [m (get (.-dbs server) db-name)]
-      (stop-replica-sync-loop m)
-      (stop-ha-renew-loop m)
-      (stop-ha-follower-sync-loop m))))
-
-(def ^:private await-ha-loop-stop sha/await-ha-loop-stop)
+      (sync/stop-replica-sync-loop m)
+      (sha/stop-ha-renew-loop m)
+      (sha/stop-ha-follower-sync-loop m))))
 
 (def ^:dynamic *start-ha-authority-fn*
-  start-ha-authority)
+  sha/start-ha-authority)
 
 (def ^:dynamic *stop-ha-authority-fn*
-  stop-ha-authority)
+  sha/stop-ha-authority)
 
 (def ^:dynamic *stop-ha-renew-loop-fn*
-  stop-ha-renew-loop)
+  sha/stop-ha-renew-loop)
 
 (def ^:dynamic *stop-ha-follower-sync-loop-fn*
-  stop-ha-follower-sync-loop)
-
-(defn- resolved-ha-runtime-opts
-  ([root db-name store]
-   (resolved-ha-runtime-opts root db-name store nil nil))
-  ([root db-name store m]
-   (resolved-ha-runtime-opts root db-name store m nil))
-  ([root db-name store m explicit-ha-runtime-opts]
-   (sha/resolved-ha-runtime-opts
-    ha-deps root db-name store m explicit-ha-runtime-opts)))
-
-(def ^:private shared-store-lifecycle? sha/shared-store-lifecycle?)
-
-(declare db-write-admission-lock)
-
-(defn- ha-write-commit-check-fn
-  [^Server server message expected]
-  (sha/ha-write-commit-check-fn ha-deps server message expected))
-
-(defn- ha-write-commit-publish-fn
-  [^Server server message expected]
-  (sha/ha-write-commit-publish-fn ha-deps server message expected))
-
-(defn- with-ha-write-admission
-  [^Server server message f]
-  (sha/with-ha-write-admission ha-deps server message f))
-
-(defn- cleanup-rejected-close-transact!
-  [^Server server {:keys [type args]}]
-  (sha/cleanup-rejected-close-transact! ha-deps server {:type type :args args}))
-
-(defn- ensure-ha-runtime
-  ([root db-name m store]
-   (ensure-ha-runtime root db-name m store nil))
-  ([root db-name m store explicit-ha-runtime-opts]
-   (sha/ensure-ha-runtime
-    ha-deps root db-name m store explicit-ha-runtime-opts)))
+  sha/stop-ha-follower-sync-loop)
 
 (defn- add-store
   ([server db-name store]
@@ -1114,19 +673,20 @@
    (add-store server db-name store activate-runtime? nil))
   ([^Server server db-name store activate-runtime? explicit-ha-runtime-opts]
    (letfn [(add-store* [store]
-             (let [published-store-v (volatile! store)
+             (let [ha               (or (:ha-deps (.-execution server)) ha-deps)
+                   published-store-v (volatile! store)
                    close-unpublished-store!
                    (fn []
                      (let [published-store @published-store-v]
                        (when (and (some? published-store)
-                                  (not (shared-store-lifecycle?
+                                  (not (sha/shared-store-lifecycle?
                                          published-store
                                          store))
                                   (not (store-closed? published-store)))
                          (close-store published-store))
                        (when (and (some? store)
                                   (not (identical? published-store store))
-                                  (not (shared-store-lifecycle?
+                                  (not (sha/shared-store-lifecycle?
                                          store
                                          published-store))
                                   (not (store-closed? store)))
@@ -1147,11 +707,11 @@
                              runtime-store
                              store)
                            published-store
-                           (dha/recover-ha-local-store-if-needed
+                           (store/recover-ha-local-store-if-needed
                             published-store)
                            ha-runtime-opts
-                           (resolved-ha-runtime-opts
-                            (.-root server)
+                           (sha/resolved-ha-runtime-opts
+                            ha (.-root server)
                             db-name
                             published-store
                             m
@@ -1163,7 +723,7 @@
                            replica-opts (or (replica/normalized-opts
                                               explicit-ha-runtime-opts)
                                             (replica/normalized-opts
-                                              (store-open-opts
+                                              (sync/store-open-opts
                                                published-store))
                                             (replica/normalized-opts
                                               runtime-opts))
@@ -1208,21 +768,22 @@
                                                    published-store
                                                    runtime-opts)))]
                        (if activate-runtime?
-                         (ensure-ha-runtime
-                           (.-root server)
+                         (sha/ensure-ha-runtime
+                           ha (.-root server)
                            db-name
                            next-m
                            published-store
                            explicit-ha-runtime-opts)
                          next-m))))
-                 (when (and (not (shared-store-lifecycle?
+                 (when (and (not (sha/shared-store-lifecycle?
                                   @published-store-v
                                   store))
                             (not (store-closed? store)))
                    (close-store store))
-                 (ensure-ha-renew-loop server db-name)
-                 (ensure-ha-follower-sync-loop server db-name)
-                 (ensure-replica-sync-loop server db-name)
+                 (sha/ensure-ha-renew-loop ha-deps server db-name)
+                 (sha/ensure-ha-follower-sync-loop ha-deps server db-name)
+                 (sync/ensure-replica-sync-loop
+                   (replica-context server db-name))
                  @published-store-v
                  (catch Throwable t
                    (close-unpublished-store!)
@@ -1253,7 +814,7 @@
           ;; HA replay and promotion mutate the shared store outside normal
           ;; transaction wrappers. Rebuild the view even on followers without
           ;; a live authority object so reads cannot retain pre-replay data.
-          (db/refresh-cache store)
+          (cache/refresh-cache store)
           (new-runtime-db store (current-runtime-opts m))))
       (:dt-db m))))
 
@@ -1272,74 +833,31 @@
       (let [{:keys [store dt-db index] :as m} (get (.-dbs server) db-name)]
         (try
           (resources/close-all!
-            [#(stop-replica-sync-loop m)
-             #(stop-ha-renew-loop m)
-             #(stop-ha-follower-sync-loop m)
-             #(stop-ha-authority db-name m)
+            [#(sync/stop-replica-sync-loop m)
+             #(sha/stop-ha-renew-loop m)
+             #(sha/stop-ha-follower-sync-loop m)
+             #(sha/stop-ha-authority db-name m)
              #(when index (i/close-vecs index))
              #(if dt-db (db/close-db dt-db) (when store (close-store store)))])
           (finally (.remove ^Map (.-dbs server) db-name)))))))
 
-(defn- update-cached-role
-  [^Server server target-username]
-  (sess/update-cached-role session-deps server target-username))
-
-(defn- disconnect-client*
-  [^Server server client-id]
-  (sess/disconnect-client* session-deps server client-id))
-
-(defn- disconnect-user
-  [^Server server tgt-username]
-  (sess/disconnect-user session-deps server tgt-username))
-
-(defn- update-cached-permission
-  [^Server server target-role]
-  (sess/update-cached-permission session-deps server target-role))
-
 ;; networking
-
-(defn- write-message
-  "write a message to channel, auto grow the buffer"
-  [^SelectionKey skey msg]
-  (connection/write-message! skey msg))
 
 (declare new-connection-context)
 
-(defn- ^:redef handle-accept
+(defn- server-dispatch [^Server server]
+  (get (.-execution server) :dispatch-deps dispatch-deps))
+
+(defn- handle-accept
   [^Server server ^SelectionKey skey]
   (let [{:keys [connections connection-keys connection-threads
                 connection-limits]}
-        (.-execution server)]
+        (.-execution server)
+        dispatch (server-dispatch server)]
     (connection/accept! skey connections connection-keys connection-threads
                         connection-limits
-                        #(sdisp/handle-read dispatch-deps server %)
+                        #(sdisp/handle-read dispatch server %)
                         #(new-connection-context server %))))
-
-(defn- copy-in
-  "Continuously read batched data from the client"
-  [^Server server ^SelectionKey skey]
-  (scopy/copy-in copy-deps server skey))
-
-(defn- copy-out
-  "Continiously write data out to client in batches"
-  ([^SelectionKey skey data batch-size]
-   (copy-out skey data batch-size nil nil))
-  ([^SelectionKey skey data batch-size copy-meta]
-   (copy-out skey data batch-size copy-meta nil))
-  ([^SelectionKey skey data batch-size copy-meta response-meta]
-   (scopy/copy-out copy-deps skey data batch-size copy-meta response-meta)))
-
-(defn- copy-file-out
-  "Stream a copied LMDB file to client as raw binary chunks with checksum."
-  [^SelectionKey skey path copy-meta]
-  (scopy/copy-file-out copy-deps skey path copy-meta))
-
-(defn- cleanup-copy-tmp-dir!
-  [tf]
-  (scopy/cleanup-copy-tmp-dir! tf))
-
-(def ^:private ^:redef copy-server-file-out!
-  copy-file-out)
 
 (defn- copy-options
   [^Server server]
@@ -1365,16 +883,12 @@
   (let [ch ^SocketChannel (.channel skey)]
     (.toString (.getAddress ^InetSocketAddress (.getRemoteAddress ch)))))
 
-(defn- close-conn
-  [skey]
-  (connection/close! skey))
-
 (defn ^:no-doc cancel-connection!
   "Cancel the connection identified by its ID. Its owning thread aborts any
   native transaction before leaving the server's thread registry."
   [^Server server connection-id]
   (when-let [key (get (:connection-keys (.-execution server)) connection-id)]
-    (close-conn key)))
+    (connection/close! key)))
 
 (defn- log-ha-loop-crash!
   [loop-name db-name t]
@@ -1387,23 +901,14 @@
     (log/warn loop-name details)
     (log/debug t (str loop-name " stack trace") {:db-name db-name})))
 
-(defn- handle-message-error!
-  [^SelectionKey skey e]
-  (sdisp/handle-message-error! dispatch-deps skey e))
-
 (defmacro wrap-error
   [& body]
   `(try
      ~@body
      (catch Exception ~'e
-       (handle-message-error! ~'skey ~'e))))
+       (sdisp/handle-message-error! dispatch-deps ~'skey ~'e))))
 
 ;; db
-
-(defn- db-dir
-  "translate from db-name to server db path"
-  [root db-name]
-  (str root u/+separator+ (u/hexify-string db-name)))
 
 (defn- needs-migration? [root db-name]
   (cpp/needs-migration? (db-dir root db-name)))
@@ -1430,10 +935,11 @@
 (defn- detach-client-store!
   [^Server server ^SelectionKey skey db-name]
   (let [{:keys [client-id]} @(.attachment skey)]
-    (update-client server client-id
-                   #(-> %
-                        (update :stores dissoc db-name)
-                        (update :dt-dbs disj db-name)))))
+    (sess/update-client
+      session-deps server client-id
+      #(-> %
+           (update :stores dissoc db-name)
+           (update :dt-dbs disj db-name)))))
 
 (defn- db-store
   [^Server server ^SelectionKey skey db-name]
@@ -1469,14 +975,6 @@
       (raise "LMDB store not found"
                {:type :reopen :db-name db-name :db-type "kv"})))
 
-(defn- store-closed?
-  [store]
-  (cond
-    (nil? store)             true
-    (instance? IStore store) (i/closed? store)
-    (instance? ILMDB store)  (i/closed-kv? store)
-    :else                    (raise "Unknown store type" {})))
-
 (defn- store-in-use?
   [[db-name store]]
   (when-not (store-closed? store) db-name))
@@ -1487,28 +985,6 @@
     (not (store-closed? store))))
 
 (defn- in-use-dbs [server] (keep store-in-use? (get-stores server)))
-
-(defmacro normal-dt-store-handler
-  "Handle request to Datalog store that needs no copy-in or copy-out"
-  [f]
-  `(write-message
-     ~'skey
-     {:type   :command-complete
-      :result (apply
-                ~(symbol "datalevin.interface" (str f))
-                (store ~'server ~'skey (nth ~'args 0) ~'writing?)
-                (rest ~'args))}))
-
-(defmacro normal-kv-store-handler
-  "Handle request to key-value store that needs no copy-in or copy-out"
-  [f]
-  `(write-message
-     ~'skey
-     {:type   :command-complete
-      :result (apply
-                ~(symbol "datalevin.interface" (str f))
-                (lmdb ~'server ~'skey (nth ~'args 0) ~'writing?)
-                (rest ~'args))}))
 
 (defn- search-engine*
   [^Server server ^SelectionKey skey db-name]
@@ -1535,116 +1011,6 @@
       (raise "Vector index not found"
                {:type :reopen :db-name db-name :db-type "index"})))
 
-(defn- open-store
-  [root db-name dbis datalog?]
-  (let [dir (db-dir root db-name)]
-    (if datalog?
-      (do
-        (dha/recover-ha-local-store-dir-if-needed! dir)
-        (open-owned-store dir nil nil))
-      (resources/with-acquired
-        (fn [own!]
-          (let [lmdb (own! (open-owned-kv dir {}) i/close-kv)]
-            (ensure-ha-client-op-dbi-open! lmdb)
-            (doseq [dbi dbis :when (i/dbi-opts lmdb dbi)]
-              (i/get-dbi lmdb dbi false))
-            lmdb))))))
-
-(defn- reusable-open-store
-  [store schema opts]
-  (cond
-    (instance? Store store)
-    (when-not (i/closed? store)
-      (let [lmdb (kv/raw-lmdb (.-lmdb ^Store store))]
-        (if (and (nil? (i/get-value lmdb c/meta :last-modified :attr :long))
-                 (empty? (i/get-range lmdb c/schema [:all] :attr :data)))
-          ;; `conn/clear` can wipe DBIs via a raw KV handle while the server
-          ;; still holds an open Datalog Store. Reopen from disk so runtime
-          ;; schema/meta state matches the cleared LMDB contents.
-          (let [env-dir (i/dir store)]
-            (close-store store)
-            (dha/recover-ha-local-store-dir-if-needed! env-dir)
-            (open-owned-store env-dir schema opts))
-          (do
-            ;; Preserve the legacy remote open-with-schema behavior for plain
-            ;; stores, but never synthesize follower-local schema rows on HA
-            ;; databases.
-            (when (and schema
-                       (nil? (:ha-mode (i/opts store))))
-              (i/set-schema store schema))
-            store))))
-
-    (some? store)
-    (when-not (i/closed-kv? store)
-      (ensure-ha-client-op-dbi-open! store)
-      store)
-
-    :else
-    nil))
-
-(defn- effective-db-type
-  [^Server server db-name requested-db-type]
-  (or (some-> (pull-db (.-sys-conn server) db-name)
-              :database/type)
-      requested-db-type))
-
-(defn- activate-runtime-on-open?
-  [requested-db-type actual-db-type]
-  (not (and (= requested-db-type c/kv-type)
-            (= actual-db-type c/dl-type))))
-
-(defn- reusable-store-for-db-type
-  [store schema opts db-type]
-  (case db-type
-    :datalog
-    (when (instance? Store store)
-      (reusable-open-store store schema opts))
-
-    (reusable-open-store store schema opts)))
-
-(defn- multiple-lmdb-open-error?
-  [e]
-  (s/includes? (or (ex-message e) "")
-               "Please do not open multiple LMDB connections"))
-
-(defn- await-reusable-store
-  [^Server server db-name schema opts db-type]
-  (loop [attempts 40]
-    (if-let [store (some-> (get-store server db-name)
-                           (reusable-store-for-db-type schema opts db-type))]
-      store
-      (when (pos? attempts)
-        (Thread/sleep (long 25))
-        (recur (dec attempts))))))
-
-(declare apply-assoc-opts!)
-
-(defn- reopen-store-options!
-  [^Server server db-name permissions store opts]
-  (let [visible-opts (fn [opts]
-                       (cond-> (-> opts store-opts/store-visible-opts
-                                   c/canonicalize-wal-opts)
-                         (map? (:ha-control-plane opts))
-                         (update :ha-control-plane dissoc :local-peer-id
-                                 :raft-dir)))
-        current      (visible-opts (i/opts store))
-        mutations    (into {}
-                           (remove (fn [[k v]]
-                                     (and (contains? current k)
-                                          (= (get current k) v))))
-                           ;; The client adds :db-name to every non-nil option
-                           ;; map, including maps containing only client opts.
-                           ;; A cached open must retain the store's identity.
-                           (dissoc (visible-opts opts) :db-name))]
-    (when (seq mutations)
-      (when-not (has-permission? ::alter ::database
-                                 (db-eid (.-sys-conn server) db-name)
-                                 permissions)
-        (raise "Don't have permission to alter database options while reopening"
-               {:db-name db-name :options (vec (keys mutations))}))
-      (apply-assoc-opts! server db-name store false mutations))
-    (get-store server db-name)))
-
 (defn- db-open-lock
   [^Server server db-name]
   (let [^ConcurrentHashMap locks (:db-open-locks (.-execution server))]
@@ -1661,37 +1027,13 @@
             (update-db server db-name #(assoc % :ha-write-admission-lock lock))
             lock)))))
 
-(defn- check-maintenance-identity!
-  [db-name catalog {:keys [expected-db-id expected-db-type existing-only?]
-                    :as message}]
-  (when (or existing-only? (contains? message :admin-required-capabilities)
-            (contains? message :expected-db-id)
-            (contains? message :expected-db-type))
-    (when-not (:db/id catalog)
-      (raise "Maintenance database does not exist"
-             {:error :admin/database-not-found :db-name db-name}))
-    (when-not (and (integer? expected-db-id)
-                   (#{:datalog :key-value} expected-db-type)
-                   (= expected-db-id (:db/id catalog))
-                   (= expected-db-type (:database/type catalog)))
-      (raise "Database identity changed before maintenance"
-             {:error :admin/identity-mismatch :db-name db-name
-              :expected {:db-id expected-db-id :db-type expected-db-type}
-              :actual {:db-id (:db/id catalog)
-                       :db-type (:database/type catalog)}}))))
-
-(defn- check-read-only-open-schema! [store requested]
-  (let [installed (i/schema store)
-        effective (store-schema/prepare-schema-update installed requested)]
-    (when (store-schema/schema-update-required? installed effective)
-      (raise "Don't have permission to alter the database schema" {}))))
+(declare store-open-deps)
 
 (defn- open-server-store
   "Open a store. NB. stores are left open"
   [^Server server ^SelectionKey skey
-   {:keys [db-name schema opts return-db-info? respond? existing-only?
-           ha-peer-open?] :as message
-    :or   {respond? true}} requested-db-type]
+   {:keys [db-name opts existing-only? ha-peer-open?] :as message}
+   requested-db-type]
   (wrap-error
     (let [{:keys [client-id]} @(.attachment skey)
           {:keys [username
@@ -1708,214 +1050,27 @@
       (wrap-permission
           (if (or existing-db? existing-only? ha-peer-open?) ::view ::create)
           ::database
-          (when existing-db? (db-eid sys-conn db-name))
+          (when existing-db? (auth/db-eid sys-conn db-name))
           "Don't have permission to open database"
         (when existing-only?
-          (check-maintenance-identity! db-name (auth/pull-db sys-conn db-name)
-                                       message))
+          (open/check-maintenance-identity!
+            db-name (auth/pull-db sys-conn db-name) message))
         (require-control-for-privileged-server-options! permissions opts)
         (locking (db-open-lock server db-name)
-          (with-db-runtime-store-swap
-            server
-            db-name
-            (fn []
-              (let [existing-db-now? (db-exists? server db-name)
-                    _
-                    (when
-                      (and
-                        ha-peer-open?
-                        (not
-                          (and
-                            existing-db-now?
-                            (db-eid sys-conn db-name))))
-                      (raise
-                        "HA peer database has not been provisioned"
-                        {:error   :ha/peer-database-not-found
-                         :db-name db-name}))
-                    _
-                    (when existing-only?
-                      (when-not
-                        (auth/has-permission?
-                          ::view
-                          ::database
-                          (db-eid sys-conn db-name)
-                          (:permissions
-                            (get-client
-                              server
-                              client-id)))
-                        (raise
-                          "Don't have permission to open the maintenance "
-                          "database"
-                          {:error   :admin/permission-denied
-                           :db-name db-name})))
-                    _
-                    (when guarded?
-                      (check-maintenance-identity!
-                        db-name
-                        (auth/pull-db sys-conn db-name)
-                        message))
-                    dir              (db-dir (.-root server) db-name)
-                    open-opts
-                    opts
-                    opts             (replica/local-open-opts open-opts)
-                    check-schema?
-                    (and
-                      existing-db-now?
-                      (some? schema)
-                      (not
-                        (has-permission?
-                          ::alter
-                          ::database
-                          (db-eid sys-conn db-name)
-                          (:permissions
-                            (get-client
-                              server
-                              client-id)))))
-                    open-schema
-                    (when-not check-schema? schema)
-                    bootstrap-meta
-                    (when
-                      (and
-                        (replica/enabled? open-opts)
-                        (not existing-db-now?))
-                      (replica/bootstrap-copy-if-needed!
-                        db-name
-                        dir
-                        open-opts))
-                    runtime-open-opts
-                    (cond-> open-opts
-                      bootstrap-meta
-                      (assoc :replica/bootstrap-meta bootstrap-meta))
-                    db-type
-                    (effective-db-type
-                      server
-                      db-name
-                      requested-db-type)
-                    _
-                    (when
-                      (and
-                        (= requested-db-type c/dl-type)
-                        (not= db-type c/dl-type))
-                      (raise
-                        "Datalog open requires a Datalog database"
-                        {:error    :db/type-mismatch
-                         :db-name  db-name
-                         :expected c/dl-type
-                         :actual   db-type}))
-                    activate-runtime?
-                    (activate-runtime-on-open?
-                      requested-db-type
-                      db-type)
-                    store
-                    (or
-                      (some->
-                        (get-store server db-name)
-                        (reusable-store-for-db-type
-                          open-schema
-                          opts
-                          db-type))
-                      (try
-                        (case db-type
-                          :datalog
-                          (do
-                            (dha/recover-ha-local-store-dir-if-needed!
-                              dir)
-                            (open-owned-store dir open-schema opts))
-
-                          :key-value
-                          (ensure-ha-client-op-dbi-open!
-                            (open-owned-kv dir opts)))
-                        (catch Exception e
-                          (if (multiple-lmdb-open-error? e)
-                            (or
-                              (await-reusable-store
-                                server
-                                db-name
-                                open-schema
-                                opts
-                                db-type)
-                              (throw e))
-                            (throw e)))))
-                    store
-                    (if
-                      (and
-                        (= requested-db-type c/dl-type)
-                        (instance? Store store)
-                        (identical?
-                          store
-                          (get-store server db-name)))
-                      (reopen-store-options!
-                        server
-                        db-name
-                        permissions
-                        store
-                        opts)
-                      store)
-                    store
-                    (try
-                      (when
-                        (and
-                          check-schema?
-                          (instance? Store store))
-                        (check-read-only-open-schema!
-                          store
-                          schema))
-                      (add-store
-                        server
-                        db-name
-                        store
-                        activate-runtime?
-                        runtime-open-opts)
-                      (catch Throwable t
-                        (when
-                          (and
-                            (some? store)
-                            (not (store-closed? store)))
-                          (close-store store))
-                        (throw t)))
-                    datalog?         (instance? Store store)
-                    consensus-ha?
-                    (and
-                      datalog?
-                      (some?
-                        (*consensus-ha-opts-fn* store)))]
-                (when guarded?
-                  (check-maintenance-identity!
-                    db-name (auth/pull-db sys-conn db-name) message))
-                (update-client server client-id
-                               #(cond-> %
-                                  true     (update :stores assoc db-name
-                                                   {:datalog? datalog?
-                                                    :dbis     #{}
-                                                    :consensus-ha?
-                                                      consensus-ha?})
-                                  (and datalog?
-                                       activate-runtime?)
-                                  (update :dt-dbs conj db-name)))
-                (when-not existing-db-now?
-                  (transact-new-db sys-conn username db-type db-name)
-                  (update-client server client-id
-                                 #(assoc % :permissions
-                                         (user-permissions sys-conn username))))
-                (let [db-info (when (and return-db-info?
-                                         datalog?)
-                                (let [{:keys [schema revision]}
-                                      (i/schema-snapshot store)]
-                                  (assoc (fresh-runtime-db-info store)
-                                         :opts (i/opts store)
-                                         :schema schema
-                                         :schema-revision revision)))]
-                  (when respond?
-                    (write-message skey
-                                   (cond-> {:type :command-complete}
-                                     db-info (assoc :result db-info))))
-                  db-info)))))))))
+          (open/open-authorized!
+            store-open-deps server skey message requested-db-type
+            {:db-name      db-name
+             :client-id    client-id
+             :username     username
+             :permissions  permissions
+             :existing-db? existing-db?
+             :guarded?     guarded?}))))))
 
 (def ^:private default-password-env-var "DATALEVIN_DEFAULT_PASSWORD")
 
 (def ^:private default-bind-host "127.0.0.1")
 
-(defn- ^:redef default-password-env-set?
+(defn- default-password-env-set?
   []
   (some? (u/env default-password-env-var)))
 
@@ -1951,17 +1106,18 @@
   (resources/with-acquired
     (fn [own!]
       (let [dir      (str root u/+separator+ c/system-dir)
-            store    (own! (open-owned-store dir server-schema nil) i/close)
+            store    (own! (open-owned-store dir auth/server-schema nil)
+                           i/close)
             sys-conn (own! (d/conn-from-db (db/new-db store)) d/close)]
         (when (= 0 (i/datom-count (.-store ^DB (d/db sys-conn)) c/eav))
-          (let [s   (salt)
-                h   (password-hashing password s)
+          (let [s   (auth/salt)
+                h   (auth/password-hashing password s)
                 txs [{:db/id        -1
                       :user/name    c/default-username
                       :user/pw-hash h
                       :user/pw-salt s}
                      {:db/id    -2
-                      :role/key (user-role-key c/default-username)}
+                      :role/key (auth/user-role-key c/default-username)}
                      {:db/id          -3
                       :user-role/user -1
                       :user-role/role -2}
@@ -1974,74 +1130,10 @@
             (d/transact! sys-conn txs)))
         sys-conn))))
 
-(defn- load-sessions
-  [sys-conn]
-  (sess/load-sessions sys-conn))
-
-(defn- reopen-dbs
-  [root clients ^ConcurrentHashMap dbs migration-threads]
-  (sess/reopen-dbs session-deps root clients dbs migration-threads))
-
-(defn- authenticate
-  [^Server server ^SelectionKey skey {:keys [username password]}]
-  (sess/authenticate session-deps server skey
-                     {:username username :password password}))
-
-(defn- client-display
-  [^Server server [client-id m]]
-  (sess/client-display session-deps server [client-id m]))
-
-
 ;; Server-owned option-mutation helpers used by extracted message handlers.
 
-(declare cleanup-assoc-opt-rollback-backup!)
-
-(defn- prepare-assoc-opt-rollback-backup!
-  [^Server server db-name store k]
-  (let [ks (if (sequential? k) k [k])]
-    (when (and (instance? Store store)
-               (or (some ha-runtime-option-key-set ks)
-                   (some? (resolved-ha-runtime-opts (.-root server)
-                                                    db-name
-                                                    store))))
-      (let [current-state   (get (.-dbs server) db-name)
-            runtime-ha-opts (resolved-ha-runtime-opts
-                             (.-root server)
-                             db-name
-                             store
-                             current-state)]
-        {:ha-runtime-opts runtime-ha-opts}))))
-
-(defn- reject-unsafe-live-ha-option-mutation!
-  [^Server server db-name store k old-opts new-opts]
-  (when (and (= k :ha-members)
-             (not= old-opts new-opts)
-             (instance? Store store)
-             (some? (resolved-ha-runtime-opts
-                     (.-root server)
-                     db-name
-                     store
-                     (get (.-dbs server) db-name))))
-    (raise "Option :ha-members cannot be changed via assoc-opt on a live "
-           "consensus HA database"
-             {:error :ha/unsafe-live-option-mutation
-              :db-name db-name
-              :option k})))
-
-(defn- reject-unsafe-live-ha-option-mutations!
-  [^Server server db-name store ks old-opts new-opts]
-  (doseq [k ks]
-    (reject-unsafe-live-ha-option-mutation!
-     server db-name store k old-opts new-opts)))
-
-(defn- cleanup-assoc-opt-rollback-backup!
-  [{:keys [backup-root]}]
-  (when (and (string? backup-root)
-             (u/file-exists backup-root))
-    (u/delete-files backup-root)))
-
 (defn- rollback-assoc-opt!
-  [^Server server db-name store old-opts k rollback-backup]
+  [^Server server db-name store old-opts ks ha-runtime-opts]
   (when (and (instance? Store store)
              old-opts
              (not= old-opts (i/opts store)))
@@ -2055,97 +1147,45 @@
         (add-store server db-name
                    (open-owned-store env-dir schema old-opts)
                    true
-                   (:ha-runtime-opts rollback-backup)))
+                   ha-runtime-opts))
       (catch Throwable rollback-t
         (log/error rollback-t
                    "Failed to roll back store option mutation"
                    {:db-name db-name
-                    :option k}))
-      (finally
-        (cleanup-assoc-opt-rollback-backup! rollback-backup)))))
-
-(defn- apply-store-option-mutations
-  [opts kvs]
-  (reduce-kv
-   (fn [m k v]
-     (let [k' (c/canonical-wal-option-key k)]
-       (-> m
-           (dissoc k)
-           (assoc k' v))))
-   opts
-   kvs))
-
-(defn- apply-assoc-opt!
-  [^Server server db-name store writing? k v]
-  (let [old-opts (when (instance? IStore store)
-                   (i/opts store))
-        k'       (c/canonical-wal-option-key k)
-        new-opts (when old-opts
-                   (-> old-opts
-                       (dissoc k)
-                       (assoc k' v)))]
-    (if (and old-opts
-             (= old-opts new-opts))
-      old-opts
-      (let [rollback-backup (when-not writing?
-                              (prepare-assoc-opt-rollback-backup!
-                               server db-name store k'))]
-        (try
-          (when-not writing?
-            (reject-unsafe-live-ha-option-mutation!
-             server db-name store k' old-opts new-opts))
-          (let [result (i/assoc-opt store k' v)]
-            ;; For direct mutations, make runtime restart part of the same
-            ;; logical operation as the store option change.
-            (when-not writing?
-              (add-store server db-name store true))
-            result)
-          (catch Throwable t
-            (when-not writing?
-              (rollback-assoc-opt! server
-                                   db-name
-                                   store
-                                   old-opts
-                                   k'
-                                   rollback-backup))
-            (throw t))
-          (finally
-            (when-not writing?
-              (cleanup-assoc-opt-rollback-backup! rollback-backup))))))))
+                    :option ks})))))
 
 (defn- apply-assoc-opts!
   [^Server server db-name store writing? kvs]
-  (let [old-opts (when (instance? IStore store)
-                   (i/opts store))
-        ks       (mapv c/canonical-wal-option-key (keys kvs))
-        new-opts (when old-opts
-                   (apply-store-option-mutations old-opts kvs))]
-    (if (and old-opts
-             (= old-opts new-opts))
+  (let [old-opts (when (instance? IStore store) (i/opts store))
+        ks       (mapv c/canonical-wal-option-key (keys kvs))]
+    (cond
+      (and old-opts
+           (= old-opts (merge old-opts kvs)))
       old-opts
-      (let [rollback-backup (when-not writing?
-                              (prepare-assoc-opt-rollback-backup!
-                               server db-name store ks))]
+
+      writing?
+      (i/assoc-opts store kvs)
+
+      :else
+      ;; A direct mutation and its runtime restart must succeed together.
+      (let [ha-opts (when (instance? Store store)
+                      (sha/resolved-ha-runtime-opts
+                        ha-deps (.-root server) db-name store
+                        (get (.-dbs server) db-name)))]
+        (when (and ha-opts
+                   (contains? kvs :ha-members))
+          (raise "Option :ha-members cannot be changed via assoc-opt on a live "
+                 "consensus HA database"
+                 {:error   :ha/unsafe-live-option-mutation
+                  :db-name db-name
+                  :option  :ha-members}))
         (try
-          (when-not writing?
-            (reject-unsafe-live-ha-option-mutations!
-             server db-name store ks old-opts new-opts))
           (let [result (i/assoc-opts store kvs)]
-            (when-not writing?
-              (add-store server db-name store true))
+            (add-store server db-name store true)
             result)
           (catch Throwable t
-            (when-not writing?
-              (rollback-assoc-opt! server
-                                   db-name
-                                   store
-                                   old-opts
-                                   ks
-                                   rollback-backup))
-            (throw t))
-          (finally
-            (when-not writing?
-              (cleanup-assoc-opt-rollback-backup! rollback-backup))))))))
+            (rollback-assoc-opt! server db-name store old-opts ks ha-opts)
+            (throw t)))))))
 
 (defn- get-lock
   [^Server server db-name]
@@ -2174,13 +1214,8 @@
     (if (and db-name
              (.containsKey ^ConcurrentHashMap dbs db-name))
       (let [^ReentrantReadWriteLock lock (get-runtime-access-lock
-                                           server db-name)
-            read-lock                    (.readLock lock)]
-        (.lock read-lock)
-        (try
-          (f)
-          (finally
-            (.unlock read-lock))))
+                                           server db-name)]
+        (u/with-lock (.readLock lock) (f)))
       (f))))
 
 (defn with-db-runtime-store-read-access-timeout
@@ -2207,28 +1242,15 @@
           timeout-value))
       (f))))
 
-(defn- message-runtime-db-name
-  [{:keys [args db-name]}]
-  (when-let [db-name (or db-name (nth args 0 nil))]
-    (if (string? db-name)
-      (u/lisp-case db-name)
-      db-name)))
-
 (defn- with-db-runtime-read-access
   [^Server server message f]
-  (with-db-runtime-store-read-access server (message-runtime-db-name message)
-                                     f))
+  (with-db-runtime-store-read-access server (sdisp/message-db-name message) f))
 
 (defn- with-db-runtime-store-swap
   [^Server server db-name f]
   (if db-name
-    (let [^ReentrantReadWriteLock lock (get-runtime-access-lock server db-name)
-          write-lock                   (.writeLock lock)]
-      (.lock write-lock)
-      (try
-        (f)
-        (finally
-          (.unlock write-lock))))
+    (let [^ReentrantReadWriteLock lock (get-runtime-access-lock server db-name)]
+      (u/with-lock (.writeLock lock) (f)))
     (f)))
 
 (defn- with-db-lifecycle-access
@@ -2272,7 +1294,7 @@
               (vreset! acquired? true)
               (try
                 (when-let [catalog (authorized-catalog)]
-                  (check-maintenance-identity! db-name catalog message)
+                  (open/check-maintenance-identity! db-name catalog message)
                   (or (get-store server db-name)
                       (raise "Maintenance database is closed"
                              {:type :reopen :db-name db-name
@@ -2295,18 +1317,6 @@
         (raise "LMDB store not found"
                  {:type :reopen :db-name db-name :db-type "kv"}))))
 
-(declare dispatch-message)
- (declare trace-remote-tx!)
-
-(defn- dispatch-message-with-ha-write-admission
-  [^Server server ^SelectionKey skey message]
-  (sdisp/dispatch-message-with-ha-write-admission
-   dispatch-deps server skey message))
-
-(defn- with-index-write-admission
-  [server message f]
-  (sdisp/with-index-write-admission dispatch-deps server message f))
-
 (defprotocol IRunner
   "The connection thread owns its explicit native transaction."
   (new-message [this skey message])
@@ -2319,7 +1329,8 @@
     (when-not (identical? thread (Thread/currentThread))
       (raise "Transaction must execute on its owning connection" {}))
     (try
-      (dispatch-message-with-ha-write-admission server request-key message)
+      (sdisp/dispatch-message-with-ha-write-admission
+        (server-dispatch server) server request-key message)
       (catch Exception e
         (cleanup-abandoned-transaction! server (first (:args message)) this)
         (halt-run this)
@@ -2337,7 +1348,7 @@
       ;; Closing/interrupting wakes a blocked read or handler. Native cleanup
       ;; belongs to the connection thread's finally, never to the cancelling
       ;; one.
-      (close-conn skey))))
+      (connection/close! skey))))
 
 (defn- acquire-transaction-slot!
   [^Server server]
@@ -2411,10 +1422,7 @@
     (abort-run runner
                #(cleanup-abandoned-transaction! server db-name runner))))
 
-;; Named accessors and late-bound wrappers backing the dependency maps
-;; below. Naming them (instead of using inline closures or captured
-;; function values) lets every entry be a Var, so redefining an
-;; underlying function is observed through the map at call time.
+;; Server state accessed by the request, session, and HA subsystems.
 (defn- server-dbs [^Server server] (.-dbs server))
 (defn- server-root [^Server server] (.-root server))
 (defn- server-sys-conn [^Server server] (.-sys-conn server))
@@ -2422,122 +1430,50 @@
 (defn- server-connection-keys [^Server server]
   (vals (:connection-keys (.-execution server))))
 (defn- server-idle-timeout [^Server server] (.-idle-timeout server))
-(defn- server-background-executor [^Server server]
-  (:background (.-execution server)))
 (defn- transaction-lock-timeout-ms [^Server server]
   (:lock-timeout-ms (.-execution server)))
 (defn- server-running [^Server server] (.-running server))
 (defn- server-db-state [^Server server db-name]
   (get (.-dbs server) db-name))
 
-(defn- deps-consensus-ha-opts [store] (*consensus-ha-opts-fn* store))
-(defn- deps-ensure-udf-readiness-state [m]
-  (*ensure-udf-readiness-state-fn* m))
-(defn- deps-start-ha-authority [db-name ha-opts]
-  (*start-ha-authority-fn* db-name ha-opts))
-(defn- deps-stop-ha-authority [db-name m] (*stop-ha-authority-fn* db-name m))
-(defn- deps-stop-ha-renew-loop [m] (*stop-ha-renew-loop-fn* m))
-(defn- deps-stop-ha-follower-sync-loop [m]
-  (*stop-ha-follower-sync-loop-fn* m))
-(defn- deps-ensure-ha-runtime [root db-name m store]
-  (ensure-ha-runtime root db-name m store))
 (defn- deps-now-ms [] (System/currentTimeMillis))
 
-(def ^:private handler-deps
-  (sdeps/validate
-    ::handler-deps
-    sh/handler-deps-contract
-    {:add-store #'add-store
-     :apply-assoc-opt! #'apply-assoc-opt!
-     :apply-assoc-opts! #'apply-assoc-opts!
-     :authenticate #'authenticate
-     :cleanup-copy-tmp-dir! #'cleanup-copy-tmp-dir!
-     :client-display #'client-display
-     :copy-in #'copy-in
-     :copy-out #'copy-out
-     :copy-options #'copy-options
-     :copy-server-file-out! #'copy-server-file-out!
-     :current-runtime-opts #'current-runtime-opts
-     :db-dir #'db-dir
-     :db-exists? #'db-exists?
-     :db-in-use? #'db-in-use?
-     :db-state #'server-db-state
-     :db-store #'db-store
-     :dbs #'server-dbs
-     :detach-client-store! #'detach-client-store!
-     :disconnect-client* #'disconnect-client*
-     :disconnect-user #'disconnect-user
-     :get-client #'get-client
-     :get-db #'get-db
-     :get-kv-store #'get-kv-store
-     :get-lock #'get-lock
-     :get-store #'get-store
-     :halt-run #'halt-run
-     :in-use-dbs #'in-use-dbs
-     :lmdb #'lmdb
-     :new-runtime-db #'new-runtime-db
-     :open-server-store #'open-server-store
-     :open-write-txn-with-retry #'open-write-txn-with-retry
-     :remove-client #'remove-client
-     :remove-store #'remove-store
-     :root #'server-root
-     :acquire-transaction-slot! #'acquire-transaction-slot!
-     :search-engine #'search-engine
-     :store #'store
-     :store->db-name #'store->db-name
-     :store-closed? #'store-closed?
-     :sys-conn #'server-sys-conn
-     :update-cached-permission #'update-cached-permission
-     :update-cached-role #'update-cached-role
-     :update-client #'update-client
-     :update-db #'update-db
-     :vector-index #'vector-index
-     :with-db-lifecycle-access #'with-db-lifecycle-access
-     :with-db-lifecycle-write-access #'with-db-lifecycle-write-access
-     :with-maintenance-source #'with-maintenance-source
-     :with-db-runtime-store-read-access #'with-db-runtime-store-read-access
-     :with-index-write-admission #'with-index-write-admission
-     :write-message #'write-message
-     :write-txn-runner #'write-txn-runner
-     :transaction-lock-timeout-ms #'transaction-lock-timeout-ms
-     :clients #'server-clients}
-    {:strict? true}))
+(declare handler-deps)
 
 (defn- native-request-reader
-  ([server skey message]
-   (native-request-reader handler-deps server skey message))
-  ([deps ^Server server ^SelectionKey skey {:keys [args writing?] :as message}]
-   (let [context
-         (delay
-           (let [db-name               (first args)
-                 {:keys [client-id]}   @(.attachment skey)
-                 {:keys [permissions]} ((:get-client deps) server client-id)
-                 action
-                 (if (dha/ha-write-message? message) ::alter ::view)]
-             (when-not (and (string? db-name)
-                            permissions
-                            (has-permission? action ::database
-                                             (db-eid (.-sys-conn server)
-                                                     db-name)
-                                             permissions))
-               (raise "Don't have permission to decode native database values"
-                      {}))
-             ;; Resolving on the transaction runner observes pending
-             ;; registrations.
-             ((:lmdb deps) server skey db-name writing?)))
-         readers (volatile! {})]
-     (fn [type-name payload]
-       (let [type-name (keyword (subs type-name 1))
-             reader    (or (get @readers type-name)
-                           (let [r (:deserialize (custom/resolve-type
-                                                   @context type-name))]
-                             (vswap! readers assoc type-name r)
-                             r))]
-         (reader payload))))))
+  [deps ^Server server ^SelectionKey skey {:keys [args writing?] :as message}]
+  (let [context
+        (delay
+          (let [db-name               (first args)
+                {:keys [client-id]}   @(.attachment skey)
+                {:keys [permissions]} ((:get-client deps) server client-id)
+                action
+                (if (dha/ha-write-message? message) ::alter ::view)]
+            (when-not (and (string? db-name)
+                           permissions
+                           (auth/has-permission?
+                             action ::database
+                             (auth/db-eid (.-sys-conn server) db-name)
+                             permissions))
+              (raise "Don't have permission to decode native database values"
+                     {}))
+            ;; Resolving on the transaction runner observes pending
+            ;; registrations.
+            ((:lmdb deps) server skey db-name writing?)))
+        readers (volatile! {})]
+    (fn [type-name payload]
+      (let [type-name (keyword (subs type-name 1))
+            reader    (or (get @readers type-name)
+                          (let [r (:deserialize (custom/resolve-type
+                                                  @context type-name))]
+                            (vswap! readers assoc type-name r)
+                            r))]
+        (reader payload)))))
 
 (defn- new-connection-context
-  [server skey]
-  (context/create server skey handler-deps #'store-from-state #'db-from-state
+  [^Server server skey]
+  (context/create server skey (get (.-execution server) :handlers handler-deps)
+                  #'store-from-state #'db-from-state
                   (fn [store]
                     (if (instance? Store store) (.-lmdb ^Store store) store))))
 
@@ -2594,13 +1530,8 @@
                         (finally
                           (context/clear! (:context shared)))))
                     (catch Exception e
-                      (handle-message-error! skey e))))]))
+                      (sdisp/handle-message-error! dispatch-deps skey e))))]))
         sh/handler-map))
-
-(defn- execute
-  "Submit a long-lived replication task without consuming request workers."
-  [^Server server f]
-  (.execute ^ExecutorService (server-background-executor server) ^Runnable f))
 
 (defonce ^:private trace-remote-tx-cache* (atom nil))
 
@@ -2626,240 +1557,8 @@
       (apply println xs)
       (flush))))
 
-(defn- ^:redef handle-read
-  [^Server server ^SelectionKey skey]
-  (sdisp/handle-read dispatch-deps server skey))
-
-(defn- ^:redef remove-idle-sessions
-  [^Server server]
-  (sess/remove-idle-sessions session-deps server))
-
-(defn- ^:redef event-loop-backoff-ms
-  ^long [failures]
-  (min 5000 (bit-shift-left 100 (min 6 (dec (long failures))))))
-
-(defn- log-event-loop-error!
-  [phase e failures delay-ms]
-  (let [cause (or (ex-cause e) e)]
-    (log/warn "Server event loop operation failed"
-              {:phase phase :message (ex-message e)
-               :cause (ex-message cause) :error-class (.getName (class cause))
-               :consecutive-failures failures :retry-in-ms delay-ms})
-    (when (= 1 failures)
-      (log/warn e "Server operation failure" {:phase phase})))
-  (log/debug e "Server event loop failure" {:phase phase}))
-
-(defn- ^:redef wait-event-loop-retry!
-  [^Server server delay-ms]
-  ;; stop wakes this wait immediately, including at the maximum backoff.
-  (.await ^CountDownLatch (:event-loop-stop (.-execution server))
-          (long delay-ms) TimeUnit/MILLISECONDS))
-
-(defn- sweep-idle-sessions!
-  [server sweep-state]
-  (when (>= (System/nanoTime) (long (:next-ns @sweep-state)))
-    (let [failure  (try
-                     (remove-idle-sessions server)
-                     nil
-                     (catch InterruptedException e (throw e))
-                     (catch Exception e e))
-          failures (if failure (inc (long (:failures @sweep-state))) 0)
-          delay-ms (if failure (event-loop-backoff-ms failures) 1000)]
-      (vreset! sweep-state {:failures failures
-                           :next-ns (+ (System/nanoTime) (* 1000000 delay-ms))})
-      (when failure
-        (log-event-loop-error! :idle-sessions failure failures delay-ms)))))
-
-(defn- handle-selected-keys
-  [^Server server]
-  (let [^Selector selector (.-selector server)
-        ^Iterator iter     (.iterator (.selectedKeys selector))
-        accept-error       (volatile! nil)]
-    (while (.hasNext iter)
-      (let [^SelectionKey skey (.next iter)]
-        ;; Remove before invoking callbacks, even if a callback throws or
-        ;; cancels the key. A bad connection must not prevent the next one.
-        (.remove iter)
-        (try
-          (when (and (.isValid skey)
-                     (.isAcceptable skey))
-            (handle-accept server skey))
-          (when (and (.isValid skey)
-                     (.isReadable skey))
-            (handle-read server skey))
-          (catch ClosedSelectorException e (throw e))
-          (catch InterruptedException e (throw e))
-          (catch Exception e
-            (if (instance? ServerSocketChannel (.channel skey))
-              ;; Keep a usable listener and back off after serving other keys.
-              (vreset! accept-error e)
-              (do
-                (resources/close-suppressing!
-                  e #(cleanup-connection-transactions! server skey))
-                (resources/close-suppressing! e #(close-conn skey))
-                (log/warn "Closing failed client event"
-                          {:message (ex-message e)})))))))
-    (when-let [e @accept-error] (throw e))))
-
-(defn- event-loop
-  [^Server server]
-  (let [^Selector selector     (.-selector server)
-        ^AtomicBoolean running (.-running server)]
-    (loop [failures 0]
-      (when (.get running)
-        (let [failure
-              (try
-                (when (.isInterrupted (Thread/currentThread))
-                  (throw (InterruptedException.
-                           "Server event loop interrupted")))
-                (when-not (.isOpen selector) (throw (ClosedSelectorException.)))
-                (when-not (.isOpen ^ServerSocketChannel
-                                   (.-server-socket server))
-                  (raise "Server listener is closed"
-                         {:error :server/listener-closed}))
-                ;; Periodically detect listener closure even without traffic.
-                (.select selector 1000)
-                (when (.get running) (handle-selected-keys server))
-                nil
-                (catch Exception e
-                  (if (or (instance? ClosedSelectorException e)
-                          (instance? InterruptedException e)
-                          (not (.isOpen selector))
-                          (not (.isOpen ^ServerSocketChannel
-                                        (.-server-socket server))))
-                    (throw e)
-                    e)))]
-          (if failure
-            (let [failures (inc failures)
-                  delay-ms (event-loop-backoff-ms failures)]
-              (when (.get running)
-                (log-event-loop-error! :network failure failures delay-ms)
-                (wait-event-loop-retry! server delay-ms))
-              (recur failures))
-            (recur 0)))))))
-
-(defn- fail-server!
-  [^Server server t message]
-  (when (.compareAndSet ^AtomicBoolean (.-running server) true false)
-    (.countDown ^CountDownLatch (:event-loop-stop (.-execution server)))
-    (log/error t message)
-    ;; Cleanup must not await its own executor, or take the lifecycle monitor
-    ;; while a concurrent stop holds it and awaits that executor.
-    (.start (Thread.
-              ^Runnable #(try
-                           (stop server)
-                           (catch Throwable cleanup-error
-                             (log/error cleanup-error
-                                        "Server failure cleanup failed")))
-              (str "datalevin-server-shutdown-" (.-port server))))))
-
-(defn- run-session-maintenance!
-  [^Server server]
-  ;; Session persistence and per-client locks can block. They must never own
-  ;; the listener thread, even when a large batch expires after a quiet period.
-  (let [state (volatile! {:failures 0 :next-ns (System/nanoTime)})]
-    (try
-      (while (.get ^AtomicBoolean (.-running server))
-        (when (.isInterrupted (Thread/currentThread))
-          (throw (InterruptedException.
-                   "Server session maintenance interrupted")))
-        (sweep-idle-sessions! server state)
-        (.await ^CountDownLatch (:event-loop-stop (.-execution server))
-                (long (max 1 (inc (quot (- (long (:next-ns @state))
-                                          (System/nanoTime))
-                                       1000000))))
-                TimeUnit/MILLISECONDS))
-      (catch Throwable t
-        (fail-server! server
-                      t (clojure.core/str
-                          "Server session maintenance cannot continue; "
-                          "shutting down"))))))
-
-(defn- run-connection-maintenance!
-  [^Server server]
-  (let [{:keys [connection-keys connection-limits event-loop-stop]}
-        (.-execution server)
-        interval (max 1
-                      (min 100 (quot (min (long (:authentication-timeout-ms
-                                                  connection-limits))
-                                         (long
-                                           (:read-timeout-ms connection-limits))
-                                         (long (:write-timeout-ms
-                                                 connection-limits))) 4)))]
-    (try
-      (while (.get ^AtomicBoolean (.-running server))
-        (connection/expire! connection-keys)
-        (.await ^CountDownLatch event-loop-stop (long interval)
-                TimeUnit/MILLISECONDS))
-      (catch Throwable t
-        (when (.get ^AtomicBoolean (.-running server))
-          (fail-server!
-            server t "Server connection maintenance failed; shutting down"))))))
-
-(defn- run-event-loop!
-  [^Server server]
-  (try
-    (event-loop server)
-    (catch Throwable t
-      (fail-server! server t
-                    "Server event loop cannot continue; shutting down"))))
-
-(def ^:private session-deps
-  (sdeps/validate
-    ::session-deps
-    sess/session-deps-contract
-    {:sys-conn-fn #'server-sys-conn
-     :clients-fn #'server-clients
-     :connection-keys-fn #'server-connection-keys
-     :user-roles-fn #'user-roles
-     :user-permissions-fn #'user-permissions
-     :user-eid-fn #'user-eid
-     :perm-tgt-name-fn #'perm-tgt-name
-     :open-store-fn #'open-store
-     :needs-migration-fn #'needs-migration?
-     :close-store-fn #'close-store
-     :consensus-ha-opts-fn #'deps-consensus-ha-opts
-     :resolved-runtime-opts-fn #'resolved-runtime-opts
-     :ensure-ha-runtime-fn #'deps-ensure-ha-runtime
-     :new-runtime-db-fn #'new-runtime-db
-     :current-runtime-opts-fn #'current-runtime-opts
-     :pull-user-fn #'pull-user
-     :password-matches?-fn #'password-matches?
-     :get-ip-fn #'get-ip
-     :close-conn-fn #'close-conn
-     :cleanup-connection-transactions-fn #'cleanup-connection-transactions!
-     :idle-timeout-fn #'server-idle-timeout
-     :now-ms-fn #'deps-now-ms}
-    {:strict? true}))
-
-(def ^:private copy-deps
-  (sdeps/validate
-    ::copy-deps
-    scopy/copy-deps-contract
-    {:write-message-fn #'write-message}
-    {:strict? true}))
-
-(def ^:private dispatch-deps
-  (sdeps/validate
-    ::dispatch-deps
-    sdisp/dispatch-deps-contract
-    {:close-conn-fn #'close-conn
-     :cleanup-connection-transactions-fn #'cleanup-connection-transactions!
-     :dbs-fn #'server-dbs
-     :with-ha-write-admission-fn #'with-ha-write-admission
-     :ha-write-commit-check-fn-fn #'ha-write-commit-check-fn
-     :ha-write-commit-publish-fn-fn #'ha-write-commit-publish-fn
-     :cleanup-rejected-close-transact!-fn #'cleanup-rejected-close-transact!
-     :message-handler-map #'message-handler-map
-     :trace-remote-tx-fn #'trace-remote-tx!
-     :get-kv-store-fn #'get-kv-store
-     :new-message-fn #'new-message
-     :write-message-fn #'write-message
-     :update-db-fn #'update-db
-     :touch-client-fn #'touch-client
-     :with-db-runtime-read-access-fn #'with-db-runtime-read-access}
-    {:strict? true}))
-
+;; Bind each subsystem's dependencies once. Dynamic callbacks stay as Vars
+;; so calls observe the bindings on the executing thread.
 (def ^:private ha-deps
   (sdeps/validate
     ::ha-deps
@@ -2871,48 +1570,232 @@
      :transform-db-state-when-fn #'transform-db-state-when
      :with-db-runtime-store-read-access-fn #'with-db-runtime-store-read-access
      :with-db-runtime-store-swap-fn #'with-db-runtime-store-swap
-     :ha-renew-step-fn #'ha-renew-step
-     :ha-follower-sync-step-fn #'ha-follower-sync-step
+     :ha-renew-step-fn #'*ha-renew-step-fn*
+     :ha-follower-sync-step-fn #'*ha-follower-sync-step-fn*
      :running-fn #'server-running
      :work-executor-fn #'server-background-executor
      :update-db-fn #'update-db
      :current-runtime-opts-fn #'current-runtime-opts
-     :stop-ha-renew-loop-fn #'deps-stop-ha-renew-loop
-     :stop-ha-follower-sync-loop-fn #'deps-stop-ha-follower-sync-loop
-     :await-ha-loop-stop-fn #'await-ha-loop-stop
-     :stop-ha-authority-fn #'deps-stop-ha-authority
-     :start-ha-authority-fn #'deps-start-ha-authority
-     :consensus-ha-opts-fn #'deps-consensus-ha-opts
-     :ensure-udf-readiness-state-fn #'deps-ensure-udf-readiness-state
+     :stop-ha-renew-loop-fn #'*stop-ha-renew-loop-fn*
+     :stop-ha-follower-sync-loop-fn #'*stop-ha-follower-sync-loop-fn*
+     :await-ha-loop-stop-fn #'sha/await-ha-loop-stop
+     :stop-ha-authority-fn #'*stop-ha-authority-fn*
+     :start-ha-authority-fn #'*start-ha-authority-fn*
+     :consensus-ha-opts-fn #'*consensus-ha-opts-fn*
+     :ensure-udf-readiness-state-fn #'*ensure-udf-readiness-state-fn*
      :udf-admission-exempt-write-types #'udf-admission-exempt-write-types
      :udf-write-admission-error-fn #'udf-write-admission-error
      :get-kv-store-fn #'get-kv-store
      :halt-run-fn #'halt-run
      :log-ha-loop-crash!-fn #'log-ha-loop-crash!
-     :sleep-ha-loop-fn #'sleep-ha-loop!
-     :ha-loop-sleep-ms-fn #'ha-loop-sleep-ms
-     :ha-follower-loop-sleep-ms-fn #'ha-follower-loop-sleep-ms
-     :ha-loop-error-backoff-fn #'ha-loop-error-backoff!}
+     :sleep-ha-loop-fn #'sha/sleep-ha-loop!
+     :ha-loop-sleep-ms-fn #'sha/ha-loop-sleep-ms
+     :ha-follower-loop-sleep-ms-fn #'sha/ha-follower-loop-sleep-ms
+     :ha-loop-error-backoff-fn #'sha/ha-loop-error-backoff!}
     {:strict? true}))
+
+(def ^:private session-deps
+  (sdeps/validate
+    ::session-deps
+    sess/session-deps-contract
+    {:sys-conn-fn #'server-sys-conn
+     :clients-fn #'server-clients
+     :connection-keys-fn #'server-connection-keys
+     :user-roles-fn #'auth/user-roles
+     :user-permissions-fn #'auth/user-permissions
+     :user-eid-fn #'auth/user-eid
+     :perm-tgt-name-fn #'auth/perm-tgt-name
+     :open-store-fn #'open/open-store
+     :needs-migration-fn #'needs-migration?
+     :close-store-fn #'close-store
+     :consensus-ha-opts-fn #'*consensus-ha-opts-fn*
+     :resolved-runtime-opts-fn #'resolved-runtime-opts
+     :ensure-ha-runtime-fn (partial #'sha/ensure-ha-runtime ha-deps)
+     :new-runtime-db-fn #'new-runtime-db
+     :current-runtime-opts-fn #'current-runtime-opts
+     :pull-user-fn #'auth/pull-user
+     :password-matches?-fn #'auth/password-matches?
+     :get-ip-fn #'get-ip
+     :close-conn-fn #'connection/close!
+     :cleanup-connection-transactions-fn #'cleanup-connection-transactions!
+     :idle-timeout-fn #'server-idle-timeout
+     :now-ms-fn #'deps-now-ms}
+    {:strict? true}))
+
+(def ^:private dispatch-deps
+  (sdeps/validate
+    ::dispatch-deps
+    sdisp/dispatch-deps-contract
+    {:close-conn-fn #'connection/close!
+     :cleanup-connection-transactions-fn #'cleanup-connection-transactions!
+     :dbs-fn #'server-dbs
+     :with-ha-write-admission-fn (partial #'sha/with-ha-write-admission ha-deps)
+     :ha-write-commit-check-fn-fn
+     (partial #'sha/ha-write-commit-check-fn ha-deps)
+     :ha-write-commit-publish-fn-fn
+     (partial #'sha/ha-write-commit-publish-fn ha-deps)
+     :cleanup-rejected-close-transact!-fn
+     (partial #'sha/cleanup-rejected-close-transact! ha-deps)
+     :message-handler-map #'message-handler-map
+     :trace-remote-tx-fn #'trace-remote-tx!
+     :get-kv-store-fn #'get-kv-store
+     :new-message-fn #'new-message
+     :write-message-fn #'connection/write-message!
+     :touch-client-fn (partial #'sess/touch-client session-deps)
+     :with-db-runtime-read-access-fn #'with-db-runtime-read-access}
+    {:strict? true}))
+
+(def ^:private handler-deps
+  (sdeps/validate
+    ::handler-deps
+    sh/handler-deps-contract
+    {:add-store #'add-store
+     :apply-assoc-opts! #'apply-assoc-opts!
+     :authenticate (partial #'sess/authenticate session-deps)
+     :client-display (partial #'sess/client-display session-deps)
+     :copy-options #'copy-options
+     :current-runtime-opts #'current-runtime-opts
+     :db-dir #'db-dir
+     :db-exists? #'db-exists?
+     :db-in-use? #'db-in-use?
+     :db-state #'server-db-state
+     :db-store #'db-store
+     :dbs #'server-dbs
+     :detach-client-store! #'detach-client-store!
+     :disconnect-client* (partial #'sess/disconnect-client* session-deps)
+     :disconnect-user (partial #'sess/disconnect-user session-deps)
+     :get-client #'get-client
+     :get-db #'get-db
+     :get-kv-store #'get-kv-store
+     :get-lock #'get-lock
+     :get-store #'get-store
+     :halt-run #'halt-run
+     :in-use-dbs #'in-use-dbs
+     :lmdb #'lmdb
+     :new-runtime-db #'new-runtime-db
+     :open-server-store #'open-server-store
+     :open-write-txn-with-retry #'open-write-txn-with-retry
+     :remove-client (partial #'sess/remove-client session-deps)
+     :remove-store #'remove-store
+     :root #'server-root
+     :acquire-transaction-slot! #'acquire-transaction-slot!
+     :search-engine #'search-engine
+     :store #'store
+     :store->db-name #'store->db-name
+     :store-closed? #'store-closed?
+     :sys-conn #'server-sys-conn
+     :update-cached-permission
+     (partial #'sess/update-cached-permission session-deps)
+     :update-cached-role (partial #'sess/update-cached-role session-deps)
+     :update-client (partial #'sess/update-client session-deps)
+     :update-db #'update-db
+     :vector-index #'vector-index
+     :with-db-lifecycle-access #'with-db-lifecycle-access
+     :with-db-lifecycle-write-access #'with-db-lifecycle-write-access
+     :with-maintenance-source #'with-maintenance-source
+     :with-db-runtime-store-read-access #'with-db-runtime-store-read-access
+     :with-index-write-admission
+     (partial #'sdisp/with-index-write-admission dispatch-deps)
+     :write-message #'connection/write-message!
+     :write-txn-runner #'write-txn-runner
+     :transaction-lock-timeout-ms #'transaction-lock-timeout-ms
+     :clients #'server-clients}
+    {:strict? true}))
+
+(def ^:private store-open-deps
+  (assoc (select-keys handler-deps
+                      [:add-store :apply-assoc-opts! :db-exists? :db-state
+                       :get-client :get-store :root :sys-conn :update-client])
+         :consensus-ha-opts #'*consensus-ha-opts-fn*
+         :default-runtime? #(identical? (runtime-opts-provider %)
+                                        default-runtime-opts)
+         :fresh-runtime-db-info #'fresh-runtime-db-info
+         :with-store-read #'with-db-runtime-store-read-access
+         :with-store-swap #'with-db-runtime-store-swap))
+
+(defn- handle-read [server key]
+  (sdisp/handle-read (server-dispatch server) server key))
+
+(def ^:private remove-idle-sessions
+  (partial #'sess/remove-idle-sessions session-deps))
+
+(defn- wait-event-loop-retry!
+  [^Server server delay-ms]
+  ;; stop wakes this wait immediately, including at the maximum backoff.
+  (.await ^CountDownLatch (:event-loop-stop (.-execution server))
+          (long delay-ms) TimeUnit/MILLISECONDS))
+
+(defn- event-loop-context
+  [^Server server]
+  {:server    server
+   :selector  (.-selector server)
+   :listener  (.-server-socket server)
+   :running   (.-running server)
+   :execution (.-execution server)
+   :port      (.-port server)
+   :accept!   handle-accept
+   :read!     handle-read
+   :cleanup!  cleanup-connection-transactions!
+   :stop!     stop})
+
+(defn- start-server!
+  "Capture the server's loop dependencies before dispatching worker threads."
+  [^Server server {:keys [ha sweep! backoff-ms wait!]
+                   :or   {ha         ha-deps
+                          sweep!     remove-idle-sessions
+                          backoff-ms event/event-loop-backoff-ms
+                          wait!      wait-event-loop-retry!}}]
+  (let [lifecycle              (.-lifecycle server)
+        ^AtomicBoolean running (.-running server)
+        port                   (.-port server)
+        root                   (.-root server)
+        execution              (.-execution server)
+        ctx                    (event-loop-context server)]
+    (letfn [(init []
+              (log/info "Datalevin server started on port" port)
+              (event/run-event-loop! ctx backoff-ms wait!))]
+      (locking lifecycle
+        (when (= :stopped @lifecycle)
+          (raise "Cannot start a stopped server; create a new server instance"
+                 {:error :server/stopped :port port :root root}))
+        (when (= :created @lifecycle)
+          (.set running true)
+          (reset! lifecycle :running)
+          (try
+            (kv-lifecycle/register-shutdown-root! root server #(stop server))
+            (doseq [db-name (keys (.-dbs server))]
+              (sha/ensure-ha-renew-loop ha server db-name)
+              (sha/ensure-ha-follower-sync-loop ha server db-name))
+            (.submit ^ExecutorService (:session-maintenance execution)
+                     ^Runnable #(event/run-session-maintenance! ctx sweep!))
+            (.submit ^ExecutorService (:connection-maintenance execution)
+                     ^Runnable #(event/run-connection-maintenance! ctx))
+            (.submit ^ExecutorService (.-dispatcher server) ^Callable init)
+            (catch Throwable t
+              (.set running false)
+              (.countDown ^CountDownLatch (:event-loop-stop execution))
+              (reset! lifecycle :stopped)
+              (u/close-on-failure t #(shutdown-server! server)))))))))
 
 (defn- close-reopened-dbs!
   [^ConcurrentHashMap dbs]
   (try
     (resources/close-all!
       (mapcat (fn [[db-name {:keys [store dt-db index] :as state}]]
-                [#(stop-ha-authority db-name state)
+                [#(sha/stop-ha-authority db-name state)
                  #(when index (i/close-vecs index))
                  #(if dt-db (db/close-db dt-db)
                    (when store (close-store store)))])
               dbs))
     (finally (.clear dbs))))
 
-(defn create
-  "Create a Datalevin server and allocate its resources. Failed construction
-  releases acquired resources. Call `start` to begin serving requests and HA
-  loops, and `stop` to release resources even if it was never started. After
-  stop or a failed start, create a new instance with the same root to restart."
-  [{:keys [host port root idle-timeout verbose
+(defn- create-with-deps
+  "Supply per-server collaborators separately from public configuration."
+  [{:keys [session dispatch handlers]
+    :or   {session  session-deps
+           dispatch dispatch-deps
+           handlers handler-deps}}
+   {:keys [host port root idle-timeout verbose
            worker-threads worker-queue-size transaction-threads
            background-threads migration-threads transaction-lock-timeout-ms]
     :as   opts
@@ -2967,22 +1850,46 @@
               (own! (Selector/open) #(.close ^Selector %))
               sys-conn
               (own! (init-sys-db root (get-default-password)) d/close)
-              clients     (load-sessions sys-conn)
+              clients     (sess/load-sessions sys-conn)
               dbs         (own! (ConcurrentHashMap.) close-reopened-dbs!)]
-          (reopen-dbs root clients dbs migration-threads)
+          (sess/reopen-dbs session root clients dbs migration-threads)
           (.register server-socket selector SelectionKey/OP_ACCEPT)
-          (->Server (AtomicBoolean. false) port root idle-timeout
-                    server-socket selector (ConcurrentLinkedQueue.)
-                    dispatcher background sys-conn clients dbs
-                    {:background background
-                     :copy-options (select-keys opts [:copy-phase-observer
-                                                      :copy-timeout-ms])
-                     ::tx-compiler-observer (::tx-compiler-observer opts)
-                     :connection-limits connection-limits
-                     :connection-maintenance connection-maintenance
-                     :session-maintenance maintenance
-                     :transaction-slots (Semaphore. transaction-limit)
-                     :lock-timeout-ms transaction-lock-timeout-ms}))))
+          (make-server
+            {:port          port
+             :root          root
+             :idle-timeout  idle-timeout
+             :server-socket server-socket
+             :selector      selector
+             :dispatcher    dispatcher
+             :sys-conn      sys-conn
+             :clients       clients
+             :dbs           dbs
+             :execution
+             {:background background
+              :dispatch-deps dispatch
+              :handlers handlers
+              :runtime-opts-fn *server-runtime-opts-fn*
+              :ha-deps (assoc ha-deps
+                              :start-ha-authority-fn
+                              *start-ha-authority-fn*
+                              :stop-ha-authority-fn
+                              *stop-ha-authority-fn*)
+              :copy-options (select-keys opts [:copy-phase-observer
+                                               :copy-timeout-ms])
+              ::tx-compiler-observer (::tx-compiler-observer opts)
+              :connection-limits connection-limits
+              :connection-maintenance connection-maintenance
+              :session-maintenance maintenance
+              :transaction-slots (Semaphore. transaction-limit)
+              :lock-timeout-ms transaction-lock-timeout-ms}}))))
     (catch Exception e
       (throw (ex-info (str "Error creating server: " (ex-message e))
                       (ex-data e) e)))))
+
+(defn create
+  "Create a Datalevin server and allocate its resources. Failed construction
+  releases acquired resources. Call `start` to begin serving requests and HA
+  loops, and `stop` to release resources even if it was never started. After
+  stop or a failed start, create a new instance with the same root to restart."
+  [opts]
+  (create-with-deps {} opts))

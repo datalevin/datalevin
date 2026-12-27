@@ -65,10 +65,12 @@
         (is (= value (evaluate (pr-str value))))))))
 
 (deftest exec-code-prints-to-host-streams
-  (is (= "42\nnil\n" (with-out-str (i/exec-code "(println 42)"))))
-  (let [err (java.io.StringWriter.)]
+  (let [nl  (System/lineSeparator)
+        err (java.io.StringWriter.)]
+    (is (= (str "42" nl "nil" nl)
+           (with-out-str (i/exec-code "(println 42)"))))
     (binding [*err* err]
-      (is (= "nil\n"
+      (is (= (str "nil" nl)
              (with-out-str
                (i/exec-code "(binding [*out* *err*] (println :x))")))))
-    (is (= ":x\n" (str err)))))
+    (is (= (str ":x" nl) (str err)))))

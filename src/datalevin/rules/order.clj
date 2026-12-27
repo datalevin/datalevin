@@ -14,12 +14,12 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.rules.clause
-    :refer [clause->pattern clause-bound-vars clause-free-vars
-            clause-required-vars
+    :refer [clause->pattern clause-free-vars
             clause-source context-bound-vars rule-call? values-for-var]]
-   [datalevin.util :refer [concatv]])
+   [datalevin.util :refer [concatv saturating-add]])
   (:import
    [datalevin.db DB]
    [java.util List]))
@@ -71,12 +71,6 @@
   "Maximum materialized values probed when costing a bound rule pattern."
   128)
 
-(defn- saturating-count-add
-  ^long [^long x ^long y]
-  (if (> y (- Long/MAX_VALUE x))
-    Long/MAX_VALUE
-    (+ x y)))
-
 (defn- pattern-count
   ^long [^DB source pattern]
   (long (or (db/-count source pattern) Long/MAX_VALUE)))
@@ -86,8 +80,7 @@
   (when (<= (long (count values)) (long rule-bound-count-limit))
     (reduce
       (fn [^long total value]
-        (saturating-count-add total
-                              (pattern-count source (pattern-fn value))))
+        (saturating-add total (pattern-count source (pattern-fn value))))
       0 values)))
 
 (defn- context-values-for-term
@@ -147,12 +140,8 @@
 
 (defn- prepare-clauses
   [clauses context]
-  (mapv (fn [clause]
-          {:clause   clause
-           :required (clause-required-vars clause context)
-           :free     (clause-free-vars clause)
-           :bound    (clause-bound-vars clause context)})
-        clauses))
+  (mapv #(assoc % :free (clause-free-vars (:clause %)))
+        (req/clause-entries (context-bound-vars context) context clauses)))
 
 (defn- order-clauses
   [prepared context]
@@ -161,10 +150,7 @@
          ordered   []]
     (if (empty? remaining)
       ordered
-      (let [ready  (keep-indexed
-                     (fn [idx item]
-                       (when (set/subset? (:required item) bound) idx))
-                     remaining)
+      (let [ready  (req/ready-clause-indices bound remaining)
             scores (mapv
                      (fn [idx]
                        (let [{:keys [free clause]} (nth remaining idx)]
@@ -174,7 +160,7 @@
             idx    (long (ffirst (sort-by second scores)))
             best   (nth remaining idx)]
         (recur (concatv (take idx remaining) (drop (inc idx) remaining))
-               (set/union bound (:bound best))
+               (into bound (:provides best))
                (conj ordered (:clause best)))))))
 
 (defn reorder-clauses

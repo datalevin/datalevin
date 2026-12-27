@@ -63,6 +63,24 @@
 (defn plain-map? [x] (and (map? x)
                           (not (record? x))))
 
+(defn ensure! [ok phase]
+  (when-not ok (fail! :query-source/invalid phase)))
+
+(defn unsupported! []
+  (fail! :query-source/unsupported :planning))
+
+(defn fields!
+  "Require a plain map with all required keys. Allow optional and qualified
+  extension keys."
+  [m required optional phase]
+  (ensure! (and (plain-map? m)
+                (every? #(contains? m %) required)
+                (every? #(or (contains? required %)
+                             (contains? optional %)
+                             (qualified-keyword? %))
+                        (keys m)))
+           phase))
+
 (def ^:private maximum-depth 128)
 
 (defn- check-depth! [depth phase]
@@ -235,6 +253,16 @@
   (if (instance? Long charge)
     (*' factor (long charge))
     (.multiply (BigInt/valueOf factor) ^BigInt (bigint charge))))
+
+(defn nonnegative-long?
+  "True for integer counts, limits and IDs representable as a nonnegative long."
+  [x]
+  (and (integer? x)
+       (<= 0 x Long/MAX_VALUE)))
+
+(defn positive-long? [x]
+  (and (nonnegative-long? x)
+       (pos? (long x))))
 
 (defn at-most?
   "Compare against a long bound, preserving exact charges and deadlines beyond

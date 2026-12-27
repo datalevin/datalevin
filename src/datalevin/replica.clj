@@ -20,7 +20,7 @@
   (:import
    [datalevin.remote KVStore]
    [java.net InetAddress]
-   [java.nio.file Files LinkOption Paths StandardCopyOption]
+   [java.nio.file Files LinkOption Paths]
    [java.util UUID]))
 
 (def default-poll-ms 250)
@@ -194,10 +194,10 @@
                 (when (Files/exists (Paths/get dir (into-array String []))
                                     (into-array LinkOption []))
                   (u/delete-files dir))
-                (Files/move (Paths/get stage (into-array String []))
-                            (Paths/get dir (into-array String []))
-                            (into-array StandardCopyOption
-                                        [StandardCopyOption/ATOMIC_MOVE]))
+                (u/atomic-move-or-fallback!
+                  (Paths/get stage (into-array String []))
+                  (Paths/get dir (into-array String []))
+                  {:fallback? false})
                 (assoc copy-meta
                        :bootstrap? true
                        :source (:replica/source opts)

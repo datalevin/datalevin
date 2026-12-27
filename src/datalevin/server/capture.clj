@@ -7,7 +7,7 @@
    [datalevin.constants :as c]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
-   [datalevin.kv.txlog :as kvtx]
+   [datalevin.kv.snapshot :as snap]
    [datalevin.lmdb :as l]
    [datalevin.storage :as st]
    [datalevin.storage.domains :as domains]
@@ -161,9 +161,9 @@
                 (locking (l/write-txn raw)
                   (observer :lmdb-locked {:source source})
                   (check-source! source true)
-                  ;; A cold domain needs the store initialization monitor, which
-                  ;; clients acquire before the LMDB monitor. Open it on retry
-                  ;; outside write exclusion to preserve that lock order.
+                  ;; Vector opens share the LMDB write monitor. If a new
+                  ;; domain appeared, retry so checkpoint loading happens
+                  ;; before acquiring the server writer slot.
                   (let [indices (vector-indices source false)
                         writes? (index-writes? (:status checked) indices)
                         locks   (volatile! [])]
@@ -203,9 +203,9 @@
                                     (i/persist-vecs index)))
                                 (check-embedding-state! source)
                                 (when-not standalone?
-                                  (vreset! pin (kvtx/prepare-copy-backup-pin!
+                                  (vreset! pin (snap/prepare-copy-backup-pin!
                                                  kv raw dest compact?))
-                                  (kvtx/notify-copy-backup-pin! @pin))
+                                  (snap/notify-copy-backup-pin! @pin))
                                 ;; Own cleanup before with-writer can fail its
                                 ;; post-commit confirmation after this callback.
                                 (vreset! prepared-copy

@@ -80,7 +80,7 @@
         (control/check-active! ctl)
         (if-not pending
           (do (when-let [token @held]
-                (rt/own! runtime #(control/release! token)))
+                (rt/retain! runtime token))
               (vreset! held nil) best)
           (let [chunk (vec (take chunk-size pending))
                 input (cond-> chunk best (conj best))]

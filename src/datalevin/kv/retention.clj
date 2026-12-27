@@ -8,23 +8,209 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.kv.retention
-  "Txn-log segment retention and GC bookkeeping."
+  "Snapshot, replica, vector and backup floors, segment retention and GC."
   (:require
    [datalevin.constants :as c]
    [datalevin.interface :as i]
-   [datalevin.lmdb :as l]
    [datalevin.kv.txlog :as kvtx
-    :refer [read-commit-marker-state txlog-backup-pin-floor-state
-            txlog-config-enabled? txlog-replica-floor-state
-            txlog-rollout-mode txlog-rollout-watermarks
-            txlog-snapshot-floor-state txlog-vector-floor-state
-            txlog-record-lsn txlog-watermarks
-            txlog-write-path-enabled? with-runtime-txlog-state-guard]]
+    :refer [kv-info-value read-commit-marker-state txlog-config-enabled?
+            txlog-rollout-mode txlog-write-path-enabled?
+            with-runtime-txlog-rollback with-runtime-txlog-state-guard
+            with-write-txn-lock-before-runtime-txlog-state]]
+   [datalevin.kv.txlog.records :refer [txlog-record-lsn]]
+   [datalevin.kv.txlog.watermarks
+    :refer [txlog-rollout-watermarks txlog-watermarks]]
+   [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
+   [datalevin.txlog.meta :as tmeta]
+   [datalevin.txlog.recovery :as trec]
    [datalevin.txlog.segment :as segment]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.nio.file Files Paths NoSuchFileException]))
+
+(defn- maybe-domain-name
+  [x]
+  (cond
+    (string? x)  x
+    (keyword? x) (u/keyword->string x)
+    (symbol? x)  (str x)
+    :else        nil))
+
+(defn- dbi-open?
+  [lmdb dbi-name]
+  (try
+    (boolean (i/get-dbi lmdb dbi-name false))
+    (catch Exception _
+      false)))
+
+(defn txlog-snapshot-floor-state
+  [lmdb info applied-lsn]
+  (trec/snapshot-floor-state
+   (or (kv-info-value lmdb c/wal-snapshot-current-lsn)
+       (get info :wal-snapshot-current-lsn))
+   (or (kv-info-value lmdb c/wal-snapshot-previous-lsn)
+       (get info :wal-snapshot-previous-lsn))
+   applied-lsn
+   c/wal-snapshot-current-lsn
+   c/wal-snapshot-previous-lsn))
+
+(defn- configured-vector-domains
+  [lmdb]
+  (if (dbi-open? lmdb c/opts)
+    (try
+      (let [domains (i/get-value lmdb c/opts :vector-domains :attr :data)]
+        (cond
+          (map? domains)
+          (->> (keys domains)
+               (keep maybe-domain-name)
+               set)
+
+          (sequential? domains)
+          (->> domains
+               (keep maybe-domain-name)
+               set)
+
+          :else #{}))
+      (catch Exception _
+        #{}))
+    #{}))
+
+(defn- vector-meta-state
+  [lmdb]
+  (if (dbi-open? lmdb c/vec-meta-dbi)
+    (try
+      (->> (i/get-range lmdb c/vec-meta-dbi [:all] :string :data)
+           (keep
+            (fn [[domain meta]]
+              (when (and (string? domain)
+                         (map? meta))
+                [domain meta])))
+           (into {}))
+      (catch Exception _
+        {}))
+    {}))
+
+(defn txlog-vector-floor-state
+  [lmdb info]
+  (trec/vector-floor-state
+   (vector-meta-state lmdb)
+   (configured-vector-domains lmdb)
+   (or (kv-info-value lmdb :wal-vector-floor-lsn)
+       (get info :wal-vector-floor-lsn))
+   :wal-vector-floor-lsn))
+
+(defn txlog-replica-floor-state
+  [lmdb info]
+  (trec/replica-floor-state
+   (or (kv-info-value lmdb c/wal-replica-floors)
+       (get info :wal-replica-floors))
+   (long (or (:wal-replica-floor-ttl-ms info)
+             c/*wal-replica-floor-ttl-ms*))
+   (System/currentTimeMillis)
+   (or (kv-info-value lmdb :wal-replica-floor-lsn)
+       (get info :wal-replica-floor-lsn))
+   :wal-replica-floor-lsn))
+
+(defn txlog-backup-pin-floor-state
+  [lmdb info]
+  (trec/backup-pin-floor-state
+   (or (kv-info-value lmdb c/wal-backup-pins)
+       (get info :wal-backup-pins))
+   (System/currentTimeMillis)
+   (or (kv-info-value lmdb :wal-backup-pin-floor-lsn)
+       (get info :wal-backup-pin-floor-lsn))
+   :wal-backup-pin-floor-lsn))
+
+(defn kv-info-map-value
+  [lmdb k]
+  (trec/parse-floor-provider-map (kv-info-value lmdb k) k))
+
+(defn write-kv-info-map!
+  [lmdb k m]
+  (with-runtime-txlog-rollback
+    lmdb
+    #(if (seq m)
+       (i/transact-kv lmdb c/kv-info [[:put k m]] :keyword :data)
+       (i/transact-kv lmdb c/kv-info [[:del k]] :keyword :data)))
+  m)
+
+(defn update-kv-info-map-plan!
+  [lmdb k plan-f]
+  ;; Floor-provider bookkeeping writes through the wrapped LMDB path, so it must
+  ;; share the same tx-v -> kv-info lock order as normal transaction close.
+  (with-write-txn-lock-before-runtime-txlog-state
+    lmdb
+    (fn []
+      (let [res (plan-f (kv-info-map-value lmdb k))]
+        (write-kv-info-map! lmdb k (:entries res))
+        (dissoc res :entries)))))
+
+(defn txlog-update-snapshot-floor-state!
+  [lmdb snapshot-lsn previous-snapshot-lsn]
+  (let [res (trec/snapshot-floor-update-plan
+              snapshot-lsn previous-snapshot-lsn
+              (kv-info-value lmdb c/wal-snapshot-current-lsn)
+              (kv-info-value lmdb c/wal-snapshot-previous-lsn)
+              c/wal-snapshot-current-lsn c/wal-snapshot-previous-lsn)]
+    (i/transact-kv lmdb c/kv-info (:txs res) :keyword :data)
+    (dissoc res :txs)))
+
+(defn txlog-clear-snapshot-floor-state!
+  [lmdb]
+  (let [res (trec/snapshot-floor-clear-plan
+             (kv-info-value lmdb c/wal-snapshot-current-lsn)
+             (kv-info-value lmdb c/wal-snapshot-previous-lsn)
+             c/wal-snapshot-current-lsn
+             c/wal-snapshot-previous-lsn)]
+    (i/transact-kv lmdb c/kv-info (:txs res) :keyword :data)
+    (dissoc res :txs)))
+
+(defn txlog-update-replica-floor-state!
+  [lmdb replica-id applied-lsn]
+  (assoc
+    (update-kv-info-map-plan!
+      lmdb c/wal-replica-floors
+      (fn [entries]
+        (trec/replica-floor-update-plan
+          replica-id
+          applied-lsn
+          (System/currentTimeMillis)
+          entries
+          c/wal-replica-floors)))
+    ;; Followers must schedule heartbeats against the leader's retention TTL.
+    :ttl-ms (long (or (:wal-replica-floor-ttl-ms @(i/kv-info lmdb))
+                      c/*wal-replica-floor-ttl-ms*))))
+
+(defn txlog-clear-replica-floor-state!
+  [lmdb replica-id]
+  (update-kv-info-map-plan!
+    lmdb c/wal-replica-floors
+    (fn [entries]
+      (trec/replica-floor-clear-plan
+        replica-id
+        entries
+        c/wal-replica-floors))))
+
+(defn txlog-pin-backup-floor-state!
+  [lmdb pin-id floor-lsn expires-ms]
+  (update-kv-info-map-plan!
+    lmdb c/wal-backup-pins
+    (fn [entries]
+      (trec/backup-pin-floor-update-plan
+        pin-id floor-lsn expires-ms
+        (System/currentTimeMillis)
+        entries c/wal-backup-pins))))
+
+(defn txlog-unpin-backup-floor-state!
+  [lmdb pin-id]
+  (update-kv-info-map-plan!
+    lmdb c/wal-backup-pins
+    (fn [entries]
+      (trec/backup-pin-floor-clear-plan
+        pin-id
+        entries
+        c/wal-backup-pins))))
 
 (defn- local-dir?
   [dir]
@@ -62,7 +248,7 @@
             marker            (:current marker-state)
             {:keys [segments marker-record min-retained-lsn total-bytes
                     newest-segment-id]}
-            (txlog/segment-summaries
+            (trec/segment-summaries
               dir
               {:allow-preallocated-tail? true
                :record->lsn              txlog-record-lsn
@@ -82,7 +268,7 @@
             has-records?      (boolean (some (comp pos? :record-count)
                                              segments))
             {:keys [valid-marker applied-lsn]}
-            (txlog/resolve-applied-lsn
+            (trec/resolve-applied-lsn
               {:commit-marker?        (:commit-marker? watermarks)
                :marker                marker
                :marker-record         marker-record
@@ -93,7 +279,7 @@
             vector-state      (txlog-vector-floor-state db info)
             replica-state     (txlog-replica-floor-state db info)
             backup-state      (txlog-backup-pin-floor-state db info)
-            floors            (txlog/retention-floors
+            floors            (trec/retention-floors
                                 {:snapshot-state snapshot-state
                                  :vector-state   vector-state
                                  :replica-state  replica-state
@@ -101,7 +287,7 @@
                                  :operator-retain-floor-lsn
                                  operator-retain-floor-lsn})
             active-segment-id (long (or (:segment-id watermarks) 0))]
-        (txlog/retention-state-report
+        (trec/retention-state-report
           {:dir               dir
            :retention-bytes   retention-bytes
            :retention-ms      retention-ms
@@ -249,7 +435,7 @@
         (try
           (when (pos? deleted-bytes)
             (when-let [state (txlog/state db)]
-              (txlog/note-gc-deleted-bytes! state deleted-bytes)))
+              (tmeta/note-gc-deleted-bytes! state deleted-bytes)))
           errors
           (catch Exception e
             (conj errors (gc-error :gc/accounting-failed e {}))))
@@ -316,6 +502,7 @@
   ([db retain-floor-lsn {:keys [dry-run?] :or {dry-run? false}} dependencies]
    (when-not (or (nil? dry-run?) (boolean? dry-run?))
      (raise "GC dry-run flag must be boolean" {:error :gc/invalid-options}))
+   (when-not dry-run? (l/assert-writable! db))
    (let [dry-run?     (boolean dry-run?)
          dependencies (merge
                         {:delete!         delete-txlog-segment!
@@ -344,7 +531,7 @@
                        (kvtx/with-writer!
                          db
                          (fn []
-                           (txlog/try-with-maintenance-lock
+                           (tmeta/try-with-maintenance-lock
                              state
                              #(with-runtime-txlog-state-guard
                                 db

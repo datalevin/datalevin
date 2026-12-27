@@ -1,0 +1,12 @@
+{:paths ["src"]
+ :deps  {org.clojure/clojure     {:mvn/version "1.12.5"}
+         datalevin/datalevin     {:local/root "../.."}
+         org.replikativ/datahike {:mvn/version "0.8.2066"}}
+ :aliases
+ {:bench
+  {:jvm-opts  ["@../datalevin.jvmopts" "-Xms1g" "-Xmx5g"]
+   :main-opts ["-m" "datahike-bench.core"]}
+  :test
+  {:extra-paths ["test"]
+   :jvm-opts    ["@../datalevin.jvmopts"]
+   :main-opts   ["-m" "datahike-bench.core-test"]}}}

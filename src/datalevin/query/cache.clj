@@ -10,18 +10,19 @@
 (ns ^:no-doc datalevin.query.cache
   "Query parsing and result cache."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.pricing :as pricing]
    [clojure.edn :as edn]
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.db.read-cache :as read-cache]
+   [datalevin.db.read-cache :as cache]
    [datalevin.interface :refer [db-name dir]]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
    [datalevin.query.execute :as qexec]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.shape :as shape]
-   [datalevin.query.snapshot :as snapshot]
    [datalevin.storage :as s])
   (:import
    [datalevin.db DB]
@@ -37,20 +38,11 @@
 (defn run-query
   "Execute a cache miss, after the caller establishes its query runtime."
   [parsed-q inputs execute]
-  ;; Refresh live store metadata, including document indexes. Native queries
-  ;; take their schema from the same reader as the datoms.
   (letfn [(run [remaining]
             (if (seq remaining)
-              (let [input (first remaining)
-                    store (when (db/db? input) (.-store ^DB input))]
-                (when (and store (not (db/pending-tx-cache? input)))
-                  (s/maybe-ensure-current! store))
-                (if (and (instance? Store store)
-                         (not (read-cache/writing-view? store)))
-                  (snapshot/with-reader
-                    (.-lmdb ^Store store) (read-cache/cache-for-store store)
-                    #(s/capture-read-schema store %)
-                    #(run (next remaining)))
+              (let [input (first remaining)]
+                (if (db/db? input)
+                  (db/with-read-view input #(run (next remaining)))
                   (recur (next remaining))))
               (if execute (execute inputs) (qexec/q* parsed-q inputs))))]
     (run inputs)))
@@ -334,15 +326,19 @@
    (q-result parsed-q inputs nil execute cache? run))
   ([parsed-q inputs analysis execute cache? run]
    (let [^CacheAnalysis analysis
-         (when cache? (or analysis (query-analysis parsed-q)))
+         ;; Pricing replays must reach the planner even on a warm store.
+         (when (and cache?
+                    (nil? pricing/*profile*)
+                    (not (allowance/constrained?)))
+           (or analysis (query-analysis parsed-q)))
          parsed-q (qexec/resolve-window parsed-q inputs)]
      (if (and analysis
               (not (.-nested? analysis)))
        (if-let [store (when-let [store (single-input-store inputs)]
-                        (when (db/cache-active? store) store))]
+                        (when (cache/cache-active? store) store))]
          (let [;; Capture the generation before resolving schema-dependent
                ;; inputs so a concurrent change prevents publication.
-               token     (db/cache-token store)
+               token     (cache/cache-token store)
                parsed-q' (if (.-qualified? analysis)
                            (update parsed-q :qwhere-qualified-fns
                                    qualified-fn-cache-token)
@@ -354,15 +350,15 @@
                udf-token (when (.-udf? analysis) (udf-cache-token inputs))
                ;; Custom decoders can change without a storage write or an
                ;; explicit UDF call in the query. Share index-cache identity.
-               k         (db/index-cache-key
+               k         (cache/index-cache-key
                            store
                            [:query-result deps :exact-window-v1
                             qresolve/*resolver-mode* parsed-q' udf-token
                             (mapv cache-input-token inputs)])]
-           (if-let [cached (db/cache-get store k)]
+           (if-let [cached (cache/cache-get store k)]
              cached
              (let [res (run parsed-q inputs execute)]
-               (db/cache-result store token k res))))
+               (cache/cache-result store token k res))))
          (run parsed-q inputs execute))
        (run parsed-q inputs execute)))))
 

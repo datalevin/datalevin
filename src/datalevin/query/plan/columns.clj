@@ -8,7 +8,24 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.columns
-  "Plan column layouts and decide when to scan retained columns.")
+  "Plan column layouts and decide when to scan retained columns."
+  (:require
+   [datalevin.parser])
+  (:import
+   [datalevin.parser Constant DefaultSrc Variable]))
+
+(defn scan-pattern
+  "Return the logical field of a local scalar scan before schema checks."
+  [{:keys [source pattern]}]
+  (let [[entity attr value] pattern]
+    (when (and (= 3 (count pattern))
+               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
+               (instance? Variable entity)
+               (instance? Variable value)
+               (instance? Constant attr)
+               (keyword? (:value attr)))
+      {:entity (:symbol entity) :attr (:value attr)
+       :variable (:symbol value)})))
 
 (defn broad-scan?
   "Keep the index when it would visit under 5% of a projected input.
@@ -16,6 +33,17 @@
   anchor population when some entities lack required attributes."
   [rows visits]
   (>= (double visits) (* 0.05 (double rows))))
+
+(defn lookup-inputs
+  "Tuple slots read by an indexed lookup, including an independent
+  posting guard. A guard on the expansion key already uses index."
+  [{:keys [index fidx posting-guard-index attrs-v]}]
+  (when (some? index)
+    (if attrs-v
+      (cons index (keep (comp :fidx second) attrs-v))
+      (cond-> [index]
+        (some? fidx) (conj fidx)
+        (some? posting-guard-index) (conj posting-guard-index)))))
 
 (defn column-var
   "Return the relation key used for a plan column."

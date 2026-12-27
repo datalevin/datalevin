@@ -21,6 +21,8 @@
    [datalevin.db :as db]
    [datalevin.datom :as dd]
    [datalevin.storage :as st]
+   [datalevin.storage.domains :refer [attr-index-domains]]
+   [datalevin.search :as ft]
    [datalevin.idoc :as idoc]
    [datalevin.embedding :as emb]
    [datalevin.query.tuple :as qtuple]
@@ -92,9 +94,8 @@
    (assert (clojure.core/and (coll? coll)
                              (clojure.core/not (map? coll)))
            "function `in` expects a collection")
-   (let [checker (let [s (clojure.core/set coll)]
-                   (if not? #(clojure.core/not (s %)) s))]
-     (checker input))))
+   (let [found? (clojure.core/contains? (clojure.core/set coll) input)]
+     (if not? (clojure.core/not found?) found?))))
 
 (defn not-in
   "Predicate similar to `NOT IN` in SQL,
@@ -258,7 +259,7 @@
                       :refs)
             emit    (qtuple/make-fulltext-emitter
                       lmdb aid->attr display needed)]
-        (map emit (search engine query opts))))
+        (map emit (ft/cursor-results engine query opts))))
     domains))
 
 (defn fulltext
@@ -317,9 +318,11 @@
    (let [store (.-store db)]
      (if (db/remote-store? store)
        (i/fulltext-datoms store query opts)
-       (let [^FastList res (fulltext db query opts)]
-         (mapv (fn [^objects t] [(aget t 0) (aget t 1) (aget t 2)])
-               res))))))
+       (db/with-read-view db
+         (fn []
+           (let [^FastList res (fulltext db query opts)]
+             (mapv (fn [^objects t] [(aget t 0) (aget t 1) (aget t 2)])
+                   res))))))))
 
 (defn- vector-neighbor-results
   [aid->attr lmdb index query opts ^ints needed]
@@ -334,17 +337,19 @@
 (defrecord ^:no-doc VectorRequest
     [kind store lmdb indices aid->attr query opts domains needed])
 
+(defn- parse-neighbor-args
+  "Return [attr domains query opts] for either neighbor search form."
+  [arg1 arg2 arg3]
+  (if (keyword? arg1)
+    [arg1 [(v/attr-domain arg1)] arg2 arg3]
+    [nil (:domains arg2) arg1 arg2]))
+
 (defn ^:no-doc vec-neighbors-request
   "Normalize one vector-neighbor invocation without executing its approximate
   searches."
   [^DB db arg1 arg2 arg3 ^ints needed]
-  (let [^Store store (.-store db)
-        attr?        (keyword? arg1)
-        domains      (if attr?
-                       [(v/attr-domain arg1)]
-                       (:domains arg2))
-        query        (if attr? arg2 arg1)
-        opts         (if attr? arg3 arg2)]
+  (let [^Store store           (.-store db)
+        [_ domains query opts] (parse-neighbor-args arg1 arg2 arg3)]
     (when-not (and (sequential? domains)
                    (seq domains))
       (raise "Need a vector search domain." {}))
@@ -357,17 +362,12 @@
   "Normalize one embedding-neighbor invocation without embedding the query or
   executing its approximate searches."
   [^DB db arg1 arg2 arg3 ^ints needed]
-  (let [^Store store (.-store db)
-        indices      (.-embedding-indices store)
-        attr?        (keyword? arg1)
-        domains      (if attr?
-                       [(v/attr-domain arg1)]
-                       (:domains arg2))
-        query        (if attr? arg2 arg1)
-        opts         (if attr? arg3 arg2)]
-    (when attr?
-      (when-not (-> store schema arg1 :db.embedding/autoDomain)
-        (raise ":db.embedding/autoDomain is not true for " arg1 {})))
+  (let [^Store store              (.-store db)
+        indices                   (.-embedding-indices store)
+        [attr domains query opts] (parse-neighbor-args arg1 arg2 arg3)]
+    (when attr
+      (when-not (-> store schema attr :db.embedding/autoDomain)
+        (raise ":db.embedding/autoDomain is not true for " attr {})))
     (when-not (string? query)
       (raise "Embedding query must be a string" {:query query}))
     (when-not (and (sequential? domains)
@@ -460,13 +460,6 @@
    (execute-vector-request
      (embedding-neighbors-request
        db arg1 arg2 arg3 (extract-needed arg3 arg2 arg1)))))
-
-(defn- idoc-domain
-  [store attr]
-  (let [props ((schema store) attr)]
-    (when-not (clojure.core/identical? (:db/valueType props) :db.type/idoc)
-      (raise "Attribute is not an idoc type: " attr {:attribute attr}))
-    (or (:db/domain props) (u/keyword->string attr))))
 
 (defn- idoc-match-context
   [^Store store ^IdocIndex index query domain ^ints needed]
@@ -737,7 +730,10 @@
         indices      (st/store-idoc-indices store)
         attr?        (keyword? arg1)
         domains0     (if attr?
-                       [(idoc-domain store arg1)]
+                       (clojure.core/or
+                         (attr-index-domains arg1 ((schema store) arg1) :idoc)
+                         (raise "Attribute is not an idoc type: " arg1
+                                {:attribute arg1}))
                        (:domains arg2))
         query        (if attr? arg2 arg1)
         opts         (if attr? arg3 arg2)
@@ -798,86 +794,36 @@
                    (vec path))]
     (idoc/get-path doc segments)))
 
-(defn- less
-  ([_] true)
-  ([x y]
-   (clojure.core/neg? ^long (dd/compare-with-type x y)))
-  ([x y & more]
-   (if (less x y)
-     (if (next more)
-       (recur y (first more) (next more))
-       (less y (first more)))
-     false)))
+(defmacro ^:private defcompare [f op]
+  `(defn- ~f
+     ([_#] true)
+     ([x# y#] (~op (long (dd/compare-with-type x# y#)) 0))
+     ([x# y# & more#]
+      (if (~f x# y#)
+        (if-let [tail# (next more#)]
+          (recur y# (first more#) tail#)
+          (~f y# (first more#)))
+        false))))
 
-(def <
-  "Predicate similar to Clojure `<`"
-  less)
+(defmacro ^:private defextreme [f sign?]
+  `(defn- ~f
+     ([x#] x#)
+     ([x# y#] (if (~sign? (long (dd/compare-with-type x# y#))) x# y#))
+     ([x# y# & more#] (reduce ~f (~f x# y#) more#))))
 
-(defn- greater
-  ([_] true)
-  ([x y] (clojure.core/pos? ^long (dd/compare-with-type x y)))
-  ([x y & more]
-   (if (greater x y)
-     (if (next more)
-       (recur y (first more) (next more))
-       (greater y (first more)))
-     false)))
+(defcompare less clojure.core/<)
+(defcompare greater clojure.core/>)
+(defcompare less-equal clojure.core/<=)
+(defcompare greater-equal clojure.core/>=)
+(defextreme smallest clojure.core/neg?)
+(defextreme largest clojure.core/pos?)
 
-(def >
-  "Predicate similar to Clojure `>`"
-  greater)
-
-(defn- less-equal
-  ([_] true)
-  ([x y]
-   (clojure.core/not (clojure.core/pos? ^long (dd/compare-with-type x y))))
-  ([x y & more]
-   (if (less-equal x y)
-     (if (next more)
-       (recur y (first more) (next more))
-       (less-equal y (first more)))
-     false)))
-
-(def <=
-  "Predicate similar to Clojure `<=`"
-  less-equal)
-
-(defn- greater-equal
-  ([_] true)
-  ([x y]
-   (clojure.core/not (clojure.core/neg? ^long (dd/compare-with-type x y))))
-  ([x y & more]
-   (if (greater-equal x y)
-     (if (next more)
-       (recur y (first more) (next more))
-       (greater-equal y (first more)))
-     false)))
-
-(def >=
-  "Predicate similar to Clojure `>=`"
-  greater-equal)
-
-(defn- smallest
-  ([x] x)
-  ([x y]
-   (if (clojure.core/neg? ^long (dd/compare-with-type x y)) x y))
-  ([x y & more]
-   (reduce smallest (smallest x y) more)))
-
-(def min
-  "Function similar to Clojure `min`"
-  smallest)
-
-(defn- largest
-  ([x] x)
-  ([x y]
-   (if (clojure.core/pos? ^long (dd/compare-with-type x y)) x y))
-  ([x y & more]
-   (reduce largest (largest x y) more)))
-
-(def max
-  "function similar to Clojure `max`"
-  largest)
+(def < "Predicate similar to Clojure `<`" less)
+(def > "Predicate similar to Clojure `>`" greater)
+(def <= "Predicate similar to Clojure `<=`" less-equal)
+(def >= "Predicate similar to Clojure `>=`" greater-equal)
+(def min "Function similar to Clojure `min`" smallest)
+(def max "function similar to Clojure `max`" largest)
 
 (defn =
   "Clojure equivalence with content equality for bytes, also inside

@@ -13,30 +13,40 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.admission :as admission]
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.snapshot :as snapshot]
+   [datalevin.query.view :as view]
    [datalevin.storage.columns :as columns]
    [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.cpp EavColumns EavProjection EavProjection$DoubleCell
     EavStringCache]
-   [datalevin.db DB]
    [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent ForkJoinWorkerThread]))
 
 (def ^:private ^:const history-size 32)
-(def ^:private ^:const min-lookups 65536)
+;; At the maximum charge of 256 bytes per value, cap a direct column at
+;; 16 MiB. The shared pool must still admit the entire projection.
+(def ^:private ^:const small-span 65536)
+
+(defn- chunk-count ^long [sample]
+  (long (or (:chunks sample) (:visits sample) 1)))
 
 (defn- combine
   "Add observed work, taking the union of the requested ID intervals."
   [a b]
   (if a
-    {:lo    (min (long (:lo a)) (long (:lo b)))
-     :hi    (max (long (:hi a)) (long (:hi b)))
-     :rows  (+ (long (:rows a)) (long (:rows b)))
-     :nanos (+ (long (:nanos a)) (long (:nanos b)))}
+    {:lo     (min (long (:lo a)) (long (:lo b)))
+     :hi     (max (long (:hi a)) (long (:hi b)))
+     :rows   (+ (long (:rows a)) (long (:rows b)))
+     :chunks (+ (chunk-count a) (chunk-count b))
+     :nanos  (+ (long (:nanos a)) (long (:nanos b)))}
     b))
 
 (defn- observe! [stats attrs ^List chunk key elapsed]
@@ -47,13 +57,31 @@
     (when (and (<= 0 low hi)
                (< hi Long/MAX_VALUE)
                (<= (count attrs) 32))
-      (let [sample {:lo low :hi hi :rows n :nanos elapsed}]
+      (let [sample {:lo low :hi hi :rows n :chunks 1 :nanos elapsed}]
         (swap! stats
                (fn [m]
                  (if (or (< (count m) history-size)
                          (contains? m attrs))
                    (update m attrs combine sample)
                    m)))))))
+
+(defn- visit-rate ^double [visit]
+  (/ (double (:nanos visit)) (long (:rows visit))))
+
+(defn- add-visit [old visit]
+  ;; A single cold read or pause should not finance a build. Exclude the
+  ;; slowest visit from the rate only, retaining its bounds and demand.
+  (let [total   (combine old visit)
+        slowest (if-let [prior (:slowest old)]
+                  (max-key visit-rate prior visit)
+                  visit)
+        rows    (- (long (:rows total)) (long (:rows slowest)))
+        nanos   (- (long (:nanos total)) (long (:nanos slowest)))]
+    (assoc total
+           :age 0
+           :visits (inc (long (get old :visits 0)))
+           :slowest slowest
+           :rate (if (pos? rows) (/ (double nanos) rows) (visit-rate visit)))))
 
 (defn- history [previous stats]
   ;; Count at most one visit per group per query. Expire both cold and
@@ -64,12 +92,10 @@
                           [k (assoc v :age (inc age))]))
         seen   (reduce-kv
                  (fn [m k v]
-                   (let [{:keys [visits tried?] :as old} (m k)]
-                     (if tried?
+                   (let [old (m k)]
+                     (if (:tried? old)
                        m
-                       (assoc m k (assoc (combine old v)
-                                         :visits (inc (long (or visits 0)))
-                                         :age 0)))))
+                       (assoc m k (add-visit old v)))))
                  recent stats)]
     (if (> (count seen) history-size)
       (into {} (take history-size (sort-by (comp :age val) seen)))
@@ -78,12 +104,45 @@
 (defn- span ^long [{:keys [lo hi]}]
   (inc (- (long hi) (long lo))))
 
-(defn- savings
-  "Forecast eight revisits. Credit at most half the measured chunk time,
-  capped at 200 ns per lookup to discount concurrent work and stalls."
-  ^double [{:keys [rows nanos visits]}]
-  (/ (* 8.0 (min (* 0.5 (long nanos)) (* 200.0 (long rows))))
-     (long visits)))
+(defn- dense-rate ^double [attrs]
+  (+ 100.0 (* 25.0 (count attrs))))
+
+(defn- lookup-prices
+  "Price sorted reads in ns. Each chunk leases the snapshot and resolves
+  slots once. Packed replay copies a row and reads each requested field.
+  Use the measured EAV rate when available, otherwise a dense scan rate."
+  [attrs ^long rows ^long chunks sample]
+  (let [fields (count attrs)
+        rate   (if sample
+                 (double (or (:rate sample) (visit-rate sample)))
+                 (dense-rate attrs))
+        lease  (+ 320.0 (* 100.0 fields))
+        replay (+ 16.0 (* 8.0 fields))]
+    {:eav (* rate rows) :reuse (+ (* lease chunks) (* replay rows))}))
+
+(defn- reuse?
+  [attrs rows sample]
+  (let [prices (lookup-prices attrs rows 1 sample)]
+    (= :reuse (:kind (cost/choose :column-lookup
+                                  {:kind :eav :cost (:eav prices)}
+                                  {:kind :reuse :cost (:reuse prices)})))))
+
+(defn- forecast
+  "Project the observed visits, limiting extra credit for wide spans.
+  Scale total work together so partial chunks and uneven visits count."
+  [attrs {:keys [rows visits] :as sample}]
+  (let [volume (* history-size (long workers/*scan-rows-per-worker*))
+        limit  (max 2 (quot volume (span sample)))
+        scale  (min 1.0 (/ (double limit) (long visits)))
+        prices (lookup-prices attrs rows (chunk-count sample) sample)
+        ;; Trimming leaves at most one observation for the first two
+        ;; visits. Cap the forecast at dense rates until the cost repeats.
+        eav    (double (:eav prices))
+        bound  (if (<= (long visits) 2)
+                 (min eav (* (dense-rate attrs) (long rows)))
+                 eav)]
+    {:eav   (* scale bound)
+     :reuse (* scale (double (:reuse prices)))}))
 
 (defn- cost
   "Estimated dense scan and packing time in ns, calibrated on SF1 with
@@ -93,36 +152,50 @@
         p (workers/participants n workers/*scan-rows-per-worker*)]
     (* n (+ 40.0 (* 12.0 (count attrs))) (/ 4.0 p))))
 
-(defn- repeated? [{:keys [rows visits tried?]}]
+(defn- repeated? [{:keys [visits tried? rows] :as sample}]
   (and (not tried?)
-       (>= (long visits) 2)
-       (>= (long rows) min-lookups)))
+       (or (> (long visits) 1)
+           ;; Only credit repeated batches within one query at scan
+           ;; scale. Chunking a small lookup alone is weak evidence.
+           (and (> (chunk-count sample) 1)
+                (>= (long rows) (long workers/*scan-rows-per-worker*))
+                (<= (span sample) small-span)
+                (>= (long rows) (* 2 (span sample)))))))
 
 (defn- candidate [[attrs sample]]
   (when (and (zero? (long (:age sample)))
-             (repeated? sample)
-             ;; Leave another observation for overlapping large joins.
-             (or (>= (long (:visits sample)) 3)
-                 (< (span sample) 1048576)))
-    (let [gain (- (savings sample) (cost attrs sample))]
-      (when (pos? gain)
-        {:attrs attrs :bounds sample :gain gain :groups [attrs]}))))
+             (repeated? sample))
+    (let [{:keys [eav reuse]} (forecast attrs sample)
+          build (+ (double reuse) (cost attrs sample))
+          best  (cost/choose :column-build
+                             {:kind :eav :cost eav}
+                             {:kind :build :cost build})]
+      (when (= :build (:kind best))
+        {:attrs attrs :bounds sample :gain (- (double eav) build)
+         :groups [attrs]}))))
 
 (defn- share
-  "Combine overlapping requests only if their incremental savings cover
-  the extra columns. A selective group can ride a profitable wider scan."
-  [{:keys [attrs bounds] :as plan} demand]
+  "Price adding a second group against building the first alone. Compare
+  the gains of winning pairs since their baseline populations differ."
+  [{:keys [attrs bounds gain] :as plan} demand]
   (reduce-kv
     (fn [best fields sample]
       (if (and (not= attrs fields)
                (<= (long (:age sample)) 1)
                (repeated? sample)
-               (some (set attrs) fields))
+               (some (set attrs) fields)
+               (<= (span (combine bounds sample))
+                   (* 1.01 (min (span bounds) (span sample)))))
         (let [both (combine bounds sample)
               cols (vec (distinct (into attrs fields)))
-              net  (- (+ (savings bounds) (savings sample)) (cost cols both))]
-          (if (and (<= (span both)
-                       (* 1.01 (min (span bounds) (span sample))))
+              {:keys [eav reuse]} (forecast fields sample)
+              base (+ (cost attrs bounds) (double eav))
+              wide (+ (cost cols both) (double reuse))
+              pick (cost/choose :column-sharing
+                                {:kind :separate :cost base}
+                                {:kind :shared :cost wide})
+              net  (+ (double gain) (- base wide))]
+          (if (and (= :shared (:kind pick))
                    (> net (double (:gain best))))
             {:attrs cols :bounds both :gain net :groups [attrs fields]}
             best))
@@ -141,11 +214,16 @@
 
 (defn- dense-sample?
   "Reject obvious gaps cheaply. Only the finished columns prove coverage."
-  [store attrs ^long lo ^long hi]
-  (every? (fn [^long j]
-            (let [id (+ lo (quot (* j (- hi lo)) 8))]
-              (every? #(some? (i/ea-first-v store id %)) attrs)))
-          (range 9)))
+  [database attrs ^long lo ^long hi]
+  (let [store (:store database)
+        n     (min 9 (inc (- hi lo)))
+        scope {:attributes attrs :bounds [lo hi] :purpose :density}]
+    (when (admission/positions? database :column-build scope
+                                (* n (count attrs)))
+      (every? (fn [^long j]
+                (let [id (+ lo (quot (* j (- hi lo)) (max 1 (dec n))))]
+                  (every? #(some? (i/ea-first-v store id %)) attrs)))
+              (range n)))))
 
 (defn- over-budget?
   "Allow 50 ms of startup jitter, then require the observed rate to
@@ -207,10 +285,11 @@
     true))
 
 (defn- attempt!
-  [pool ^Store store version {:keys [schema revision]}
+  [pool database version {:keys [schema stamp]}
    {:keys [attrs bounds gain]}]
   (let [{:keys [lo hi]} bounds
-        attrs  (vec (sort-by #(:db/aid (schema %)) attrs))]
+        store (:store database)
+        attrs (vec (sort-by #(:db/aid (schema %)) attrs))]
     (when (and (<= (span bounds) (long (get @pool :limit 0)))
                (= schema (i/schema store))
                (every? (fn [attr]
@@ -220,18 +299,30 @@
                                 (not= :db.cardinality/many
                                       (:db/cardinality spec))
                                 (#{:db.type/long :db.type/double :db.type/ref
-                                   :db.type/string} (:db/valueType spec)))))
-                       attrs)
-               (dense-sample? store attrs lo hi))
-      ;; Counting all distinct AVE keys can cost more than the scan.
-      ;; Reserve a bounded dictionary and stop on the first overflow.
-      (let [limit (min EavStringCache/MAX_ENTRIES (span bounds))
-            caps  (:capacities
-                    (scan/string-value-cache-plan
-                      schema attrs (constantly limit)))]
-        (when-let [layout (columns/layout schema attrs caps false)]
-          (project! pool store version schema revision attrs layout caps
-                    lo hi (+ (double gain) (cost attrs bounds))))))))
+                                   :db.type/string :db.type/keyword}
+                                 (:db/valueType spec)))))
+                       attrs))
+      ;; Counting distinct AVE keys can cost more than the scan. When a
+      ;; small span might overflow the dictionary, budget for direct values.
+      (let [n      (span bounds)
+            limit  (min EavStringCache/MAX_ENTRIES n)
+            caps   (:capacities
+                     (scan/string-value-cache-plan
+                       schema attrs (constantly limit)))
+            direct (when (<= n small-span)
+                     (cond-> #{:db.type/keyword}
+                       (and caps
+                            (< limit n)) (conj :db.type/string)))]
+        (when-let [layout (columns/layout schema attrs caps false direct)]
+          (let [dense? (dense-sample? database attrs lo hi)]
+            (cond
+              (nil? dense?) {:mode :deferred}
+              (not dense?) {:mode :sparse}
+              (allowance/admit! :trials :column-build 1)
+              (project! pool store version schema (:schema-revision stamp)
+                        attrs layout caps lo hi
+                        (+ (double gain) (cost attrs bounds)))
+              :else {:mode :deferred})))))))
 
 (defn- requests! [pool version stats]
   (locking pool
@@ -249,9 +340,9 @@
         (swap! pool assoc-in [:demand k :tried?] true)))))
 
 (defn- promote!
-  [pool store version demand]
+  [pool database version demand]
   (let [plans (sort-by :gain > (keep candidate demand))
-        snap  (delay (i/schema-snapshot store))]
+        snap  (delay (view/schema-snapshot (:store database)))]
     (loop [[plan & more] plans
            pending demand]
       (when (and plan
@@ -260,51 +351,51 @@
               choice (share plan pending)]
           (if (and (pending attrs)
                    (time-for-build? choice))
-            (let [result (attempt! pool store version @snap choice)
-                  done   (if (#{:build :declined} (:mode result))
-                           (:groups choice)
-                           (do (when (and (not= choice plan)
-                                          (time-for-build? plan))
-                                 (attempt! pool store version @snap plan))
-                               [attrs]))]
-              (mark-tried! pool version done)
+            (let [attempt #(attempt! pool database version @snap %)
+                  result  (attempt choice)
+                  retry?  (and (not= choice plan)
+                               (not (#{:build :declined :deferred}
+                                      (:mode result)))
+                               (time-for-build? plan))
+                  mode    (:mode (if retry? (attempt plan) result))
+                  done    (if retry? [attrs] (:groups choice))]
+              (allowance/record! :column-publication (or mode :bypass))
+              (when-not (= :deferred mode)
+                (mark-tried! pool version done))
               (recur more (apply dissoc pending done)))
             (recur more pending)))))))
 
 (defn- snapshot [lmdb]
-  (let [rtx (i/get-rtx lmdb)]
-    (try (parallel/snapshot-id rtx)
-         (finally (i/return-rtx lmdb rtx)))))
+  (lmdb/with-read-txn [rtx lmdb :reader]
+    (parallel/snapshot-id rtx)))
 
 (defn- finish!
   "All join workers have returned. Never wait for a worker under a lock."
-  [^Store store version stats]
-  (let [lmdb (.-lmdb store)
-        pool (.-column-pool store)
-        rtx  (i/get-rtx lmdb)]
-    (try
-      (when (= version (parallel/snapshot-id rtx))
+  [database version stats]
+  (let [^Store store (:store database)
+        lmdb         (.-lmdb store)
+        pool         (.-column-pool store)]
+    (lmdb/with-read-txn [rtx lmdb :reader]
+      (when (snapshot/matches? rtx version)
         (when-let [demand (requests! pool version stats)]
-          (promote! pool store version demand)))
-      (finally (i/return-rtx lmdb rtx)))))
+          (promote! pool database version demand))))))
 
-(defn- local-store [source]
-  (when (and (instance? DB source)
-             (instance? Store (.-store ^DB source))
-             (not (db/pending-tx-cache? source)))
-    (.-store ^DB source)))
+(defn- local-db [source]
+  (when (db/native-tuples? source)
+    source))
 
 (defn execute
   "Observe the first local store until the query returns successfully.
   A query with no substantial misses opens no additional reader."
   [inputs run]
-  (if-let [^Store store
-           (when (and (nil? columns/*observe-lookup*)
+  (if-let [database
+           (when (and (nil? columns/*lookup-policy*)
                       (not (instance? ForkJoinWorkerThread
                                       (Thread/currentThread))))
-             (some local-store inputs))]
-    (let [pool (.-column-pool store)
-          lmdb (.-lmdb store)]
+             (some local-db inputs))]
+    (let [^Store store (:store database)
+          pool         (.-column-pool store)
+          lmdb         (.-lmdb store)]
       (if (and (pos? (long (get @pool :limit 0)))
                (not (lmdb/writing? lmdb)))
         (let [stats   (atom {})
@@ -314,9 +405,10 @@
                         (when (identical? p pool)
                           (force version)
                           record!))
-              result  (binding [columns/*observe-lookup* watch] (run))]
+              policy  {:observe watch :reuse? reuse?}
+              result  (binding [columns/*lookup-policy* policy] (run))]
           (when (seq @stats)
-            (finish! store @version @stats))
+            (finish! database @version @stats))
           result)
         (run)))
     (run)))

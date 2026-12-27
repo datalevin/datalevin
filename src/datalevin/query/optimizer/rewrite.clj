@@ -13,6 +13,7 @@
   (:require
    [clojure.set :as set]
    [clojure.walk :as w]
+   [datalevin.bits :as bits]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
@@ -20,9 +21,11 @@
    [datalevin.query.optimizer.estimates
     :refer [variable-ref-count]]
    [datalevin.query.optimizer.graph :as qog]
-   [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
+   [datalevin.rules.clause :as clause]
    [datalevin.util :as u
     :refer [raise]])
   (:import
@@ -31,14 +34,6 @@
 
 (def ^:const ^long collection-input-plugin-threshold
   128)
-
-(defn find-var-symbols
-  [parsed-q]
-  (set (dp/find-vars (:qfind parsed-q))))
-
-(defn with-var-symbols
-  [parsed-q]
-  (set (map :symbol (:qwith parsed-q))))
 
 (defn- scalar-coll-bind-var
   [qin]
@@ -79,31 +74,67 @@
 
 (defn- substitutable-input?
   "Keep key-sensitive inputs as bindings when a literal could broaden a match.
+  In particular, nil in a pattern would turn a binding into a wildcard.
   Predicate/function-only inputs still substitute. Native fixed-width integer
   entity IDs and typed long values retain their indexed constant access paths."
   [parsed-q inputs sym value]
-  (or (nil? value) (boolean? value) (string? value) (keyword? value)
-      (symbol? value) (uuid? value) (bytes? value)
-      (= java.util.Date (class value))
-      (let [sources (into {} (map (fn [qin input]
-                                   [(get-in qin [:variable :symbol]) input])
-                                 (:qin parsed-q) inputs))]
-        (every?
-          (fn [{:keys [source pattern]}]
-            (let [database (get sources (dp/source-symbol source))
-                  attr     (:value (nth pattern 1 nil))]
-              (every?
-                (fn [[idx term]]
-                  (or (not= sym (:symbol term))
-                      (and (int? value)
-                           (db/-searchable? database)
-                           (or (zero? (long idx))
-                               (and (= idx 2)
-                                    (#{:db.type/long :db.type/ref}
-                                      (get-in (db/-schema database)
-                                              [attr :db/valueType])))))))
-                (map-indexed vector pattern))))
-          (dp/collect #(instance? Pattern %) (:qwhere parsed-q))))))
+  (cond
+    ;; Reparsed symbols can become variables, sources or wildcards.
+    (symbol? value) (not (or (shape/free-var? value)
+                             (shape/source? value)
+                             (dp/parse-placeholder value)))
+    (or (boolean? value) (string? value) (keyword? value)
+        (uuid? value) (bytes? value)
+        (= java.util.Date (class value))) true
+    :else
+    (let [sources (into {} (map (fn [qin input]
+                                 [(get-in qin [:variable :symbol]) input])
+                               (:qin parsed-q) inputs))]
+      (every?
+        (fn [{:keys [source pattern]}]
+          (let [database (get sources (dp/source-symbol source))
+                attr     (:value (nth pattern 1 nil))]
+            (every?
+              (fn [[idx term]]
+                (or (not= sym (:symbol term))
+                    (and (int? value)
+                         (db/-searchable? database)
+                         (or (zero? (long idx))
+                             (and (= idx 2)
+                                  (#{:db.type/long :db.type/ref}
+                                    (get-in (db/-schema database)
+                                            [attr :db/valueType])))))))
+              (map-indexed vector pattern))))
+        (dp/collect #(instance? Pattern %) (:qwhere parsed-q))))))
+
+(defn- join-value-use?
+  "An input function can replace a call head inside a join. Protect the
+  symbol if it also occurs in a declaration, binding or argument. An empty
+  call map leaves heads out of the variable visitor, including nested calls."
+  [clause sym]
+  (let [found? (volatile! false)]
+    (clause/substitute-parsed-vars
+      (fn [v]
+        (when (= v sym) (vreset! found? true))
+        v)
+      {} (:source (meta clause)) clause)
+    @found?))
+
+(defn- binding-input?
+  "Keep inputs that constrain function outputs or participate in a
+  logical clause's scope. Only a function used solely as a call head can
+  be substituted across a logical clause."
+  [parsed-q sym value]
+  (some (fn [clause]
+          (cond
+            (instance? Function clause)
+            (contains? (shape/collect-vars (:binding clause)) sym)
+
+            (or (instance? Not clause) (instance? Or clause))
+            (and (contains? (shape/collect-vars clause) sym)
+                 (or (not (fn? value))
+                     (join-value-use? clause sym)))))
+        (:qwhere parsed-q)))
 
 (defn- collection-input-candidate
   [parsed-q inputs input-idx qin]
@@ -112,10 +143,8 @@
       (when-let [values (small-distinct-coll-values (nth inputs input-idx))]
         (when (and (= 1 (count values))
                    (substitutable-input? parsed-q inputs sym (first values))
-                   (not (contains? (find-var-symbols parsed-q) sym))
-                   (not (contains? (with-var-symbols parsed-q) sym))
-                   (not (some #(shape/or-join-var? % sym)
-                              (:qorig-where parsed-q)))
+                   (not (contains? (req/basis parsed-q) sym))
+                   (not (binding-input? parsed-q sym (first values)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -137,11 +166,22 @@
       (first branches)
       (apply list 'or branches))))
 
+(defn- substitute-where
+  "Keep literal values opaque and derive parsed clauses and their source
+  metadata from the same rewritten forms."
+  [parsed-q replacements]
+  (if (empty? replacements)
+    parsed-q
+    (let [replace-var #(get replacements % %)
+          forms       (mapv #(clause/substitute-parsed-vars
+                               replace-var replacements %1 %2)
+                            (:qorig-where parsed-q) (:qwhere parsed-q))]
+      (assoc parsed-q :qorig-where forms :qwhere (dp/parse-where forms)))))
+
 (defn- plugin-scalar-inputs
   [parsed-q inputs]
   (let [qins    (:qin parsed-q)
         finds   (tree-seq sequential? seq (:qorig-find parsed-q))
-        owheres (:qorig-where parsed-q)
         to-rm   (keep-indexed
                   (fn [i qin]
                     (let [v   (:variable qin)
@@ -153,32 +193,12 @@
                                  (not (sequential? val))
                                  (substitutable-input? parsed-q inputs s val)
                                  (not (some #(= s %) finds))
-                                 (not (some #(shape/or-join-var? % s) owheres)))
+                                 (not (binding-input? parsed-q s val)))
                         [i s])))
                   qins)
         rm-idxs (into #{} (map first) to-rm)
         smap    (reduce (fn [m [i s]] (assoc m s (nth inputs i))) {} to-rm)]
-    ;; A scalar input cannot be rebound by a function output. Reject such a
-    ;; query here, before execution order could decide whether the invalid
-    ;; binding is ever reached.
-    (doseq [clause owheres
-            :when  (shape/function-clause? clause)
-            :let   [binding (second (shape/strip-clause-source clause))]
-            :when  (some smap (shape/collect-vars binding))]
-      (dp/parse-binding (w/postwalk-replace smap binding)))
-    [(assoc parsed-q
-            :qwhere (reduce-kv
-                      (fn [ws s v]
-                        (w/postwalk
-                          (fn [e]
-                            (if (and (instance? Variable e)
-                                     (= s (:symbol e)))
-                              (Constant. v)
-                              e))
-                          ws))
-                      (:qwhere parsed-q) smap)
-            :qorig-where (w/postwalk-replace smap owheres)
-            :qin (u/remove-idxs rm-idxs qins))
+    [(assoc (substitute-where parsed-q smap) :qin (u/remove-idxs rm-idxs qins))
      (u/remove-idxs rm-idxs inputs)]))
 
 (defn- plugin-collection-inputs
@@ -300,11 +320,40 @@
                   (instance? Constant e) (pattern-var-symbol v))))))
         (:qwhere parsed-q)))
 
+(defn- equality-key-type [value-type]
+  ;; Decimal scale, signed zero and nested data can distinguish join keys
+  ;; that compare equal in a predicate. Keep the predicate in those cases.
+  (case value-type
+    (:db.type/long :db.type/ref) :db.type/long
+    (:db.type/string :db.type/keyword :db.type/symbol :db.type/uuid
+     :db.type/boolean :db.type/instant :db.type/bytes) value-type
+    nil))
+
+(defn- equality-key?
+  "An AV lookup encodes its input and can resolve lookup refs. Only
+  replace a predicate if the target already has the required key type."
+  [{:keys [parsed-q rels sources]} key-type sym]
+  (if-let [rel (some #(when (contains? (:attrs %) sym) %) rels)]
+    (let [idx (int (get (:attrs rel) sym))]
+      (every? #(bits/valid-data? (aget ^objects % idx) key-type) (:tuples rel)))
+    (some (fn [{:keys [source pattern] :as clause}]
+            (when (instance? Pattern clause)
+              (let [[e a v]  pattern
+                    database (get sources (dp/source-symbol source))]
+                (and (db/-searchable? database)
+                     (or (and (= sym (pattern-var-symbol e))
+                              (= key-type :db.type/long))
+                         (and (= sym (pattern-var-symbol v))
+                              (= key-type
+                                 (equality-key-type
+                                   (get-in (db/-schema database)
+                                           [(:value a) :db/valueType])))))))))
+          (:qwhere parsed-q))))
+
 (defn- protected-query-vars
   [parsed-q]
   (set/union
-    (find-var-symbols parsed-q)
-    (with-var-symbols parsed-q)
+    (req/basis parsed-q)
     (form-var-symbols (:qin parsed-q))
     (form-var-symbols (:qhaving parsed-q))
     (form-var-symbols (:qorder parsed-q))))
@@ -318,18 +367,35 @@
           (assoc join :idx idx :var-set (set vars)))))
     forms))
 
+(defn- only-patterns-between?
+  "Moving a binding past a logical clause can change its local variables.
+  Moving it past a call can change which rows reach the call."
+  [forms ^long i ^long j]
+  (every? #(shape/eav-pattern? (shape/pattern-form (nth forms %)))
+          (range (inc (min i j)) (max i j))))
+
 (defn- rewrite-equality-or-join
-  [qorig-where anchored pattern-idx orig-pattern e-sym value-sym value-idx
+  [qorig-where target? pattern-idx orig-pattern e-sym value-sym
    {:keys [idx source vars branches var-set]}]
   (when (and (var-set value-sym)
-             (not (var-set e-sym)))
-    (let [rewrites (mapv #(rewrite-equality-branch
-                            orig-pattern value-idx value-sym %)
-                         branches)]
+             (not (var-set e-sym))
+             (only-patterns-between? qorig-where pattern-idx idx)
+             (not-any? #(contains? (shape/collect-vars %) e-sym) branches))
+    ;; A source-qualified disjunction changes the default source
+    ;; of an unqualified pattern moved inside its branches.
+    (let [pattern   (if (and source
+                             (not= '$ source)
+                             (not (shape/clause-source orig-pattern)))
+                      (into ['$] orig-pattern)
+                      orig-pattern)
+          value-idx (pattern-value-form-idx pattern)
+          rewrites  (mapv #(rewrite-equality-branch
+                             pattern value-idx value-sym %)
+                          branches)]
       (when (every? some? rewrites)
         (let [targets (map :target rewrites)]
           (when (and (every? var-set targets)
-                     (every? anchored targets)
+                     (every? target? targets)
                      (not-any? #(contains? (shape/collect-vars %) value-sym)
                                (u/remove-idxs #{pattern-idx idx} qorig-where)))
             (let [new-vars     (mapv #(if (= value-sym %) e-sym %) vars)
@@ -339,7 +405,7 @@
                 (apply list 'or-join new-vars new-branches)))))))))
 
 (defn- equality-pushdown-candidate
-  [{:keys [parsed-q sources]} protected anchored joins pattern-idx
+  [{:keys [parsed-q sources] :as context} protected anchored joins pattern-idx
    parsed-pattern]
   (when (instance? Pattern parsed-pattern)
     (let [where                  (:qorig-where parsed-q)
@@ -350,22 +416,27 @@
                  (instance? Constant attr)
                  (keyword? (:value attr)))
         (let [e-sym     (pattern-var-symbol e)
-              value-sym (pattern-var-symbol v)]
+              value-sym (pattern-var-symbol v)
+              source    (get sources
+                             (dp/source-symbol (:source parsed-pattern)))]
           (when (and e-sym
                      value-sym
                      (not= e-sym value-sym)
                      (not (anchored e-sym))
                      (not (protected value-sym))
-                     (db/-searchable?
-                       (get sources
-                            (dp/source-symbol (:source parsed-pattern)))))
-            (let [value-idx (pattern-value-form-idx orig-pattern)]
+                     (db/-searchable? source))
+            (let [value-type (get-in (db/-schema source)
+                                     [(:value attr) :db/valueType])
+                  key-type   (equality-key-type value-type)
+                  target?    #(and key-type
+                                   (anchored %)
+                                   (equality-key? context key-type %))]
               (some
                 (fn [{:keys [idx] :as join}]
                   (when-let [or-clause
                              (rewrite-equality-or-join
-                               where anchored pattern-idx orig-pattern e-sym
-                               value-sym value-idx join)]
+                               where target? pattern-idx orig-pattern e-sym
+                               value-sym join)]
                     {:pattern-idx pattern-idx
                      :or-idx      idx
                      :or-clause   or-clause}))
@@ -494,65 +565,59 @@
   ([parsed-q]
    (unused-var-replacements parsed-q nil))
   ([parsed-q bound-vars]
-  (let [find-vars (set (dp/find-vars (:qfind parsed-q)))
-        with-vars (set (map :symbol (or (:qwith parsed-q) [])))
-        in-vars   (set (map :symbol (dp/collect-vars-distinct (:qin parsed-q))))
-        used      (set/union find-vars with-vars in-vars (set bound-vars))
-        {:keys [counts kinds protected]}
-        (collect-var-usage (:qwhere parsed-q))]
-    (into {}
-          (keep (fn [[sym n]]
-                  (when (and (= 1 n)
-                             (not (contains? used sym))
-                             (not (contains? protected sym)))
-                    (let [kind (get kinds sym)]
-                      [sym (if (contains? kind :binding)
-                             '_
-                             (qu/placeholder-sym sym))]))))
-          counts))))
+   (let [inputs (dp/collect-vars-distinct (:qin parsed-q))
+         used   (set/union (req/basis parsed-q) (set bound-vars)
+                           (into #{} (map :symbol) inputs))
+         {:keys [counts kinds protected]}
+         (collect-var-usage (:qwhere parsed-q))]
+     (into {}
+           (keep (fn [[sym n]]
+                   (when (and (= 1 n)
+                              (not (contains? used sym))
+                              (not (contains? protected sym)))
+                     (let [kind (get kinds sym)]
+                       [sym (if (contains? kind :binding)
+                              '_
+                              (qu/placeholder-sym sym))]))))
+           counts))))
 
-(defn- replace-unused-vars-form
-  [form replacements]
-  (letfn [(walk [form]
-            (cond
-              (shape/quoted-form? form) form
-              (symbol? form)         (get replacements form form)
-              (map? form)            (into (empty form)
-                                           (map (fn [[k v]]
-                                                  [(walk k) (walk v)]))
-                                           form)
-              (seq? form)            (apply list (map walk form))
-              (coll? form)           (into (empty form) (map walk) form)
-              :else                  form))]
-    (walk form)))
+(def ^:private graph-deps
+  {:resolve-pattern-lookup-refs qresolve/resolve-pattern-lookup-refs
+   :make-call qresolve/make-call
+   :prepare-call qresolve/prepare-call
+   :resolve-pred qresolve/resolve-pred
+   :map->Clause qresolve/map->Clause
+   :map->Node qplan/map->Node
+   :link qplan/->Link
+   :or-join-link qresolve/->OrJoinLink})
+
+(defn prepare-patterns
+  "Prepare the immutable part of a conjunction after scalar elision."
+  [parsed bound]
+  (let [replacements (unused-var-replacements parsed bound)
+        rewritten    (substitute-where parsed replacements)
+        prepared     (qog/prepare-patterns graph-deps rewritten)]
+    (vary-meta parsed assoc ::prepared
+               {:query parsed :bound bound :replacements replacements
+                :rewritten prepared})))
 
 (defn rewrite-unused-vars
-  [{:keys [parsed-q] :as context}]
-  (let [rel-vars     (mapcat (comp keys :attrs) (:rels context))
-        replacements (unused-var-replacements parsed-q rel-vars)]
-    (if (empty? replacements)
-      context
-      (let [qorig-where (mapv #(replace-unused-vars-form % replacements)
-                              (:qorig-where parsed-q))
-            qwhere      (dp/parse-where qorig-where)]
-        (assoc context :parsed-q
-               (assoc parsed-q :qorig-where qorig-where :qwhere qwhere))))))
+  [{:keys [parsed-q rels] :as context}]
+  (let [bound    (into #{} (mapcat (comp keys :attrs)) rels)
+        prepared (::prepared (meta parsed-q))
+        reuse?   (and prepared
+                      (= bound (:bound prepared))
+                      (= parsed-q (:query prepared)))
+        replacements
+        (if reuse? (:replacements prepared)
+            (unused-var-replacements parsed-q bound))
+        rewritten
+        (if reuse? (:rewritten prepared)
+            (substitute-where parsed-q replacements))]
+    (cond-> (assoc context :parsed-q rewritten)
+      (and qe/*explain*
+           (seq replacements))
+      (assoc ::req/original-vars (set/map-invert replacements)))))
 
-(def combine-ranges qor/combine-ranges)
-
-(def flip-ranges qor/flip-ranges)
-
-(def intersect-ranges qor/intersect-ranges)
-
-(defn build-graph
-  [context]
-  (qog/build-graph
-    {:resolve-pattern-lookup-refs qresolve/resolve-pattern-lookup-refs
-     :make-call qresolve/make-call
-     :prepare-call qresolve/prepare-call
-     :resolve-pred qresolve/resolve-pred
-     :map->Clause qresolve/map->Clause
-     :map->Node qplan/map->Node
-     :link qplan/->Link
-     :or-join-link qresolve/->OrJoinLink}
-    context))
+(defn build-graph [context]
+  (qog/build-graph graph-deps context))

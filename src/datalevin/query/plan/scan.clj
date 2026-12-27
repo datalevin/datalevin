@@ -20,16 +20,19 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.partition :as partition]
-   [datalevin.storage.metadata :as metadata]
+   [datalevin.query.view :as view]
+   [datalevin.relation :as r]
    [datalevin.storage.scan :as storage-scan]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.storage Store]
    [java.nio ByteBuffer]
    [java.util Collection List]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn read-access-prefix
@@ -161,7 +164,12 @@
       (some? val)
       (db/-sample-init-tuples-list
         db attr mcount [[[:closed val] [:closed val]]] nil false)
-      range (db/-sample-init-tuples-list db attr mcount range pred get-v?)
+      ;; An AVE rank already names one datom. Looking up all values of
+      ;; its entity again would weight a degree-d entity d squared times.
+      (or range (db/multival? db attr))
+      (db/-sample-init-tuples-list
+        db attr mcount (or range [[[:closed c/v0] [:closed c/vmax]]])
+        pred get-v?)
       :else (cond-> (db/-e-sample db attr)
               get-v?
               (#(db/-eav-scan-v-list db % 0
@@ -173,54 +181,123 @@
 (defn reference-membership
   "Build the reference domain and project candidates under one read snapshot.
   Return nil when the conventional joins should run."
-  [db ^List input {:keys [key aids index revision]} make-predicate]
+  [db ^List input {:keys [key attr aids index stamp]} make-predicate]
   (let [n            (.size input)
         ^Store store (:store db)
         lmdb         (.-lmdb store)]
     (when (and (<= (long c/hash-join-min-input-size) n)
                (not (lmdb/writing? lmdb))
                (not (db/pending-tx-cache? db)))
-      (let [rtx (i/get-rtx lmdb)]
-        (try
-          (when (and (= (long revision) (metadata/schema-revision lmdb))
-                     (< (long (i/list-count lmdb c/ave key :avg)) n))
-            (let [domain  (b/bitmap64)
-                  visited (long-array 1)
+      (lmdb/with-read-txn [rtx lmdb :reader]
+        (when (and (view/current? stamp lmdb)
+                   (admission/positions? db :reference-membership attr 1)
+                   (< (long (i/list-count lmdb c/ave key :avg)) n))
+          (let [domain  (b/bitmap64)
+                visited (long-array 1)
 
-                  _
-                  (i/visit-list-key-range
-                    lmdb c/ave
-                    (fn [entry]
-                      (let [n (aget visited 0)]
-                        (when (zero? (bit-and n 4095)) (parallel/check!))
-                        (aset visited 0 (unchecked-inc n)))
-                      (b/bitmap64-add
-                        domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
-                    [:closed key key] :avg :id true)
+                _
+                (i/visit-list-key-range
+                  lmdb c/ave
+                  (fn [entry]
+                    (let [n (aget visited 0)]
+                      (when (zero? (bit-and n 4095)) (parallel/check!))
+                      (aset visited 0 (unchecked-inc n)))
+                    (b/bitmap64-add
+                      domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
+                  [:closed key key] :avg :id true)
 
-                  member? #(b/bitmap64-contains? domain (long %))
-                  run
-                  #(storage-scan/filter-projected-reference
-                     lmdb % index aids member? (make-predicate) parallel/check!)
-                  workers (partition/partition-participant-count n)
-                  ranges  (min n (* 8 workers))
-                  results
-                  (when (< 1 workers)
-                    (parallel/map-read
-                      lmdb (parallel/snapshot-id rtx) run
-                      (mapv
-                        (fn [i]
-                          (.subList input
-                                    (int (quot (* (long i) n) ranges))
-                                    (int (quot (* (inc (long i)) n) ranges))))
-                        (range ranges))))]
-              (if (and (seq results)
-                       (every? some? results))
-                (let [out (FastList.)]
-                  (doseq [^List rows results] (.addAll out rows))
-                  out)
-                (run input))))
-          (finally (i/return-rtx lmdb rtx)))))))
+                member? #(b/bitmap64-contains? domain (long %))
+                run
+                #(storage-scan/filter-projected-reference
+                   lmdb % index aids member? (make-predicate) parallel/check!)
+                workers (partition/partition-participant-count n)
+                ranges  (min n (* 8 workers))
+                results
+                (when (< 1 workers)
+                  (parallel/map-read
+                    lmdb (parallel/snapshot-id rtx) run
+                    (mapv
+                      (fn [i]
+                        (.subList input
+                                  (int (quot (* (long i) n) ranges))
+                                  (int (quot (* (inc (long i)) n) ranges))))
+                      (range ranges))))]
+            (if (and (seq results)
+                     (every? some? results))
+              (let [out (FastList.)]
+                (doseq [^List rows results] (.addAll out rows))
+                out)
+              (run input))))))))
+
+(defn- posting-predicate
+  "Only publish a complete domain from the current reader. Without a
+  planner estimate and build bound, keep the original EAV lookup."
+  [db {:keys [entity fields]} {:keys [posting-filter result]}]
+  (let [{:keys [attr values entries max-entries]} posting-filter
+        [field opts] (get fields (:field posting-filter 0))
+        limit        (min (long c/posting-membership-limit)
+                          (long (or max-entries 0)))]
+    (when (and (nil? result)
+               (= attr field)
+               (:skip? opts)
+               (or (:disjoint-range-pred? opts)
+                   (and (:constant-pred? opts)
+                        (= values [(:constant-value opts)])))
+               (nil? (:fidx opts))
+               (<= 1 (long (or entries 0)) limit)
+               (view/revision db)
+               (not (db/writing? db))
+               (admission/positions? db :posting-membership attr
+                                     (count values)))
+      (let [lmdb  (.-lmdb ^Store (:store db))
+            props (get (db/-schema db) attr)]
+        (when (or (and (= 1 (count fields))
+                       (db/indexed-scalar-string? props)
+                       (every? string? values))
+                  (and (= :db.type/ref (:db/valueType props))
+                       (= :db.cardinality/many (:db/cardinality props))
+                       (not (:db/noindex props))
+                       (:constant-pred? opts)
+                       (pos-int? (:constant-value opts))))
+          (let [ids   (LongHashSet. (int entries))
+                index (int entity)
+                visit (fn [^ByteBuffer row]
+                        (when (zero? (bit-and (.size ids) 4095))
+                          (parallel/check!))
+                        (.add ids (.getLong row 0)))]
+            (loop [xs (seq values)]
+              (if xs
+                (let [key (b/indexable nil (:db/aid props) (first xs)
+                                       (:db/valueType props) c/g0)]
+                  (when (and (not (b/giant? key))
+                             (<= (long (i/list-count lmdb c/ave key :avg))
+                                 (- limit (.size ids))))
+                    (i/visit-list lmdb c/ave visit key :avg :id true)
+                    (recur (next xs))))
+                (fn [^objects row]
+                  (.contains ids (long (aget row index))))))))))))
+
+(defn bind-postings
+  "Share a lazy build across the partitions of this execution only."
+  [db inst step explain]
+  (assoc step :posting-test
+         (delay
+           (when-let [test (posting-predicate db inst step)]
+             (when explain
+               (locking explain
+                 (vswap! explain update :posting-memberships (fnil conj [])
+                         (get-in step [:posting-filter :attr]))))
+             [test (:field (:posting-filter step) 0)]))))
+
+(defn- lookup-rows [db ^List rows index attrs-v posting-test]
+  (if-let [[test field] (when (and posting-test
+                                   (not (.isEmpty rows)))
+                          @posting-test)]
+    (let [matches (r/select-tuples test rows)]
+      (if (next attrs-v)
+        (db/-eav-scan-v-list db matches index (u/vec-remove attrs-v field))
+        matches))
+    (db/-eav-scan-v-list db rows index attrs-v)))
 
 (defn merge-execute
   [db source sink {:keys [result] :as step} inst]
@@ -233,11 +310,12 @@
               (recur))))
         (p/add-batch sink result))
     :else
-    (let [index      (:entity inst)
-          attrs-v    (index/bind-fields inst step)
-          batch-size (long c/query-pipe-batch-size)]
+    (let [index        (:entity inst)
+          attrs-v      (index/bind-fields inst step)
+          posting-test (:posting-test step)
+          batch-size   (long c/query-pipe-batch-size)]
       (cond
-        (nil? sink) (db/-eav-scan-v-list db source index attrs-v)
+        (nil? sink) (lookup-rows db source index attrs-v posting-test)
         (zero? batch-size) (db/-eav-scan-v db source sink index attrs-v)
         :else
         (let [buffer (p/batch-buffer)]
@@ -246,12 +324,13 @@
               (do (.add buffer tuple)
                   (when (>= (.size buffer) batch-size)
                     (p/add-batch
-                      sink (db/-eav-scan-v-list db buffer index attrs-v))
+                      sink (lookup-rows db buffer index attrs-v posting-test))
                     (.clear buffer))
                   (recur))
               (when (pos? (.size buffer))
                 (p/add-batch
-                  sink (db/-eav-scan-v-list db buffer index attrs-v))))))))))
+                  sink
+                  (lookup-rows db buffer index attrs-v posting-test))))))))))
 
 (defn- expand-link
   "Use a shared AVE cursor only for native reference keys in this read view."

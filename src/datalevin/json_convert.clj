@@ -24,6 +24,15 @@
 (def ^:const max-js-safe-int 9007199254740991)
 (def ^:const min-js-safe-int (- max-js-safe-int))
 
+(defn argument-map
+  "Normalize an optional object argument. Missing arguments become empty
+  maps. Return nil for invalid input so each API can report its own error."
+  [x]
+  (cond
+    (nil? x)                    {}
+    (map? x)                    x
+    (instance? java.util.Map x) (into {} x)))
+
 (def ^:private tag-keys
   #{"~str" "~i64" "~map" "~set" "~date" "~uuid" "~bytes" "~bigdec"
     "~bigint" "~edn" "~handle" "~pull"})

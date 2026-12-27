@@ -11,13 +11,14 @@
   "Native DBI catalog changes and retained catalog snapshots."
   (:require
    [datalevin.binding.cpp.buffer :as buffer]
+   [datalevin.binding.cpp.cardinality :as card]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.bits :as b]
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.interface :as i :refer [transact-kv]]
    [datalevin.lmdb :as l]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.binding.cpp.buffer DBI]
    [datalevin.cpp BufVal Dbi Env Txn Util]
@@ -27,6 +28,26 @@
    [java.util.concurrent CountDownLatch]
    [java.util.concurrent.atomic AtomicBoolean]
    [org.bytedeco.javacpp IntPointer]))
+
+(defn- create-dbi!
+  "Create the DBI and its metadata under the same commit guard. The writer
+  needs cleanup even when the native open fails before returning a handle."
+  [lmdb write-txn dbi-name opts open!]
+  (i/open-transact-kv lmdb)
+  (try
+    (let [dbi (open! (iter/rtx-txn @write-txn))]
+      (transact-kv lmdb [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
+                                  [:keyword :string])])
+      (let [status (i/close-transact-kv lmdb)]
+        (when-not (= :committed status)
+          (raise "DBI creation transaction did not commit"
+                 {:dbi dbi-name :status status})))
+      dbi)
+    (catch Throwable e
+      (when @write-txn (l/abort-open-transaction-kv! lmdb e))
+      (throw e))))
+
+(defn- close-dbi! [^Dbi dbi] (.close dbi))
 
 (defn open-dbi!
   "Open a DBI and install its persistent and process-local metadata."
@@ -41,11 +62,16 @@
                         c/default-dbi-flags)
      validate-data? (or (get-in @info
                                 [:dbis dbi-name :validate-data?])
-                        false)} :as supplied}]
+                        false)} :as supplied} reader]
   (i/check-ready lmdb)
   (assert (< ^long key-size 512) "Key size cannot be greater than 511 bytes")
   (locking dbis
     (let [{info-dbis :dbis max-dbis :max-dbs} @info]
+      ;; Physical replay may open just the index. Restore the destination
+      ;; for its derived counts before entering the native write transaction.
+      (when (and (= dbi-name c/ave)
+                 (contains? info-dbis c/meta))
+        (i/get-dbi lmdb c/meta false))
       ;; A known DBI can always be reopened: it does not consume another LMDB
       ;; named-database slot. This matters when an environment already has
       ;; max-dbs persisted DBIs and is opened by a fresh process.
@@ -97,66 +123,60 @@
                             :dbi   dbi-name :val-compress :zstd}))
 
               raw?     (= dbi-name c/kv-info)
-              kp       (buffer/new-bufval key-size)
-              vp       (buffer/new-bufval val-size)
-              kc       (bf/allocate-buffer key-size)
-              vc       (bf/allocate-buffer val-size)
-              dbi      (if (and (not raw-existing?)
-                                (not raw?)
-                                (not= existing-opts opts))
-                         ;; Create the native DBI and persist its metadata in
-                         ;; one write transaction, so the HA commit guard
-                         ;; fences the catalog change and a rejection rolls
-                         ;; the DBI back out of the environment instead of
-                         ;; leaking a native handle.
-                         (do
-                           (i/open-transact-kv lmdb)
-                           (let [native-dbi (Dbi/open
-                                              ^Txn (iter/rtx-txn @write-txn)
-                                              dbi-name (buffer/kv-flags flags))]
-                             (try
-                               (transact-kv
-                                 lmdb [(l/kv-tx :put c/kv-info
-                                                [:dbis dbi-name] opts
-                                                [:keyword :string])])
-                               (let [status (i/close-transact-kv lmdb)]
-                                 (when-not (= :committed status)
-                                   (raise
-                                     "DBI creation transaction did not commit"
-                                     {:dbi dbi-name :status status}))
-                                 native-dbi)
-                               (catch Throwable e
-                                 (when (some? @write-txn)
-                                   (i/abort-transact-kv lmdb)
-                                   (i/close-transact-kv lmdb))
-                                 (.close native-dbi)
-                                 (throw e)))))
-                         (if read-only?
-                           (with-open [txn (Txn/createReadOnly env)]
-                             (let [dbi (Dbi/open txn dbi-name
-                                                 (buffer/kv-flags flags))]
-                               (.commit txn)
-                               dbi))
-                           (Dbi/create env dbi-name (buffer/kv-flags flags))))
-              db       (buffer/->DBI
-                         lmdb (when-not raw? k-comp)
-                         (when-not (or raw? dupfixed?) v-comp)
-                         dbi kp vp kc vc 0
-                         dupsort? dupfixed? counted?
-                         ;; The custom KV adapter validates logical data;
-                         ;; this DBI receives encoded references and bytes.
-                         (and validate-data?
-                              (not (or (:key-type opts) (:value-type opts))))
-                         nil nil)]
-          (when (and (not raw-existing?)
-                     (not raw?)
-                     (not= existing-opts opts))
-            ;; Publish cached metadata only after the guarded commit.
-            (vswap! info assoc-in [:dbis dbi-name] opts))
-          (when (or (:key-type opts) (:value-type opts))
-            (vswap! info update :custom-dbis (fnil conj #{}) dbi-name))
-          (.put dbis dbi-name db)
-          db)
+              create?  (and (not raw-existing?)
+                            (not raw?)
+                            (not= existing-opts opts))
+              custom?  (or (:key-type opts) (:value-type opts))]
+          ;; The registry owns the buffers and handle only after publication.
+          (u/with-acquired
+            (fn [own!]
+              (let [bufval!  #(own! (buffer/new-bufval %)
+                                    (fn [^BufVal v] (.close v)))
+                    scratch! #(own! (bf/allocate-buffer %) bf/release-buffer!)
+                    kp       (bufval! key-size)
+                    vp       (bufval! val-size)
+                    kc       (scratch! key-size)
+                    vc       (scratch! val-size)
+                    reuse?   (and (not create?)
+                                  reader
+                                  existing-opts)
+                    mask     (buffer/kv-flags (cond-> flags
+                                                reuse? (disj :create)))
+                    open!    (fn [^Txn txn]
+                               (own! (Dbi/open txn dbi-name mask) close-dbi!))
+                    dbi
+                    (cond
+                      create?
+                      (create-dbi! lmdb write-txn dbi-name opts open!)
+
+                      ;; Reuse the reader for persisted slots to respect TLS.
+                      reuse?
+                      (open! (iter/rtx-txn reader))
+
+                      read-only?
+                      (with-open [txn (Txn/createReadOnly env)]
+                        (let [dbi (open! txn)]
+                          (.commit txn)
+                          dbi))
+
+                      :else
+                      (own! (Dbi/create env dbi-name mask) close-dbi!))
+                    db
+                    (buffer/->DBI
+                      lmdb (when-not raw? k-comp)
+                      (when-not (or raw? dupfixed?) v-comp)
+                      dbi kp vp kc vc 0 dupsort? dupfixed? counted?
+                      ;; The custom adapter validates before encoding.
+                      (and validate-data?
+                           (not custom?))
+                      nil nil)]
+                (when create?
+                  ;; Publish cached metadata only after the guarded commit.
+                  (vswap! info assoc-in [:dbis dbi-name] opts))
+                (when custom?
+                  (vswap! info update :custom-dbis (fnil conj #{}) dbi-name))
+                (.put dbis dbi-name db)
+                db))))
         (raise (str "Reached maximal number of DBI: " max-dbis) {})))))
 
 (defn drop-dbi!
@@ -174,6 +194,7 @@
           ;; del=1 closes the native handle immediately, even if the commit
           ;; or later metadata update fails. Its wrapper must be retired.
           (vreset! dropped? true)
+          (when (= dbi-name c/ave) (card/clear-counts! lmdb txn))
           (.commit txn)
           (vswap! info update :dbis dissoc dbi-name)
           (vswap! info update :custom-dbis disj dbi-name)
@@ -186,7 +207,7 @@
               (finally
                 (when @dropped?
                   (.remove dbis dbi-name)
-                  (buffer/close-dbi-quiet! db))))))))
+                  (u/close-quietly! db))))))))
     (catch Exception e (raise "Fail to drop DBI: " dbi-name e {}))))
 
 (defn- dbi-state
@@ -213,7 +234,7 @@
         (.close txn)
         (throw e)))))
 
-(defn- join-reader-owner! [^Thread owner]
+(defn join-reader-owner! [^Thread owner]
   ;; Cancellation must not let environment teardown race a live reader or its
   ;; native TLS destructor. Restore interruption after the owner has exited.
   (loop [interrupted? false]
@@ -249,10 +270,7 @@
         (when error (throw error))
         (make-snapshot dbi-name state close! (AtomicBoolean.)))
       (catch Throwable e
-        (try (close!)
-             (catch Throwable cleanup
-               (when-not (identical? e cleanup) (.addSuppressed e cleanup))))
-        (throw e)))))
+        (u/close-on-failure e close!)))))
 
 (defn snapshot!
   [^Env env dbi-name make-snapshot]

@@ -500,12 +500,6 @@
          (doseq [v vs] (.appendItem svec v write-scope))))
      svec)))
 
-(defn map-sv
-  [f sv]
-  (let [out     (new-spillable-vector)
-        append! (spill-vector-appender out)]
-    (reduce (fn [_ r] (append! (f r))) out sv)))
-
 (nippy/extend-freeze
     SpillableVector :spillable-vec
     [^SpillableVector x ^DataOutput out]
@@ -525,11 +519,15 @@
       (.putLong out n)
       (dotimes [i n] (nio/write-typed+meta (nth x i) out dout_)))))
 
+(def ^:dynamic *thaw-spill-opts*
+  "Local spill options for collections reconstructed by Nippy."
+  nil)
+
 (nippy/extend-thaw
   :spillable-vec
   [^DataInput in]
   (let [n       (.readLong in)
-        vs      (new-spillable-vector)
+        vs      (new-spillable-vector nil *thaw-spill-opts*)
         append! (spill-vector-appender vs)]
     (dotimes [_ n] (append! (nippy/thaw-from-in! in)))
     vs))
@@ -789,7 +787,7 @@
 (nippy/extend-thaw
   :spillable-map
   [^DataInput in]
-  (new-spillable-map (nippy/thaw-from-in! in)))
+  (new-spillable-map (nippy/thaw-from-in! in) *thaw-spill-opts*))
 
 (deftype SpillableSet [^SpillableMap impl
                        ^:unsynchronized-mutable meta]
@@ -899,7 +897,7 @@
 (nippy/extend-thaw
   :spillable-set
   [^DataInput in]
-  (new-spillable-set (nippy/thaw-from-in! in)))
+  (new-spillable-set (nippy/thaw-from-in! in) *thaw-spill-opts*))
 
 (nippy/extend-freeze
   UniqueVectorSet :spillable-set

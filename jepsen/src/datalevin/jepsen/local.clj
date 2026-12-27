@@ -1,7 +1,7 @@
 (ns datalevin.jepsen.local
   (:require
    [datalevin.constants :as c]
-   [datalevin.ha :as dha]
+   [datalevin.ha.replication :as repl]
    [datalevin.jepsen.init-cache :as init-cache]
    [datalevin.jepsen.local.cluster :as lcluster]
    [datalevin.jepsen.local.faults :as lfaults]
@@ -9,7 +9,6 @@
    [datalevin.jepsen.local.remote :as lremote]
    [datalevin.jepsen.remote :as remote]
    [datalevin.kv.txlog :as kvtx]
-   [datalevin.server :as srv]
    [jepsen.db :as db]))
 
 (def ^:private cluster-timeout-ms 10000)
@@ -22,11 +21,6 @@
 (defonce ^:private clusters (atom {}))
 (defonce ^:private next-port-block (atom -1))
 (defonce ^:private remote-runtime-nodes (atom {}))
-
-(def ^:private base-fetch-ha-leader-txlog-batch dha/fetch-ha-leader-txlog-batch)
-(def ^:private base-report-ha-replica-floor! dha/report-ha-replica-floor!)
-(def ^:private base-fetch-ha-endpoint-snapshot-copy!
-  dha/fetch-ha-endpoint-snapshot-copy!)
 
 (def ^:dynamic *remote-launcher-ops* nil)
 
@@ -45,7 +39,7 @@
 
 (defn- cluster-entry-for-db-identity
   [db-identity]
-  (some (fn [[cluster-id {:keys [db-identity] :as cluster}]]
+  (some (fn [[cluster-id cluster]]
           (when (= db-identity (:db-identity cluster))
             [cluster-id cluster]))
         @clusters))
@@ -101,7 +95,7 @@
   [cluster-id logical-node]
   (get-in @clusters [cluster-id :node-by-name logical-node :endpoint]))
 
-(defn ^:redef cluster-state
+(defn cluster-state
   [cluster-id]
   (get @clusters cluster-id))
 
@@ -151,10 +145,10 @@
                                  (wait-for-authority-leader! cluster-id
                                                              timeout-ms))
    :cluster-state cluster-state
-   :base-fetch-ha-leader-txlog-batch base-fetch-ha-leader-txlog-batch
-   :base-report-ha-replica-floor! base-report-ha-replica-floor!
+   :base-fetch-ha-leader-txlog-batch repl/fetch-ha-leader-txlog-batch
+   :base-report-ha-replica-floor! repl/report-ha-replica-floor!
    :base-fetch-ha-endpoint-snapshot-copy!
-   base-fetch-ha-endpoint-snapshot-copy!})
+   repl/fetch-ha-endpoint-snapshot-copy!})
 
 (defn storage-fault
   [cluster-id logical-node]
@@ -165,9 +159,24 @@
 (def expected-disruption-write-failure?
   lfaults/expected-disruption-write-failure?)
 
+(defn server-runtime-opts
+  "Give each node its partition-aware replication transport."
+  [server db-name store m]
+  (let [deps (faults-deps)]
+    (assoc (lcluster/resolved-server-runtime-opts server db-name store m)
+           ::repl/transport
+           {:fetch-txlog-batch
+            (partial lfaults/partition-aware-fetch-ha-leader-txlog-batch deps)
+            :report-replica-floor!
+            (partial lfaults/partition-aware-report-ha-replica-floor! deps)
+            :fetch-snapshot!
+            (partial lfaults/partition-aware-fetch-ha-endpoint-snapshot-copy!
+                     deps)})))
+
 (defn- cluster-deps
   []
   {:clusters clusters
+   :server-runtime-opts-fn server-runtime-opts
    :next-port-block next-port-block
    :default-nodes default-nodes
    :remote-deps remote-deps
@@ -192,39 +201,11 @@
    :transport-failure? transport-failure?
    :storage-fault storage-fault})
 
-(defonce ^:private partition-aware-ha-transports-installed?
-  (do
-    (alter-var-root
-     #'dha/fetch-ha-leader-txlog-batch
-     (constantly
-      (fn [db-name m leader-endpoint from-lsn upto-lsn]
-        (lfaults/partition-aware-fetch-ha-leader-txlog-batch
-         (faults-deps) db-name m leader-endpoint from-lsn upto-lsn))))
-    (alter-var-root
-     #'dha/report-ha-replica-floor!
-     (constantly
-      (fn [db-name m leader-endpoint applied-lsn]
-        (lfaults/partition-aware-report-ha-replica-floor!
-         (faults-deps) db-name m leader-endpoint applied-lsn))))
-    (alter-var-root
-     #'dha/fetch-ha-endpoint-snapshot-copy!
-     (constantly
-      (fn [db-name m endpoint dest-dir]
-        (lfaults/partition-aware-fetch-ha-endpoint-snapshot-copy!
-         (faults-deps) db-name m endpoint dest-dir))))
-    true))
-
 (defonce ^:private storage-fault-hook-installed?
   (do
     (kvtx/set-storage-fault-hook!
      (fn [context]
        (lfaults/maybe-apply-storage-fault! (faults-deps) context)))
-    true))
-
-(defonce ^:private server-runtime-opts-hook-installed?
-  (do
-    (alter-var-root #'srv/*server-runtime-opts-fn*
-                    (constantly lcluster/resolved-server-runtime-opts))
     true))
 
 (defn workload-setup-timeout-ms
@@ -275,25 +256,25 @@
                                                required-count
                                                timeout-ms)))
 
-(defn ^:redef wait-for-single-leader!
+(defn wait-for-single-leader!
   ([cluster-id]
    (wait-for-single-leader! cluster-id cluster-timeout-ms))
   ([cluster-id timeout-ms]
    (lops/wait-for-single-leader! (ops-deps) cluster-id timeout-ms)))
 
-(defn ^:redef maybe-wait-for-single-leader
+(defn maybe-wait-for-single-leader
   ([cluster-id]
    (maybe-wait-for-single-leader cluster-id cluster-timeout-ms))
   ([cluster-id timeout-ms]
    (lops/maybe-wait-for-single-leader (ops-deps) cluster-id timeout-ms)))
 
-(defn ^:redef wait-for-authority-leader!
+(defn wait-for-authority-leader!
   ([cluster-id]
    (wait-for-authority-leader! cluster-id cluster-timeout-ms))
   ([cluster-id timeout-ms]
    (lops/wait-for-authority-leader! (ops-deps) cluster-id timeout-ms)))
 
-(defn ^:redef maybe-wait-for-authority-leader
+(defn maybe-wait-for-authority-leader
   ([cluster-id]
    (maybe-wait-for-authority-leader cluster-id cluster-timeout-ms))
   ([cluster-id timeout-ms]
@@ -307,19 +288,19 @@
   [cluster-id logical-node q & inputs]
   (apply lops/local-query (ops-deps) cluster-id logical-node q inputs))
 
-(defn ^:redef clock-skew-enabled?
+(defn clock-skew-enabled?
   [cluster-id]
   (boolean
    (or (get-in @clusters [cluster-id :clock-skew-dir])
        (get-in @clusters
                [cluster-id :remote-config :jepsen-remote-clock-skew-hook?]))))
 
-(defn ^:redef clock-skew-budget-ms
+(defn clock-skew-budget-ms
   [cluster-id]
   (long (or (get-in @clusters [cluster-id :base-opts :ha-clock-skew-budget-ms])
             c/*ha-clock-skew-budget-ms*)))
 
-(defn ^:redef set-node-clock-skew!
+(defn set-node-clock-skew!
   [cluster-id logical-node skew-ms]
   (when-let [{:keys [clock-skew-dir node-by-name remote? ssh]} (get @clusters
                                                                     cluster-id)]
@@ -460,15 +441,15 @@
                                       min-snapshot-lsn
                                       timeout-ms)))
 
-(defn ^:redef stop-node!
+(defn stop-node!
   [cluster-id logical-node]
   (lcluster/stop-node! (cluster-deps) cluster-id logical-node))
 
-(defn ^:redef restart-node!
+(defn restart-node!
   [cluster-id logical-node]
   (lcluster/restart-node! (cluster-deps) cluster-id logical-node))
 
-(defn ^:redef pause-node!
+(defn pause-node!
   [cluster-id logical-node]
   (lcluster/pause-node! (cluster-deps) cluster-id logical-node))
 

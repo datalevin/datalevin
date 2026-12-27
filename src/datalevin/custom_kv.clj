@@ -214,9 +214,7 @@
   [kv raw dbi rows kt vt raw-view]
   (let [rows (mapv (fn [row]
                      (if dbi
-                       (let [^KVTxData r (l/->kv-tx-data row kt vt)]
-                         (l/kv-tx (.-op r) dbi (.-k r) (.-v r)
-                                  (.-kt r) (.-vt r) (.-flags r)))
+                       (l/->kv-tx-data row dbi kt vt)
                        (if (instance? DatomKVTxData row)
                          row
                          (l/->kv-tx-data row))))
@@ -287,16 +285,14 @@
   [args defaults]
   (into (vec args) (drop (count args) defaults)))
 
-(defn- with-snapshot
-  [kv raw f]
-  (let [writing?    (l/writing? raw)
-        rtx         (when-not writing? (i/get-rtx raw))
-        ;; A custom order callback may replace the native writer before the
-        ;; index is read. Readers keep their leased snapshot; writers borrow
-        ;; the collector's current transaction after each callback boundary.
-        current-rtx (if writing? #(deref (l/write-txn raw)) (constantly rtx))]
-    (try (f current-rtx)
-         (finally (when-not writing? (i/return-rtx kv rtx))))))
+(defn- with-current-rtx
+  [raw f]
+  ;; A custom order callback may replace the writer before the index read.
+  ;; Keep the same reader, but resolve the writer after each callback.
+  (if (l/writing? raw)
+    (f #(deref (l/write-txn raw)))
+    (l/with-read-txn [rtx raw :reader]
+      (f (constantly rtx)))))
 
 (defn- decode-field
   [kv opts field supplied current-rtx]
@@ -330,6 +326,7 @@
     (fn [[k v]] (if ignore-key? (dv v) [(dk k) (dv v)]))))
 
 (defn- physical-range
+  "Encode both ordinary and custom bounds for a :raw scan."
   [kv opts field supplied r]
   (let [t (field-type opts field supplied)]
     (if-let [name (get opts field)]
@@ -358,20 +355,19 @@
                    (if forward?
                      (.-include-stop? context)
                      (.-include-start? context)))]
-        [(cond
-           (and lower
-                upper)
-           (if forward? [:closed lower upper] [:closed-back upper lower])
-           lower
-           (if forward? [:at-least lower] [:at-least-back lower])
-           upper
-           (if forward? [:at-most upper] [:at-most-back upper])
-           :else
-           [(if forward? :all :all-back)]) :raw])
-      [(into [(first r)]
-             (map #(when (some? %) (cv/encode-order t %)))
-             (rest r))
-       :raw])))
+        (cond
+          (and lower
+               upper)
+          (if forward? [:closed lower upper] [:closed-back upper lower])
+          lower
+          (if forward? [:at-least lower] [:at-least-back lower])
+          upper
+          (if forward? [:at-most upper] [:at-most-back upper])
+          :else
+          [(if forward? :all :all-back)]))
+      (into [(first r)]
+            (map #(when (some? %) (cv/encode-order t %)))
+            (rest r)))))
 
 (defn- raw-pair
   [entry]
@@ -405,17 +401,6 @@
       (raise "Custom range position is outside the range"
              {:error :range/invalid-position}))))
 
-(defn- range-after-key
-  [^RangeContext context key]
-  (let [stop     (.-stop-bf context)
-        forward? (.-forward? context)]
-    (if stop
-      [(if (.-include-stop? context)
-         (if forward? :open-closed :open-closed-back)
-         (if forward? :open :open-back))
-       key stop]
-      [(if forward? :greater-than :less-than-back) key])))
-
 (defn range-page
   "Read a custom DBI page and return [pairs position]. The position holds
   the last physical key and, for a list, its last physical item."
@@ -425,9 +410,9 @@
            {:error :range/invalid-page-size}))
   (let [opts     (i/dbi-opts raw dbi)
         dupsort? (contains? (set (:flags opts)) :dupsort)]
-    (with-snapshot kv raw
+    (with-current-rtx raw
       (fn [current-rtx]
-        (let [[kr]               (physical-range kv opts :key-type kt kr)
+        (let [kr                 (physical-range kv opts :key-type kt kr)
               [kind start stop]  kr
               context            (l/range-table kind start stop)
               [key value]        (when (some? position)
@@ -448,7 +433,7 @@
               remaining          (- (long n) (count same-key))
               pairs              (if (pos? remaining)
                                    (let [kr (if key
-                                              (range-after-key context key)
+                                              (l/resume-range context key false)
                                               kr)]
                                      (into same-key
                                            (i/get-first-n raw dbi remaining kr
@@ -462,8 +447,8 @@
 
 (defn- scan-callback
   [kv raw dbi opts op pred kr kt vr vt ignore-key? raw? current-rtx]
-  (let [[kr pkt]    (physical-range kv opts :key-type kt kr)
-        [vr pvt]    (when vr (physical-range kv opts :value-type vt vr))
+  (let [kr          (physical-range kv opts :key-type kt kr)
+        vr          (when vr (physical-range kv opts :value-type vt vr))
         decode      (pair-decoder kv opts kt vt ignore-key? current-rtx)
         decode-pair (delay (pair-decoder kv opts kt vt false current-rtx))
         mode        (case op
@@ -482,19 +467,20 @@
               :filter (when result [(decode pair)])
               :count  (do (when result (vswap! count #(inc (long %)))) nil)
               :visit  result
-              (when (if first? result (some? result)) [result]))))
+              (when (if (= op :range-keep) (some? result) result)
+                [result]))))
         result
         (cond
           (= mode :visit)
           (if vr
-            (i/visit-list-range raw dbi f kr pkt vr pvt true)
-            (i/visit raw dbi f kr pkt :raw true))
+            (i/visit-list-range raw dbi f kr :raw vr :raw true)
+            (i/visit raw dbi f kr :raw :raw true))
           vr
           ((if first? i/list-range-some i/list-range-keep)
-           raw dbi f kr pkt vr pvt true)
+           raw dbi f kr :raw vr :raw true)
           :else
           ((if first? i/range-some i/range-keep)
-           raw dbi f kr pkt :raw true))]
+           raw dbi f kr :raw :raw true))]
     (case mode
       :count @count
       :visit nil
@@ -504,35 +490,14 @@
   [kv raw dbi args opts]
   (let [[kr kt vt ignore? seq-opts]
         (defaults args [nil :data :data false nil])
-        [kr pkt] (physical-range kv opts :key-type kt kr)
-
-        kt       (field-type opts :key-type kt)
-        vt       (if (= vt :ignore) :ignore (field-type opts :value-type vt))
-        key-type (when (and (:key-type opts)
-                            (not ignore?))
-                   (custom/resolve-type kv kt))
-        val-type (when (and (:value-type opts)
-                            (not= vt :ignore))
-                   (custom/resolve-type kv vt))]
-    ;; Decode in the iterator's own snapshot, including deferred batches.
-    (i/range-seq
-      raw dbi kr pkt :raw false
-      (assoc seq-opts :datalevin.scan/map-kv
-             (fn [entry rtx]
-               (let [[k v] (raw-pair entry)
-                     v     (cond (= vt :ignore) nil
-                                 val-type       (cv/read-value-at kv val-type
-                                                                  v rtx)
-                                 :else          (b/read-buffer
-                                                  (ByteBuffer/wrap ^bytes v)
-                                                  vt))]
-                 (if ignore? v
-                     [(if key-type
-                        (cv/read-value-at kv key-type k rtx)
-                        (b/read-buffer
-                          (ByteBuffer/wrap ^bytes k)
-                          kt))
-                      v])))))))
+        kr (physical-range kv opts :key-type kt kr)
+        ;; Bind the decoder to the iterator's snapshot for all deferred pages.
+        decoder
+        (fn [rtx]
+          (let [decode (pair-decoder kv opts kt vt ignore? (constantly rtx))]
+            #(decode (raw-pair %))))]
+    (i/range-seq raw dbi kr :raw :raw false
+                 (assoc seq-opts :datalevin.scan/decoder decoder))))
 
 (defn- read-get-value
   [kv raw dbi args opts current-rtx]
@@ -567,29 +532,34 @@
                              [(first args) (subvec args 1)]
                              [nil args])
         [kr kt vt ignore?] (defaults args [nil :data :data false])
-        [kr pkt]           (physical-range kv opts :key-type kt kr)
-        decode             (pair-decoder kv opts kt vt ignore? current-rtx)]
-    (case op
-      :get-first (some-> (i/get-first raw dbi kr pkt :raw false) decode)
-      :get-first-n (mapv decode (i/get-first-n raw dbi n kr pkt :raw false))
-      (mapv decode (i/get-range raw dbi kr pkt :raw false)))))
+        kr                 (physical-range kv opts :key-type kt kr)]
+    (if (and (= op :get-first)
+             ignore?
+             (= vt :ignore))
+      (i/get-first raw dbi kr :raw :ignore true)
+      (let [decode (pair-decoder kv opts kt vt ignore? current-rtx)]
+        (case op
+          :get-first (some-> (i/get-first raw dbi kr :raw :raw false) decode)
+          :get-first-n
+          (mapv decode (i/get-first-n raw dbi n kr :raw :raw false))
+          (mapv decode (i/get-range raw dbi kr :raw :raw false)))))))
 
 (defn- read-range-count
   [kv raw dbi op args opts]
-  (let [[kr kt]  (defaults args [nil :data])
-        [kr pkt] (physical-range kv opts :key-type kt kr)]
+  (let [[kr kt] (defaults args [nil :data])
+        kr      (physical-range kv opts :key-type kt kr)]
     ((case op :key-range-count i/key-range-count
            :range-count i/range-count
            :list-range-count i/list-range-count
            i/key-range-list-count)
-     raw dbi kr pkt)))
+     raw dbi kr :raw)))
 
 (defn- read-key-range
   [kv raw dbi args opts current-rtx]
   (let [[kr kt]  (defaults args [nil :data])
-        [kr pkt] (physical-range kv opts :key-type kt kr)
+        kr       (physical-range kv opts :key-type kt kr)
         decode   (decode-field kv opts :key-type kt current-rtx)]
-    (mapv decode (i/key-range raw dbi kr pkt))))
+    (mapv decode (i/key-range raw dbi kr :raw))))
 
 (defn- read-get-rank
   [kv raw dbi args opts]
@@ -632,10 +602,9 @@
                       (i/in-list? raw dbi ref value :raw vt))))
       :near-list
       (when ref
-        (let [[vr pvt] (physical-range kv opts :value-type vt
-                                       [:at-least value])]
+        (let [vr (physical-range kv opts :value-type vt [:at-least value])]
           (when-let [[_ v] (i/list-range-first raw dbi [:closed ref ref]
-                                               :raw vr pvt)]
+                                               :raw vr :raw)]
             (if (:value-type opts)
               (ByteBuffer/wrap
                 ^bytes (i/get-value raw c/custom-values
@@ -652,22 +621,19 @@
 
 (defn- read-list-range
   [kv raw dbi op args opts current-rtx]
-  (let [[n args] (if (= op :list-range-first-n)
-                   [(first args) (subvec args 1)]
-                   [nil args])
-        [kr kt vr vt]
-        args
-        [kr pkt] (physical-range kv opts :key-type kt kr)
-        [vr pvt] (physical-range kv opts :value-type vt vr)
-        decode   (pair-decoder kv opts kt vt false current-rtx)
-        physical (fn [[k v]] [(if (= pkt :raw) k (cv/encode-order pkt k))
-                              (if (= pvt :raw) v (cv/encode-order pvt v))])]
+  (let [[n args]      (if (= op :list-range-first-n)
+                        [(first args) (subvec args 1)]
+                        [nil args])
+        [kr kt vr vt] args
+        kr            (physical-range kv opts :key-type kt kr)
+        vr            (physical-range kv opts :value-type vt vr)
+        decode        (pair-decoder kv opts kt vt false current-rtx)]
     (case op
-      :list-range-first (some-> (i/list-range-first raw dbi kr pkt vr pvt)
-                                physical decode)
-      :list-range-first-n (mapv (comp decode physical)
-                                (i/list-range-first-n raw dbi n kr pkt vr pvt))
-      (mapv (comp decode physical) (i/list-range raw dbi kr pkt vr pvt)))))
+      :list-range-first
+      (some-> (i/list-range-first raw dbi kr :raw vr :raw) decode)
+      :list-range-first-n
+      (mapv decode (i/list-range-first-n raw dbi n kr :raw vr :raw))
+      (mapv decode (i/list-range raw dbi kr :raw vr :raw)))))
 
 (defn- read-filter-scan
   [kv raw dbi op args opts current-rtx]
@@ -699,7 +665,7 @@
           (defaults args [nil nil :data :data true])
           (let [[visitor kr kt raw?] (defaults args [nil nil :data true])]
             [visitor kr kt :ignore raw?]))
-        [kr pkt] (physical-range kv opts :key-type kt kr)
+        kr       (physical-range kv opts :key-type kt kr)
         decode   (pair-decoder kv opts kt vt false current-rtx)
         dk       (decode-field kv opts :key-type kt current-rtx)
         f        (if raw? visitor
@@ -709,15 +675,15 @@
                          #(visitor (dk (b/read-buffer % :raw)))
                          #(visitor (dk (b/read-buffer (l/k %) :raw)) nil))))]
     (case op
-      :visit-key-range (i/visit-key-range raw dbi f kr pkt true)
-      :visit-key-sample (i/visit-key-sample raw dbi indices f kr pkt true)
-      (i/visit-list-sample raw dbi indices f kr pkt :raw true))))
+      :visit-key-range (i/visit-key-range raw dbi f kr :raw true)
+      :visit-key-sample (i/visit-key-sample raw dbi indices f kr :raw true)
+      (i/visit-list-sample raw dbi indices f kr :raw :raw true))))
 
 (defn read-operation [kv raw op dbi args]
   (let [opts (i/dbi-opts raw dbi)]
     (if (= op :range-seq)
       (read-range-seq kv raw dbi args opts)
-      (with-snapshot kv raw
+      (with-current-rtx raw
         (fn [current-rtx]
           (case op
             :get-value

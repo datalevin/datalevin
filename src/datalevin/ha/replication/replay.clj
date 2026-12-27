@@ -338,7 +338,8 @@
             readback
             (when readback-kv-store
               {:lsn         (long (:lsn record))
-               :payload-lsn (store/read-ha-local-payload-lsn readback-kv-store)
+               :payload-lsn (store/read-kv-info-lsn
+                              readback-kv-store c/wal-local-payload-lsn)
                :meta-max-tx (long (or (try
                                         (i/get-value readback-kv-store
                                                      c/meta

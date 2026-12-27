@@ -11,20 +11,16 @@
   "Filter retained scalar columns and project only matching entities."
   (:require
    [datalevin.db :as db]
-   [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
    [datalevin.query.execute.pipeline :as pipeline]
-   [datalevin.query.optimizer.plan-cost :as cost]
-   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata])
+   [datalevin.query.view :as view])
   (:import
-   [datalevin.db DB]
-   [datalevin.parser BindScalar Constant DefaultSrc FindColl FindRel
+   [datalevin.parser BindScalar Constant FindColl FindRel
     Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.storage Store]))
 
@@ -36,22 +32,13 @@
     :db.type/uuid :db.type/ref})
 
 (defn scan-field [schema pattern]
-  (let [[entity attr value :as terms] (:pattern pattern)
-        source                        (:source pattern)]
-    (when (and (= 3 (count terms))
-               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
-               (instance? Variable entity)
-               (instance? Variable value)
-               (instance? Constant attr)
-               (keyword? (:value attr)))
-      (let [attribute (:value attr)
-            spec      (get schema attribute)]
-        (when (and (value-types (:db/valueType spec))
-                   (not= :db.cardinality/many (:db/cardinality spec))
-                   (not (:db/noindex spec))
-                   (integer? (:db/aid spec)))
-          {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
-           :variable (:symbol value)})))))
+  (when-let [field (cols/scan-pattern pattern)]
+    (let [spec (get schema (:attr field))]
+      (when (and (value-types (:db/valueType spec))
+                 (not= :db.cardinality/many (:db/cardinality spec))
+                 (not (:db/noindex spec))
+                 (integer? (:db/aid spec)))
+        (assoc field :aid (:db/aid spec))))))
 
 (defn comparison
   "Translate a supported variable-to-literal comparison into a block test."
@@ -75,31 +62,6 @@
                       :string (when (string? literal) literal)
                       nil)]
           {:op :select :slot index :comparison op :bound bound})))))
-
-(defn- range-size
-  "Combine both ends before pricing an indexed range. The counted AVE
-  range includes its endpoints, so subtract any excluded values."
-  [database attr tests]
-  (let [interval #(ranges/constant-predicate-ranges
-                    (:comparison %) '?v (:bound %) true)
-        bounds   (apply ranges/intersect-ranges (map interval tests))]
-    (if bounds
-      (let [total (cost/fast-clause-count database nil
-                                          {:attr attr :range bounds}
-                                          Long/MAX_VALUE)]
-        (reduce (fn [^long n [edge v]]
-                  (if (= :open edge)
-                    (- n (long (i/av-size (:store database) attr v)))
-                    n))
-                total (first bounds)))
-      0)))
-
-(defn broad? [database {:keys [entity? attrs filters]} rows]
-  (let [fields (if entity? (cons nil attrs) attrs)]
-    (every? (fn [[pos tests]]
-              (let [visits (range-size database (nth fields pos) tests)]
-                (cols/broad-scan? rows visits)))
-            (group-by :slot filters))))
 
 (defn filters
   "A terminal scan must prove every predicate. A compiled row program
@@ -151,7 +113,8 @@
           (let [sink {:op :project :outputs (mapv positions output)
                       :format (if (instance? FindRel qfind) :tuples :entities)}]
             (when-let [ir (ir/terminal-plan schema attrs true tests nil sink)]
-              {:attrs attrs :physical-ir ir :symbols output})))))))
+              {:attrs attrs :physical-ir ir :symbols output
+               :slot-vars vars})))))))
 
 (defn plan
   "Use the conventional anchor estimate to keep selective index plans.
@@ -162,8 +125,7 @@
         database (get sources '$)]
     (when (and *enabled?*
                (or (instance? FindColl qfind) (instance? FindRel qfind))
-               (instance? DB database)
-               (instance? Store (.-store ^DB database))
+               (db/local-db? database)
                (seq (:entries @(.-column-pool ^Store (:store database))))
                (= 1 (count sources) (count qin))
                (instance? BindScalar (first qin))
@@ -189,25 +151,26 @@
                                (cols/broad-scan? (:rows %) estimate))
                          (:entries @pool))
                    (not (lmdb/writing? lmdb)))
-          (let [{:keys [schema revision]} (i/schema-snapshot store)]
+          (let [{:keys [schema stamp]} (view/schema-snapshot store)]
             (when-let [{:keys [attrs physical-ir] :as choice}
                        (projection parsed-q schema)]
               (when (and (some #{(:attr anchor)} attrs)
                          (columns/available? pool lmdb attrs 1.0))
-                (assoc choice :store store :revision revision
+                (assoc choice :database database :store store
+                       :stamp stamp
                        :summary {:operator :column-scan :attributes attrs
                                  :physical-ir physical-ir
                                  :filters (count (:operators physical-ir))
                                  :estimated-input estimate})))))))))
 
 (defn execute
-  [{:keys [^Store store attrs revision physical-ir summary]}]
+  [{:keys [^Store store attrs stamp physical-ir summary]}]
   (let [lmdb (.-lmdb store)]
     (columns/with-input
       (.-column-pool store) store lmdb attrs true
       (fn [parts slots rows snapshot]
         (when (and (cols/broad-scan? rows (:estimated-input summary))
-                   (= revision (metadata/schema-revision lmdb)))
+                   (view/current? stamp lmdb))
           (when-let [{:keys [filters projection]}
                      (pipeline/prepare physical-ir slots parts)]
             (columns/project lmdb snapshot parts slots filters projection)))))))

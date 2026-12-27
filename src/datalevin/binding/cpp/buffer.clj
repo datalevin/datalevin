@@ -13,13 +13,15 @@
    [clojure.string :as s]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.bits :as b]
+   [datalevin.constants :as c]
    [datalevin.buffer :as bf]
    [datalevin.interface :refer [bf-compress set-max-val-size]]
    [datalevin.lmdb :as l :refer [IBuffer IDB]]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.dtlvnative DTLV DTLV$MDB_val DTLV$MDB_stat]
    [datalevin.cpp BufVal Cursor Dbi Stat Txn Util]
+   [java.lang AutoCloseable]
    [java.nio BufferOverflowException ByteBuffer]
    [java.util.concurrent ConcurrentHashMap]
    [org.bytedeco.javacpp LongPointer]))
@@ -38,9 +40,6 @@
   (when-let [f @buffer-allocation-observer*]
     (f)))
 
-(defprotocol ICloseableResource
-  (close-resource! [_]))
-
 (defprotocol IValueScratch
   (trim-value-scratch! [_] "Release oversized input buffers after native use."))
 
@@ -49,6 +48,7 @@
   (^void putValId [^long id]))
 
 (definterface IEncodedInput
+  (^datalevin.cpp.BufVal valueBuffer [])
   (^java.nio.ByteBuffer encodedKeyInput [])
   (^java.nio.ByteBuffer encodedValueInput []))
 
@@ -64,21 +64,8 @@
 
 (defn new-bufval [size] (BufVal. size))
 
-(defn close-txn-quiet!
-  [^Txn txn]
-  (when txn
-    (try
-      (.close txn)
-      (catch Exception _))))
-
-(defn close-bufval-quiet!
-  [^BufVal bufval]
-  (when bufval
-    (try
-      (.close bufval)
-      (catch Throwable _))))
-
-(defn close-mdb-val-quiet!
+(defn- close-mdb-val-quiet!
+  ;; JavaCPP must release the array from its base position.
   [^DTLV$MDB_val value]
   (when value
     (try
@@ -90,13 +77,6 @@
   (when buffer
     (try
       (bf/release-buffer! buffer)
-      (catch Throwable _))))
-
-(defn close-cursor-quiet!
-  [^Cursor cur]
-  (when cur
-    (try
-      (.close cur)
       (catch Throwable _))))
 
 (defn- flag-value
@@ -196,6 +176,20 @@
     (.flip bf)
     (.reset vp)))
 
+(defn- cursor-bound
+  "Encode each retained bound in scratch owned by this cursor."
+  [^Cursor cur slot x t codec scratch]
+  (when (some? x)
+    (let [bf (.rangeBound cur (int slot) (int c/+max-key-size+))]
+      (put-bufval bf x t codec scratch)
+      bf)))
+
+(defn- cursor-range
+  [cur offset [range-type x y] t codec scratch]
+  (l/range-table range-type
+                 (cursor-bound cur offset x t codec scratch)
+                 (cursor-bound cur (inc (long offset)) y t codec scratch)))
+
 (defn key-range-info*
   [key-codec rtx range-type k1 k2 kt]
   (put-bufval (iter/rtx-start-key-buf rtx) k1 kt key-codec (l/key-bf rtx))
@@ -257,6 +251,7 @@
   (dbi-value-codec [_] value-codec)
 
   IEncodedInput
+  (valueBuffer [_] vp)
   ;; Consume before native put/delete or the next serialization on this DBI.
   ;; Compression consumes scratch position but leaves raw bytes in [0, limit).
   (encodedKeyInput [_] (if key-codec k-comp-bf (.inBuf kp)))
@@ -292,7 +287,7 @@
               new-capacity        (long (max size doubled-capacity))
               ^BufVal replacement (new-bufval new-capacity)]
           (set! multiple-vp replacement)
-          (close-bufval-quiet! current)
+          (u/close-quietly! current)
           (when-let [observer (buffer-allocation-observer)]
             (observer new-capacity))))
       multiple-vp))
@@ -429,28 +424,29 @@
         [(l/k (iter/->KV kp vp key-codec value-codec rtx))
          (iter/v-bf vp value-codec rtx)])))
   (iterate-key
-    [this rtx cur [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
+    [this rtx cur bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->KeyIterable lmdb this cur rtx ctx)))
   (iterate-key-sample
-    [this rtx cur indices [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
-      (iter/->KeySampleIterable lmdb this indices cur rtx ctx)))
+    [this rtx cur indices bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
+      (iter/->KeySampleIterable this indices cur rtx ctx
+                                (.iteratorKey ^Cursor cur)
+                                (.iteratorVal ^Cursor cur))))
   (iterate-list
-    [this rtx cur [k-range-type k1 k2] k-type
-     [v-range-type v1 v2] v-type]
-    (let [ctx (list-range-info*
-                key-codec rtx k-range-type k1 k2 k-type v-range-type v1 v2
-                v-type
-                value-codec)]
+    [this rtx cur ks k-type vs v-type]
+    (let [ctx [(cursor-range cur 0 ks k-type key-codec (l/key-bf rtx))
+               (cursor-range cur 2 vs v-type value-codec (l/val-bf rtx))]]
       (iter/->ListIterable lmdb this cur rtx ctx)))
   (iterate-list-sample
-    [this rtx cur indices [k-range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx k-range-type k1 k2 k-type)]
-      (iter/->ListSampleIterable lmdb this indices cur rtx ctx)))
+    [this rtx cur indices bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
+      (iter/->ListSampleIterable this indices cur rtx ctx
+                                 (.iteratorKey ^Cursor cur)
+                                 (.iteratorVal ^Cursor cur))))
   (iterate-list-key-range-val-full
-    [this rtx cur [range-type k1 k2] k-type]
-    (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
+    [this rtx cur bounds k-type]
+    (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
       (iter/->ListKeyRangeFullValIterable lmdb this cur rtx ctx)))
   (iterate-list-val-full
     [this rtx cur]
@@ -472,26 +468,15 @@
   (close-cursor [_ cur] (.close ^Cursor cur))
   (return-cursor [_ cur] (.release ^Cursor cur))
 
-  ICloseableResource
-  (close-resource!
-    [_]
-    (close-bufval-quiet! kp)
-    (close-bufval-quiet! vp)
-    (close-bufval-quiet! multiple-vp)
+  AutoCloseable
+  (close [_]
+    (u/close-quietly! kp)
+    (u/close-quietly! vp)
+    (u/close-quietly! multiple-vp)
     (close-mdb-val-quiet! multiple-vals)
     (clean-buffer-quiet! k-comp-bf)
     (clean-buffer-quiet! v-comp-bf)
-    (try
-      (.close db)
-      (catch Throwable _))
-    nil))
-
-(defn close-dbi-quiet!
-  [^DBI dbi]
-  (when dbi
-    (try
-      (close-resource! dbi)
-      (catch Throwable _))))
+    (.close db)))
 
 (defn dbi-val-compressor
   [^DBI dbi]

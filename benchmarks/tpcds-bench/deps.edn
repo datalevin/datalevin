@@ -5,13 +5,15 @@
         org.xerial/sqlite-jdbc {:mvn/version "3.51.1.0"}
         org.postgresql/postgresql {:mvn/version "42.7.5"}}
  :aliases
- {:dev {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                   "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                   "--enable-native-access=ALL-UNNAMED"
-                   "-Dclojure.compiler.direct-linking=true"]}
-  :load {:exec-fn datalevin-tpcds.runner/load-db}
-  :bench {:exec-fn datalevin-tpcds.runner/bench}
-  :verify {:exec-fn datalevin-tpcds.runner/verify}
-  :verify-answers {:exec-fn datalevin-tpcds.runner/verify-answers}
-  :test {:extra-paths ["test"]
+ {:dev {:jvm-opts ["@../datalevin.jvmopts"]}
+  :load {:jvm-opts ["@../datalevin.jvmopts"]
+         :exec-fn datalevin-tpcds.runner/load-db}
+  :bench {:jvm-opts ["@../datalevin.jvmopts"]
+          :exec-fn datalevin-tpcds.runner/bench}
+  :verify {:jvm-opts ["@../datalevin.jvmopts"]
+           :exec-fn datalevin-tpcds.runner/verify}
+  :verify-answers {:jvm-opts ["@../datalevin.jvmopts"]
+                   :exec-fn datalevin-tpcds.runner/verify-answers}
+  :test {:jvm-opts ["@../datalevin.jvmopts"]
+         :extra-paths ["test"]
          :main-opts ["-m" "datalevin-tpcds.query-test"]}}}

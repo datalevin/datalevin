@@ -1,10 +1,10 @@
 {:paths ["src"]
  :deps {datalevin/datalevin {:local/root "../.."}}
  :aliases
- {:bench {:jvm-opts ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+ {:bench {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
           :main-opts ["-m" "pokec-bench.core"]}
-  :rules {:jvm-opts ["-Xms2g" "-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+  :rules {:jvm-opts ["@../datalevin.jvmopts" "-Xms2g" "-Xmx8g"]
           :main-opts ["-m" "pokec-bench.rules"]}
   :test  {:extra-paths ["test"]
-          :jvm-opts ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+          :jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
           :main-opts ["-m" "pokec-bench.oracle-test"]}}}

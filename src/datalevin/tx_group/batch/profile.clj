@@ -1,8 +1,9 @@
 ;; Copyright (c) Huahai Yang. All rights reserved.
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-group.batch.profile
-  "Construction-time executor contracts. See doc/wal-executor.md for callback
-  arguments, return values, transaction lifetime and thread ownership.")
+  "Construction-time executor contracts. See ../dtlvtest/doc/wal-executor.md
+  for callback arguments, return values, transaction lifetime and thread
+  ownership.")
 
 (def execution-profiles
   "Supported execution strategies. Strategy flags belong to the profile;

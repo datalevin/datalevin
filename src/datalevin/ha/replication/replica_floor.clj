@@ -15,7 +15,7 @@
    [datalevin.ha.client-cache :as cache]
    [datalevin.ha.replication.remote :as remote]
    [datalevin.ha.util :refer [ha-request-timeout-ms]]
-   [datalevin.util :refer [raise]]
+   [datalevin.util :refer [cause-chain raise]]
    [taoensso.timbre :as log]))
 
 (defn report-ha-replica-floor!
@@ -77,7 +77,7 @@
                         (s/includes?
                           message
                           "Replica floor LSN cannot move backward"))))))
-      (take-while some? (iterate ex-cause e)))))
+      (cause-chain e))))
 
 (defn- replica-floor-report-due?
   [m leader-endpoint leader-term applied-lsn now-nanos]

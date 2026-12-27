@@ -50,13 +50,17 @@ def require_clojure_cli() -> str:
     return clojure
 
 
-def _server_expr(root: Path, port_file: Path) -> str:
+def _server_expr(root: Path, port_file: Path, native_values: bool = False) -> str:
+    provider = (
+        '(load-file "test/data/native_wire_server.clj")'
+        if native_values else 'srv/*server-runtime-opts-fn*'
+    )
     return f"""
     (require '[datalevin.server :as srv]
              '[taoensso.timbre :as log])
     (log/set-min-level! :report)
-    (let [server (srv/create {{:port 0
-                               :root {json.dumps(str(root))}}})]
+    (let [server (binding [srv/*server-runtime-opts-fn* {provider}]
+                   (srv/create {{:port 0 :root {json.dumps(str(root))}}}))]
       (.addShutdownHook
        (Runtime/getRuntime)
        (Thread. (fn []
@@ -96,9 +100,8 @@ def live_server(require_runtime, require_clojure_cli, tmp_path_factory, request)
     root = tmp_path_factory.mktemp("datalevin-server")
     port_file = root / "server.port"
     log_path = root / "server.log"
-    expr = _server_expr(root, port_file)
-    if getattr(request, "param", None) == "native-values":
-        expr = '(load-file "test/data/native_wire_server.clj")\n' + expr
+    native_values = getattr(request, "param", None) == "native-values"
+    expr = _server_expr(root, port_file, native_values)
 
     with log_path.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(

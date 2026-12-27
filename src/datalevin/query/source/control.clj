@@ -11,11 +11,12 @@
   "Invocation-owned controls, cancellation deadlines, and shared resource
   ledger."
   (:require
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.util :as u])
   (:import
    [java.math BigInteger]
    [java.util.concurrent CompletableFuture ScheduledThreadPoolExecutor
-    ThreadFactory TimeUnit ScheduledFuture]
+    TimeUnit ScheduledFuture]
    [java.util.concurrent.atomic AtomicBoolean]))
 
 (def default-limits
@@ -49,10 +50,7 @@
 (defonce ^:private scheduler
   (delay
     (doto (ScheduledThreadPoolExecutor.
-            1 (reify ThreadFactory
-                (newThread [_ task]
-                  (doto (Thread. task "datalevin-source-deadline")
-                    (.setDaemon true)))))
+            1 (u/daemon-thread-factory "datalevin-source-deadline"))
       (.setRemoveOnCancelPolicy true))))
 
 (declare cancel! check-active!)

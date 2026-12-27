@@ -16,9 +16,10 @@
    [datalevin.parser :as dp]
    [datalevin.pull-api :as dpa]
    [datalevin.query-optimizer :as qo]
-   [datalevin.query.access :as qaccess]
+   [datalevin.query.access :as qaccess :refer [finite-limit?]]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as qplan]
    [datalevin.relation :as r]
    [datalevin.spill :as sp]
@@ -144,12 +145,19 @@
                    ;; projection through emptiness. Nonempty ones may be
                    ;; ignored without changing the public result.
                    (every? r/rel-not-empty rels))
-          (let [result-set (indexed-unique-result-set tuples)]
-            ;; The rule engine already proved both physical projection and
-            ;; distinctness. Convert its tuples directly to the public query
-            ;; representation and build its lookup index without rechecking
-            ;; duplicate keys.
-            result-set))))))
+          (indexed-unique-result-set tuples))))))
+
+(defn- projection-set [rels]
+  ;; A product often pairs a large relation with singleton bindings. Use
+  ;; its largest counted input as a bounded hint, since projection can
+  ;; collapse many rows and lazy inputs must stay lazy.
+  (let [capacity (reduce (fn [n {:keys [tuples]}]
+                           (if (or (counted? tuples)
+                                   (instance? java.util.RandomAccess tuples))
+                             (max (long n) (min 1024 (count tuples)))
+                             n))
+                         16 rels)]
+    (sp/new-spillable-set nil {:initial-capacity capacity})))
 
 (defn collect
   [{:keys [result-set rels] :as context} symbols]
@@ -158,7 +166,7 @@
     context
     (assoc context :result-set
            (or (collect-exact-unique-relation rels symbols)
-               (into (sp/new-spillable-set) (map vec)
+               (into (projection-set rels) (map tuple->persistent-vector)
                      (-collect context symbols))))))
 
 (defn- typed-aget [a i]
@@ -250,8 +258,8 @@
               {:context context :result result})
      (do
        (result-explain context)
-       (when qplan/*explain*
-         (vswap! qplan/*explain* assoc :result result)))))
+       (when qe/*explain*
+         (vswap! qe/*explain* assoc :result result)))))
   ([{:keys [graph result-set plan opt-clauses late-clauses run?
             access-plans preferred-access-plan property-memo
             deferred-base-samples attribute-group-planning
@@ -259,19 +267,17 @@
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
             column-scan-plan triangle-join-plan fused-aggregation-plan
-            fused-aggregation-fallback]
+            fused-aggregation-fallback root-fallback executed-alternative]
      :as   context}]
-   (when qplan/*explain*
+   (when qe/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
-           @qplan/*explain*
+           @qe/*explain*
            memo-summary     (some-> property-memo qo/property-memo-summary)
            special-plan     (or column-scan-plan triangle-join-plan
                                 fused-aggregation-plan)
-           selected-summary (if special-plan
-                              {:kind (:operator special-plan)}
-                              (:selected memo-summary))
+           selected-summary (:selected memo-summary)
            runtime-post-top-k
-           (:post-top-k-enrichment @qplan/*explain*)
+           (:post-top-k-enrichment @qe/*explain*)
            conventional-cost
            (some #(when (= :conventional (:kind %)) (:cost %))
                  (:alternatives memo-summary))
@@ -287,7 +293,7 @@
                                 (mapv #(qplan/step-explain % context) steps))
                        physical (assoc :physical-ir physical)
                        (and run?
-                            qplan/*intermediate-counts?*)
+                            qe/*intermediate-counts?*)
                        (assoc :actual-size
                               (get-in @(:intermediates context)
                                       [(:out (last steps))
@@ -299,7 +305,10 @@
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
-             special-plan           selected-summary
+             root-fallback
+             (assoc (:selected (qo/property-memo-summary
+                                 {:selected executed-alternative}))
+                    :fallback root-fallback)
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)
@@ -316,7 +325,12 @@
            pat              (double (/ parsing-time 1000000))
            ppt
            (double (/ (+ parsing-time building-time planning-time) 1000000))]
-       (vswap! qplan/*explain* assoc
+       (when (and run?
+                  qe/*intermediate-counts?*
+                  (:intermediates context))
+         (qe/note-intermediate-size!
+           (:max-intermediate-size @(:intermediates context) 0)))
+       (vswap! qe/*explain* assoc
                :actual-result-size (or explain-actual-result-size
                                        (count result-set))
                :parsing-time (format "%.3f" pat)
@@ -332,7 +346,7 @@
                :post-top-k-enrichment (or runtime-post-top-k
                                           post-top-k-enrichment)
                :aggregate-enrichment
-               (or (:aggregate-enrichment @qplan/*explain*)
+               (or (:aggregate-enrichment @qe/*explain*)
                    (:summary aggregate-enrichment))
                :keyed-group-reduction keyed-group-reduction
                :terminal-result-collection terminal-result-collection
@@ -349,6 +363,8 @@
                (= :access (get-in memo-summary [:selected :kind]))
                :physical-plan-alternatives (:alternatives memo-summary)
                :physical-plan-subsets (:subsets memo-summary)
+               :physical-plan-demand (:demand memo-summary)
+               :physical-plan-rejections (:rejected memo-summary)
                :selected-plan-alternative selected-summary
                :recommended-plan-alternative selected-summary
                :executed-plan-alternative executed-summary)))))
@@ -392,14 +408,9 @@
                    res))
                0))))))))
 
-(defn- finite-limit?
-  [limit]
-  (and (some? limit)
-       (not= -1 limit)))
-
 (defn result-window
   [result limit offset]
-  (let [offset (long (or offset 0))
+  (let [offset   (long (or offset 0))
         limited? (finite-limit? limit)]
     (if (or (pos? offset) limited?)
       (into []

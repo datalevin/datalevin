@@ -15,6 +15,7 @@
    [clojure.set :as set]
    [datalevin.parser :as parser]
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.relational :as relational]
@@ -103,20 +104,10 @@
 
 (defn- demand!
   [runtime columns size limit schedules producers plans]
-  (let [token (control/reserve! (:control runtime) {:retained-bytes 4096})]
-    (rt/own! runtime #(control/release! token))
-    {:columns   columns :size size :limit limit :schedules schedules
-     :producers (mapv #(assoc %1 :initial %2) producers plans)
-     :stats     (atom {:windows 0 :qualified-keys 0 :fallback? false})}))
-
-(defn- optional-schedule
-  [f]
-  (try
-    (f)
-    (catch clojure.lang.ExceptionInfo e
-      (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                     (= :planning (:phase (ex-data e))))
-        (throw e)))))
+  (rt/retain-bytes! runtime 4096)
+  {:columns   columns :size size :limit limit :schedules schedules
+   :producers (mapv #(assoc %1 :initial %2) producers plans)
+   :stats     (atom {:windows 0 :qualified-keys 0 :fallback? false})})
 
 (defn- union-demand!
   [runtime by-id normal root changed planning groups limit]
@@ -159,7 +150,7 @@
               (let [chosen  (into {} (map (juxt :id identity)) variants)
                     root-id (get-in root [:region :region-id])
                     bound-root
-                    (optional-schedule
+                    (optional-plan
                       #(access/schedule-work!
                          runtime root [column]
                          (mapv (fn [op] (get chosen (:id op) op))
@@ -387,21 +378,14 @@
                                           (rt/with-workspace runtime
                                             (fn [batch-runtime]
                                               (let [batch (first batches)
-                                                    token
-                                                    (control/reserve!
-                                                      ctl
-                                                      {:retained-bytes
-                                                       (+ 1024
-                                                          (* (+ 256
-                                                                (* 16
-                                                                   (count
-                                                                     columns)))
-                                                             (count batch)))})
-
-                                                    _     (rt/own!
-                                                            batch-runtime
-                                                            #(control/release!
-                                                               token))
+                                                    width (count columns)
+                                                    _
+                                                    (rt/retain-bytes!
+                                                      batch-runtime
+                                                      (+ 1024
+                                                         (* (+ 256
+                                                               (* 16 width))
+                                                            (count batch))))
 
                                                     input (FastList.)]
                                                 (doseq [row batch]
@@ -457,9 +441,7 @@
       (do (swap! (:stats demand) assoc :fallback? true)
           (fallback!))
       (let [rows   ((:rows collector))
-            token  (control/reserve!
-                     ctl {:retained-bytes (+ 1024 (* 256 (count rows)))})
-            _      (rt/own! runtime #(control/release! token))
+            _      (rt/retain-bytes! runtime (+ 1024 (* 256 (count rows))))
             tuples (FastList.)]
         (doseq [row rows]
           (.add tuples (object-array row)))

@@ -12,7 +12,8 @@
   options snapshot. TxPlans carry one request's operands and dependency proofs.
   The writer checks the snapshot and resolves outstanding identities."
   (:require
-   [datalevin.datom :as datom])
+   [datalevin.datom :as datom]
+   [datalevin.util :as u])
   (:import
    [java.util HashMap]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -42,6 +43,34 @@
   `(let [class# (class ~value)]
      (or (identical? clojure.lang.PersistentArrayMap class#)
          (identical? clojure.lang.PersistentHashMap class#))))
+
+(definline plain-vector?
+  "Recognize the exact PersistentVector class, regardless of metadata."
+  [value]
+  `(identical? clojure.lang.PersistentVector (class ~value)))
+
+(defn literal-vector?
+  "Literal data and prepared definitions also admit built-in subvectors."
+  [value]
+  (or (plain-vector? value)
+      (identical? clojure.lang.APersistentVector$SubVector (class value))))
+
+(definline plain-forms?
+  "Recognize a nonempty, unannotated vector without inspecting its elements."
+  [forms]
+  `(let [forms# ~forms]
+     (and (plain-vector? forms#)
+          (nil? (meta forms#))
+          (pos? (count forms#)))))
+
+(definline plain-add-form?
+  "Recognize an unannotated four-element :db/add before checking operands."
+  [form]
+  `(let [form# ~form]
+     (and (plain-vector? form#)
+          (nil? (meta form#))
+          (= 4 (count form#))
+          (identical? :db/add (nth form# 0)))))
 
 (definline current?
   "Compare a captured preparation context with the current schema and options."
@@ -142,9 +171,7 @@
     (dotimes [i (count entries)]
       (let [entry (nth entries i)
             key   [(nth entry 0) (nth entry 1)]
-            slot  (or (.get positions key)
-                      (let [slot (.size positions)]
-                        (.put positions key slot) slot))]
+            slot  (u/get-or-put! positions key (.size positions))]
         (aset slots i (int slot))))
     (ScalarSequence. entries slots (.size positions))))
 

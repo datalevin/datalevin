@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.ha.control :as ctrl]
+   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [java.util.concurrent TimeUnit]))
@@ -188,7 +189,7 @@
   [e]
   (boolean
    (some #(instance? InterruptedException %)
-         (take-while some? (iterate ex-cause e)))))
+         (u/cause-chain e))))
 
 (defn apply-authority-read-failure
   [m error]

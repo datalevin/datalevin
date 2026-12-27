@@ -26,6 +26,16 @@
 (def supported-job-ops
   #{:add :delete})
 
+(defn legacy-giant-ref
+  "Return the legacy [:g giant-id] lookup key for an extended reference.
+  Current writers emit [:g giant-id entity-id attribute-id]. The minimum
+  length is inclusive so IDoc can also accept three-element references."
+  [ref ^long min-length]
+  (when (and (vector? ref)
+             (identical? :g (first ref))
+             (<= min-length (count ref)))
+    [:g (second ref)]))
+
 (def pending-status
   :pending)
 

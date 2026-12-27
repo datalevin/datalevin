@@ -10,7 +10,7 @@
 (ns ^:no-doc datalevin.native-value
   "Native value snapshots for process-local spills and explicit wire readers."
   (:require
-   [datalevin.util :refer [raise]]
+   [datalevin.util :refer [cause-chain raise]]
    [taoensso.nippy :as nippy])
   (:import
    [datalevin NativeValue]
@@ -33,7 +33,7 @@
   "Find a native reader error under Nippy's format-level exception wrappers."
   [e]
   (some #(when (= :native-value/decode (:error (ex-data %))) %)
-        (take-while some? (iterate ex-cause e))))
+        (cause-chain e)))
 
 (defn decoding-error?
   "True when a failed wire read must be reported without retrying the request."

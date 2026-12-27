@@ -18,7 +18,7 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.udf :as udf]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Arrays HashMap IdentityHashMap Map]
    [java.nio ByteBuffer]
@@ -86,17 +86,15 @@
 
 (defmacro with-snapshot
   [kv & body]
-  `(let [kv#       ~kv
-         rtx#      (when-not (l/writing? kv#) (i/get-rtx kv#))
-         previous# (.get read-context)]
-     (try
-       (when rtx#
-         (.set read-context
-               (ReadContext. (i/kv-info kv#) rtx# (HashMap.) (HashMap.))))
-       ~@body
-       (finally
-         (.set read-context previous#)
-         (when rtx# (i/return-rtx kv# rtx#))))))
+  `(let [kv# ~kv]
+     (l/with-read-txn [rtx# kv# :snapshot]
+       (let [previous# (.get read-context)]
+         (try
+           (when rtx#
+             (.set read-context
+                   (ReadContext. (i/kv-info kv#) rtx# (HashMap.) (HashMap.))))
+           ~@body
+           (finally (.set read-context previous#)))))))
 
 (defn- context-for
   [kv]
@@ -323,10 +321,8 @@
                    ^IdentityHashMap keys (:keys entry)
                    prefix
                    (fn [v]
-                     (or (.get keys v)
-                         (let [key (cv/order-prefix type v reference-budget)]
-                           (.put keys v key)
-                           key)))]
+                     (u/get-or-put! keys v
+                       (cv/order-prefix type v reference-budget)))]
                (Arrays/compareUnsigned ^bytes (prefix x) ^bytes (prefix y))))
            (compare-built-in x y)))))))
 
@@ -342,10 +338,7 @@
          ordinals (HashMap.)
          ordinal  (fn [a v]
                     (let [k [a v]]
-                      (or (.get ordinals k)
-                          (let [n (long (.size ordinals))]
-                            (.put ordinals k n)
-                            n))))]
+                      (u/get-or-put! ordinals k (long (.size ordinals)))))]
      (fn [a x y]
        (let [n (long (order a x y))]
          (if (and (zero? n)

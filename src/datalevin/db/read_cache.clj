@@ -12,9 +12,11 @@
   (:refer-clojure :exclude [update assoc])
   (:require
    [datalevin.client.request :as cr]
+   [datalevin.client.snapshot :as remote-read]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
+   [datalevin.db.cache-commit :as commit :refer [with-current-cache]]
    [datalevin.db.cache-dependencies :as deps]
    [datalevin.db.result-cache :as result-cache]
    [datalevin.db.store :refer [remote-store?]]
@@ -38,7 +40,7 @@
    [java.util.function Function]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defonce caches (ConcurrentHashMap.))
+(def caches commit/caches)
 
 (defonce cache-owners (atom {}))
 
@@ -52,6 +54,11 @@
   ^LRUCache [store]
   (.get ^ConcurrentHashMap caches (dir store)))
 
+(defn cache-for-kv
+  "Find an existing Datalog cache before pinning the KV reader."
+  ^LRUCache [lmdb]
+  (.get ^ConcurrentHashMap caches (i/env-dir lmdb)))
+
 (defn writing-view?
   [store]
   (if (instance? Store store)
@@ -60,23 +67,6 @@
          (l/writing? store))))
 
 (declare stage-invalidation!)
-
-(defn- with-current-cache
-  "Serialize replacement and native commit without taking the entry monitor."
-  [cache-dir f]
-  (loop []
-    (if-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-dir)]
-      (let [result (locking (.publicationLock cache)
-                     (if (identical? cache (.get ^ConcurrentHashMap caches
-                                                 cache-dir))
-                       (f cache)
-                       ::retry))]
-        (if (identical? result ::retry) (recur) result))
-      (let [result (locking caches
-                     (if (.get ^ConcurrentHashMap caches cache-dir)
-                       ::retry
-                       (f nil)))]
-        (if (identical? result ::retry) (recur) result)))))
 
 (def ^:private cache-dependencies
   (reify Function
@@ -186,10 +176,10 @@
 
 (defn refresh-remote-cache!
   [store]
-  (when-not (writing-view? store)
+  (when-not (or (writing-view? store) (remote-read/active? store))
     (let [cache (cache-for-store store)]
       (when (should-check-remote-cache? store cache)
-        (let [{:keys [last-modified max-tx schema-revision]}
+        (let [{:keys [last-modified max-tx schema-revision opts]}
               (i/db-info store)
               target        (long (or last-modified 0))
               cached-max-tx (cached-remote-cache-max-tx store)]
@@ -200,11 +190,17 @@
                        (some? cached-max-tx)
                        (< (long cached-max-tx)
                           (long max-tx))))
-            (refresh-cache store target max-tx)
+            (refresh-cache store target max-tx (:cache-limit opts))
             (do
               (mark-remote-cache-max-tx! store max-tx)
               (mark-remote-cache-check! store)))
           (mark-remote-schema-revision! store schema-revision))))))
+
+(defn ensure-remote-cache!
+  "A remote open normally supplies the counters and cache options."
+  [store]
+  (when-not (cache-for-store store)
+    (refresh-remote-cache! store)))
 
 (defn refresh-cache-if-stale
   "Refresh a local read cache only when the store has advanced past its target.
@@ -256,13 +252,6 @@
     (when-some [entry (get-current store cache k)]
       (result-cache/restore entry))))
 
-(defn cache-put
-  [store k v]
-  (when-let [^LRUCache cache (when-not (writing-view? store)
-                               (cache-for-store store))]
-    (when-some [entry (result-cache/snapshot v)]
-      (.put cache k entry))))
-
 (defn ^:no-doc cache-token
   [store]
   (when-let [^LRUCache cache (when-not (writing-view? store)
@@ -283,6 +272,14 @@
   (if-some [entry (result-cache/snapshot v)]
     (cache-entry-if-current store token k entry)
     false))
+
+(defn cache-put
+  "Seed a value for the current generation. For a computed result, capture
+  the token before reading and pass it to cache-put-if-current."
+  [store k v]
+  (when-let [token (cache-token store)]
+    (cache-put-if-current store token k v))
+  nil)
 
 (def ^:private owned-tuple-cache-ops
   ;; These native readers allocate their result lists and rows.
@@ -327,9 +324,8 @@
   freshness before entering or supply a validator, run only for prospective
   hits. All writes invalidate these opaque results. Transaction reads,
   receiver bindings, and mutable inputs/results bypass retention. Local
-  lifecycle
-  and cancellation checks apply independently of the freshness interval. Request
-  identity uses serialized bytes."
+  lifecycle and cancellation checks apply independently of the freshness
+  interval. Request identity uses serialized bytes."
   ([store key read-result] (cached-remote-read store key nil read-result))
   ([store key validate read-result]
    (check-remote-read! store)
@@ -572,60 +568,10 @@
                                                  tx-data)))))
     (.setTarget cache (long target))))
 
-(deftype ^:private ReadCacheCommit [store ^objects pending]
-  l/ITransactionState
-  (restore-transaction-state! [_ _] nil)
-  l/ITransactionCommitBoundary
-  (commit-with-publication! [_ commit!]
-    (with-current-cache
-      (dir store)
-      (fn [^LRUCache cache]
-        (if cache
-          (do
-            (locking cache
-              (let [batches
-                    (aget pending 3)
-                    datoms (if batches (eduction cat batches) (aget pending 0))]
-                (invalidate-local! store cache datoms
-                                   (long (aget pending 1))
-                                   (long (aget pending 2))))
-              (.beginCommit cache))
-            (try (commit!) (finally (.endCommit cache))))
-          (commit!))))))
-
 (defn- stage-invalidation!
   [^Store store tx-data target n cache]
-  ;; The Store's shared native slot identifies the transaction without borrowing
-  ;; the scoped writer or draining a frozen suffix.
-  (let [rtx              @(.-write-txn store)
-        ^ReadCacheCommit boundary
-        (or (l/transaction-commit-boundary rtx)
-            (let [boundary (ReadCacheCommit. store
-                                             (object-array [nil 0 0 nil]))]
-              (l/enlist-commit-boundary! rtx boundary)
-              boundary))
-        ^objects pending (.-pending boundary)
-        before           (long (aget pending 2))
-        total            (+ before (long n))]
-    (aset pending 1 (Long/valueOf (max (long (aget pending 1))
-                                       (long (or target 0)))))
-    (aset pending 2 (Long/valueOf total))
-    (when (pos? (long n))
-      (if (and tx-data
-               (< total (invalidation-limit cache)))
-        (if-let [^FastList batches (aget pending 3)]
-          (.add batches tx-data)
-          (if (zero? before)
-            (aset pending 0 tx-data)
-            (when-let [first-batch (aget pending 0)]
-              (let [batches (FastList. (int 2))]
-                (.add batches first-batch)
-                (.add batches tx-data)
-                (aset pending 0 nil)
-                (aset pending 3 batches)))))
-        ;; Once precise invalidation has been abandoned, keep only the count.
-        (do (aset pending 0 nil)
-            (aset pending 3 nil))))))
+  (commit/stage! store invalidate-local! tx-data target n
+                 (invalidation-limit cache)))
 
 (defn invalidate-cache
   ([store tx-data target]

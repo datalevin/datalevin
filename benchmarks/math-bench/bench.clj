@@ -79,35 +79,9 @@
   (case vm
     "datalevin"
     (apply run "clojure"
-           "-J--add-opens=java.base/java.nio=ALL-UNNAMED"
-           "-J--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
            "-Sdeps"
            (cond
-             (= "latest" version)
-             (str "{:paths [\"src\"]"
-                  (clojure.core/str
-                    ":deps {datalevin/datalevin {:local/root \"../..\"}\n   "
-                    "               org.clojure/clojure   {:mvn/version "
-                    "\"1.12.3\"}\n                  "
-                    "com.github.luben/zstd-jni {:mvn/version \"1.5.7-6\"}\n "
-                    "                 com.taoensso/nippy {:mvn/version "
-                    "\"3.7.0-beta1\"}\n                  "
-                    "com.cognitect/transit-clj {:mvn/version \"1.0.333\"}\n "
-                    "                 me.lemire.integercompression/JavaFastP"
-                    "FOR {:mvn/version \"0.3.8\"}\n                  "
-                    "org.roaringbitmap/RoaringBitmap {:mvn/version "
-                    "\"1.3.0\"}\n                  "
-                    "org.eclipse.collections/eclipse-collections "
-                    "{:mvn/version \"13.0.0\"}\n                  "
-                    "org.clojars.huahaiy/dtlvnative-windows-x86_64 "
-                    "{:mvn/version \"0.19.4\"}\n                  "
-                    "org.clojars.huahaiy/dtlvnative-linux-x86_64 "
-                    "{:mvn/version \"0.19.4\"}\n                  "
-                    "org.clojars.huahaiy/dtlvnative-linux-arm64 "
-                    "{:mvn/version \"0.19.4\"}\n                  "
-                    "org.clojars.huahaiy/dtlvnative-macosx-arm64 "
-                    "{:mvn/version \"0.19.4\"}\n                  }}")
-                  )
+             (= "latest" version) "{}"
 
              (re-matches #"\d+\.\d+\.\d+" version)
              (str "{:paths [\"src\"]"
@@ -119,7 +93,7 @@
                   (clojure.core/str
                     "    :deps {datalevin/datalevin {:git/url "
                     "\"https://github.com/juji-io\" :sha \"") version "\"}}}"))
-           "-M" "-m" "datalevin-bench.core"
+           "-M:dev" "-m" "datalevin-bench.core"
            benchmarks)
 
     "datascript"

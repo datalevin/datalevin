@@ -5,44 +5,23 @@
   (:require
    [datalevin.inline :as inl]
    [clojure.set :as set]
+   [datalevin.query.shape :as shape]
    [datalevin.query.source :as source]
+   [datalevin.query.source.contract :refer [context-keys]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.schema :as schema]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value
+    :refer [ensure! fail! fields! nonnegative-long? positive-long?]])
   (:import
    [java.io Closeable]
    [java.util IdentityHashMap]))
 
 (def ^:private rank {:best-effort 0 :statement 1 :snapshot 2})
-(def ^:private common-keys
-  [:spi-version :features :query-id :authorization :consistency :control
-   :limits])
 
 (defrecord Prepared [control query-id groups requirements native-requirements
                      planning state])
-
-(defn- ensure! [ok phase]
-  (when-not ok (fail! :query-source/invalid phase)))
-
-(defn- fields! [m required optional phase]
-  (ensure! (and (value/plain-map? m)
-                (every? #(contains? m %) required)
-                (every? #(or (required %) (optional %) (qualified-keyword? %))
-                        (keys m))) phase))
-
-(defn- source-symbol? [x]
-  (and (symbol? x)
-       (.startsWith (name x) "$")))
-
-(defn- nonnegative? [x]
-  (and (integer? x)
-       (<= 0 x Long/MAX_VALUE)))
-
-(defn- positive? [x]
-  (and (nonnegative? x)
-       (pos? (long x))))
 
 (defn- at-least? [actual minimum]
   (>= (long (rank actual)) (long (rank minimum))))
@@ -57,6 +36,9 @@
   {:max-alternatives 32 :estimate-max-age-ms 300000 :estimate-budget-ms 100
    :estimate-max-requests 8 :local-row-ns 1000 :local-column-ns 250
    :cost-model :elapsed})
+
+(defn with-planning-defaults [planning]
+  (merge planning-defaults planning))
 
 (def ^:private planning-keys
   (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte
@@ -78,32 +60,30 @@
     (fields! planning #{} planning-keys :context)
     (doseq [[k v] planning :when (planning-keys k)]
       (ensure! (case k
-                 (:max-alternatives :source-ns-per-cost-unit) (positive? v)
+                 (:max-alternatives :source-ns-per-cost-unit) (positive-long? v)
                  :cost-model (#{:elapsed :cardinality} v)
                  (:pre-aggregate? :prefer-joins?) (boolean? v)
-                 (nonnegative? v)) :context))
+                 (nonnegative-long? v)) :context))
     (let [specs (get options :native-extrema {})]
       (ensure! (value/plain-map? specs) :context)
       (doseq [[variable spec] specs]
         (fields! spec #{:source :attribute} #{} :context)
-        (ensure! (and (symbol? variable)
-                      (.startsWith (name variable) "?")
+        (ensure! (and (shape/free-var? variable)
                       (contains? aliases (:source spec))
                       (keyword? (:attribute spec))) :context)))
     (let [variables (get options :ignore-nil-extrema #{})]
       (ensure! (and (set? variables)
-                    (every? #(and (symbol? %) (.startsWith (name %) "?"))
-                            variables)) :context))
+                    (every? shape/free-var? variables)) :context))
     (when (some? (:limits options))
       (let [limits (:limits options)]
         (ensure! (value/plain-map? limits) :context)
         (doseq [[k v] limits]
           (ensure! (and (contains? control/default-limits k)
-                        (nonnegative? v)
+                        (nonnegative-long? v)
                         (or (not (#{:batch-rows :batch-bytes :binding-rows
                                     :binding-bytes
                                     :in-flight-batches :concurrent-requests} k))
-                            (positive? v))
+                            (positive-long? v))
                         ;; The caller creates the runtime first. A stronger
                         ;; parent
                         ;; cap is fine; silently ignoring a requested cap is
@@ -117,7 +97,7 @@
                                 [alias (get-in overrides [alias :consistency]
                                                default)])) aliases)
      :authorization (get options :authorization {:principal-id :application})
-     :planning (merge planning-defaults (select-keys planning planning-keys))}))
+     :planning (with-planning-defaults (select-keys planning planning-keys))}))
 
 (deftype ^:private InvocationOptions [control normalized])
 
@@ -127,15 +107,10 @@
   [runtime options aliases]
   (let [ctl        (:control runtime)
         normalized (options! ctl options (into #{} (map #(with-meta % nil))
-                                               aliases))
-        token      (rt/charge-copy! runtime normalized)]
-    (rt/own! runtime #(control/release! token))
+                                               aliases))]
+    (rt/retain-copy! runtime normalized)
     (InvocationOptions. ctl (value/owned-copy normalized
                                               #(control/check-active! ctl)))))
-
-(defn validate-options! [runtime options aliases]
-  (options! (:control runtime) options aliases)
-  nil)
 
 (defn- logical-view [descriptor]
   ;; Ignore inert envelope annotations without erasing complete nominal types
@@ -210,7 +185,7 @@
             aliases     (into #{} (map #(when (symbol? %) (with-meta % nil)))
                               raw-aliases)
             _
-            (ensure! (and (every? source-symbol? raw-aliases)
+            (ensure! (and (every? shape/source? raw-aliases)
                           (= (count aliases) (count raw-aliases))) :inputs)
             _
             (doseq [alias raw-aliases]
@@ -368,7 +343,7 @@
                    (:features info))
                 (some? (:session-id info))
                 (some? (:authorization-token info))
-                (nonnegative? (:acquired-at-ms info))
+                (nonnegative-long? (:acquired-at-ms info))
                 (contains? rank (:consistency info))) :session)
   (let [actual (:consistency info)]
     (when-not (and (at-least? actual (:consistency request))
@@ -402,15 +377,12 @@
   [runtime prepared]
   (let [ctl       (:control runtime)
         closers   (volatile! [])
-        own!
-        (fn [runtime action]
-          (let [close (rt/own! runtime action)] (vswap! closers conj close)
-            close))
+        track!    (fn [close] (vswap! closers conj close) close)
+        own!      (fn [runtime action] (track! (rt/own! runtime action)))
         snapshot! (fn [runtime identifier]
-                    (let [token (rt/charge-copy! runtime identifier)]
-                      (own! runtime #(control/release! token))
-                      (value/diagnostic-copy identifier
-                                             #(control/check-active! ctl))))]
+                    (track! (rt/retain-copy! runtime identifier))
+                    (value/diagnostic-copy identifier
+                                           #(control/check-active! ctl)))]
     (try
       (let [groups
             (mapv
@@ -442,15 +414,13 @@
                                 _
                                 (own! runtime
                                       #(.close ^Closeable consumption))
-                                retained    (control/reserve!
-                                              ctl {:retained-bytes 2048})
-                                _
-                                (own! runtime #(control/release! retained))
+                                _           (track!
+                                              (rt/retain-bytes! runtime 2048))
                                 constraints (:request-constraints info)]
                             (assoc group :session session :consumption
                                    consumption
                                          :context
-                                   (select-keys request common-keys)
+                                   (select-keys request context-keys)
                                          :actual-consistency (:consistency info)
                                          :session-id
                                    (snapshot! runtime (:session-id info))
@@ -532,6 +502,6 @@
                                              :consistency actual-consistency
                                              :data-version data-version}))
                                         aliases))) groups)]
-        (rt/own! runtime #(control/release! token))
+        (rt/retain! runtime token)
         result)
       (catch Throwable e (control/release! token) (throw e)))))

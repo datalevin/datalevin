@@ -31,13 +31,16 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function serverExpr(root) {
+function serverExpr(root, nativeValues) {
+  const provider = nativeValues
+    ? '(load-file "test/data/native_wire_server.clj")'
+    : "srv/*server-runtime-opts-fn*";
   return `
     (require '[datalevin.server :as srv]
              '[taoensso.timbre :as log])
     (log/set-min-level! :report)
-    (let [server (srv/create {:port 0
-                              :root ${JSON.stringify(root)}})]
+    (let [server (binding [srv/*server-runtime-opts-fn* ${provider}]
+                   (srv/create {:port 0 :root ${JSON.stringify(root)}}))]
       (.addShutdownHook
        (Runtime/getRuntime)
        (Thread. (fn []
@@ -128,8 +131,8 @@ async function waitForServer(proc, getPort, readOutput, getStartupError) {
 
 export async function startLiveServer({ nativeValues = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-js-server-"));
-  const setup = nativeValues ? '(load-file "test/data/native_wire_server.clj")\n' : "";
-  const proc = spawn(clojureBin, ["-M", "-e", setup + serverExpr(root)], {
+  const expr = serverExpr(root, nativeValues);
+  const proc = spawn(clojureBin, ["-M", "-e", expr], {
     cwd: repoRoot,
     stdio: ["ignore", "pipe", "pipe"]
   });

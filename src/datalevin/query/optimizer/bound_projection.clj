@@ -1,0 +1,217 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.bound-projection
+  "Plan projections rooted at one supplied entity or unique value.
+  Every field has one producer and every reference hop is functional."
+  (:require
+   [datalevin.query.optimizer.lookup :as lookup]
+   [datalevin.query.shape :as shape])
+  (:import
+   [datalevin.parser BindColl BindScalar BindTuple Constant DefaultSrc
+    Pattern Placeholder Predicate SrcVar Variable]))
+
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
+(defn- scalar [binding]
+  (when (and (instance? BindScalar binding)
+             (instance? Variable (:variable binding)))
+    (:symbol (:variable binding))))
+
+(defn- arguments-at [i binding]
+  (if (instance? BindColl binding)
+    (let [item (:binding binding)]
+      (if (instance? BindTuple item)
+        (map-indexed (fn [j b]
+                       [(scalar b) {:arg i :batch :relation :column j}])
+                     (:bindings item))
+        [[(scalar item) {:arg i :batch :collection :column 0}]]))
+    [[(scalar binding) {:arg i}]]))
+
+(defn- arguments [[source & bindings]]
+  (when (and (instance? BindScalar source)
+             (instance? SrcVar (:variable source))
+             (= '$ (:symbol (:variable source)))
+             (<= (count (filter #(instance? BindColl %) bindings)) 1))
+    (let [args (mapcat arguments-at (range 1 (inc (count bindings))) bindings)]
+      (when (and (every? first args)
+                 (= (count args) (count (set (map first args)))))
+        (into {} args)))))
+
+(defn- parameter [args term]
+  (cond
+    (instance? Variable term) (args (:symbol term))
+    (instance? Constant term) {:literal (:value term)}))
+
+(defn- field [args clause]
+  (let [[e a v :as terms] (:pattern clause)
+        entity            (cond
+                            (instance? Variable e) (:symbol e)
+                            (instance? Constant e) :literal)]
+    (when (and (instance? Pattern clause)
+               (instance? DefaultSrc (:source clause))
+               (= 3 (count terms))
+               entity
+               (instance? Constant a)
+               (keyword? (:value a))
+               (or (instance? Variable v)
+                   (instance? Constant v)
+                   (instance? Placeholder v)))
+      {:e entity :attr (:value a) :v (:symbol v)
+       :entity-key (parameter args e) :value-key (parameter args v)})))
+
+(def ^:private reversed
+  '{< >, <= >=, > <, >= <=, = =, not= not=})
+
+(defn- comparison [args predicate]
+  (let [[a b :as terms] (:args predicate)
+        op              (:symbol (:fn predicate))
+        swap?           (parameter args a)
+        v               (if swap? b a)
+        rhs             (or swap? (parameter args b))]
+    (when (and (= 2 (count terms))
+               (reversed op)
+               (instance? Variable v)
+               (not (args (:symbol v)))
+               rhs
+               (not= :collection (:batch rhs)))
+      {:v (:symbol v) :comparison (if swap? (reversed op) op) :rhs rhs})))
+
+(defn- anchor [fields]
+  (let [entities (distinct (keep #(when (:entity-key %)
+                                    [(:e %) (:entity-key %)]) fields))
+        values   (filterv :value-key fields)]
+    (cond
+      (and (= 1 (count entities))
+           (empty? values))
+      (let [[e key] (first entities)]
+        {:entity e :key key :fields fields})
+
+      (and (empty? entities)
+           (= 1 (count values)))
+      (let [{:keys [e attr value-key] :as seed} (first values)]
+        {:entity e :key value-key :identity attr
+         :fields (remove #(identical? seed %) fields)}))))
+
+(defn- ordered-fields [entity fields]
+  ;; Reading a reference makes its target available for the next scan.
+  (loop [live #{entity}
+         todo (group-by :e fields)
+         out  []]
+    (if (empty? todo)
+      out
+      (when-let [e (some live (keys todo))]
+        (let [group (todo e)]
+          (when (= (count group) (count (set (map :attr group))))
+            (recur (into live (keep :v) group)
+                   (dissoc todo e)
+                   (into out (map #(select-keys % [:e :attr :v])) group))))))))
+
+(defn- projection [args seed checks outputs format arity]
+  (let [{:keys [entity key fields identity]} seed
+        steps    (ordered-fields entity fields)
+        produced (vec (keep :v steps))
+        attrs    (into {} (map (juxt :v :attr)) steps)
+        params   (into [key] (map :rhs) checks)
+        batch    (:batch key)
+        columns  (->> args (filter (comp :batch val))
+                      (sort-by (comp :column val)) (mapv first))
+        visible  (cond-> (into (set produced) columns)
+                   identity (conj entity))]
+    (when (and (seq steps)
+               (= (count produced) (count (set produced)))
+               (not-any? #{entity} produced)
+               (every? visible outputs)
+               (every? #(attrs (:v %)) checks)
+               (= (set (vals args)) (set (filter :arg params)))
+               (or (empty? columns)
+                   (and batch
+                        (#{:relation :collection} format))))
+      {:lookup :bound :entity entity :identity identity :batch batch
+       :arity arity :params params :find-type format :columns columns
+       :steps steps
+       :checks (mapv #(dissoc % :rhs) checks)
+       :projections (mapv (fn [v] {:value v :attr (attrs v)}) outputs)})))
+
+(defn recognize [{:keys [qin qwhere]} outputs format]
+  (when (and (seq qwhere)
+             (= (count outputs) (count (set outputs)))
+             (every? #(or (instance? Pattern %)
+                          (instance? Predicate %)) qwhere))
+    (when-let [args (arguments qin)]
+      (let [{patterns false tests true} (group-by #(instance? Predicate %)
+                                                  qwhere)
+            fields (mapv #(field args %) patterns)
+            checks (mapv #(comparison args %) tests)]
+        (when (and (every? some? fields)
+                   (every? some? checks))
+          (when-let [seed (anchor fields)]
+            (projection args seed checks outputs format (count qin))))))))
+
+(defn usable-schema? [{:keys [identity entity steps checks]} schema]
+  (let [refs  (disj (set (map :e steps)) entity)
+        longs (set (map :v checks))]
+    (and (or (nil? identity)
+             (:db/unique (schema identity)))
+         (every?
+           (fn [{:keys [v attr]}]
+             (let [{:db/keys [aid cardinality valueType]} (schema attr)]
+               (and aid
+                    (not= :db.cardinality/many cardinality)
+                    (or (not (refs v))
+                        (= :db.type/ref valueType))
+                    (or (not (longs v))
+                        (= :db.type/long valueType)))))
+           steps))))
+
+(defn exact-key? [props value]
+  (let [type (:db/valueType props)]
+    (case type
+      :db.type/string  (string? value)
+      :db.type/keyword (keyword? value)
+      :db.type/uuid    (uuid? value)
+      :db.type/ref     false
+      (lookup/exact-index-key? type value))))
+
+(defn entity-key? [schema value]
+  (or (and (instance? Long value)
+           (pos? (long value)))
+      (and (shape/lookup-ref? value)
+           (let [props (schema (first value))]
+             (and (:db/unique props)
+                  (exact-key? props (second value)))))))
+
+(defn parameter-value [inputs {:keys [arg literal]}]
+  (if arg (nth inputs arg) literal))
+
+(defn usable-input? [{:keys [params batch identity columns]} schema inputs]
+  (let [key    (parameter-value inputs (first params))
+        props  (schema identity)
+        valid? (if identity
+                 #(exact-key? props %)
+                 #(entity-key? schema %))]
+    (and (every? #(or (:batch %)
+                      (instance? Long (parameter-value inputs %)))
+                 (next params))
+         (if batch
+           ;; Keep large domains in the costed scan/probe competition.
+           (and (vector? key)
+                (< (count key) lookup/merged-eav-lookup-threshold)
+                (if (= batch :collection)
+                  (every? valid? key)
+                  (let [col (:column (first params))
+                        rhs (keep :column (next params))]
+                    (every? (fn [row]
+                              (and (vector? row)
+                                   (= (count columns) (count row))
+                                   (valid? (nth row col))
+                                   (every? #(instance? Long (nth row %)) rhs)))
+                            key))))
+           (valid? key)))))

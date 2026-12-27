@@ -15,6 +15,10 @@
    [datalevin.json-api.request :as request]
    [datalevin.util :refer [raise]]))
 
+(defn- resolve-kv
+  [args context]
+  (handles/resolve-kv context (get args "kv")))
+
 (defn- handle-open-kv
   [args {:keys [session]}]
   (handles/register! session "kv" :kv
@@ -33,22 +37,24 @@
   [args {:keys [session]}]
   (d/closed-kv? (handles/resolve-typed-handle session (get args "kv") :kv)))
 
+(defn- resolve-store
+  ([args context]
+   (resolve-store args context "Operation"))
+  ([args context operation]
+   (cond
+     (contains? args "kv") (resolve-kv args context)
+     (contains? args "conn") (:store (handles/resolve-db context
+                                                        (get args "conn")))
+     :else
+     (raise (str operation " requires kv or conn.") {:code :invalid-request}))))
+
 (defn- handle-dir
   [args context]
-  (cond
-    (contains? args "kv")
-    (d/dir (handles/resolve-kv context (get args "kv")))
-
-    (contains? args "conn")
-    (d/dir (:store (handles/resolve-db context (get args "conn"))))
-
-    :else
-    (raise "dir requires kv or conn."
-                    {:code :invalid-request})))
+  (d/dir (resolve-store args context "dir")))
 
 (defn- handle-open-dbi
   [args context]
-  (let [kv       (handles/resolve-kv context (get args "kv"))
+  (let [kv       (resolve-kv args context)
         dbi-name (get args "dbi-name")]
     (if (contains? args "opts")
       (d/open-dbi kv dbi-name (get args "opts"))
@@ -57,196 +63,133 @@
 
 (defn- handle-clear-dbi
   [args context]
-  (d/clear-dbi (handles/resolve-kv context (get args "kv"))
-               (get args "dbi-name"))
+  (d/clear-dbi (resolve-kv args context) (get args "dbi-name"))
   true)
 
 (defn- handle-drop-dbi
   [args context]
-  (d/drop-dbi (handles/resolve-kv context (get args "kv"))
-              (get args "dbi-name"))
+  (d/drop-dbi (resolve-kv args context) (get args "dbi-name"))
   true)
 
 (defn- handle-list-dbis
   [args context]
-  (vec (d/list-dbis (handles/resolve-kv context (get args "kv")))))
+  (vec (d/list-dbis (resolve-kv args context))))
 
 (defn- handle-stat
   [args context]
   (if (contains? args "dbi-name")
-    (d/stat (handles/resolve-kv context (get args "kv"))
-            (get args "dbi-name"))
-    (d/stat (handles/resolve-kv context (get args "kv")))))
+    (d/stat (resolve-kv args context) (get args "dbi-name"))
+    (d/stat (resolve-kv args context))))
 
 (defn- handle-entries
   [args context]
-  (d/entries (handles/resolve-kv context (get args "kv"))
-             (get args "dbi-name")))
+  (d/entries (resolve-kv args context) (get args "dbi-name")))
 
 (defn- handle-copy
   [args context]
-  (if (contains? args "compact?")
-    (d/copy (handles/resolve-kv context (get args "kv"))
-            (get args "dest")
-            (get args "compact?"))
-    (d/copy (handles/resolve-kv context (get args "kv"))
-            (get args "dest")))
+  (let [kv   (resolve-kv args context)
+        dest (get args "dest")]
+    (if (contains? args "compact?")
+      (d/copy kv dest (get args "compact?"))
+      (d/copy kv dest)))
   true)
 
 (defn- handle-set-env-flags
   [args context]
-  (d/set-env-flags (handles/resolve-kv context (get args "kv"))
+  (d/set-env-flags (resolve-kv args context)
                    (set (get args "flags"))
                    (get args "on-off"))
   true)
 
 (defn- handle-get-env-flags
   [args context]
-  (d/get-env-flags (handles/resolve-kv context (get args "kv"))))
+  (d/get-env-flags (resolve-kv args context)))
 
 (defn- handle-sync
   [args context]
   (if (contains? args "force")
-    (d/sync (handles/resolve-kv context (get args "kv"))
-            (long (get args "force")))
-    (d/sync (handles/resolve-kv context (get args "kv"))))
+    (d/sync (resolve-kv args context) (long (get args "force")))
+    (d/sync (resolve-kv args context)))
   true)
 
-(defn- invoke-kv-k-type-op
-  [f kv fixed-args args]
-  (if (contains? args "k-type")
-    (apply f kv (concat fixed-args [(get args "k-type")]))
-    (apply f kv fixed-args)))
+(defn- typed-read
+  "Supply any missing intermediate type, leaving trailing defaults to ILMDB."
+  [f kv args & params]
+  (let [fixed (into [(get args "dbi")] params)
+        kt    (get args "k-type" :data)
+        vt    (get args "v-type" :data)]
+    (apply f kv
+           (cond
+             (contains? args "ignore-key?")
+             (conj fixed kt vt (get args "ignore-key?"))
 
-(defn- invoke-kv-typed-op
-  [f kv fixed-args args]
-  (cond
-    (contains? args "ignore-key?")
-    (apply f kv (concat fixed-args [(get args "k-type" :data)
-                                    (get args "v-type" :data)
-                                    (get args "ignore-key?")]))
-
-    (contains? args "v-type")
-    (apply f kv (concat fixed-args [(get args "k-type" :data)
-                                    (get args "v-type")]))
-
-    (contains? args "k-type")
-    (apply f kv (concat fixed-args [(get args "k-type")]))
-
-    :else
-    (apply f kv fixed-args)))
+             (contains? args "v-type") (conj fixed kt vt)
+             (contains? args "k-type") (conj fixed kt)
+             :else fixed))))
 
 (defn- handle-transact-kv
   [args context]
-  (let [kv  (handles/resolve-kv context (get args "kv"))
-        txs (get args "txs")]
+  (let [kv  (resolve-kv args context)
+        dbi (get args "dbi-name")
+        txs (get args "txs")
+        kt  (get args "k-type")
+        vt  (get args "v-type")]
     (cond
-      (contains? args "v-type")
-      (d/transact-kv kv
-                     (get args "dbi-name")
-                     txs
-                     (get args "k-type")
-                     (get args "v-type"))
-
-      (contains? args "k-type")
-      (d/transact-kv kv
-                     (get args "dbi-name")
-                     txs
-                     (get args "k-type"))
-
-      (contains? args "dbi-name")
-      (d/transact-kv kv
-                     (get args "dbi-name")
-                     txs)
-
-      :else
-      (d/transact-kv kv txs))))
+      (contains? args "v-type") (d/transact-kv kv dbi txs kt vt)
+      (contains? args "k-type") (d/transact-kv kv dbi txs kt)
+      (contains? args "dbi-name") (d/transact-kv kv dbi txs)
+      :else (d/transact-kv kv txs))))
 
 (defn- handle-get-value
   [args context]
-  (invoke-kv-typed-op d/get-value
-                      (handles/resolve-kv context (get args "kv"))
-                      [(get args "dbi") (get args "k")]
-                      args))
+  (typed-read d/get-value (resolve-kv args context) args (get args "k")))
 
 (defn- handle-get-rank
   [args context]
-  (invoke-kv-k-type-op d/get-rank
-                       (handles/resolve-kv context (get args "kv"))
-                       [(get args "dbi") (get args "k")]
-                       args))
+  (d/get-rank (resolve-kv args context) (get args "dbi") (get args "k")
+              (get args "k-type" :data)))
 
 (defn- handle-get-by-rank
   [args context]
-  (invoke-kv-typed-op d/get-by-rank
-                      (handles/resolve-kv context (get args "kv"))
-                      [(get args "dbi")
-                       (request/require-nonnegative-long (get args "rank")
-                                                         "rank")]
-                      (if (contains? args "ignore-key?")
-                        args
-                        (assoc args "ignore-key?" false))))
+  ;; The JSON API defaults to returning both the key and the value.
+  (d/get-by-rank (resolve-kv args context) (get args "dbi")
+                 (request/require-nonnegative-long (get args "rank") "rank")
+                 (get args "k-type" :data) (get args "v-type" :data)
+                 (get args "ignore-key?" false)))
 
 (defn- handle-sample-kv
   [args context]
-  (invoke-kv-typed-op d/sample-kv
-                      (handles/resolve-kv context (get args "kv"))
-                      [(get args "dbi")
-                       (request/require-nonnegative-long (get args "n") "n")]
-                      args))
+  (typed-read d/sample-kv (resolve-kv args context) args
+              (request/require-nonnegative-long (get args "n") "n")))
 
 (defn- handle-get-first
   [args context]
-  (invoke-kv-typed-op d/get-first
-                      (handles/resolve-kv context (get args "kv"))
-                      [(get args "dbi") (get args "k-range")]
-                      args))
+  (typed-read d/get-first (resolve-kv args context) args (get args "k-range")))
 
 (defn- handle-get-first-n
   [args context]
-  (vec
-    (invoke-kv-typed-op d/get-first-n
-                        (handles/resolve-kv context (get args "kv"))
-                        [(get args "dbi")
-                         (request/require-nonnegative-long (get args "n") "n")
-                         (get args "k-range")]
-                        args)))
+  (vec (typed-read d/get-first-n (resolve-kv args context) args
+                   (request/require-nonnegative-long (get args "n") "n")
+                   (get args "k-range"))))
 
 (defn- handle-get-range
   [args context]
   (request/paged-results
-    (invoke-kv-typed-op d/get-range
-                        (handles/resolve-kv context (get args "kv"))
-                        [(get args "dbi") (get args "k-range")]
-                        args)
+    (typed-read d/get-range (resolve-kv args context) args (get args "k-range"))
     args))
+
+(defn- key-range-op
+  [f args context]
+  (f (resolve-kv args context) (get args "dbi") (get args "k-range")
+     (get args "k-type" :data)))
 
 (defn- handle-key-range
   [args context]
-  (request/paged-results
-    (invoke-kv-k-type-op d/key-range
-                         (handles/resolve-kv context (get args "kv"))
-                         [(get args "dbi") (get args "k-range")]
-                         args)
-    args))
-
-(defn- handle-key-range-count
-  [args context]
-  (invoke-kv-k-type-op d/key-range-count
-                       (handles/resolve-kv context (get args "kv"))
-                       [(get args "dbi") (get args "k-range")]
-                       args))
-
-(defn- handle-range-count
-  [args context]
-  (invoke-kv-k-type-op d/range-count
-                       (handles/resolve-kv context (get args "kv"))
-                       [(get args "dbi") (get args "k-range")]
-                       args))
+  (request/paged-results (key-range-op d/key-range args context) args))
 
 (defn- handle-open-list-dbi
   [args context]
-  (let [kv        (handles/resolve-kv context (get args "kv"))
+  (let [kv        (resolve-kv args context)
         list-name (get args "list-name")]
     (if (contains? args "opts")
       (d/open-list-dbi kv list-name (get args "opts"))
@@ -255,7 +198,7 @@
 
 (defn- handle-put-list-items
   [args context]
-  (d/put-list-items (handles/resolve-kv context (get args "kv"))
+  (d/put-list-items (resolve-kv args context)
                     (get args "list-name")
                     (get args "k")
                     (get args "vs")
@@ -265,13 +208,13 @@
 (defn- handle-del-list-items
   [args context]
   (if (contains? args "vs")
-    (d/del-list-items (handles/resolve-kv context (get args "kv"))
+    (d/del-list-items (resolve-kv args context)
                       (get args "list-name")
                       (get args "k")
                       (get args "vs")
                       (get args "k-type")
                       (get args "v-type"))
-    (d/del-list-items (handles/resolve-kv context (get args "kv"))
+    (d/del-list-items (resolve-kv args context)
                       (get args "list-name")
                       (get args "k")
                       (get args "k-type"))))
@@ -279,7 +222,7 @@
 (defn- handle-get-list
   [args context]
   (request/paged-results
-    (d/get-list (handles/resolve-kv context (get args "kv"))
+    (d/get-list (resolve-kv args context)
                 (get args "list-name")
                 (get args "k")
                 (get args "k-type")
@@ -288,7 +231,7 @@
 
 (defn- handle-list-count
   [args context]
-  (d/list-count (handles/resolve-kv context (get args "kv"))
+  (d/list-count (resolve-kv args context)
                 (get args "list-name")
                 (get args "k")
                 (get args "k-type")))
@@ -296,7 +239,7 @@
 (defn- handle-in-list?
   [args context]
   (boolean
-    (d/in-list? (handles/resolve-kv context (get args "kv"))
+    (d/in-list? (resolve-kv args context)
                 (get args "list-name")
                 (get args "k")
                 (get args "v")
@@ -306,7 +249,7 @@
 (defn- handle-list-range
   [args context]
   (request/paged-results
-    (d/list-range (handles/resolve-kv context (get args "kv"))
+    (d/list-range (resolve-kv args context)
                   (get args "list-name")
                   (get args "k-range")
                   (get args "k-type")
@@ -316,14 +259,14 @@
 
 (defn- handle-list-range-count
   [args context]
-  (d/list-range-count (handles/resolve-kv context (get args "kv"))
+  (d/list-range-count (resolve-kv args context)
                       (get args "list-name")
                       (get args "k-range")
                       (get args "k-type")))
 
 (defn- handle-list-range-first
   [args context]
-  (d/list-range-first (handles/resolve-kv context (get args "kv"))
+  (d/list-range-first (resolve-kv args context)
                       (get args "list-name")
                       (get args "k-range")
                       (get args "k-type")
@@ -333,7 +276,7 @@
 (defn- handle-list-range-first-n
   [args context]
   (vec
-    (d/list-range-first-n (handles/resolve-kv context (get args "kv"))
+    (d/list-range-first-n (resolve-kv args context)
                           (get args "list-name")
                           (request/require-nonnegative-long (get args "n") "n")
                           (get args "k-range")
@@ -343,40 +286,26 @@
 
 (defn- handle-key-range-list-count
   [args context]
-  (d/key-range-list-count (handles/resolve-kv context (get args "kv"))
+  (d/key-range-list-count (resolve-kv args context)
                           (or (get args "list-name")
                               (get args "dbi"))
                           (get args "k-range")
                           (get args "k-type")))
 
-(defn- resolve-txlog-target
-  [args context]
-  (cond
-    (contains? args "kv")
-    (handles/resolve-kv context (get args "kv"))
-
-    (contains? args "conn")
-    (:store (handles/resolve-db context (get args "conn")))
-
-    :else
-    (raise "Operation requires kv or conn."
-                    {:code :invalid-request})))
-
 (defn- reject-open-tx-log-offset
   [args]
   (when (contains? args "offset")
     (raise "open-tx-log does not support offset."
-                    {:code  :invalid-request
-                     :field "offset"})))
+           {:code :invalid-request :field "offset"})))
 
 (defn- handle-txlog-watermarks
   [args context]
-  (d/txlog-watermarks (resolve-txlog-target args context)))
+  (d/txlog-watermarks (resolve-store args context)))
 
 (defn- handle-open-tx-log
   [args context]
   (reject-open-tx-log-offset args)
-  (let [target (resolve-txlog-target args context)
+  (let [target (resolve-store args context)
         from
         (request/require-nonnegative-long (get args "from-lsn") "from-lsn")
         rows
@@ -392,20 +321,20 @@
 
 (defn- handle-create-snapshot!
   [args context]
-  (d/create-snapshot! (resolve-txlog-target args context)))
+  (d/create-snapshot! (resolve-store args context)))
 
 (defn- handle-list-snapshots
   [args context]
-  (vec (d/list-snapshots (resolve-txlog-target args context))))
+  (vec (d/list-snapshots (resolve-store args context))))
 
 (defn- handle-gc-txlog-segments!
   [args context]
   (if (contains? args "retain-floor-lsn")
-    (d/gc-txlog-segments! (resolve-txlog-target args context)
+    (d/gc-txlog-segments! (resolve-store args context)
                           (request/require-nonnegative-long
                             (get args "retain-floor-lsn")
                             "retain-floor-lsn"))
-    (d/gc-txlog-segments! (resolve-txlog-target args context))))
+    (d/gc-txlog-segments! (resolve-store args context))))
 
 (defn- handle-re-index
   [args {:keys [session] :as context}]
@@ -414,9 +343,7 @@
     (let [h (get args "kv")]
       (handles/reject-active-kv-transaction-handle! context h "re-index")
       (handles/rebind! session h :kv
-        (d/re-index (handles/resolve-kv context h)
-                   (get args "opts" {})))
-      h)
+        (d/re-index (handles/resolve-kv context h) (get args "opts" {}))))
 
     (contains? args "conn")
     (let [h (get args "conn")]
@@ -427,12 +354,10 @@
                       (get args "schema")
                       (get args "opts" {}))
           (d/re-index (handles/resolve-conn context h)
-                      (get args "opts" {}))))
-      h)
+                      (get args "opts" {})))))
 
     :else
-    (raise "re-index requires kv or conn."
-                    {:code :invalid-request})))
+    (raise "re-index requires kv or conn." {:code :invalid-request})))
 
 (def ops
   {"open-kv"               handle-open-kv
@@ -464,8 +389,8 @@
    "get-first-n"           handle-get-first-n
    "get-range"             handle-get-range
    "key-range"             handle-key-range
-   "key-range-count"       handle-key-range-count
-   "range-count"           handle-range-count
+   "key-range-count"       (partial key-range-op d/key-range-count)
+   "range-count"           (partial key-range-op d/range-count)
    "open-list-dbi"         handle-open-list-dbi
    "put-list-items"        handle-put-list-items
    "del-list-items"        handle-del-list-items

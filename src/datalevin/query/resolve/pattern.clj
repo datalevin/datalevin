@@ -12,15 +12,18 @@
   filtering."
   (:refer-clojure :exclude [assoc])
   (:require
+   [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.datom :as datom]
    [datalevin.db :as db]
    [datalevin.index :as index]
    [datalevin.inline :refer [assoc]]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.shape :as shape]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve.context :refer [rel-with-attr]]
    [datalevin.relation :as r]
+   [datalevin.storage.access :refer [store-lmdb]]
    [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u]
@@ -118,50 +121,17 @@
         nil))
     entity-values))
 
-;; Guardrail against pathological per-key work. Within this limit, the cost
-;; comparison below chooses between indexed probes and a full scan.
-
-(def ^:const ^long multi-lookup-safety-limit 1000000)
-
 ;; Amortize cursor setup over medium and large entity domains. Smaller domains
 ;; still use point probes to avoid sorting and projecting an input batch.
 
-(def ^:const ^long merged-eav-lookup-threshold 256)
+(def ^:const ^long merged-eav-lookup-threshold
+  lookup/merged-eav-lookup-threshold)
 
 (def ^:dynamic *range-first-domain-filter?*
   "Apply the bound value filter during a scan driven by an indexed range."
   true)
 
-(defn- estimate-multi-lookup-output
-  ^long [^long bound-count ^long scan-count]
-  (long
-    (min scan-count
-         (Math/ceil (* (double bound-count)
-                       (double c/magic-link-ratio))))))
-
-(defn- estimate-multi-lookup-cost
-  ^double [^long bound-count ^long output-count]
-  (let [bound  (double bound-count)
-        output (double output-count)]
-    (+ (* bound (double c/magic-cost-link-probe))
-       (* output (double c/magic-cost-link-retrieval))
-       (* (+ bound output) (double c/magic-cost-hash-join)))))
-
-(defn- estimate-full-lookup-cost
-  ^double [^long bound-count ^long scan-count]
-  (let [bound (double bound-count)
-        scan  (double scan-count)]
-    (+ (* scan (double c/magic-cost-init-scan-e))
-       (* (+ bound scan) (double c/magic-cost-hash-join)))))
-
-(defn multi-lookup-cheaper?
-  [^long bound-count ^long scan-count]
-  (and (pos? bound-count)
-       (<= bound-count multi-lookup-safety-limit)
-       (< (estimate-multi-lookup-cost
-            bound-count
-            (estimate-multi-lookup-output bound-count scan-count))
-          (estimate-full-lookup-cost bound-count scan-count))))
+(def multi-lookup-cheaper? lookup/multi-lookup-cheaper?)
 
 (defn lookup-pattern-multi-entity
   "Perform multiple point lookups for bound entity values.
@@ -225,40 +195,51 @@
       (<= Short/MIN_VALUE n Short/MAX_VALUE) (conj (short n))
       (<= Byte/MIN_VALUE n Byte/MAX_VALUE) (conj (byte n)))))
 
-(defn- key-candidates
-  [database [e a v :as pattern]]
-  (cond
-    ;; Generic storage retains boxed integer widths in separate encoded keys.
-    ;; Enumerate their finite representations instead of scanning the attribute.
-    (and (keyword? a)
-         (int? v)
-         (= :data (index/value-type (get (db/-schema database) a))))
-    (distinct (mapcat #(db/-search database (assoc pattern 2 %))
-                     (integer-representations v)))
-
-    (scan/content-scan? (index/value-type (get (db/-schema database) a)) v)
-    (db/-search database (assoc pattern 2 nil))
-
-    (and (nil? e)
-         a
-         (some? v))
-    (do
-      (vld/validate-indexed-attr (db/-schema database) a)
-      ;; AV entity probes echo the requested value. Decode the candidate range
-      ;; instead, so key checks see the stored value, including normalization.
-      (db/-range-datoms database :ave
-                        (datom/datom c/e0 a v) (datom/datom c/emax a v)))
-
-    :else (db/-search database pattern)))
-
-(defn- exact-index-key?
-  "Whether an indexed probe preserves this bound key without decoding it.
-  Keep representation-sensitive and generic values on the checked path."
+(defn- incompatible-numeric-key?
+  "After resolving lookup refs, a non-number cannot join a numeric column.
+  Keep generic values and custom codecs on their usual lookup paths."
   [value-type value]
   (case value-type
-    (:db.type/long :db.type/ref) (int? value)
-    :db.type/boolean (instance? Boolean value)
+    :db.type/bigint (not (integer? value))
+    (:db.type/long :db.type/ref :db.type/double :db.type/float)
+    (not (number? value))
     false))
+
+(defn- value-key
+  "Compare a bound integer with the decoded bigint key. Keep the original
+  binding in the returned tuple so later joins still see the caller's value."
+  [value-type value]
+  (if (identical? value-type :db.type/bigint) (b/bigint-key value) value))
+
+(defn- key-candidates
+  [database [e a v :as pattern]]
+  (let [schema (db/-schema database)
+        vt     (index/value-type (get schema a))]
+    (cond
+      (incompatible-numeric-key? vt v) []
+
+      ;; Generic storage retains boxed integer widths in separate encoded
+      ;; keys. Enumerate their finite representations to avoid a full scan.
+      (and (keyword? a)
+           (int? v)
+           (= :data vt))
+      (distinct (mapcat #(db/-search database (assoc pattern 2 %))
+                        (integer-representations v)))
+
+      (scan/content-scan? vt v)
+      (db/-search database (assoc pattern 2 nil))
+
+      (and (nil? e)
+           a
+           (some? v))
+      (do
+        (vld/validate-indexed-attr schema a)
+        ;; AV entity probes echo the requested value. Decode the candidate
+        ;; range so key checks see the stored value, including normalization.
+        (db/-range-datoms database :ave
+                          (datom/datom c/e0 a v) (datom/datom c/emax a v)))
+
+      :else (db/-search database pattern))))
 
 (defn- lookup-pattern-multi-value
   "Perform multiple AV lookups for bound value variable.
@@ -268,15 +249,15 @@
   (let [[_ a _]    pattern
         value-type (get-in (db/-schema db) [a :db/valueType])
         ref-attr?  (identical? :db.type/ref value-type)
-        native?    (not (db/pending-tx-cache? db))
+        native?    (db/native-tuples? db)
         acc        (FastList.)]
     (doseq [v value-set]
       (when-some [v' (if (and ref-attr?
                               (or (shape/lookup-ref? v) (keyword? v)))
                        (db/entid db v)
-                       v)]
+                       (value-key value-type v))]
         (if (and native?
-                 (exact-index-key? value-type v'))
+                 (lookup/exact-index-key? value-type v'))
           (let [^List tuples (db/-search-tuples db [nil a v'])]
             (dotimes [i (.size tuples)]
               (.add acc (object-array
@@ -290,18 +271,19 @@
 
 (defn- resolve-value-pairs
   [db attr values]
-  (let [ref-attr? (and (keyword? attr)
-                       (db/ref? db attr))]
+  (let [value-type (get-in (db/-schema db) [attr :db/valueType])
+        ref-attr?  (and (keyword? attr)
+                        (db/ref? db attr))]
     (keep-indexed
       (fn [i value]
         (check-domain-deadline! i)
-        (if ref-attr?
-          (when-some [resolved (if (or (shape/lookup-ref? value)
-                                       (keyword? value))
-                                 (db/entid db value)
-                                 value)]
+        (cond
+          (and ref-attr?
+               (or (shape/lookup-ref? value) (keyword? value)))
+          (when-some [resolved (db/entid db value)]
             [value resolved])
-          [value value]))
+          (incompatible-numeric-key? value-type value) nil
+          :else [value (value-key value-type value)]))
       values)))
 
 (defn- pairs-by-resolved
@@ -317,50 +299,8 @@
               (conj (or (.get buckets resolved) []) original))))
     buckets))
 
-(defn- bounded-side-cost
-  "The lookup cost, or a lower bound already above the competing cost."
-  ^double [db patterns ^long probes ^double competing-cost]
-  (loop [remaining (seq patterns)
-         total     (long 0)]
-    (timeout/assert-time-left)
-    (let [cost (estimate-multi-lookup-cost probes total)]
-      (if (and remaining
-               (< total Long/MAX_VALUE)
-               (<= cost competing-cost))
-        (let [n (long (db/-count db (first remaining)))]
-          (recur (next remaining) (+ total (min n (- Long/MAX_VALUE total)))))
-        cost))))
-
-(defn- bounded-both-strategy
-  [db attr entity-pairs value-pairs]
-  (timeout/assert-time-left)
-  (let [entity-count  (long (count entity-pairs))
-        value-count   (long (count value-pairs))
-        scan-count    (long (db/-count db [nil attr nil]))
-        scan-cost     (estimate-full-lookup-cost
-                        (+ entity-count value-count) scan-count)
-        entity-cost
-        (when (<= entity-count multi-lookup-safety-limit)
-          (if (identical? :db.cardinality/many
-                          (get-in (db/-schema db) [attr :db/cardinality]))
-            (bounded-side-cost db
-                               (map (fn [[_ e]] [e attr nil]) entity-pairs)
-                               entity-count scan-cost)
-            ;; Cardinality-one EAV lookups emit at most one value per entity.
-            (estimate-multi-lookup-cost entity-count entity-count)))
-        entity-wins?  (and entity-cost (<= (double entity-cost) scan-cost))
-        best-cost     (if entity-wins? (double entity-cost) scan-cost)
-        value-cost
-        (when (<= value-count multi-lookup-safety-limit)
-          (bounded-side-cost db
-                             (map (fn [[_ v]] [nil attr v]) value-pairs)
-                             value-count best-cost))]
-    (timeout/assert-time-left)
-    ;; Keep the existing tie preference for value, then entity, then scan.
-    (cond
-      (and value-cost (<= (double value-cost) best-cost)) :value
-      entity-wins? :entity
-      :else :full)))
+(def ^:no-doc bounded-side-cost lookup/bounded-side-cost)
+(def ^:private bounded-both-strategy lookup/bounded-both-strategy)
 
 (defn- pair-input-list
   [pairs]
@@ -410,6 +350,22 @@
                 (.add acc (object-array [entity original]))))))))
     acc))
 
+(defn- collect-domain-matches!
+  "Restore original value bindings after a scan, optionally restricting
+  the entity column to another bound domain."
+  [^List acc ^List tuples entities values]
+  (when tuples
+    (dotimes [i (.size tuples)]
+      (let [^objects tuple (.get tuples i)
+            entity         (aget tuple 0)]
+        (when-let [matches (get values (aget tuple 1))]
+          (if entities
+            (when-let [originals (get entities entity)]
+              (add-bounded-match! acc originals matches))
+            (doseq [value matches]
+              (.add acc (object-array [entity value]))))))))
+  acc)
+
 (defn- lookup-pattern-bounded-both
   "Intersect a pattern with bound sets on both entity and value while reading
    only the cheaper indexed side (or one full scan). Unlike a generic lookup
@@ -424,17 +380,10 @@
         acc          (FastList.)]
     (case strategy
       :entity
-      (when-let [^List tuples
-                 (db/-eav-scan-v-list
-                   db (pair-input-list entity-pairs) 0
-                   [[attr {:skip? false}]])]
-        (dotimes [i (.size tuples)]
-          (let [^objects tuple   (.get tuples i)
-                entity-originals (get entities (aget tuple 0))
-                value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals
-                       value-originals)
-              (add-bounded-match! acc entity-originals value-originals)))))
+      (collect-domain-matches!
+        acc (db/-eav-scan-v-list db (pair-input-list entity-pairs) 0
+                                 [[attr {:skip? false}]])
+        entities values)
 
       :value
       (when-let [^List tuples
@@ -446,14 +395,8 @@
               (add-bounded-match! acc entity-originals [(aget tuple 1)])))))
 
       :full
-      (when-let [^List tuples (db/-search-tuples db [nil attr nil])]
-        (dotimes [i (.size tuples)]
-          (let [^objects tuple   (.get tuples i)
-                entity-originals (get entities (aget tuple 0))
-                value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals
-                       value-originals)
-              (add-bounded-match! acc entity-originals value-originals))))))
+      (collect-domain-matches! acc (db/-search-tuples db [nil attr nil])
+                               entities values))
     acc))
 
 (declare lookup-pattern-coll)
@@ -482,26 +425,32 @@
                      [(:e datom) (:a datom) (:v datom)]))]
     (lookup-pattern-coll datoms pattern)))
 
+(defn- pattern-columns
+  "Keep original positions when a lookup restores the bound columns."
+  [pattern]
+  (into {} (keep-indexed #(when (shape/binding-var? %2) [%2 %1])) pattern))
+
 (defn- lookup-bound-value
   "Use the index for candidates, then check the stored value as a join key.
   An index can normalize a bound value (for example signed floating zero);
   removing its column without checking would lose the binding's equality."
   [context database pattern search-pattern entity-values value]
-  (let [[_ attr resolved-value] search-pattern
+  (let [[_ attr operand]        search-pattern
+        value-type              (get-in (db/-schema database)
+                                        [attr :db/valueType])
+        resolved-value          (value-key value-type operand)
         original-entity         (first pattern)
         bound-entity            (substitute-constant context original-entity)
         entities                (if entity-values
                                   (resolve-entity-pairs database entity-values)
                                   [[bound-entity (first search-pattern)]])
         exact?
-        (and (not (db/pending-tx-cache? database))
-             (exact-index-key?
-               (get-in (db/-schema database) [attr :db/valueType])
-               resolved-value))
+        (and (db/native-tuples? database)
+             (lookup/exact-index-key? value-type resolved-value))
         rows                    (FastList.)]
     (if (and entity-values
              (keyword? attr)
-             (not (db/pending-tx-cache? database)))
+             (db/native-tuples? database))
       ;; A scalar value is a one-element domain. Retain the bounded-side cost
       ;; choice instead of issuing one EAV probe for every input entity.
       (let [^List tuples ((if (get-in (db/-schema database) [attr :db/noindex])
@@ -526,24 +475,57 @@
             (.add rows (object-array
                          [(if (some? original) original (:e datom))
                           (:a datom) value]))))))
-    (r/relation! (into {}
-                       (keep-indexed #(when (shape/binding-var? %2) [%2 %1]))
-                       pattern)
-                 rows)))
+    (r/relation! (pattern-columns pattern) rows)))
+
+(defn- lookup-same-entity-value
+  "A repeated variable is an equality check, even when a previous producer
+  supplied several possible entities. Keep the original binding for joins."
+  [db e attr entity-values]
+  (if entity-values
+    (let [input (FastList.)
+          fidx  (if (db/ref? db attr) 1 0)]
+      (doseq [[original eid] (resolve-entity-pairs db entity-values)]
+        (.add input (object-array [original eid])))
+      (r/relation! {e 0}
+                   (db/-eav-scan-v-list
+                     db input 1 [[attr {:skip? true :fidx fidx}]])))
+    (let [tuples (db/-search-tuples db [nil attr nil])]
+      (r/relation! {e 0}
+                   (when tuples
+                     (r/select-tuples
+                       (fn [^objects t] (QueryKey/equiv (aget t 0) (aget t 1)))
+                       tuples))))))
+
+(defn- lookup-value-postings
+  "Restore the attribute column omitted by each fixed AVE lookup."
+  [db pattern attrs value]
+  (let [schema (db/-schema db)
+        rows   (FastList.)
+        bound? (shape/binding-var? (nth pattern 2))]
+    (scan/visit-ave-postings
+      (store-lmdb (:store db)) attrs identity
+      (fn [attr]
+        (let [props (schema attr)]
+          (b/indexable nil (:db/aid props) value (:db/valueType props) c/g0)))
+      timeout/assert-time-left
+      (fn [attr eid]
+        (.add rows (object-array (if bound? [eid attr value] [eid attr])))))
+    (r/relation! (pattern-columns pattern) rows)))
 
 (defn lookup-pattern-db
   [context db pattern]
   (let [[e a v]           pattern
+        ;; Only the original pattern has syntax. A bound symbol is data.
         search-pattern    (delay
-                            (->> pattern
-                                 (substitute-constants context)
-                                 (resolve-pattern-lookup-refs db)
-                                 (mapv #(if (or (shape/free-var? %) (= % '_))
-                                          nil
-                                          %))))
+                            (resolve-pattern-lookup-refs
+                              db (mapv (fn [term]
+                                         (if (or (shape/free-var? term)
+                                                 (= term '_))
+                                           (substitute-constant context term)
+                                           term))
+                                       pattern)))
         bound-value       (when (shape/binding-var? v)
                             (substitute-constant context v))
-        scan-count        (delay (long (db/-count db @search-pattern)))
         entity-values     (when (and (shape/binding-var? e)
                                      (keyword? a))
                             (bound-values context e))
@@ -567,6 +549,8 @@
                   (db/-schema db) (nth tuple ((:attrs rel) a)))))
             (vld/validate-indexed-attr (db/-schema db) a)))
 
+        value-attrs       (when-not (keyword? a)
+                            (lookup/value-attributes db @search-pattern))
         use-bounded-both? (and entity-values
                                value-values)
         range-first       (:range-first-bound-pattern context)
@@ -575,26 +559,23 @@
                                (identical? db (:source range-first))
                                (= pattern (:pattern range-first))
                                (<= merged-eav-lookup-threshold
-                                   (.size ^Set entity-values)))
-        use-entity-multi? (and (not use-bounded-both?)
-                               entity-values
-                               (or unindexed?
-                                   (multi-lookup-cheaper?
-                                     (long (.size ^Set entity-values))
-                                     @scan-count)))
-        use-value-multi?  (and (not use-bounded-both?)
-                               (not unindexed?)
-                               value-values
-                               (multi-lookup-cheaper?
-                                 (long (.size ^Set value-values))
-                                 @scan-count))]
+                                   (.size ^Set entity-values)))]
     (cond
+      value-attrs
+      (lookup-value-postings db pattern value-attrs (nth @search-pattern 2))
+
       (some? bound-value)
       (lookup-bound-value
         context db pattern @search-pattern entity-values bound-value)
 
-      (db/pending-tx-cache? db)
+      (not (db/native-tuples? db))
       (lookup-overlay context db pattern entity-values)
+
+      (and (= e v)
+           (shape/binding-var? e))
+      (if (keyword? a)
+        (lookup-same-entity-value db e a entity-values)
+        (lookup-overlay context db pattern entity-values))
 
       use-bounded-both?
       (r/relation! {e 0, v 1}
@@ -603,7 +584,9 @@
                       lookup-pattern-bounded-both)
                     db pattern entity-values value-values))
 
-      use-entity-multi?
+      (and entity-values
+           (or unindexed?
+               (lookup/probe? db @search-pattern (.size ^Set entity-values))))
       (let [resolved-pattern (resolve-pattern-lookup-refs db pattern)
             entity-pairs     (vec (resolve-entity-pairs db entity-values))
             v-resolved       (nth resolved-pattern 2 nil)
@@ -611,15 +594,16 @@
                                       (shape/free-var? v-resolved)
                                       (= v-resolved '_))
                                   (not (shape/placeholder? v-resolved)))
-            attrs            (if (and (shape/binding-var? v)
-                                      (not= v e))
+            attrs            (if (shape/binding-var? v)
                                {e 0, v 1}
                                {e 0})]
         (r/relation! attrs
                      (lookup-pattern-multi-entity
                        db resolved-pattern entity-pairs v-is-var?)))
 
-      use-value-multi?
+      (and value-values
+           (not unindexed?)
+           (lookup/probe? db @search-pattern (.size ^Set value-values)))
       (let [e-is-var? (shape/binding-var? e)
             attrs     (if e-is-var?
                         {e 0, v 1}
@@ -627,6 +611,16 @@
         (r/relation! attrs
                      (lookup-pattern-multi-value
                        db pattern value-values e-is-var?)))
+
+      ;; A plain hash join compares the original integer representations.
+      ;; Use the same resolved keys as indexed probes when a scan is cheaper.
+      (and value-values
+           (= :db.type/bigint (get-in (db/-schema db) [a :db/valueType])))
+      (let [pairs  (vec (resolve-value-pairs db a value-values))
+            values (pairs-by-resolved pairs)
+            tuples (db/-search-tuples db [nil a nil])]
+        (r/relation! {e 0, v 1}
+                     (collect-domain-matches! (FastList.) tuples nil values)))
 
       :else
       (let [search-pattern @search-pattern]
@@ -666,13 +660,11 @@
         eid-idx        (when tuples (long ((:attrs rel) e)))
         bound-count    (when tuples (.size tuples))]
     (when (and bound-count
-               (not (db/pending-tx-cache? db))
+               (db/native-tuples? db)
                (> ^long bound-count 1)
                (integer-tuple-column? tuples eid-idx)
                (or (get-in (db/-schema db) [a :db/noindex])
-                   (multi-lookup-cheaper?
-                     (long bound-count)
-                     (long (db/-count db [nil a nil])))))
+                   (lookup/probe? db [nil a nil] (long bound-count))))
       (let [tuples   (db/-eav-filter-presence-list db tuples eid-idx a)
             filtered (assoc rel :tuples tuples)]
         (assoc context :rels

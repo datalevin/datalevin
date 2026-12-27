@@ -36,7 +36,7 @@ public final class LlamaGenerator implements AutoCloseable {
                           int gpuLayers,
                           int ctxSize,
                           int threads) {
-        this.modelPath = requireNonBlank(modelPath, "modelPath");
+        this.modelPath = LlamaSupport.modelPath(modelPath);
         this.gpuLayers = gpuLayers;
         this.ctxSize = ctxSize;
         this.threads = threads;
@@ -52,26 +52,7 @@ public final class LlamaGenerator implements AutoCloseable {
             // Native creation clears the output on failure; destroy accepts null.
             DTLV.dtlv_llama_generator_destroy(handle);
         }
-        checkRc(rc, "initialize llama generator");
-    }
-
-    private static String requireNonBlank(String value, String name) {
-        Objects.requireNonNull(value, name);
-        if (value.isBlank()) {
-            throw new IllegalArgumentException(name + " must not be blank");
-        }
-        return value;
-    }
-
-    private static void checkRc(int rc, String action) {
-        if (rc == 0) {
-            return;
-        }
-        throw new IllegalStateException("Failed to " + action + " (rc=" + rc + ")");
-    }
-
-    private static int nextBufferSize(int currentSize, int requiredSize) {
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(requiredSize, 2L * currentSize));
+        LlamaSupport.checkRc(rc, "initialize llama generator");
     }
 
     private static int initialTextBufferSize(int maxTokens) {
@@ -105,11 +86,8 @@ public final class LlamaGenerator implements AutoCloseable {
                 return new String(bytes, 0, actualSize, StandardCharsets.UTF_8);
             }
 
-            int requiredSize = Math.abs(actualSize);
-            if (requiredSize <= bufferSize) {
-                throw new IllegalStateException("Failed to " + action + " text (rc=" + actualSize + ")");
-            }
-            bufferSize = nextBufferSize(bufferSize, requiredSize);
+            bufferSize = LlamaSupport.nextBufferSize(
+                    bufferSize, actualSize, action);
         }
 
         throw new IllegalStateException("Failed to " + action + " text after resizing output buffer");
@@ -169,10 +147,7 @@ public final class LlamaGenerator implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(text, "text");
         int count = DTLV.dtlv_llama_generator_token_count(handle, text);
-        if (count < 0) {
-            throw new IllegalStateException("Failed to count tokens (rc=" + count + ")");
-        }
-        return count;
+        return LlamaSupport.tokenCount(count);
     }
 
     /**

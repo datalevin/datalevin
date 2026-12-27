@@ -20,7 +20,8 @@
     submitting-caller binding affinity."
   (:require
    [datalevin.tx-group.phase :as phase]
-   [datalevin.tx-group.batch.charge :as charge])
+   [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.util :refer [with-lock]])
   (:import
    [datalevin.utl PendingBudget PendingBudget$Usage]
    [java.util.concurrent ConcurrentLinkedQueue TimeUnit]
@@ -527,11 +528,8 @@
   establish its established WAL outcome. The terminal record never becomes
   healthy again; recovery constructs a replacement runtime."
   [^Collector collector error]
-  (let [^ReentrantLock lock (.lock collector)]
-    (.lock lock)
-    (try
-      (fence-under-lock! collector error)
-      (finally (.unlock lock)))))
+  (with-lock (.-lock collector)
+    (fence-under-lock! collector error)))
 
 (defn close!
   "Stop admission and reject queued work without recording a failure. The active
@@ -539,12 +537,9 @@
   after confirmed quiescence."
   [^Collector collector]
   (.set ^AtomicBoolean (.serving collector) false)
-  (let [^ReentrantLock lock (.lock collector)]
-    (.lock lock)
-    (try
-      (reject-queued! collector [false (closed-error)])
-      (signal-progress-under-lock! collector)
-      (finally (.unlock lock))))
+  (with-lock (.-lock collector)
+    (reject-queued! collector [false (closed-error)])
+    (signal-progress-under-lock! collector))
   nil)
 
 (defn serving?
@@ -559,10 +554,8 @@
   notification cannot hang close."
   [^Collector collector ^long timeout-ms]
   (let [deadline                 (+ (System/nanoTime) (* 1000000 timeout-ms))
-        ^ReentrantLock lock      (.lock collector)
         ^AtomicLongArray waiters (.waiters collector)]
-    (.lock lock)
-    (try
+    (with-lock (.-lock collector)
       (.incrementAndGet waiters 1)
       (try
         (loop []
@@ -574,8 +567,7 @@
                             (min remaining 50000000) TimeUnit/NANOSECONDS)
                     (recur))
                 false))))
-        (finally (.decrementAndGet waiters 1)))
-      (finally (.unlock lock)))))
+        (finally (.decrementAndGet waiters 1))))))
 
 (defn published-lsn
   "Joined, locally published LSN prefix: diagnostic progress and the snapshot
@@ -692,17 +684,14 @@
   both branches may run. The environment executor calls this in place of
   `mark-dispatched!`."
   [^Batch batch]
-  (let [^Collector collector (.collector batch)
-        ^ReentrantLock lock  (.lock collector)]
-    (.lock lock)
-    (try
+  (let [^Collector collector (.collector batch)]
+    (with-lock (.-lock collector)
       (when-not (.get ^AtomicBoolean (.serving collector))
         (throw (cancellation-error (fenced-error collector))))
       (when (expired? batch)
         (throw (cancellation-error
                 (expired-error "ordered preparation" (.cutoffNanos batch)))))
-      (.set ^AtomicBoolean (.dispatched? batch) true)
-      (finally (.unlock lock)))))
+      (.set ^AtomicBoolean (.dispatched? batch) true))))
 
 (defn dispatched?
   "Whether this batch has left ordered preparation for branch execution."
@@ -827,12 +816,9 @@
   observes the refund in that recheck. Idle refunds need no collector lock."
   [^Collector collector]
   (when (pos? (.get ^AtomicLongArray (.waiters collector) 0))
-    (let [^ReentrantLock lock (.lock collector)]
-      (.lock lock)
-      (try
-        (when (pos? (.get ^AtomicLongArray (.waiters collector) 0))
-          (signal-progress-under-lock! collector))
-        (finally (.unlock lock))))))
+    (with-lock (.-lock collector)
+      (when (pos? (.get ^AtomicLongArray (.waiters collector) 0))
+        (signal-progress-under-lock! collector)))))
 
 (defn- release-allowance!
   "Release one request reservation and wake capacity waiters."
@@ -874,19 +860,16 @@
       ;; The batch co-owns a sealed request; it releases if it already finished.
       (when (flag? descriptor batch-done-bit)
         (release-reservation! collector descriptor))
-      (let [^ReentrantLock lock (.lock collector)]
-        (.lock lock)
-        (try
-          (if (flag? descriptor selected-bit)
-            ;; Selection won the race; the batch now co-owns and finishes later.
-            (when (flag? descriptor batch-done-bit)
-              (release-reservation! collector descriptor))
-            (do
-              (when (.remove ^ConcurrentLinkedQueue (.ready collector)
-                             descriptor)
-                (queued-removed! collector descriptor))
-              (release-reservation! collector descriptor)))
-          (finally (.unlock lock)))))))
+      (with-lock (.-lock collector)
+        (if (flag? descriptor selected-bit)
+          ;; Selection won the race; the batch now co-owns and finishes later.
+          (when (flag? descriptor batch-done-bit)
+            (release-reservation! collector descriptor))
+          (do
+            (when (.remove ^ConcurrentLinkedQueue (.ready collector)
+                           descriptor)
+              (queued-removed! collector descriptor))
+            (release-reservation! collector descriptor)))))))
 
 (defn- bound-deadline
   "The earlier of a caller's own deadline and the live active batch's
@@ -933,10 +916,8 @@
   cutoff so the waiter can fail now. It never cancels or steals anything from
   the active owner."
   [^Collector collector ^long allowance ^long deadline-nanos]
-  (let [^ReentrantLock lock      (.lock collector)
-        ^AtomicLongArray waiters (.waiters collector)]
-    (.lock lock)
-    (try
+  (let [^AtomicLongArray waiters (.waiters collector)]
+    (with-lock (.-lock collector)
       (when (>= (.get waiters 0) (.max-requests collector))
         (throw (not-committed "Too many capacity waiters"
                               {:error :txlog/pending-budget-exceeded
@@ -973,8 +954,7 @@
                         (if (zero? bound) 50000000 remaining)
                         TimeUnit/NANOSECONDS))
               (recur))))
-        (finally (.decrementAndGet waiters 0)))
-      (finally (.unlock lock)))))
+        (finally (.decrementAndGet waiters 0))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Sealing
@@ -1076,11 +1056,9 @@
   full, leave tail expiry to queued callers and the next batch's sealing."
   [^Batch batch]
   (let [^Collector collector         (.collector batch)
-        ^ReentrantLock lock          (.lock collector)
         ^FastList descriptors        (.descriptors batch)
         ^ConcurrentLinkedQueue queue (.ready collector)]
-    (.lock lock)
-    (try
+    (with-lock (.-lock collector)
       (when (dispatched? batch)
         (throw (IllegalStateException. "Cannot collect after WAL dispatch")))
       (check-preparation! batch)
@@ -1130,21 +1108,17 @@
                                         0))
                         (signal-progress-under-lock! collector))))
                   (recur false remaining-deadlines))))))
-        (- (.size descriptors) before))
-      (finally (.unlock lock)))))
+        (- (.size descriptors) before)))))
 
 (defn- publish-active-batch!
   "Record the batch whose preparation cutoff observers should watch."
   [^Collector collector ^Batch batch]
-  (let [^ReentrantLock lock (.lock collector)]
-    (.lock lock)
-    (try
-      (vreset! ^clojure.lang.IDeref (.active-batch collector) batch)
-      ;; Only capacity waiters need to recompute a newly published cutoff.
-      (when (and (pos? (.cutoffNanos batch))
-                 (pos? (.get ^AtomicLongArray (.waiters collector) 0)))
-        (signal-progress-under-lock! collector))
-      (finally (.unlock lock)))))
+  (with-lock (.-lock collector)
+    (vreset! ^clojure.lang.IDeref (.active-batch collector) batch)
+    ;; Only capacity waiters need to recompute a newly published cutoff.
+    (when (and (pos? (.cutoffNanos batch))
+               (pos? (.get ^AtomicLongArray (.waiters collector) 0)))
+      (signal-progress-under-lock! collector))))
 
 (defn- reset-active-batch!
   "Unconditionally clear the active batch slot. Callers hold the collector
@@ -1177,8 +1151,7 @@
   published in the gap between an empty-queue check and slot release cannot
   strand itself behind a leader that already stopped."
   ^Batch [^Collector collector ^Descriptor own]
-  (let [^ReentrantLock lock (.lock collector)]
-    (.lock lock)
+  (with-lock (.-lock collector)
     (try
       (if (.get ^AtomicBoolean (.serving collector))
         (let [_ (when (pos? (long (.get ^AtomicInteger (.queued collector))))
@@ -1195,8 +1168,7 @@
         ;; Coordination prevents a successor from claiming it during cleanup.
         (try (fence-under-lock! collector t)
              (finally (release-slot-under-lock! collector)))
-        (throw t))
-      (finally (.unlock lock)))))
+        (throw t)))))
 
 (defn- try-lead!
   "Claim the free active slot only for the head of the ready queue.
@@ -1215,18 +1187,15 @@
   (when (and (not (.get ^AtomicBoolean (.active collector)))
              (identical? descriptor (.peek ^ConcurrentLinkedQueue
                                            (.ready collector))))
-    (let [^ReentrantLock lock (.lock collector)]
-      (.lock lock)
-      (try
-        (when (and (nil? @(.result descriptor))
-                   (.get ^AtomicBoolean (.serving collector))
-                   (identical? descriptor
-                               (.peek ^ConcurrentLinkedQueue
-                                      (.ready collector)))
-                   (.compareAndSet ^AtomicBoolean (.active collector) false
-                                   true))
-          true)
-        (finally (.unlock lock))))))
+    (with-lock (.-lock collector)
+      (when (and (nil? @(.result descriptor))
+                 (.get ^AtomicBoolean (.serving collector))
+                 (identical? descriptor
+                             (.peek ^ConcurrentLinkedQueue
+                                    (.ready collector)))
+                 (.compareAndSet ^AtomicBoolean (.active collector) false
+                                 true))
+        true))))
 
 (defn- schedule-for
   "Schedule after freezing accepted writes: inline for one logical write,
@@ -1264,25 +1233,22 @@
              (not (.get ^AtomicBoolean (.dispatched? batch)))
              (let [c (.cutoffNanos batch)] (and (pos? c)
                                                 (<= c now))))
-      (let [^ReentrantLock lock (.lock collector)]
-        (.lock lock)
-        (try
-          (let [current @(.active-batch collector)
-                c       (when (identical? current batch) (.cutoffNanos batch))
-                now     (System/nanoTime)]
-            (if (and (identical? current batch)
-                     (.get ^AtomicBoolean (.active collector))
-                     (not (.get ^AtomicBoolean (.dispatched? batch)))
-                     (pos? (long (or c 0)))
-                     (<= (long (or c 0)) now))
-              (let [error (expired-error "preparation" (long c))]
-                ;; Reject the live batch so its waiters can fail now; a late
-                ;; owner join cannot deliver success again.
-                (reject-pending! batch [false error])
-                (fence-under-lock! collector error)
-                true)
-              false))
-          (finally (.unlock lock))))
+      (with-lock (.-lock collector)
+        (let [current @(.active-batch collector)
+              c       (when (identical? current batch) (.cutoffNanos batch))
+              now     (System/nanoTime)]
+          (if (and (identical? current batch)
+                   (.get ^AtomicBoolean (.active collector))
+                   (not (.get ^AtomicBoolean (.dispatched? batch)))
+                   (pos? (long (or c 0)))
+                   (<= (long (or c 0)) now))
+            (let [error (expired-error "preparation" (long c))]
+              ;; Reject the live batch so its waiters can fail now; a late
+              ;; owner join cannot deliver success again.
+              (reject-pending! batch [false error])
+              (fence-under-lock! collector error)
+              true)
+            false)))
       false)))
 
 (defn- join-batch!
@@ -1350,16 +1316,14 @@
   ;; The seam marks entry into publication, before its atomic decision. A fault
   ;; here must preserve the WAL result just like an execution failure.
   (phase/phase! :joint-publication batch)
-  (let [^Collector collector (.collector batch)
-        ^ReentrantLock lock  (.lock collector)]
-    (.lock lock)
+  (let [^Collector collector (.collector batch)]
     (try
-      (if-let [failure @(.failure collector)]
-        (reject-pending! batch [false (wal-outcome-error batch failure)])
-        (join-batch! batch values))
-      (retire-batch-under-lock! collector batch)
+      (with-lock (.-lock collector)
+        (if-let [failure @(.failure collector)]
+          (reject-pending! batch [false (wal-outcome-error batch failure)])
+          (join-batch! batch values))
+        (retire-batch-under-lock! collector batch))
       (finally
-        (.unlock lock)
         ;; Publication and retirement share one acquisition. Wake completed
         ;; callers outside coordination, after relinquishing execution.
         ;; Include any published prefix when publication threw partway through.
@@ -1484,10 +1448,8 @@
       ;; before or during publication still need cleanup after both branches
       ;; stop.
       (when-not (.retired batch)
-        (let [^ReentrantLock lock (.lock collector)]
-          (.lock lock)
-          (try (retire-batch-under-lock! collector batch)
-               (finally (.unlock lock)))))
+        (with-lock (.-lock collector)
+          (retire-batch-under-lock! collector batch)))
       (finish-confirmations! batch))))
 
 (defn- lead!
@@ -1519,17 +1481,14 @@
   wait
   for a batch that may never select it."
   [^Collector collector ^Descriptor descriptor]
-  (let [^ReentrantLock lock (.lock collector)]
-    (.lock lock)
-    (try
-      (when (.remove ^ConcurrentLinkedQueue (.ready collector) descriptor)
-        (queued-removed! collector descriptor)
-        ;; An expiring head may have consumed the handoff notification. Relay
-        ;; it if there is no execution owner to notify the next caller.
-        (when-not (.get ^AtomicBoolean (.active collector))
-          (wake-successor! collector))
-        true)
-      (finally (.unlock lock)))))
+  (with-lock (.-lock collector)
+    (when (.remove ^ConcurrentLinkedQueue (.ready collector) descriptor)
+      (queued-removed! collector descriptor)
+      ;; An expiring head may have consumed the handoff notification. Relay
+      ;; it if there is no execution owner to notify the next caller.
+      (when-not (.get ^AtomicBoolean (.active collector))
+        (wake-successor! collector))
+      true)))
 
 (defn- park-for-progress!
   "Recheck progress after every possible lock wait, immediately before parking.

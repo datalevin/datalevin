@@ -11,6 +11,9 @@
   "Materialization and projected cost of patterns constrained by bound
   input relations."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo :as memo]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -21,16 +24,16 @@
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
-    :refer [cap-output-count estimate-hash-join-cost estimate-link-cost
-            materialize-pattern-with-cost
+    :refer [bound-scan-cost cap-output-count estimate-hash-join-cost
+            estimate-link-cost materialize-pattern-with-cost
             materialized-output-cost projected-pattern-materialization-cost
             relation-size]]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+   [datalevin.query.optimizer.producer-trace :as trace]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite
-    :refer [collection-input-plugin-threshold
-            find-var-symbols pattern-var-symbol
-            with-var-symbols]]
-   [datalevin.query.plan :as qplan]
+    :refer [collection-input-plugin-threshold pattern-var-symbol]]
+   [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -39,7 +42,6 @@
    [java.util List]
    [datalevin.db DB]
    [datalevin.parser Constant Pattern]
-   [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
@@ -87,8 +89,7 @@
 
 (defn- bound-unique-entity-var?
   [parsed-q sym]
-  (or (contains? (find-var-symbols parsed-q) sym)
-      (contains? (with-var-symbols parsed-q) sym)
+  (or (contains? (req/basis parsed-q) sym)
       (some #(shape/or-join-var? % sym) (:qorig-where parsed-q))))
 
 (defn- protected-unique-constant-patterns
@@ -416,24 +417,27 @@
                   (when (<= (.size keys) max-keys)
                     (recur (unchecked-inc-int i)))))
               true))
-      (let [store (.-store source)]
-        (loop [i        0
-               postings 0
-               expanded 0]
-          (if (< i (.size keys))
-            (let [_ (timeout/assert-time-left deadline)
-                  v (aget ^objects (.get keys i) 0)
-                  n (min (long (av-size store attr v))
-                         (inc (- bound-target-posting-limit postings)))
-                  p (+ postings n)
-                  w (+ expanded (* n (.get frequencies (long v))))]
-              (if (> p bound-target-posting-limit)
-                ;; Keep a lower bound for pricing the original expansion.
-                ;; A target with incomplete counts is not used for eager reads.
-                {:distinct-keys (.size keys) :postings p :expanded-rows w}
-                (recur (unchecked-inc-int i) p w)))
-            {:keys keys :distinct-keys (.size keys)
-             :postings postings :expanded-rows expanded}))))))
+      (when (and (evidence/admit-sample? source :bound-postings
+                                         {:attr attr :variable value-sym})
+                 (allowance/admit! :positions :bound-postings (.size keys)))
+        (let [store (.-store source)]
+          (loop [i        0
+                 postings 0
+                 expanded 0]
+            (if (< i (.size keys))
+              (let [_ (timeout/assert-time-left deadline)
+                    v (aget ^objects (.get keys i) 0)
+                    n (min (long (av-size store attr v))
+                           (inc (- bound-target-posting-limit postings)))
+                    p (+ postings n)
+                    w (+ expanded (* n (.get frequencies (long v))))]
+                (if (> p bound-target-posting-limit)
+                  ;; Keep a lower bound for pricing the original expansion.
+                  ;; Eager reads require complete counts.
+                  {:distinct-keys (.size keys) :postings p :expanded-rows w}
+                  (recur (unchecked-inc-int i) p w)))
+              {:keys keys :distinct-keys (.size keys)
+               :postings postings :expanded-rows expanded})))))))
 
 (defn- price-bound-targets
   [source input patterns original]
@@ -449,21 +453,23 @@
                        (next patterns))]
     ;; Every projected key must retain its equality semantics in native scans.
     (when (every? some? profiles)
-      (->> (map vector patterns profiles)
-           (keep
-             (fn [[anchor {:keys [keys distinct-keys postings] :as profile}]]
-               (when keys
-                 (let [cost (+ (double (estimate-link-cost distinct-keys
-                                                           postings))
-                               (double (estimate-scan-v-cost postings columns 0
-                                                             0))
-                               (double (estimate-hash-join-cost
-                                         inputs postings)))]
-                   (when (< cost baseline)
-                     {:anchor anchor :profile profile :cost cost
-                      :patterns patterns :input input})))))
-           (sort-by :cost)
-           first))))
+      (let [required (conj (set (keys (:attrs input)))
+                           (:entity-sym (first patterns)))
+            demand   {:required-vars required :complete? true :quality :exact}
+            delivery {:bindings required :complete? true :quality :exact}
+            base     {:kind :expand :properties delivery :cost baseline}
+            offers
+            (for [[anchor profile] (map vector patterns profiles)
+                  :when (:keys profile)
+                  :let [n    (:postings profile)
+                        cost (+ (double (estimate-link-cost
+                                         (:distinct-keys profile) n))
+                                (double (estimate-scan-v-cost n columns 0 0))
+                                (double (estimate-hash-join-cost inputs n)))]]
+              {:kind :bound-posting-hash :properties delivery :cost cost
+               :anchor anchor :profile profile :patterns patterns :input input})
+            choice (memo/choose-realized demand base offers 0.0)]
+        (when (= :bound-posting-hash (:kind choice)) choice)))))
 
 (defn- bound-target-choice
   [context candidates {:keys [source entity-sym value-sym attr value-bound?]
@@ -471,9 +477,7 @@
   (when (and c/hash-join-batched-probes?
              (< 1 (count candidates))
              value-bound?
-             (instance? DB source)
-             (instance? Store (:store source))
-             (not (db/pending-tx-cache? source))
+             (db/native-tuples? source)
              (not (rel-for-var context entity-sym)))
     (let [schema (db/-schema source)
           rel    (rel-for-var context value-sym)]
@@ -516,8 +520,8 @@
 
 (defn- record-input-bound-eav-group!
   [stage]
-  (when qplan/*explain*
-    (vswap! qplan/*explain* update :input-bound-eav-groups
+  (when qe/*explain*
+    (vswap! qe/*explain* update :input-bound-eav-groups
             (fnil conj []) stage)))
 
 (defn- prefer-range-anchor?
@@ -526,9 +530,9 @@
     (let [where   (get-in context [:parsed-q :qorig-where])
           clauses (into [(nth where clause-idx)]
                         (u/remove-idxs #{clause-idx} where))]
-      (= :indexed-range-first
-         (get-in (late/cheaper-late-producer context clauses #{:indexed-range})
-                 [:decision :strategy])))))
+      (= :indexed-range
+         (:kernel (late/cheaper-late-producer
+                    context clauses #{:indexed-range}))))))
 
 (defn materialize-input-bound-patterns
   "Materialize patterns constrained by small input-bound relations before
@@ -546,8 +550,8 @@
       ;; as an indexed root and the bound pattern as a follow-up lookup.
       (if (prefer-range-anchor? context anchor)
         (do
-          (when qplan/*explain*
-            (vswap! qplan/*explain* assoc :range-first-bound-lookup
+          (when qe/*explain*
+            (vswap! qe/*explain* assoc :range-first-bound-lookup
                     (:pattern anchor)))
           (assoc context :range-first-bound-pattern
                  (select-keys anchor [:source :pattern])))
@@ -595,11 +599,13 @@
     value))
 
 (defn- capped-count-sum
-  ^long [values count-value ^long cap]
+  ^long [[source attr] values count-value ^long cap]
   (let [value-count (.size ^java.util.Set values)
         sample-size (long (min value-count
                                collection-input-plugin-threshold))
-        sampled     (take sample-size values)
+        admitted?   (evidence/admit-positions?
+                      source :propagation-count attr sample-size)
+        sampled     (when admitted? (take sample-size values))
         sample-sum
         (long
           (unreduced
@@ -612,7 +618,7 @@
                   (if (< cap total) (reduced total) total)))
               0 sampled)))]
     (cond
-      (< cap sample-sum) (unchecked-inc cap)
+      (or (not admitted?) (< cap sample-sum)) (unchecked-inc cap)
       (= sample-size value-count) sample-sum
       (zero? sample-size) 0
       :else
@@ -622,6 +628,14 @@
                (* (double sample-sum)
                   (/ (double value-count) (double sample-size)))))))))
 
+(defn- single-output?
+  [source attr value]
+  (or (= value '_)
+      (shape/placeholder? value)
+      (not (shape/binding-var? value))
+      (not= :db.cardinality/many
+            (get-in (db/-schema source) [attr :db/cardinality]))))
+
 (defn- bounded-pattern-output-count
   ^long [context source pattern ^long cap]
   (let [pattern    (qresolve/resolve-pattern-lookup-refs source pattern)
@@ -630,29 +644,21 @@
         v-rel      (rel-for-var context v)]
     (cond
       e-rel
-      (let [value-var? (shape/binding-var? v)
-            existence? (or (= v '_) (shape/placeholder? v))
-            cardinality-many?
-            (= :db.cardinality/many
-               (get-in (db/-schema source) [attr :db/cardinality]))]
-        ;; A cardinality-one attribute, an existence lookup, or a concrete
-        ;; value can emit at most one row per bound entity. Apart from being
-        ;; cheaper, this avoids treating stale per-entity count metadata as an
-        ;; expansion signal.
-        (if (or existence? (not value-var?) (not cardinality-many?))
-          (qu/relation-distinct-count e-rel e)
-          (capped-count-sum
-            (qu/relation-distinct-values e-rel e)
-            (fn [entity]
-              (if-let [entity (resolved-bound-entity source entity)]
-                (db/-count source [entity attr nil])
-                0))
-            cap)))
+      ;; At most one row per distinct entity. Avoid stale entity counts.
+      (if (single-output? source attr v)
+        (qu/relation-distinct-count e-rel e)
+        (capped-count-sum
+          [source attr] (qu/relation-distinct-values e-rel e)
+          (fn [entity]
+            (if-let [entity (resolved-bound-entity source entity)]
+              (db/-count source [entity attr nil])
+              0))
+          cap))
 
       v-rel
       (let [values (qu/relation-distinct-values v-rel v)]
         (capped-count-sum
-          values
+          [source attr] values
           (fn [value]
             (let [value (resolved-bound-value source attr value)]
               (if (shape/binding-var? e)
@@ -681,8 +687,12 @@
                    (double c/magic-cost-hash-join-output-cell))]
     (if (or (not (pos? budget)) (not (pos? per-row)))
       0
-      (long (min (double (dec Long/MAX_VALUE))
-                 (Math/floor (/ budget per-row)))))))
+      ;; Leave room for the over-budget sentinel even when floating
+      ;; point conversion rounds the limit up to 2^63.
+      (let [rows (Math/floor (/ budget per-row))]
+        (if (>= rows (double Long/MAX_VALUE))
+          (dec Long/MAX_VALUE)
+          (long rows))))))
 
 (defn- abstract-bound-groups
   [context]
@@ -727,9 +737,7 @@
               (when-let [source (get sources
                                      (dp/source-symbol
                                        (:source parsed-clause)))]
-                (when (and (db/-searchable? source)
-                           (not (get-in (db/-schema source)
-                                        [(:value attr) :db/noindex])))
+                (when (db/indexed-attr? source (:value attr))
                   {:clause-idx clause-idx
                    :source     source
                    :pattern    (qresolve/resolve-pattern-lookup-refs
@@ -739,56 +747,81 @@
       (map vector (:qwhere parsed-q)
            (:qorig-where parsed-q)))))
 
-(defn project-seed-propagation-with-cost
-  "Reject a proposed entity seed when even the first follow-up's zero-output
-  probe cost exhausts its propagation budget. Uses counts, never seed tuples."
-  [context entity ^long rows ^double budget]
-  (let [groups     (abstract-bound-groups context)
-        seed-index (count groups)
-        groups     (conj groups {:vars #{entity} :rows rows :exact? false})
-        follow     (abstract-materializable-bound-pattern context groups #{})]
-    (if (and (:entity-bound? follow)
-             (= seed-index (:group-idx follow)))
-      (let [{:keys [source pattern]} follow
-            cost                     (projected-pattern-materialization-cost
-                                       source (second pattern) rows 0)]
-        (if (<= budget cost)
-          {:eligible? false
-           :guardrail {:phase :seed-propagation-preflight
-                       :pattern pattern
-                       :probes rows
-                       :projected-rows 0
-                       :projected-cost cost
-                       :lower-bound? true
-                       :accumulated-cost 0.0
-                       :budget budget}}
-          {:eligible? true}))
-      {:eligible? true})))
+(defn- propagation-ratio
+  "Use the mean posting size only for reverse lookups without bound keys."
+  ^double [source [entity attr value] entity-bound?]
+  (cond
+    (and (not entity-bound?)
+         (shape/binding-var? entity)
+         (instance? DB source))
+    (evidence/fanout-prior source nil attr)
+
+    (and entity-bound?
+         (single-output? source attr value))
+    1.0
+
+    :else (double c/magic-link-ratio)))
 
 (defn- abstract-pattern-output-count
   [context source pattern group entity-bound? cap]
   (let [cap (long cap)]
     (if (:exact? group)
       (bounded-pattern-output-count context source pattern cap)
-      (let [[_ attr value] pattern
-            input-rows     (long (:rows group))
-            scan-rows      (long (db/-count source [nil attr nil]))
-            cardinality-many?
-            (= :db.cardinality/many
-               (get-in (db/-schema source) [attr :db/cardinality]))
-            value-var?     (shape/binding-var? value)
-            existence?     (or (= value '_) (shape/placeholder? value))
-            estimated
-            (if (and entity-bound?
-                     (or existence?
-                         (not value-var?)
-                         (not cardinality-many?)))
-              (min input-rows scan-rows)
-              (long
-                (min (double scan-rows)
-                     (Math/ceil (* (double input-rows)
-                                   (double c/magic-link-ratio))))))]
-        (cap-output-count estimated cap)))))
+      (if (evidence/admit-positions?
+            source :bound-population (second pattern) 1)
+        (let [input-rows (long (:rows group))
+              scan-rows  (long (db/-count source [nil (second pattern) nil]))
+              ratio      (propagation-ratio source pattern entity-bound?)
+              estimated  (long (min (double scan-rows)
+                                    (Math/ceil (* input-rows ratio))))]
+          (cap-output-count estimated cap))
+        ;; The missing input bound cannot certify an affordable expansion.
+        (unchecked-inc cap)))))
+
+(defn project-seed-propagation-with-cost
+  "Price the first lookup before allocating a seed. For large reverse
+  lookups the bounded fanout prior costs less than loading the seed.
+  Smaller seeds can use their actual keys for exact posting counts."
+  [context entity ^long rows ^double budget]
+  (let [groups     (abstract-bound-groups context)
+        seed-index (count groups)
+        groups     (conj groups {:vars #{entity} :rows rows :exact? false})
+        follow     (abstract-materializable-bound-pattern context groups #{})]
+    (if (= seed-index (:group-idx follow))
+      (let [{:keys [source pattern entity-bound?]} follow
+            [_ attr value] pattern
+            scan           (bound-scan-cost source attr rows)
+            floor          (projected-pattern-materialization-cost scan rows 0)
+            lower-bound?   (<= budget floor)
+            output
+            (cond
+              lower-bound? 0
+              entity-bound? (if (single-output? source attr value) rows 0)
+              (and (> rows (long allowance/prior-positions))
+                   (shape/binding-var? (first pattern))
+                   (instance? DB source)
+                   (= :db.type/ref (get-in (db/-schema source)
+                                           [attr :db/valueType])))
+              (long (abstract-pattern-output-count
+                      context source pattern (peek groups) false
+                      (affordable-output-cap budget)))
+              :else 0)
+            cost
+            (if (pos? (long output))
+              (projected-pattern-materialization-cost scan rows output)
+              floor)]
+        (if (<= budget cost)
+          {:eligible? false
+           :guardrail {:phase :seed-propagation-preflight
+                       :pattern pattern
+                       :probes rows
+                       :projected-rows output
+                       :projected-cost cost
+                       :lower-bound? lower-bound?
+                       :accumulated-cost 0.0
+                       :budget budget}}
+          {:eligible? true}))
+      {:eligible? true})))
 
 (defn project-bound-patterns-with-cost
   "Project a complete propagation chain without reading its output tuples.
@@ -865,7 +898,8 @@
             projected-cost (double
                              (bound-scan-projected-cost
                                context group remaining-cost))]
-        (if (<= budget (+ cost projected-cost))
+        (if (or (<= budget (+ cost projected-cost))
+                (not (allowance/admit! :trials :propagation 1)))
           {:context   context
            :cost      cost
            :stages    stages
@@ -887,6 +921,8 @@
                              :projected-cost projected-cost
                              :output-cost output-cost
                              :charged-cost charged-cost)]
+            (when trace/*trial*
+              (trace/charge! (:input-tuples stage) (:output-tuples stage)))
             (if (<= budget new-cost)
               {:context   context
                :cost      new-cost
@@ -907,7 +943,8 @@
               projected-cost (projected-pattern-materialization-cost
                                source (second pattern)
                                probe-count output-count)]
-          (if (<= budget (+ cost projected-cost))
+          (if (or (<= budget (+ cost projected-cost))
+                (not (allowance/admit! :trials :propagation 1)))
             {:context   context
              :cost      cost
              :stages    stages

@@ -37,13 +37,18 @@ public final class SearchIndexWriter extends HandleResource {
 
     /**
      * Flushes all pending documents and closes this writer.
-     * The writer is closed even if flushing fails.
+     * A read transaction rejects the commit before flushing, leaving
+     * the batch pending. Once flushing starts, even a failure closes it.
      */
     public Object commit() {
+        boolean rejected = false;
         try {
             return DatalevinInterop.searchCommit(resource());
+        } catch (DatalevinException e) {
+            rejected = e.isReadOnlyTransaction();
+            throw e;
         } finally {
-            close();
+            if (!rejected) close();
         }
     }
 }

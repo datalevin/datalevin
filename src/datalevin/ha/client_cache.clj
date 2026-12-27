@@ -14,11 +14,12 @@
    [datalevin.client :as cl]
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
+   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [datalevin.utl LRUCache]
    [java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap
-    ExecutionException ExecutorService Executors ForkJoinPool ThreadFactory]
+    ExecutionException ExecutorService Executors ForkJoinPool]
    [java.util.concurrent.atomic AtomicBoolean AtomicLong]
    [java.util.function BiConsumer BiFunction]))
 
@@ -26,7 +27,7 @@
 
 (def ^:private nonnegative-long-diff hu/nonnegative-long-diff)
 
-(defn ^:redef close-ha-client!
+(defn close-ha-client!
   [client]
   (when client
     (try
@@ -75,21 +76,6 @@
 (defonce ^:private ^AtomicLong ha-client-cache-prune-generation
   (AtomicLong. 0))
 
-(defn- new-ha-client-cache-prune-thread-factory
-  ([] (new-ha-client-cache-prune-thread-factory nil))
-  ([label]
-   (let [^ThreadFactory delegate (Executors/defaultThreadFactory)]
-     (reify ThreadFactory
-       (newThread [_ runnable]
-         (doto (.newThread delegate runnable)
-           (.setName
-            (str "datalevin-ha-client-cache-prune"
-                 (when label (str "-" label))
-                 "-"
-                 (.incrementAndGet ^AtomicLong
-                                   ha-client-cache-prune-thread-seq)))
-           (.setDaemon true)))))))
-
 (def ^:private ^ExecutorService default-ha-client-cache-prune-executor
   (ForkJoinPool/commonPool))
 
@@ -103,8 +89,6 @@
 
 (def ^:dynamic *ha-client-cache-state* nil)
 
-(def ^:private ha-thread-label hu/ha-thread-label)
-
 (defn new-ha-client-cache-state
   [db-name]
   {:cache (ConcurrentHashMap.)
@@ -114,8 +98,9 @@
    :prune-generation (AtomicLong. 0)
    :prune-executor
    (Executors/newSingleThreadExecutor
-    (new-ha-client-cache-prune-thread-factory
-     (ha-thread-label db-name)))})
+     (u/daemon-thread-factory
+       "datalevin-ha-client-cache-prune" (hu/ha-thread-label db-name)
+       ha-client-cache-prune-thread-seq))})
 
 (defn- ha-client-cache-state
   ([] (or *ha-client-cache-state*
@@ -185,7 +170,7 @@
                cache-key entry))))
    entry))
 
-(defn- ^:redef live-ha-client?
+(defn- live-ha-client?
   [client]
   (and client
        (try
@@ -283,7 +268,7 @@
                (close-ha-client-cache-entry! entry))))
          (recur remaining))))))
 
-(defn ^:redef prune-ha-client-cache!
+(defn prune-ha-client-cache!
   ([now-ms protected-entry]
    (prune-ha-client-cache! nil now-ms protected-entry))
   ([m-or-state now-ms protected-entry]
@@ -355,7 +340,7 @@
 
 (defn- ha-kv-open-opts [] {:wal? true :ha-peer-open? true})
 
-(defn ^:redef open-ha-client
+(defn open-ha-client
   [uri db-name client-opts]
   (let [client (cl/new-client uri client-opts)]
     (try
@@ -365,11 +350,11 @@
         (close-ha-client! client)
         (throw t)))))
 
-(defn ^:redef ha-client-request
+(defn ha-client-request
   [client type args writing?]
   (cl/normal-request client type args writing?))
 
-(defn ^:redef await-ha-client-cache-entry-client!
+(defn await-ha-client-cache-entry-client!
   [entry]
   (let [^CompletableFuture future (:future entry)]
     (try

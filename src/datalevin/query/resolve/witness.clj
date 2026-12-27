@@ -12,11 +12,15 @@
   (:require
    [clojure.set :as set]
    [datalevin.built-ins :as built-ins]
+   [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.join :as join]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.explain :as qe]
+   [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve.context :refer [limit-context]]
@@ -33,7 +37,6 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *enabled?* true)
-(def ^:dynamic *explain* nil)
 (def ^:dynamic *cost-pair-anchors?* true)
 (def ^:private ^:const ^long batch-size 256)
 
@@ -41,14 +44,48 @@
   [context database]
   (and (db/db? database)
        (instance? Store (:store database))
-       (not (lmdb/writing? (.-lmdb ^Store (:store database))))
+       (not (db/writing? database))
        (not (db/pending-tx-cache? database))
        (nil? (:delta-bound-values context))))
 
+(def ^:private objects-class (class (object-array 0)))
+
+(defn- entity-id? [v]
+  (and (int? v)
+       (not (neg? (long v)))))
+
+(defn- literal-access
+  [database outer key-var attr value props]
+  (let [idx          (get (:attrs outer) key-var)
+        ^List tuples (:tuples outer)]
+    ;; A complete posting can include keys outside the outer domain.
+    ;; Subtraction is safe only when the input needs no ID resolution.
+    (when (and (not (:db/noindex props))
+               (not= c/v0 value)
+               (not= c/vmax value)
+               (bound/exact-key? props value)
+               (int? idx)
+               (pos? (.size tuples))
+               (loop [i 0]
+                 (or (= i (.size tuples))
+                     (let [row (.get tuples i)]
+                       (and (instance? objects-class row)
+                            (entity-id? (aget ^objects row (int idx)))
+                            (recur (inc i)))))))
+      (lookup/literal-witness database attr value (.size tuples)))))
+
+(defn- posting-witness [database key-var attr value]
+  (let [rows (db/-search-tuples database [nil attr value])]
+    (when qe/*explain*
+      (vswap! qe/*explain* update :existence-witness-plans (fnil conj [])
+              {:strategy :posting :attribute attr
+               :correlation-vars [key-var] :posting-size (count rows)}))
+    (r/relation! {key-var 0} rows)))
+
 (defn resolve-single-pattern
-  "Match distinct correlation keys with one bounded index probe per key.
-  Admit one bound entity or value and a local witness; leave equality between
-  pattern positions, lookup refs and unsupported value domains to the resolver."
+  "Find exclusion keys by reading a fixed posting or probing once per
+  distinct input key. Leave equality between pattern positions, lookup
+  refs and unsupported value domains to the resolver."
   [context outer vars clauses]
   (when (and *enabled?*
              (= 1 (count clauses))
@@ -76,29 +113,38 @@
                               (local? entity)
                               (not (:db/noindex props))
                               (#{:db.type/long :db.type/ref :db.type/string}
-                                (:db/valueType props)))          :ave))]
-          (when index
+                                (:db/valueType props))) :ave
+                         (= entity key-var)
+                         (literal-access database outer key-var attr value
+                                         props)))]
+          (case index
+            nil nil
+            :posting (posting-witness database key-var attr value)
             (let [keys         (r/project-distinct outer vars)
                   ^List tuples (:tuples keys)
                   key-idx      (int ((:attrs keys) key-var))
-                  valid?       (if (= :eav index)
-                                 #(and (int? %) (not (neg? (long %))))
+                  valid?       (case index
+                                 :probe nil
+                                 :eav entity-id?
                                  (if (= :db.type/string (:db/valueType props))
                                    string?
                                    int?))]
               ;; Check the entire domain before taking the specialized path.
-              (when (every? #(valid? (aget ^objects % key-idx)) tuples)
+              (when (or (nil? valid?)
+                        (every? #(valid? (aget ^objects % key-idx)) tuples))
                 (let [matches (FastList.)
                       store   (:store database)]
                   (doseq [^objects tuple tuples]
                     (timeout/assert-time-left)
                     (let [key (aget tuple key-idx)]
-                      (when (if (= :eav index)
-                              (db/-ea-populated? database key attr)
-                              (some? (i/av-first-e store attr key)))
+                      (when (case index
+                              :eav (db/-ea-populated? database key attr)
+                              :ave (some? (i/av-first-e store attr key))
+                              :probe (db/-populated? database :eav key attr
+                                                     value))
                         (.add matches tuple))))
-                  (when *explain*
-                    (vswap! *explain* update
+                  (when qe/*explain*
+                    (vswap! qe/*explain* update
                             :existence-witness-plans (fnil conj [])
                             {:strategy         :index-presence
                              :index            index
@@ -349,41 +395,13 @@
     (mapv #(r/relation! (:attrs outer-keys) %)
           (remove #(.isEmpty ^FastList %) parts))))
 
-(defn- witness-anchor-cost
-  [store outer-keys [_ attr var]]
-  (let [keys (qu/relation-distinct-values outer-keys var)]
-    (when (and (seq keys) (every? int? keys))
-      (let [sample (take 16 keys)
-            fanout (reduce (fn [total key]
-                             (timeout/assert-time-left)
-                             (+ (double total)
-                                (double (i/av-size store attr key))))
-                           0.0 sample)]
-        (* (count keys) (+ 1.0 (/ (double fanout) (count sample))))))))
-
-(defn- choose-pair-anchor
-  [database outer-keys vars {:keys [anchor patterns predicates schema] :as shape}]
-  (if (and *cost-pair-anchors?* (= 2 (count vars) (count patterns))
-           (empty? predicates) (> (count (:tuples outer-keys)) 1))
-    (let [[_ attr var :as other] (first (remove #{anchor} patterns))
-          props (get schema attr)]
-      (if (and (some #{var} vars)
-               (not= var (nth anchor 2))
-               (not (:db/noindex props))
-               (#{:db.type/long :db.type/ref} (:db/valueType props)))
-        (let [store (:store database)
-              a     (witness-anchor-cost store outer-keys anchor)
-              b     (witness-anchor-cost store outer-keys other)]
-          (if (and a b (< (double b) (* 0.85 (double a))))
-            (assoc shape :anchor other)
-            shape))
-        shape))
-    shape))
-
 (defn- execute
   [database outer vars shape compile-predicate context]
   (let [outer-keys   (r/project-distinct outer vars)
-        shape        (choose-pair-anchor database outer-keys vars shape)
+        shape        (if *cost-pair-anchors?*
+                       (existence/choose-pair-anchor
+                         database outer-keys vars shape)
+                       shape)
         anchor-var   (nth (:anchor shape) 2)
         participants (parallel-plan/participants
                        (.size ^List (:tuples outer-keys))
@@ -398,17 +416,15 @@
         parts        (when (< 1 participants)
                        (partition-keys outer-keys anchor-var participants))
         results      (when (< 1 (count parts))
-                       (let [rtx (i/get-rtx lmdb)]
-                         (try
-                           (parallel/map-read
-                             lmdb (parallel/snapshot-id rtx) run parts)
-                           (finally (i/return-rtx lmdb rtx)))))
+                       (lmdb/with-read-txn [rtx lmdb :reader]
+                         (parallel/map-read
+                           lmdb (parallel/snapshot-id rtx) run parts)))
         results      (if (and (seq results)
                               (every? some? results))
                        results
                        [(run outer-keys)])]
     (when (every? some? results)
-      (when *explain*
+      (when qe/*explain*
         (let [statistics (mapv :statistics results)
               combined
               (reduce
@@ -418,7 +434,7 @@
                     [:input-keys :anchor-keys :visited-witnesses
                      :grouped-read-witnesses :read-batches :matched-keys]))
                 (first statistics) (rest statistics))]
-          (vswap! *explain* update :existence-witness-plans (fnil conj [])
+          (vswap! qe/*explain* update :existence-witness-plans (fnil conj [])
                   (assoc combined :correlation-vars vars
                          :partitions (count results)
                          :partition-key anchor-var
@@ -434,8 +450,8 @@
           (r/relation! (:attrs outer-keys) tuples))))))
 
 (defn resolve-existence
-  "Return distinct matched correlation keys without retaining complete witness
-  relations. Unsupported bodies and transactional overlays use the resolver."
+  "Return the exclusion keys needed for subtraction. A fixed posting may
+  include keys absent from the input. Overlays use the ordinary resolver."
   [context outer vars clauses compile-predicate]
   (let [database qu/*implicit-source*]
     (or (resolve-single-pattern context outer vars clauses)
@@ -518,8 +534,8 @@
                                                comparison)]
                                   (r/project-distinct (first (:rels result))
                                                       vars)))]
-                  (when *explain*
-                    (vswap! *explain* update :existence-witness-plans
+                  (when qe/*explain*
+                    (vswap! qe/*explain* update :existence-witness-plans
                             (fnil conj [])
                             {:strategy :grouped-extremum
                              :correlation-vars vars :group-vars keys

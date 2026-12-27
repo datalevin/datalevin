@@ -78,6 +78,8 @@ public final class QueryKey {
     private static final ClassValue<Boolean> STRUCTURAL_COLLECTION = new StructuralCollection();
 
     private static boolean collection(Object value) {
+        if (value instanceof Long || value instanceof String
+                || value instanceof Double) return false;
         // User collection classes can define nominal equality, just like
         // records. Only the standard portable Clojure containers are structural.
         if (value instanceof List<?> || value instanceof Map<?, ?> || value instanceof Set<?>
@@ -361,8 +363,14 @@ public final class QueryKey {
      * entity ids. Other values promote once to the shared content-key set.
      */
     public static final class KeyAccumulator {
-        private LongHashSet longs = new LongHashSet();
+        private LongHashSet longs;
         private KeySet general;
+
+        public KeyAccumulator() { longs = new LongHashSet(); }
+
+        public KeyAccumulator(int capacity) {
+            longs = new LongHashSet(capacity);
+        }
 
         private KeySet general() {
             if (general == null) {

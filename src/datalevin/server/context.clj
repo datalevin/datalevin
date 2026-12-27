@@ -6,6 +6,7 @@
   resolving a view. Request state is cleared before returning to the socket
   loop."
   (:require
+   [datalevin.server.connection :as connection]
    [datalevin.util :refer [raise]]))
 
 (defprotocol IConnectionContext
@@ -28,7 +29,9 @@
                             ^:unsynchronized-mutable db-resolved?
                             ^:unsynchronized-mutable db]
   IConnectionContext
-  (prepare! [_ id current-session name current-state stable?]
+  (prepare! [this id current-session name current-state stable?]
+    ;; An open read transaction re-enters dispatch on the same socket.
+    (when active? (clear! this))
     (set! snapshot? stable?)
     (set! client-id id)
     (set! session current-session)
@@ -99,9 +102,9 @@
         (do
           (when-not snapshot? (db-state this server name))
           (when-not db-resolved?
-            ;; HA readers still invalidate their native reader and build a fresh
-            ;; view. Only repeated resolution within this request is avoided.
-            (set! db (db-from-state state false))
+            ;; HA refresh invalidates the thread reader. Resolve it once,
+            ;; before opening a multi-request snapshot.
+            (set! db (or connection/*read-view* (db-from-state state false)))
             (set! db-resolved? true))
           db))
       ((:get-db base-deps) server name writing?))))

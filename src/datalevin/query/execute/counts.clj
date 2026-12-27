@@ -15,17 +15,19 @@
    [datalevin.db :as db]
    [datalevin.index :as idx]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.optimizer.aggregate :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
-   [datalevin.storage.metadata :as metadata])
+   [datalevin.query.view :as view])
   (:import
    [datalevin.bits Retrieved]
    [datalevin.cpp ColumnCounts]
@@ -83,30 +85,9 @@
                              (cons entity vars))))
       (let [tests (mapv #(scan/comparison slots types %) clauses)]
         (when (every? some? tests)
-          {:attrs attrs :groups (mapv slots groups) :distinct distinct
+          {:attrs attrs :entity entity :slot-vars vars
+           :groups (mapv slots groups) :distinct distinct
            :tests tests})))))
-
-(defn- access
-  "For few groups, seek once per AVE key. A wide domain can cost more
-  seeks than a single scan of warm columns. Fixed-width distinct keys
-  need only one range count."
-  [^Store store schema {:keys [attrs groups tests]} estimate]
-  (let [attr (first attrs)
-        pool (.-column-pool store)]
-    (cond
-      (and (= 1 (count attrs))
-           (empty? tests)
-           (or (and (empty? groups)
-                    (not= :db.type/string (:db/valueType (schema attr))))
-               (<= (long (i/cardinality store attr))
-                   (min 4096 (quot (long estimate) 256)))))
-      :ave
-
-      (and (columns/available? pool (.-lmdb store) attrs 1.0)
-           (some #(and (every? (:slots %) attrs)
-                       (cols/broad-scan? (:rows %) estimate))
-                 (:entries @pool)))
-      :columns)))
 
 (defn- count-program
   [schema {:keys [attrs groups distinct tests]} path]
@@ -117,25 +98,27 @@
       (index/counts schema (first attrs) sink)
       (ir/terminal-plan schema attrs false tests nil sink))))
 
-(defn- scalar-plan [database schema parsed elements estimate]
-  (let [store ^Store (:store database)]
-    (when-let [p (shape parsed (vec elements) schema)]
-      (when-let [path (access store schema p estimate)]
-        (let [snapshot (i/schema-snapshot store)
-              base     {:database database :schema schema
-                        :revision (:revision snapshot) :attrs (:attrs p)
-                        :summary {:operator :counts :access path
-                                  :attributes (:attrs p)
-                                  :estimated-input estimate}}]
-          (when (= schema (:schema snapshot))
-            (when-let [physical (count-program schema p path)]
-              (let [report {:physical-ir physical}]
-                (assoc base :physical-ir physical
-                       :summary (merge (:summary base)
+(defn- scalar-plans [database schema parsed elements estimate]
+  (when-let [p (shape parsed (vec elements) schema)]
+    (when-let [paths (seq (planner/count-accesses database schema p estimate))]
+      (when-let [stamp (view/bind-schema (:store database) schema)]
+        (into []
+              (keep
+                (fn [path]
+                  (when-let [ir (count-program schema p path)]
+                    (let [report {:physical-ir ir}]
+                      {:database database :schema schema
+                       :stamp stamp :attrs (:attrs p)
+                       :entity (:entity p) :slot-vars (:slot-vars p)
+                       :physical-ir ir
+                       :summary (merge {:operator :counts :access path
+                                        :attributes (:attrs p)
+                                        :estimated-input estimate}
                                        (if (= path :ave)
-                                         report {:columnar report})))))))))))
+                                         report {:columnar report}))}))))
+              paths)))))
 
-(defn plan
+(defn plans
   [{:keys [sources parsed-q rules rels access-plans plan prepare-call]}]
   (let [{:keys [qfind qin qwith]} parsed-q
         database (get sources '$)
@@ -162,19 +145,21 @@
         (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
               estimate (:mcount anchor)
               schema   (db/-schema database)]
-          (or (when (instance? FindRel qfind)
-                (join/count-plan database schema parsed-q elements
-                                 *max-entries*))
-              (when (and (number? estimate)
-                         (<= 4096 (double estimate)))
-                (scalar-plan database schema parsed-q elements estimate))))))))
+          (if (planner/single-entity? parsed-q)
+            (when (and (number? estimate)
+                       (<= 4096 (double estimate)))
+              (scalar-plans database schema parsed-q elements estimate))
+            (when (instance? FindRel qfind)
+              (when-let [choice (join/count-plan database schema parsed-q
+                                                 elements *max-entries*)]
+                [choice]))))))))
 
 (defn- projected
-  [^Store store lmdb {:keys [attrs revision summary physical-ir]}]
+  [^Store store lmdb {:keys [attrs stamp summary physical-ir]}]
   (columns/with-input
     (.-column-pool store) store lmdb attrs false
     (fn [parts slots n snapshot]
-      (when (and (= revision (metadata/schema-revision lmdb))
+      (when (and (view/current? stamp lmdb)
                  (cols/broad-scan? n (:estimated-input summary)))
         (when-let [{:keys [first-key second-key distinct filters report]}
                    (pipeline/prepare physical-ir slots parts)]
@@ -202,35 +187,36 @@
       (fn [^Retrieved k]
         (parallel/check!)
         (if (and (= c/normal (.-g k))
-                 (< (.size keys) 4096))
+                 (< (.size keys) planner/count-key-limit))
           (.add keys (.-v k))
           (do (vreset! valid? false) :datalevin/terminate-visit)))
       bounds :avg false)
     (when @valid? keys)))
 
 (defn- indexed
-  [store lmdb {:keys [physical-ir revision schema]}]
-  (let [rtx (i/get-rtx lmdb)]
-    (try
-      (when (= revision (metadata/schema-revision lmdb))
-        (when-let [{:keys [attribute type kernel]}
-                   (pipeline/prepare-index physical-ir schema)]
-          (let [distinct (= :distinct-keys kernel)
-                fixed?   (and distinct
-                              (not= :string type))
-                keys     (when-not fixed? (small-keys lmdb schema attribute))]
-            (when (or fixed? keys)
-              (let [n    (long (i/a-size store attribute))
-                    rows (cond
-                           (zero? n) []
-                           fixed? [[(i/cardinality store attribute)]]
-                           distinct [[(long (count keys))]]
-                           :else (mapv (fn [k]
-                                         (parallel/check!)
-                                         [k (i/av-size store attribute k)])
-                                       keys))]
-                {:rows rows :group-count (count rows) :input-tuples n})))))
-      (finally (i/return-rtx lmdb rtx)))))
+  [store lmdb {:keys [database physical-ir stamp schema]}]
+  (lmdb/with-read-txn [_ lmdb :reader]
+    (when (view/current? stamp lmdb)
+      (when-let [{:keys [attribute type kernel]}
+                 (pipeline/prepare-index physical-ir schema)]
+        (let [distinct (= :distinct-keys kernel)
+              fixed?   (and distinct
+                            (not= :string type))
+              keys     (when (and (not fixed?)
+                                  (planner/admit-count-keys?
+                                    database attribute))
+                         (small-keys lmdb schema attribute))]
+          (when (or fixed? keys)
+            (let [n    (long (i/a-size store attribute))
+                  rows (cond
+                         (zero? n) []
+                         fixed? [[(i/cardinality store attribute)]]
+                         distinct [[(long (count keys))]]
+                         :else (mapv (fn [k]
+                                       (parallel/check!)
+                                       [k (i/av-size store attribute k)])
+                                     keys))]
+              {:rows rows :group-count (count rows) :input-tuples n})))))))
 
 (defn execute
   [context {:keys [database summary] :as plan}]

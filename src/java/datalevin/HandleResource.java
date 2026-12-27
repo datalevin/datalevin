@@ -1,5 +1,6 @@
 package datalevin;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -20,6 +21,9 @@ abstract class HandleResource implements AutoCloseable {
     private final Object jsonLock;
     private String jsonHandle;
     private int inFlightJsonCalls;
+    private Thread readThread;
+    private HandleResource readParent;
+    private HashSet<HandleResource> readChildren;
 
     HandleResource(Object resource,
                    ResourceCloser closer,
@@ -81,7 +85,34 @@ abstract class HandleResource implements AutoCloseable {
         }
     }
 
+    // Called before handing a borrowed read view to user code.
+    final void bindReadThread() {
+        readThread = Thread.currentThread();
+    }
+
+    final boolean isReadView() {
+        return readThread != null;
+    }
+
+    // Derived views share the callback's thread and cannot outlive it.
+    final void bindReadChild(HandleResource child) {
+        if (readThread != null) {
+            child.bindReadThread();
+            child.readParent = this;
+            if (readChildren == null) readChildren = new HashSet<>();
+            readChildren.add(child);
+        }
+    }
+
+    private void checkReadThread() {
+        if (readThread != null && readThread != Thread.currentThread()) {
+            throw new IllegalStateException(
+                    "Read transaction view belongs to another thread.");
+        }
+    }
+
     private Object requireResource() {
+        checkReadThread();
         Object current = resource.get();
         if (current == null) {
             throw new IllegalStateException(getClass().getSimpleName() + " is closed.");
@@ -129,9 +160,14 @@ abstract class HandleResource implements AutoCloseable {
 
     @Override
     public void close() {
+        checkReadThread();
         Object current = resource.getAndSet(null);
         if (current == null) {
             return;
+        }
+        if (readParent != null) {
+            readParent.readChildren.remove(this);
+            readParent = null;
         }
         String handleToUnregister;
         synchronized (jsonLock) {
@@ -140,11 +176,26 @@ abstract class HandleResource implements AutoCloseable {
             jsonHandle = null;
         }
         try {
+            if (readChildren != null) {
+                for (HandleResource child : readChildren) {
+                    child.readParent = null;
+                    child.close();
+                }
+                readChildren = null;
+            }
             if (handleToUnregister != null) {
                 ClojureRuntime.jsonApi("unregister!", jsonSession, handleToUnregister);
             }
         } finally {
-            closer.close(current);
+            try {
+                closer.close(current);
+            } catch (DatalevinException e) {
+                // A read-only rejection happens before native teardown.
+                if (e.isReadOnlyTransaction()) {
+                    resource.compareAndSet(null, current);
+                }
+                throw e;
+            }
         }
     }
 }

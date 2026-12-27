@@ -134,10 +134,8 @@
                                                     (:aliases group))
                                              requests))))
                             index (envelope/captured-request-index!
-                                    runtime request (:entries group))
-                            token (rt/charge-copy!
-                                    runtime (dissoc request :control))]
-                        (rt/own! runtime #(control/release! token))
+                                    runtime request (:entries group))]
+                        (rt/retain-copy! runtime (dissoc request :control))
                         [{:request request
                           :index   index
                           :group   group

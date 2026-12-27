@@ -271,7 +271,7 @@ pub enum CustomPayload {
 ///
 /// Rust refuses, by name, to operate on a value whose descriptor needs a
 /// host function unless a Rust implementation is registered for the type
-/// (see `doc/rust-core-plan.md` section 6).
+/// (see `../dtlvtest/doc/rust-core-plan.md` section 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomTypeDescriptor {
     pub name: Keyword,

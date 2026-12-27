@@ -19,13 +19,13 @@
    [datalevin.protocol.context :as context]
    [datalevin.pull-wire]
    [datalevin.read-encode]
-   [datalevin.util :refer [raise]]
+   [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
    [taoensso.nippy :as nippy]
    [taoensso.nippy.impl :as nippy-impl]
    [cognitect.transit :as transit])
   (:import
-   [java.io ByteArrayInputStream ByteArrayOutputStream EOFException]
+   [java.io ByteArrayInputStream ByteArrayOutputStream]
    [java.nio ByteBuffer BufferOverflowException]
    [java.util UUID]
    [java.nio.channels ClosedSelectorException SocketChannel Selector
@@ -199,15 +199,11 @@
 (defn read-nippy-bf
   "Read one Nippy value from the buffer, with legacy header fallback."
   [^ByteBuffer bf]
-  (let [allowlist (b/serialization-allowlist)]
-    (try
-      (if (and nv/*wire-native-value*
-               (identical? allowlist nippy/*thaw-serializable-allowlist*))
-        (thaw-nippy-bf bf)
-        (context/with-wire-bindings :thaw allowlist
-          (thaw-nippy-bf bf)))
-      (catch Exception e
-        (throw (or (nv/decoding-error e) e))))))
+  (try
+    (b/with-thaw-allowlist [nv/*wire-native-value* context/with-wire-bindings]
+      (thaw-nippy-bf bf))
+    (catch Exception e
+      (throw (or (nv/decoding-error e) e)))))
 
 (defn read-transit-bf
   "Read from a ByteBuffer containing transit+json encoded bytes,
@@ -219,28 +215,14 @@
 
 (defn- freeze-nippy-bf
   [^ByteBuffer bf v]
-  (try
-    (context/with-cache (nippy-impl/new-cache-state)
-      (nippy/freeze-to-bb! bf v))
-    (catch EOFException e
-      ;; Nippy 3.9 translates buffer overflow to EOFException without a cause.
-      ;; Only translate that specific error; custom serializers can throw EOF.
-      (if (some-> (.getMessage e)
-                  (.startsWith "ByteBuffer overflow while freezing:"))
-        (throw (doto (BufferOverflowException.) (.initCause e)))
-        (throw e)))))
+  (context/with-cache (nippy-impl/new-cache-state)
+    (b/freeze-to-bb! bf v)))
 
 (defn write-nippy-bf
   "Write a Clojure value as nippy encoded bytes into a ByteBuffer"
   [^ByteBuffer bf v]
-  (when (instance? java.lang.Class v)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (b/serialization-allowlist)]
-    (if (and nv/*wire-native-value*
-             (identical? allowlist nippy/*freeze-serializable-allowlist*))
-      (freeze-nippy-bf bf v)
-      (context/with-wire-bindings :freeze allowlist
-        (freeze-nippy-bf bf v)))))
+  (b/with-freeze-allowlist v [nv/*wire-native-value* context/with-wire-bindings]
+    (freeze-nippy-bf bf v)))
 
 (defn write-transit-bf
   "Write a Clojure value as transit+json encoded bytes into a ByteBuffer"
@@ -478,11 +460,7 @@
       (.register ch selector (int ops))
       (cr/track-transport! selector)
       (catch Throwable t
-        (try (.close selector)
-             (catch Throwable close-error
-               (when-not (identical? t close-error)
-                 (.addSuppressed t close-error))))
-        (throw t)))))
+        (u/close-on-failure t #(.close selector))))))
 
 (defn send-all
   "Send all data in buffer to channel, will block if channel is busy.
@@ -610,7 +588,8 @@
      (loop []
        (let [^ByteBuffer buffer @buffer-v]
          (when-not (try
-                     (write-message-owned ch buffer msg wire-opts timeout-ms before-send!)
+                     (write-message-owned ch buffer msg wire-opts
+                                          timeout-ms before-send!)
                      true
                      (catch BufferOverflowException e
                        (when (= Integer/MAX_VALUE (.capacity buffer))

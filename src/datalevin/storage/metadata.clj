@@ -12,7 +12,8 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.interface :as i]
-   [datalevin.lmdb :as lmdb]))
+   [datalevin.lmdb :as lmdb]
+   [datalevin.storage.access :as access]))
 
 (defn schema-revision
   "Read the schema concurrency token, including schemas predating revisions."
@@ -31,3 +32,23 @@
   ^long [lmdb]
   (max (inc (long (or (i/get-value lmdb c/meta :last-modified :attr :long) 0)))
        (System/currentTimeMillis)))
+
+(defn commit-time
+  "Auto-created attributes can advance the schema version during preparation.
+  A supplied commit time must respect that newer timestamp."
+  ^long [store supplied-ms]
+  (max (long (or supplied-ms (System/currentTimeMillis)))
+       (long (access/observed-state-sync-ms store))))
+
+(defn reserve-group-tx!
+  "Reserve a logical transaction without flushing a group's pending rows."
+  [store ^longs metadata]
+  (let [modified-ms (commit-time store nil)]
+    (aset metadata 0 (long (i/advance-max-tx store)))
+    (aset metadata 1 modified-ms)
+    modified-ms))
+
+(defn transaction-rows
+  [tx-id modified-ms]
+  [(lmdb/kv-tx :put c/meta :max-tx tx-id :attr :long)
+   (lmdb/kv-tx :put c/meta :last-modified modified-ms :attr :long)])

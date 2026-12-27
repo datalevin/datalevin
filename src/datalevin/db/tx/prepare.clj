@@ -21,15 +21,14 @@
    [datalevin.validate :as vld])
   (:import
    [java.io Writer]
-   [java.util ArrayList SortedSet]
-   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
+   [java.util ArrayList SortedSet]))
 
 (defn- sf [^SortedSet s] (some #(when (d/datom-added %) %) s))
 
 (def *last-auto-tempid
   (volatile! 0))
 
-(declare resolve-attr-pred-udf)
+(declare resolve-predicate-udf)
 
 (deftype AutoTempid [id]
   Object
@@ -126,6 +125,43 @@
               (if (reduced? result) @result (recur (+ i 3) result)))))
         acc))))
 
+(defn- tuple-upsert-value
+  "Resolve the ref slot idents of an identity tuple. Return nil while a slot
+  holds a tempid: only execution knows its entity, and a pending entity cannot
+  own a stored tuple."
+  [db entity a props v]
+  (let [types (or (:db/tupleTypes props)
+                  (when-let [t (:db/tupleType props)] (repeat t)))]
+    (if (and types
+             (sequential? v)
+             (or (:db/tupleType props)
+                 (= (count types) (count v))))
+      (reduce
+        (fn [acc [t x]]
+          (if (identical? t :db.type/ref)
+            (cond
+              (sequential? x)
+              (vld/validate-tuple-ref-slot a x entity)
+
+              (or (tempid? x)
+                  (identical? x :db/current-tx))
+              (reduced nil)
+
+              (keyword? x)
+              (conj acc (txcommon/entid-strict db x))
+
+              :else
+              (conj acc x))
+            (conj acc x)))
+        [] (map vector types v))
+      v)))
+
+(defn validate-attr-preds!
+  [db e a value props]
+  (txcommon/flush-batch-prepare!)
+  (vld/validate-attr-preds e a value props
+                           #(resolve-predicate-udf db % :db.attr/preds)))
+
 (defn- resolve-upsert-value
   [db entity ctx a v]
   (vld/validate-val v entity)
@@ -133,13 +169,13 @@
         value (if (identical? :db.type/ref (:db/valueType props))
                 (when-not (or (tempid? v) (map? v))
                   (txcommon/entid db v))
-                (coreprep/correct-value-with-props (:opts ctx) props a v))]
+                (when-some [v (tuple-upsert-value db entity a props v)]
+                  (coreprep/correct-value-with-props
+                    (:opts ctx) props a v)))]
     (when (some? value)
       (when-some [eid (txcommon/av-first-e db a value)]
         (when (:db.attr/preds props)
-          (txcommon/flush-batch-prepare!)
-          (vld/validate-attr-preds (:db/id entity) a value props
-                                   #(resolve-attr-pred-udf db %)))
+          (validate-attr-preds! db (:db/id entity) a value props))
         eid))))
 
 (defn- remaining-identity-values
@@ -237,10 +273,6 @@
    (let [owner (identity-owner db resolution)]
      [(if owner (dissoc entity (.-attr resolution)) entity) owner])))
 
-(defn validate-upserts
-  [entity upserts]
-  (vld/validate-upserts entity upserts tempid?))
-
 (def builtin-fn?
   #{:db.fn/call
     :db.fn/cas
@@ -276,9 +308,9 @@
   (ea-first-v store ident :db/fn))
 
 (defn- tx-udf-context
-  [db]
+  [db kind]
   {:db        db
-   :kind      :tx-fn
+   :kind      kind
    :embedded? true
    :store     (:store db)})
 
@@ -295,28 +327,23 @@
            (udf/ensure-kind descriptor allowed)
            descriptor))))))
 
-(defn- attr-pred-udf-context
-  [db]
-  {:db        db
-   :kind      :predicate
-   :embedded? true
-   :store     (:store db)
-   :use       :db.attr/preds})
-
-(defn resolve-attr-pred-udf
-  [db pred]
+(defn resolve-predicate-udf
+  "Resolve an installed or registered predicate. Omit :use for :db/ensure."
+  [db pred use]
   (let [registry   (txcommon/udf-registry db)
         descriptor (or (installed-udf-descriptor db :predicate pred)
                        (udf/descriptor-or-registered
-                         registry :predicate pred))]
-    (udf/materialize registry (attr-pred-udf-context db) descriptor)))
+                         registry :predicate pred))
+        context    (cond-> (tx-udf-context db :predicate)
+                     use (assoc :use use))]
+    (udf/materialize registry context descriptor)))
 
 (defn- wrap-tx-udf
   [db descriptor]
   (let [registry   (txcommon/udf-registry db)
         descriptor (udf/ensure-kind descriptor :tx-fn)]
     (fn [db* & args]
-      (let [callable (udf/materialize registry (tx-udf-context db*)
+      (let [callable (udf/materialize registry (tx-udf-context db* :tx-fn)
                                       descriptor)]
         (apply callable db* args)))))
 
@@ -369,7 +396,7 @@
    (txcommon/flush-batch-prepare!)
    (let [op    (first entity)
          ident (or (:e (sf (.subSet
-                             ^TreeSortedSet (:avet db)
+                             ^SortedSet (:avet db)
                              (d/datom e0 op nil tx0)
                              (d/datom emax op nil txmax))))
                    (txcommon/entid db op))]
@@ -390,10 +417,6 @@
        (not (map? vs))
        (not (and (= (count vs) 2)
                  (contains? (:db.unique/identity (:rschema ctx)) (first vs))))))
-
-(defn maybe-wrap-multival
-  [db a vs]
-  (if (expand-multival? (coreprep/make-prepare-ctx db) a vs) vs [vs]))
 
 (defn contains-nested-map?
   "Whether explode will emit a nested entity map, without building operations.

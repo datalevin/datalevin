@@ -3,24 +3,26 @@
                              :exclusions [io.netty/netty-all]}
         org.clojure/clojure {:mvn/version "1.12.5"}}
  :aliases
- {:load {:jvm-opts ["-Dclojure.compiler.direct-linking=true"]
+ {:load {:jvm-opts ["@../datalevin.jvmopts"]
          :main-opts ["-m" "ldbc-snb-bench.core" "load"]}
-  :bench {:jvm-opts ["-Xms2g"
-                     "-Dclojure.compiler.direct-linking=true"]
+  :bench {:jvm-opts ["@../datalevin.jvmopts" "-Xms2g"]
           :main-opts ["-m" "ldbc-snb-bench.core" "bench"]}
-  :bi-load {:jvm-opts ["-Xmx8g"
-                       "-Dclojure.compiler.direct-linking=true"]
+  :bi-load {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
             :main-opts ["-m" "ldbc-snb-bench.bi.loader"]}
-  :bi-bench {:jvm-opts ["-Xmx8g"
-                        "-Dclojure.compiler.direct-linking=true"]
+  :bi-bench {:jvm-opts ["@../datalevin.jvmopts" "-Xmx8g"]
              :main-opts ["-m" "ldbc-snb-bench.bi.runner" "sf1"]}
   :neo4j-bench {:extra-deps {org.neo4j/neo4j {:mvn/version "2026.06.0"}}
-                :jvm-opts ["-Xms2g"
-                           "-Dclojure.compiler.direct-linking=true"]
+                :jvm-opts ["@../datalevin.jvmopts" "-Xms2g"]
                 :main-opts ["-m" "ldbc-snb-bench.neo4j"]}
+  :audit {:jvm-opts ["@../datalevin.jvmopts"]
+          :main-opts ["-m" "ldbc-snb-bench.audit"]}
   :compare {:main-opts ["-m" "ldbc-snb-bench.comparison"]}
-  :repl {:main-opts ["-m" "nrepl.cmdline" "--middleware" "[cider.nrepl/cider-middleware]"]}
-  :test {:extra-paths ["test"]
-         :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}
+  :repl {:jvm-opts ["@../datalevin.jvmopts"]
+         :main-opts ["-m" "nrepl.cmdline" "--middleware"
+                     "[cider.nrepl/cider-middleware]"]}
+  :test {:jvm-opts ["@../datalevin.jvmopts"]
+         :extra-paths ["test"]
+         :extra-deps {io.github.cognitect-labs/test-runner
+                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                       org.neo4j/neo4j {:mvn/version "2026.06.0"}}
          :main-opts ["-m" "cognitect.test-runner"]}}}

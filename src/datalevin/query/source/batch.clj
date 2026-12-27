@@ -12,12 +12,8 @@
   (:require
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :batch)))
-
-(defn- nonnegative? [x] (and (integer? x)
-                             (<= 0 x Long/MAX_VALUE)))
+   [datalevin.query.source.value :as value
+    :refer [ensure! fail! nonnegative-long?]]))
 
 (defn- limit!
   [category actual maximum]
@@ -37,7 +33,8 @@
       (keep! (control/reserve! ctl {:retained-bytes 512}))
       (when (nil? batch) (fail! :query-source/incomplete :batch))
       (ensure! (and (value/plain-map? batch)
-                    (or (not dependent?) (contains? batch :binding-ids))))
+                    (or (not dependent?) (contains? batch :binding-ids)))
+               :batch)
       (let [annotated?
             (reduce-kv
               (fn [annotations k _]
@@ -45,19 +42,21 @@
                 (case k
                   (:columns :rows :row-count :byte-count :exhausted?
                             :reservation) annotations
-                  :binding-ids (do (ensure! dependent?) annotations)
-                  (do (ensure! (qualified-keyword? k)) true)))
+                  :binding-ids (do (ensure! dependent? :batch) annotations)
+                  (do (ensure! (qualified-keyword? k) :batch) true)))
               false batch)
             rows      (:rows batch)
             row-count (:row-count batch)]
         (ensure! (and (vector? rows)
-                      (nonnegative? row-count)
+                      (nonnegative-long? row-count)
                       (= row-count (count rows))
                       (boolean? (:exhausted? batch))
-                      (or (pos? (long row-count)) (:exhausted? batch))))
-        (ensure! (and (nonnegative? (:byte-count batch))
+                      (or (pos? (long row-count)) (:exhausted? batch)))
+                 :batch)
+        (ensure! (and (nonnegative-long? (:byte-count batch))
                       (vector? (:columns batch))
-                      (= columns (:columns batch))))
+                      (= columns (:columns batch)))
+                 :batch)
         ;; Reject oversized envelopes before walking any rows or annotations.
         (limit! :batch-rows (:row-count batch) (:max-rows request))
         (limit! :batch-bytes (:byte-count batch) (:max-bytes request))
@@ -87,7 +86,7 @@
                   column-bytes)
                 (value/batch-charge-bytes
                   (:columns batch) (:rows batch) observe! column-bytes))]
-          (ensure! (= bytes (:byte-count batch)))
+          (ensure! (= bytes (:byte-count batch)) :batch)
           (when (or (not (value/at-most? bytes 0)) (:reservation batch))
             (control/accept! ctl (:reservation batch) bytes)))
         (consume! batch))

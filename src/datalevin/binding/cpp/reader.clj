@@ -15,24 +15,17 @@
    [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp Env]
+   [datalevin.cpp Env Util$ReaderFullException]
    [java.lang AutoCloseable]
    [java.util ArrayList Map$Entry]
    [java.util.concurrent ConcurrentHashMap]))
-
-(defn close-rtx-quiet!
-  [rtx]
-  (when rtx
-    (try
-      (.close ^AutoCloseable rtx)
-      (catch Throwable _))))
 
 (defn- discard-thread-reader!
   [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry
    ^Thread thread rtx]
   (.remove tl-reader)
   (.remove reader-registry thread rtx)
-  (close-rtx-quiet! rtx)
+  (u/close-quietly! rtx)
   nil)
 
 (defn- sweep-dead-reader-rtxs!
@@ -43,7 +36,7 @@
             rtx            (.getValue entry)]
         (when-not (.isAlive thread)
           (when (.remove reader-registry thread rtx)
-            (close-rtx-quiet! rtx)
+            (u/close-quietly! rtx)
             (vswap! closed u/long-inc)))))
     @closed))
 
@@ -53,7 +46,7 @@
     (let [^Thread thread (.getKey entry)
           rtx            (.getValue entry)]
       (when (.remove reader-registry thread rtx)
-        (close-rtx-quiet! rtx)))))
+        (u/close-quietly! rtx)))))
 
 (defn- reusable-reader-rtx
   [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry]
@@ -80,13 +73,20 @@
                  "Virtual-thread reads require :notls. Close and reopen the "
                  "database with :notls in its LMDB flags.")
                {:reason :virtual-thread-requires-notls})))
-    (sweep-dead-reader-rtxs! reader-registry)
-    (let [rtx (new-reader lmdb env)]
+    ;; Virtual threads release their slots on return and never register.
+    ;; Only sweep platform readers on that path if the table fills up.
+    (when-not virtual? (sweep-dead-reader-rtxs! reader-registry))
+    (let [rtx (try
+                (new-reader lmdb env)
+                (catch Util$ReaderFullException e
+                  (when-not virtual? (throw e))
+                  (sweep-dead-reader-rtxs! reader-registry)
+                  (new-reader lmdb env)))]
       (.set tl-reader rtx)
       (when-not virtual?
         (when-let [old (.put reader-registry thread rtx)]
           (when-not (identical? old rtx)
-            (close-rtx-quiet! old))))
+            (u/close-quietly! old))))
       rtx)))
 
 (defn read-transaction-acquisition-error
@@ -147,7 +147,7 @@
         (if (and (.isVirtual (Thread/currentThread))
                  (== 1 (long @depth)))
           (try
-            (close-rtx-quiet! rtx)
+            (u/close-quietly! rtx)
             (finally (.remove tl-reader)))
           (l/reset rtx)))
       (finally

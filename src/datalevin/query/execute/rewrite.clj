@@ -17,7 +17,9 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
-   [datalevin.query.plan :as qplan]
+   [datalevin.query.optimizer.requirements :as req]
+   [datalevin.query.optimizer.rewrite :as rewrite]
+   [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.util :as u])
@@ -271,10 +273,7 @@
                   (get-in context [:parsed-q :qorig-where]))
                 needed?
                 (or (contains? (shape/collect-vars forms) output)
-                    (some #{output}
-                          (dp/find-vars (get-in context [:parsed-q :qfind])))
-                    (some #(= output (:symbol %))
-                          (get-in context [:parsed-q :qwith])))]
+                    (contains? (req/basis (:parsed-q context)) output))]
             ;; Preserve projected bindings; a bound used only for planning
             ;; need not be cross-joined back onto every candidate tuple.
             (cond-> (-> context
@@ -338,11 +337,12 @@
                     select (qresolve/-call-fn ctx (r/prod-rel)
                                               (first call) (rest call))
                     rows   (vec (select (object-array 0)))
-                    where  (reduce (fn [forms {:keys [index columns]}]
-                                     (assoc forms index (into [source] columns)))
-                                   (get-in ctx [:parsed-q :qorig-where]) group)]
-                (when qplan/*explain*
-                  (vswap! qplan/*explain* update :shared-independent-relations
+                    where
+                    (reduce (fn [forms {:keys [index columns]}]
+                              (assoc forms index (into [source] columns)))
+                            (get-in ctx [:parsed-q :qorig-where]) group)]
+                (when qe/*explain*
+                  (vswap! qe/*explain* update :shared-independent-relations
                           (fnil conj []) {:rows (count rows)
                                           :consumers (count group)}))
                 (-> ctx
@@ -395,8 +395,8 @@
                        (let [rel (first (:rels produced))]
                          (count (aget ^objects (first (:tuples rel))
                                       (int ((:attrs rel) relation-var)))))))]
-          (when qplan/*explain*
-            (vswap! qplan/*explain* update :pre-materialized-subqueries
+          (when qe/*explain*
+            (vswap! qe/*explain* update :pre-materialized-subqueries
                     (fnil conj []) stage))
           (recur
             (cond-> (-> context
@@ -445,8 +445,8 @@
       context)))
 
 (defn- elide-cardinality-one-patterns
-  [context patterns constant-pattern]
-  (let [v (:value ^Constant (pattern-value constant-pattern))]
+  [context patterns]
+  (let [v (:value (pattern-value (constant-value-pattern patterns)))]
     (reduce
       (fn [context pattern]
         (let [value (pattern-value pattern)]
@@ -454,10 +454,7 @@
             (instance? Variable value)
             (-> context
                 (remove-pattern-clause pattern)
-                (update :rels conj
-                        (r/relation! {(:symbol ^Variable value) 0}
-                                     (doto (FastList.)
-                                       (.add (object-array [v]))))))
+                (update ::bindings conj [(:symbol value) v]))
 
             (not (instance? Constant value))
             (remove-pattern-clause context pattern)
@@ -477,35 +474,65 @@
                            context patterns))]
     (reduce remove-pattern-clause context patterns)))
 
+(defn- redundant-groups [qwhere]
+  (->> qwhere
+       (filter #(instance? Pattern %))
+       (group-by (fn [{:keys [source pattern]}]
+                   [source (first pattern) (second pattern)]))
+       vals
+       (filterv #(and (< 1 (count %))
+                      (constant-value-pattern %)))))
+
+(defn- bind-constants [context bindings]
+  (reduce (fn [c [sym v]]
+            (update c :rels conj
+                    (r/relation! {sym 0}
+                                 (doto (FastList.) (.add (object-array [v]))))))
+          context bindings))
+
+(defn- pattern-template [parsed]
+  (let [groups (redundant-groups (:qwhere parsed))
+        {query :parsed-q bindings ::bindings}
+        (reduce elide-cardinality-one-patterns
+                {:parsed-q parsed ::bindings []} groups)]
+    {:original parsed
+     :groups   groups
+     :bindings bindings
+     :query    (rewrite/prepare-patterns query (set (map first bindings)))}))
+
+(defn prepare-query
+  "Retain only syntax in the parsed query. No source, relation or estimate
+  belongs to the template. Recheck cardinality on every invocation."
+  [{:keys [qin qorig-where] :as parsed}]
+  (if (and (= 1 (count qin))
+           (= '$ (get-in (first qin) [:variable :symbol]))
+           (< 1 (count qorig-where))
+           (every? shape/entity-var-eav-pattern? qorig-where))
+    (vary-meta parsed assoc ::template (delay (pattern-template parsed)))
+    parsed))
+
 (defn resolve-redudants
-  "Resolve repeated source/entity/attribute patterns containing a constant.
-  Cardinality-one variable values are determined by the constant and can be
-  elided. Cardinality-many and schema-unknown groups are materialized with the
-  constant pattern first so every matching variable value is retained."
-  [{:keys [parsed-q sources] :as context}]
-  (let [{:keys [qwhere]} parsed-q
-        redundant-groups
-        (into []
-              (->> qwhere
-                   (eduction (filter #(instance? Pattern %)))
-                   (group-by (fn [{:keys [source pattern]}]
-                               [source (first pattern) (second pattern)]))
-                   (eduction (filter
-                               #(let [ps (val %)]
-                                  (and (< 1 (count ps))
-                                       (constant-value-pattern ps)
-                                       (redundant-pattern-group-strategy
-                                         sources ps)))))))]
-    (reduce
-      (fn [c [_ patterns]]
-        (let [constant-pattern (constant-value-pattern patterns)]
+  "Elide redundant scalar values. For many-valued attributes keep every
+  matching value, resolving the constant pattern first."
+  [{:keys [parsed-q sources rels] :as context}]
+  (let [prepared (when-let [entry (::template (meta parsed-q))]
+                   (when (and (empty? rels)
+                              (= parsed-q (:original @entry)))
+                     @entry))]
+    (if (and prepared
+             (every? #(= :elide (redundant-pattern-group-strategy sources %))
+                     (:groups prepared)))
+      (bind-constants (assoc context :parsed-q (:query prepared))
+                      (:bindings prepared))
+      (reduce
+        (fn [c patterns]
           (case (redundant-pattern-group-strategy sources patterns)
             :elide
-            (elide-cardinality-one-patterns c patterns constant-pattern)
-
-            :materialize
-            (materialize-repeated-patterns c patterns)
-
-            c)))
-      context
-      redundant-groups)))
+            (let [out (elide-cardinality-one-patterns
+                        {:parsed-q (:parsed-q c) ::bindings []} patterns)]
+              (bind-constants (assoc c :parsed-q (:parsed-q out))
+                              (::bindings out)))
+            :materialize (materialize-repeated-patterns c patterns)
+            c))
+        context
+        (or (:groups prepared) (redundant-groups (:qwhere parsed-q)))))))

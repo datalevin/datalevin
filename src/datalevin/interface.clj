@@ -271,6 +271,48 @@ values;")
     [db dbi-name indices visitor k-range k-type raw-pred?]
     "visit a key range, presumably for side effects of vistor call"))
 
+(defn kv-read-arities
+  "Declared argument vectors for generating KV read methods at compile time."
+  [op]
+  (let [sig (or (get (:sigs ILMDB) op) (get (:sigs IList) op))]
+    (when-not sig
+      (throw (ex-info "Unknown KV read method" {:operation op})))
+    (sort-by count (:arglists sig))))
+
+(defmacro def-kv-read-defaults
+  "Implement the shorter ILMDB read arities for both native and remote
+  stores. Each vector supplies the trailing defaults in protocol order.
+  Emit direct calls to the full methods so only those need backend logic."
+  []
+  (let [defaults {:get-value          [:data :data true]
+                  :get-rank           [:data]
+                  :get-by-rank        [:data :data true]
+                  :sample-kv          [:data :data true]
+                  :get-first          [:data :data false]
+                  :get-first-n        [:data :data false]
+                  :get-range          [:data :data false]
+                  :range-seq          [:data :data false nil]
+                  :key-range          [:data]
+                  :key-range-count    [:data]
+                  :range-count        [:data]
+                  :visit-key-range    [:data true]
+                  :get-some           [:data :data false true]
+                  :range-filter       [:data :data false true]
+                  :range-keep         [:data :data true]
+                  :range-some         [:data :data true]
+                  :range-filter-count [:data :data true]
+                  :visit              [:data :data true]}]
+    (cons 'do
+          (for [[op values] defaults
+                :let [arities (kv-read-arities op)
+                      full    (count (last arities))
+                      n       (- full (count (first arities)))
+                      _       (assert (= n (count values)) (str op))]
+                args (butlast arities)]
+            (list (symbol op) args
+                  (concat [(symbol (str "." (name op)))] args
+                          (take-last (- full (count args)) values)))))))
+
 (defprotocol ITxLog
   (txlog-watermarks [db]
     "Return txn-log runtime watermarks and related metadata.")
@@ -399,12 +441,12 @@ values;")
     "Return the numbers of datoms with the given e value")
   (a-size [this a]
     "Return the number of datoms with the given attribute, an estimate")
-  (start-sampling [this])
-  (stop-sampling [this])
   (analyze [this a])
   (e-sample [this a]
     "Return a sample of eids sampled from full value range of an attribute")
-  (default-ratio [this a] "default fan-out, i.e. size / cardinality")
+  (default-ratio [this a]
+    "Estimate average fanout. Use size / cardinality when the counter exists
+  and a bounded sample for large domains without counters.")
   (v-size [this v]
     "Return the numbers of ref datoms with the given v value")
   (av-size [this a v]
@@ -435,8 +477,8 @@ values;")
   (v-datoms [this v] "Return datoms with given v, for ref attribute only")
   (size-filter
     [this index pred low-datom high-datom]
-    "Return the number of datoms within the given range (inclusive) that
-    return true for (pred x), where x is the datom")
+    "Count datoms within both key and value bounds (inclusive) that satisfy
+    pred. A nil pred counts the whole range without decoding datoms.")
   (head-filter [this index pred low-datom high-datom]
     "Return the first datom within the given range (inclusive) that
     return true for (pred x), where x is the datom")
@@ -532,7 +574,7 @@ values;")
   (db-info [store]
     "Fetch all DB initialization info in a single round trip")
   (tx-data [store data simulated?]
-    "Send to remote server the data from call to `db/transact-tx-data`")
+    "Send to remote server the data from a transaction request")
   (tx-data-ack [store data]
     "Transact remotely, returning only acknowledgement and DB metadata.")
   (open-transact [store])

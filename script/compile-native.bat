@@ -54,6 +54,7 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 echo Build native app ...
 
 call "%GRAALVM_HOME%\bin\native-image.cmd" ^
+  "--initialize-at-build-time=datalevin.main,datalevin.main__init" ^
   "-jar" "target/main.uberjar.jar" ^
   "-H:NativeLinkerOption=legacy_stdio_definitions.lib" ^
   dtlv

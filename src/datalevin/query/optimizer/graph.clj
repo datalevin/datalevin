@@ -210,25 +210,26 @@
          (contains? sources (first branch-sources)))))
 
 (defn- or-join-branch-valid?
-  [branch]
-  (cond
-    (instance? Pattern branch)
-    true
+  "A link seeds only the entity. Each branch must produce the lookup key
+  without reading it first from the outer relation."
+  [bound-var free-var branch]
+  (loop [bound   #{bound-var}
+         clauses (if (instance? And branch) (:clauses branch) [branch])]
+    (if-let [clause (first clauses)]
+      (cond
+        (instance? Pattern clause)
+        (recur (into bound (keep :symbol) (:pattern clause)) (next clauses))
 
-    (instance? And branch)
-    (every? #(or (instance? Pattern %)
-                 (instance? Predicate %)
-                 (instance? Function %))
-            (:clauses branch))
+        (or (instance? Predicate clause) (instance? Function clause))
+        (when (every? #(bound (:symbol %))
+                      (dp/collect-vars-distinct
+                        (cons (:fn clause) (:args clause))))
+          (recur (into bound (map :symbol)
+                       (dp/collect-vars-distinct (:binding clause)))
+                 (next clauses)))
 
-    (vector? branch)
-    true
-
-    (and (sequential? branch)
-         (= 'and (first branch)))
-    true
-
-    :else false))
+        :else false)
+      (contains? bound free-var))))
 
 (defn- or-join-optimizable?
   [sources resolved clause pattern-entity-vars rule-derived-vars]
@@ -239,12 +240,16 @@
           bound-vars    (filterv will-be-bound vars)
           free-vars     (filterv (complement will-be-bound) vars)]
       (when (and (= 1 (count bound-vars))
-                 (seq free-vars)
+                 (= 1 (count free-vars))
+                 (every? #(= (first bound-vars) (:symbol %))
+                         (:required (:rule-vars clause)))
                  (not (contains? (or rule-derived-vars #{})
                                  (first bound-vars)))
                  (contains? pattern-entity-vars (first bound-vars))
                  (single-source-or-join? sources clause)
-                 (every? or-join-branch-valid? (get-or-join-branches clause)))
+                 (every? #(or-join-branch-valid? (first bound-vars)
+                                                (first free-vars) %)
+                         (get-or-join-branches clause)))
         clause))))
 
 (defn- find-rule-derived-vars
@@ -378,6 +383,38 @@
       (and (shape/binding-var? e-var)
            (contains? rule-derived-vars e-var)))))
 
+(defn- scan-alias
+  "Choose a stable column name for plan reuse without shadowing query vars."
+  [context i]
+  (let [taken (shape/collect-vars (:parsed-q context))]
+    (shape/fresh-var taken (str "?__scan" i "_"))))
+
+(defn- distinct-scan-bindings
+  "A scan appends each attribute value to a separate column. Make the
+  equality explicit when a variable occurs twice on the same entity."
+  [{:keys [opt-clauses] :as context}]
+  (loop [i       0
+         seen    #{}
+         context context]
+    (if (= i (count opt-clauses))
+      context
+      (let [pattern (nth opt-clauses i)
+            src     (shape/clause-source pattern '$)
+            offset  (if (= src (first pattern)) 1 0)
+            e       (nth pattern offset)
+            v       (nth pattern (+ offset 2) nil)]
+        (if (and (shape/binding-var? v)
+                 (not= e '_))
+          (let [key [src e v]]
+            (if (or (= e v) (seen key))
+              (let [alias (scan-alias context i)]
+                (recur (inc i) seen
+                       (-> context
+                           (assoc-in [:opt-clauses i (+ offset 2)] alias)
+                           (update :late-clauses conj [(list '= v alias)]))))
+              (recur (inc i) (conj seen key) context)))
+          (recur (inc i) seen context))))))
+
 (defn- split-clauses
   [{:keys [sources parsed-q rels rules] :as context}]
   (let [resolved        (reduce (fn [rs {:keys [attrs]}]
@@ -412,19 +449,17 @@
         opt-or-join-set (set opt-or-joins)
         ptn-idxs
         (set (u/idxs-of
-              (fn [clause]
-                (and (optimizable? sources resolved clause)
-                     (not (depends-on-rule-output? clause rule-derived))))
-              qwhere))
+               (fn [clause]
+                 (and (optimizable? sources resolved clause)
+                      (not (depends-on-rule-output? clause rule-derived))))
+               qwhere))
         or-join-idxs
         (set (u/idxs-of (fn [clause] (opt-or-join-set clause)) qwhere))]
     (assoc context
            :opt-clauses (u/keep-idxs ptn-idxs clauses)
            :optimizable-or-joins (u/keep-idxs or-join-idxs clauses)
            :optimizable-not-joins (u/keep-idxs not-join-idxs clauses)
-           :late-clauses (u/remove-idxs (set/union ptn-idxs
-                                                   or-join-idxs
-                                                   not-join-idxs)
+           :late-clauses (u/remove-idxs (set/union ptn-idxs not-join-idxs)
                                         clauses))))
 
 (defn- make-node
@@ -557,34 +592,34 @@
           (recur (remove component vertices)
                  (conj components component)))))))
 
-(defn- link-or-joins
-  [deps graph will-be-bound or-join-clauses source]
-  (reduce
-   (fn [{:keys [graph unlinked]} clause]
-     (let [{:keys [bound-var free-vars]}
-           (extract-or-join-info will-be-bound clause)
-           target-entities (find-nodes-using-vars graph free-vars)]
-       (if (and bound-var
-                (seq target-entities)
-                (contains? graph bound-var))
-         {:graph
-          (reduce
-           (fn [g tgt-entity]
-             (let [tgt-node (get graph tgt-entity)
-                   tgt-attr (some (fn [fv]
-                                    (some (fn [{:keys [attr var]}]
-                                            (when (= var fv) attr))
-                                          (:free tgt-node)))
-                                  free-vars)]
-               (update-in g [bound-var :links] u/conjv
-                          (mk-or-join-link deps :or-join tgt-entity clause
-                                           bound-var free-vars tgt-attr
-                                           source))))
-           graph target-entities)
-          :unlinked unlinked}
-         {:graph    graph
-          :unlinked (conj unlinked clause)})))
-   {:graph graph :unlinked []} or-join-clauses))
+(defn- linkable-target?
+  "A directed join must enter a different component, and its target must
+  reach that whole component. Two incoming links can leave no legal plan."
+  [graph bound-var target]
+  (let [component (dfs (undirected-neighbors graph) target)]
+    (and (not (component bound-var))
+         (= component (dfs #(map :tgt (:links (graph %))) target)))))
+
+(defn- link-or-join
+  [deps graph will-be-bound clause source]
+  (let [{:keys [bound-var free-vars]}
+        (extract-or-join-info will-be-bound clause)
+        targets (find-nodes-using-vars graph free-vars)]
+    ;; The search only follows links to new nodes. A link within a
+    ;; component could be skipped, or replace a required ordinary join.
+    (when (and (contains? graph bound-var)
+               (= 1 (count free-vars))
+               (seq targets)
+               ;; All targets share the same key and have val-eq links.
+               (linkable-target? graph bound-var (first targets)))
+      (reduce
+        (fn [g target]
+          (let [attr (some #(when (= (:var %) (first free-vars)) (:attr %))
+                           (:free (graph target)))]
+            (update-in g [bound-var :links] u/conjv
+                       (mk-or-join-link deps :or-join target clause
+                                        bound-var free-vars attr source))))
+        graph targets))))
 
 (defn- resolve-lookup-refs
   [deps sources [src patterns]]
@@ -621,24 +656,47 @@
                                      (map #(make-nodes deps %)))
                                    (group-by #(shape/clause-source % '$)
                                              opt-clauses))
-        {:keys [graph unlinked]}
+        [graph linked]
         (reduce
-          (fn [{:keys [graph unlinked]} clause]
+          (fn [[graph linked :as state] clause]
             (let [src (get-or-join-source clause)]
-              (if-let [nodes (get graph src)]
-                (let [result (link-or-joins
-                               deps nodes will-be-bound [clause] src)]
-                  {:graph    (assoc graph src (:graph result))
-                   :unlinked (into unlinked (:unlinked result))})
-                {:graph graph :unlinked (conj unlinked clause)})))
-          {:graph base-graphs :unlinked []}
+              (if-let [nodes (link-or-join deps (get graph src) will-be-bound
+                                           clause src)]
+                [(assoc graph src nodes) (conj linked clause)]
+                state)))
+          [base-graphs #{}]
           optimizable-or-joins)]
     (-> context
         (assoc :graph graph)
-        (update :late-clauses into unlinked)
+        (cond-> (seq linked)
+          (update :late-clauses #(into [] (remove linked) %)))
         (assoc :optimizable-or-joins []))))
 
-(defn build-graph
+(defn prepare-patterns
+  "Prepare the links of a plain default-source conjunction. Leave entity
+  resolution and any schema-dependent decisions to the current reader."
+  [deps {:keys [qorig-where] :as parsed}]
+  (if (every? (fn [[_ _ v :as form]]
+                (and (shape/entity-var-eav-pattern? form)
+                     (or (shape/free-var? v) (string? v) (int? v))))
+              qorig-where)
+    (let [base (distinct-scan-bindings
+                 {:parsed-q parsed :opt-clauses qorig-where :late-clauses []})
+          node (make-nodes deps ['$ (:opt-clauses base)])]
+      (vary-meta parsed assoc ::template
+                 (assoc base :graph {(first node) (second node)}
+                        :optimizable-or-joins [] :optimizable-not-joins [])))
+    parsed))
+
+(defn- prepared-graph [{:keys [parsed-q sources rels] :as context}]
+  (when-let [base (::template (meta parsed-q))]
+    (when (and (= parsed-q (:parsed-q base))
+               (every? (partial optimizable? sources
+                                (into #{} (mapcat (comp keys :attrs)) rels))
+                       (:qwhere parsed-q)))
+      (merge context (dissoc base :parsed-q)))))
+
+(defn- build-graph*
   [deps context]
   (let [helpers {:make-call    (fn [f] (make-call deps f))
                  :prepare-call (:prepare-call deps)
@@ -652,5 +710,9 @@
                                idx/value-type))))}]
     (-> context
         split-clauses
+        distinct-scan-bindings
         ((fn [ctx] (init-graph deps ctx)))
         ((fn [ctx] (qor/pushdown-predicates ctx helpers))))))
+
+(defn build-graph [deps context]
+  (or (prepared-graph context) (build-graph* deps context)))

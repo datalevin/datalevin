@@ -169,7 +169,9 @@
               (recur))))
         (.formatHex (HexFormat/of) (.digest digest))))))
 
-(defn- revision [directory]
+(defn revision
+  "Record a checkout's HEAD and whether tracked files have local edits."
+  [directory]
   (let [{:keys [exit out err]}
         (shell/sh "git" "-C" directory "rev-parse"
                   "HEAD")

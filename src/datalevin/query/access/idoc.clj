@@ -11,13 +11,15 @@
   "Complete unordered access paths for indexed-document matches."
   (:require
    [datalevin.built-ins :as built-ins]
+   [datalevin.db :as db]
    [datalevin.constants :as c]
    [datalevin.idoc :as idoc]
    [datalevin.interface :refer [schema]]
    [datalevin.query.access :as access]
    [datalevin.query.access.function :as function]
    [datalevin.storage :as st]
-   [datalevin.util :as u :refer [raise]])
+   [datalevin.storage.domains :refer [attr-index-domains]]
+   [datalevin.util :refer [raise]])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
@@ -25,31 +27,18 @@
 
 (def ^:private ^:const ^long default-batch-size 512)
 
-(defn- argument-slots
-  [args]
-  (case (count args)
-    1 [(nth args 0) nil nil]
-    2 [(nth args 0) (nth args 1) nil]
-    3 [(nth args 0) (nth args 1) (nth args 2)]
-    nil))
-
-(defn- attr-domain
-  [^Store store attr]
-  (let [props ((schema store) attr)]
-    (when (identical? (:db/valueType props) :db.type/idoc)
-      (or (:db/domain props) (u/keyword->string attr)))))
-
 (defn- planning-domains
   [^Store store indices args]
-  (when-let [[arg1 arg2 arg3] (argument-slots args)]
+  (when-let [[arg1 arg2 arg3] (function/search-arguments args)]
     (let [attr?    (keyword? arg1)
-          domain   (when attr? (attr-domain store arg1))
-          domains0 (if attr? [domain] (:domains arg2))
+          domains0 (if attr?
+                     (attr-index-domains arg1 ((schema store) arg1) :idoc)
+                     (:domains arg2))
           opts     (if attr? arg3 arg2)
           domains  (or (when (map? opts) (:domains opts))
                        domains0
                        (keys indices))]
-      (when (and (or (not attr?) domain)
+      (when (and (or (not attr?) domains0)
                  (every? indices domains))
         (vec domains)))))
 
@@ -66,7 +55,7 @@
 (defn- open-match-cursor
   [^DB source spec resume]
   (let [[arg1 arg2 arg3]
-        (or (argument-slots (function/resolve-arguments spec))
+        (or (function/search-arguments (function/resolve-arguments spec))
             (raise "Invalid idoc access function arity"
                        {:function (:function spec)
                         :args     (:args spec)}))
@@ -81,16 +70,8 @@
   (-next-batch [_]
     (if @closed?
       (access/->AccessBatch (FastList.) nil true)
-      (let [{:keys [match-cursor scanned]} @state
-            scanned                        (long scanned)
-            remaining
-            (when (some? max-candidates)
-              (max 0 (- (long max-candidates) scanned)))
-            page-size
-            (long
-              (if (some? remaining)
-                (min batch-size (long remaining))
-                batch-size))]
+      (let [{:keys [match-cursor] prior :scanned} @state
+            page-size (function/page-size batch-size max-candidates prior)]
         (if (zero? page-size)
           (access/->AccessBatch (FastList.) nil false)
           (let [match-cursor
@@ -99,19 +80,18 @@
                 {:keys [tuples continuation exhausted? scanned]}
                 (built-ins/next-idoc-match-cursor-batch
                   match-cursor page-size)
-                scanned (long scanned)
                 frontier
                 (when continuation
                   (access/->AccessFrontier continuation nil))]
             (vreset! state
                      {:match-cursor match-cursor
-                      :scanned      (+ (long (:scanned @state)) scanned)})
+                      :scanned      (+ (long prior) (long scanned))})
             (when exhausted?
               (vreset! closed? true)
               (built-ins/close-idoc-match-cursor match-cursor))
             (assoc
               (access/->AccessBatch tuples frontier exhausted?)
-              :scanned scanned))))))
+              :scanned (long scanned)))))))
 
   (-close-cursor [_]
     (when-not @closed?
@@ -126,8 +106,7 @@
     (let [source (:source-value spec)]
       (if (and (empty? (:requires spec))
                (= 3 (get-in spec [:projection :source-width]))
-               (instance? DB source)
-               (instance? Store (.-store ^DB source)))
+               (db/local-db? source))
         (let [^Store store (.-store ^DB source)
               indices      (st/store-idoc-indices store)
               args         (function/resolve-arguments spec)]
@@ -161,10 +140,10 @@
                       startup per-row output-rows cost :low)
                     :range-rows scan-rows
                     :scan-rows scan-rows
-                    :output-rows output-rows
-                    :conventional-cost cost)]
+                    :output-rows output-rows)]
               [(access/->AccessPlan
-                 expr path (access/source-bounds)
+                 (assoc expr :conventional-cost cost)
+                 path (access/source-bounds)
                  (access/access-work default-batch-size) estimate)])
             []))
         [])))

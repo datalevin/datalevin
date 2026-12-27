@@ -18,7 +18,8 @@
    [datalevin.tx-group.batch.recovery :as recovery]
    [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.tx-state.protocol :as protocol]
-   [datalevin.txlog :as wal])
+   [datalevin.txlog :as wal]
+   [datalevin.txlog.sync :as sync])
   (:import
    [datalevin.lmdb KVTxData]
    [java.io Closeable]
@@ -174,7 +175,7 @@
                           (>= age interval)
                           (>= lsn-delta max-lsn-delta)
                           (>= retained-delta max-log-delta))
-        sync          (when due? (wal/sync-manager-state (:sync-manager state)))
+        sync          (when due? (sync/manager-state (:sync-manager state)))
         thresholds    (when due? (snapshot/snapshot-contention-thresholds raw))
         contended?    (and due?
                            (or (> (long (or (:last-commit-wait-ms sync) 0))
@@ -213,9 +214,7 @@
                     db       (l/open-kv dir (recovery/native-options opts))
                     raw      (kv/raw-lmdb db)
                     native-lifetime
-                    (lifetime/create)
-                    _        (vswap! (i/kv-info raw) assoc :native-lifetime
-                                     native-lifetime)]
+                    (:native-lifetime @(i/kv-info raw))]
                 (try
                   (doseq [[name dbi-opts] (recovery/dbis opts)]
                     (i/open-dbi raw name dbi-opts))

@@ -12,87 +12,62 @@
   access sampling budgets."
   (:require
    [datalevin.constants :as c]
-   [datalevin.datom :as dd]
-   [datalevin.db :as db]
-   [datalevin.interface
-    :refer [av-size populated?]]
+   [datalevin.interface :as i]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost estimate-link-cost estimate-round
             estimate-row-evaluation-cost n-costly-preds sampled-link-ratio
-            truncate-estimate verified-non-empty-size]]
+            truncate-estimate]]
+   [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.optimizer.sampling
     :refer [estimated-late-input-size sampled-access-cardinality]]
+   [datalevin.query.plan.columns :as cols]
    [datalevin.util
     :refer [cond+]])
   (:import
    [java.util List]
-   [datalevin.db DB]
    [datalevin.parser Function Or Pattern Predicate Not RuleExpr]))
 
-(defn- nillify [v] (if (or (identical? v c/v0) (identical? v c/vmax)) nil v))
+(defn fast-clause-count
+  "Native index count for physical costing. Never use it to prove absence."
+  ^long [db e clause ^long cap]
+  (evidence/index-count db e clause cap))
 
-(defn- range->start-end [[[_ lv] [_ hv]]] [(nillify lv) (nillify hv)])
+(defn- broad-range?
+  "A scalar column comparison contributes one interval. Price its inclusive
+  AVE span and both open endpoints together, or keep the indexed plan."
+  [database attr tests rows]
+  (let [interval #(ranges/constant-predicate-ranges
+                    (:comparison %) '?v (:bound %) true)
+        bounds   (apply ranges/intersect-ranges (map interval tests))]
+    (when (= 1 (count bounds))
+      (let [open (keep (fn [[edge v]] (when (= :open edge) v)) (first bounds))]
+        (when (evidence/admit-positions?
+                database :column-range {:attribute attr :bounds bounds}
+                (inc (count open)))
+          (allowance/record! :column-range :scan-count)
+          (let [total  (fast-clause-count database nil
+                                          {:attr attr :range bounds}
+                                          Long/MAX_VALUE)
+                visits (reduce (fn [^long n v]
+                                 (allowance/record! :column-range :degree-read)
+                                 (- n (long (i/av-size (:store database)
+                                                       attr v))))
+                               total open)]
+            (cols/broad-scan? rows visits)))))))
 
-(defn- range-count
-  [db attr ranges ^long cap]
-  (if (identical? ranges :empty-range)
-    0
-    (unreduced
-      (reduce
-        (fn [^long sum range]
-          (let [s (+ sum (let [[lv hv] (range->start-end range)]
-                           ^long (db/-index-range-size db attr lv hv)))]
-            (if (< s cap) s (reduced cap))))
-        0 ranges))))
-
-(defn zero-count-clause-size
-  "Fast clause counts come from the counted-index metadata, which has been
-  observed to report 0 for an attribute that still holds datoms (issue #371).
-  A zero count is a correctness decision, not an estimate -- it short-circuits
-  the whole query to an empty result -- so it must be confirmed against the
-  actual index before being trusted. Returns 0 only when the clause is truly
-  empty; otherwise returns a conservative non-empty size that keeps planning on
-  the sampled path."
-  ^long [^DB db e {:keys [attr val range]}]
-  (let [store (.-store db)]
-    (if (and (some-> ((db/-schema db) attr) :db/aid)
-             (cond
-               (int? e)
-               (populated? store :eav (dd/datom e attr c/v0)
-                           (dd/datom e attr c/vmax))
-
-               (some? val)
-               (populated? store :ave (dd/datom c/e0 attr val)
-                           (dd/datom c/emax attr val))
-
-               range
-               (when-not (identical? range :empty-range)
-                 (some (fn [r]
-                         (let [[lv hv] (range->start-end r)]
-                           (populated? store :ave
-                                       (dd/datom c/e0 attr lv)
-                                       (dd/datom c/emax attr hv))))
-                       range))
-
-               :else
-               (populated? store :ave (dd/datom c/e0 attr nil)
-                           (dd/datom c/emax attr nil))))
-      verified-non-empty-size
-      0)))
-
-(defn ^:redef fast-clause-count
-  "Fast datom count for a clause, backed by the counted-index metadata.
-  May be inaccurate; a zero result must be verified by
-  `zero-count-clause-size` before it short-circuits planning (issue #371).
-  ^:redef so tests can simulate counted-index metadata drift."
-  ^long [^DB db e {:keys [attr val range]} ^long mcount]
-  (let [store (.-store db)]
-    (cond
-      (int? e)    (db/-count db [e attr nil] mcount)
-      (some? val) (av-size store attr val)
-      range       (range-count db attr range mcount)
-      :else       (db/-count db [nil attr nil] mcount))))
+(defn broad-column-scan?
+  "Use retained columns only when every restricted field justifies a scan."
+  [database {:keys [entity? attrs filters]} rows]
+  (let [fields (if entity? (cons nil attrs) attrs)
+        broad? (every? (fn [[pos tests]]
+                         (broad-range? database (nth fields pos) tests rows))
+                       (group-by :slot filters))]
+    (when (seq filters)
+      (allowance/record! :column-range (if broad? :column :index)))
+    broad?))
 
 (defn point-scan-value
   "Return the single value imposed by an index scan, when known."
@@ -203,6 +178,16 @@
   [magic ^long n]
   (if (zero? n) 1 ^long (estimate-round (* ^double magic n))))
 
+(defn- equality-factor
+  "Bound columns share a single entity lookup. Charge the lookup once
+  and the marginal cost of comparing each additional key."
+  ^long [^long n]
+  (let [unit (double c/magic-cost-fidx)]
+    (if (and (> n 1)
+             (> unit 1.0))
+      (estimate-round (+ 1.0 (* (- unit 1.0) n)))
+      (factor unit n))))
+
 (defn- fused-var-factor
   [^long n]
   (if (zero? n)
@@ -224,7 +209,7 @@
        ^double c/magic-cost-merge-scan-v
        ^long (fused-var-factor var-count)
        ^long (factor c/magic-cost-pred pred-count)
-       ^long (factor c/magic-cost-fidx fidx-count))))
+       (equality-factor fidx-count))))
 
 (defn- base-merge-cost
   ^long [init step ^long inputs]
@@ -245,40 +230,45 @@
         (if (< accepted (long c/hash-join-min-input-size))
           (add-plan-cost
             (truncate-estimate (estimate-scan-v-cost step accepted))
-            (truncate-estimate (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
+            (truncate-estimate
+              (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
           (truncate-estimate (estimate-scan-v-cost step inputs))))
       (truncate-estimate (estimate-scan-v-cost step inputs)))))
 
 (defn- scan-predicate-count
   "A range can still require several checks on each scanned value. Price
   the residual tests before discounting the merge by the observed yield."
-  ^long [{:keys [pred range]}]
-  (let [forms (when range
+  ^long [{:keys [pred range value-scan-keys]}]
+  (let [forms (when (or range value-scan-keys)
                 (:datalevin.query.optimizer.range/residuals (meta pred)))]
     (if (seq forms)
       (reduce (fn [^long n form]
-                (+ n (if (and (seq? form)
-                              (#{'and 'or} (first form)))
-                       (count (rest form))
-                       1)))
+                (if (and (seq? form)
+                         (#{'and 'or} (first form)))
+                  (+ n (count (rest form)))
+                  (inc n)))
               0 forms)
       1)))
 
 (defn estimate-base-cost
-  [{:keys [mcount]} steps]
+  "A sampled merge may inspect only a prefix of the initial draw."
+  [{:keys [mcount merge-limit]} steps]
   (let [{:keys [pred value-scan-keys] :as init}
         (first steps)
         matches   (init-matches init (long mcount))
         work      (cond
-                    value-scan-keys (+ matches (* (long value-scan-keys) ^double
-                                                  c/magic-cost-pred))
+                    value-scan-keys
+                    (+ matches (* (double value-scan-keys)
+                                  ^double c/magic-cost-pred
+                                  (scan-predicate-count init)))
                     pred            (* (long mcount) ^double c/magic-cost-pred
                                        (scan-predicate-count init))
                     :else           (double mcount))
         init-cost (estimate-round (* ^double c/magic-cost-init-scan-e
                                      (double work)))]
     (if (< 1 (count steps))
-      (add-plan-cost init-cost (base-merge-cost init (peek steps) matches))
+      (let [inputs (if merge-limit (min matches (long merge-limit)) matches)]
+        (add-plan-cost init-cost (base-merge-cost init (peek steps) inputs)))
       init-cost)))
 
 (defn final-plan-cost ^double

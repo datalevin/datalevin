@@ -5,6 +5,7 @@
    [clojure.set :as set]
    [datalevin.query.access.dependency :as dependency]
    [datalevin.query.source.access :as access]
+   [datalevin.query.source.common :refer [optional-plan]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.key-demand :as key-demand]
    [datalevin.query.source.permissions :as permissions]
@@ -19,26 +20,15 @@
                          columns))
         (range 1 (bit-shift-left 1 (count columns)))))
 
-(defn- optional-schedule! [schedule]
-  (try (schedule)
-       (catch clojure.lang.ExceptionInfo e
-         ;; A bounded optional dependency search may decline. Invalid envelopes,
-         ;; limits and cancellation are never converted into an optimizer
-         ;; choice.
-         (when-not (and (= :query-source/unsupported (:error (ex-data e)))
-                        (= :planning (:phase (ex-data e))))
-           (throw e)))))
-
 (defn- variants! [runtime operator by-id base planning allowance]
   (let [group       (get-in operator [:step :conditional-group])
         {:keys [columns branches build]}
         (or group (:conditional-union
                     (:step operator)))
-        token       (control/reserve! (:control runtime)
-                      {:retained-bytes (+ 16384 (* 4096 (count branches)
-                                                   (bit-shift-left
-                                                     1 (count columns))))})
-        _           (rt/own! runtime #(control/release! token))
+        _           (rt/retain-bytes!
+                      runtime
+                      (+ 16384 (* 4096 (count branches)
+                                  (bit-shift-left 1 (count columns)))))
         independent (mapv base branches)
         scan        (mapv #(branch-model runtime % planning) independent)]
     (when (every? #(and % (not (:dependent? %))) scan)
@@ -51,7 +41,7 @@
                     (vreset! allowance (- (long @allowance) (count branches)))
                     (let [interface (build keys)
                           schedules
-                          (optional-schedule!
+                          (optional-plan
                             (fn []
                             (mapv (fn [{:keys [region-id inputs]}]
                                     (let [work (by-id region-id)]
@@ -123,10 +113,8 @@
   operators to the suffix, and validate every typed dependency and work fence
   in that exact order. Never search for a different independent baseline."
   [runtime schedule operators planning]
-  (let [token    (control/reserve! (:control runtime)
-                   {:retained-bytes (+ 2048
-                                       (* 1024 (count (:operators schedule))))})
-        _        (rt/own! runtime #(control/release! token))
+  (let [_        (rt/retain-bytes!
+                   runtime (+ 2048 (* 1024 (count (:operators schedule)))))
         by-id    (into {} (map (juxt :id identity)) operators)
         choices  (mapv (fn [{:keys [kind value] :as choice}]
                          (if (= :core kind)
@@ -241,7 +229,7 @@
                            (seq changed)
                            (every? modeled-operator? decorated))
             candidate (when (or original-cost recover?)
-                        (optional-schedule!
+                        (optional-plan
                           #(access/schedule-work! runtime root (:inputs root)
                                                   comparison-operators
                              (cond-> planning recover?

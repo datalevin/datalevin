@@ -11,10 +11,15 @@
   "Lifecycle management for shared query plans. Independent of the planner so
   storage can evict plans without loading the query engine."
   (:require
+   [datalevin.constants :as c]
    [datalevin.interface :as i])
   (:import
    [java.util WeakHashMap]
    [datalevin.utl LRUCache]))
+
+(def ^:dynamic *plan-cache*
+  "Plan cache shared by query execution and direct planner calls."
+  (LRUCache. c/query-plan-cache-size))
 
 ;; Include dynamically bound caches without keeping them alive after their
 ;; callers release them. Registration happens only when a plan is published.

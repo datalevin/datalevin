@@ -48,11 +48,6 @@
   [^String s]
   (.decode ^Base64$Decoder base64-decoder s))
 
-(defn text-ba->str
-  "Convert a byte array to string, the array is known to contain text data"
-  [^bytes ba]
-  (String. ba StandardCharsets/UTF_8))
-
 ;; writer/reader
 
 (defonce std-print-bytes (get-method print-method (Class/forName "[B")))
@@ -106,20 +101,43 @@
     (into nippy/*thaw-serializable-allowlist* c/*data-serializable-classes*)
     nippy/*thaw-serializable-allowlist*))
 
+(defn- allowlist-form
+  [mode [wire-active? with-wire] form]
+  (let [policy    (case mode
+                    :freeze `nippy/*freeze-serializable-allowlist*
+                    :thaw   `nippy/*thaw-serializable-allowlist*)
+        allowlist (gensym "allowlist")
+        same?     `(identical? ~allowlist ~policy)]
+    `(let [~allowlist (serialization-allowlist)]
+       (if ~(if with-wire `(and ~wire-active? ~same?) same?)
+         ~form
+         ~(if with-wire
+            `(~with-wire ~mode ~allowlist ~form)
+            `(binding [~policy ~allowlist] ~form))))))
+
+(defmacro with-freeze-allowlist
+  "Reject Class values and freeze under the effective allowlist.
+  Wire callers supply [wire-active? with-wire-bindings] to bind both together."
+  ([value form] `(with-freeze-allowlist ~value nil ~form))
+  ([value wire form]
+   `(do
+      (when (instance? Class ~value)
+        (raise "Unfreezable type: java.lang.Class" {}))
+      ~(allowlist-form :freeze wire form))))
+
+(defmacro with-thaw-allowlist
+  "Thaw under the effective allowlist, optionally using the wire bindings."
+  ([form] (allowlist-form :thaw nil form))
+  ([wire form] (allowlist-form :thaw wire form)))
+
 (defn serialize ^bytes
   [x]
-  (when (instance? java.lang.Class x)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)]
-    (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-      (nippy/fast-freeze x)
-      (binding [nippy/*freeze-serializable-allowlist* allowlist]
-        (nippy/fast-freeze x)))))
+  (with-freeze-allowlist x (nippy/fast-freeze x)))
 
 (defn- native-decoding-error?
   [e]
   (some #(= :native-value/decode (:error (ex-data %)))
-        (take-while some? (iterate ex-cause e))))
+        (u/cause-chain e)))
 
 (defn- thaw-legacy
   [^bytes bs ^Exception primary]
@@ -144,11 +162,7 @@
 (defn deserialize
   "Deserialize from bytes. "
   [^bytes bs]
-  (let [allowlist (serialization-allowlist)]
-    (if (identical? allowlist nippy/*thaw-serializable-allowlist*)
-      (deserialize* bs)
-      (binding [nippy/*thaw-serializable-allowlist* allowlist]
-        (deserialize* bs)))))
+  (with-thaw-allowlist (deserialize* bs)))
 
 ;; bitmap
 
@@ -293,27 +307,25 @@
   [^ByteBuffer bf ^long post-v]
   (get-bytes bf (- (.remaining bf) post-v)))
 
+(defn freeze-to-bb!
+  "Freeze a value in the caller's Nippy cache and allowlist scope.
+  Nippy 3.9 reports buffer overflow as EOF. Restore the signal used for
+  buffer growth while preserving EOFs thrown by custom serializers."
+  [^ByteBuffer bb x]
+  (try
+    (nippy/freeze-to-bb! bb x)
+    (catch EOFException e
+      (if (some-> (.getMessage e)
+                  (.startsWith "ByteBuffer overflow while freezing:"))
+        (throw (doto (BufferOverflowException.) (.initCause e)))
+        (throw e)))))
+
 (defn serialize-bf
   "Serialize directly into a ByteBuffer using the same bytes as serialize.
   Preserves the caller's native-value context and isolates the value's cache."
   [^ByteBuffer bb x]
-  (when (instance? java.lang.Class x)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)]
-    (try
-      (nippy/with-cache
-        (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-          (nippy/freeze-to-bb! bb x)
-          (binding [nippy/*freeze-serializable-allowlist* allowlist]
-            (nippy/freeze-to-bb! bb x))))
-      (catch EOFException e
-        ;; Nippy 3.9 rolls back the position, but reports overflow as EOF.
-        ;; Storage callers need BufferOverflowException to grow value buffers
-        ;; or reject oversized keys. Preserve unrelated custom serializer EOFs.
-        (if (some-> (.getMessage e)
-                    (.startsWith "ByteBuffer overflow while freezing:"))
-          (throw (doto (BufferOverflowException.) (.initCause e)))
-          (throw e))))))
+  (with-freeze-allowlist x
+    (nippy/with-cache (freeze-to-bb! bb x))))
 
 (defn- deserialize-bf*
   [^ByteBuffer bb]
@@ -331,13 +343,9 @@
   "Deserialize the remaining bytes, with legacy Nippy header fallback.
   Consumes the entire buffer before its transaction or cursor can be reused."
   [^ByteBuffer bb]
-  (let [limit     (.limit bb)
-        allowlist (serialization-allowlist)]
+  (let [limit (.limit bb)]
     (try
-      (if (identical? allowlist nippy/*thaw-serializable-allowlist*)
-        (deserialize-bf* bb)
-        (binding [nippy/*thaw-serializable-allowlist* allowlist]
-          (deserialize-bf* bb)))
+      (with-thaw-allowlist (deserialize-bf* bb))
       (finally (.position bb limit)))))
 
 (defn acquire-serialized-bf
@@ -596,7 +604,7 @@
     :else              (with-serialized-bf [bb x] (.remaining bb))))
 
 (def ^:private ^bytes min-indexed-bytes
-  ;; Indexed byte values are followed by a separator and a giant-value flag.
+  ;; Variable-width keys end with a separator and a giant-value flag.
   ;; The lower bound must sort before legal values beginning with 0x00 bytes.
   (byte-array c/+val-bytes-wo-hdr+))
 
@@ -619,7 +627,7 @@
 (defn- string-bytes
   [^String v]
   (wrap-extrema
-    v c/min-bytes c/max-bytes (.getBytes v StandardCharsets/UTF_8)))
+    v min-indexed-bytes c/max-bytes (.getBytes v StandardCharsets/UTF_8)))
 
 (defn- key-sym-bytes
   [x]
@@ -641,13 +649,13 @@
 (defn- keyword-bytes
   [x]
   (case x
-    :db.value/sysMin c/min-bytes
+    :db.value/sysMin min-indexed-bytes
     :db.value/sysMax c/max-bytes
     (key-sym-bytes x)))
 
 (defn- symbol-bytes
   [x]
-  (wrap-extrema x c/min-bytes c/max-bytes (key-sym-bytes x)))
+  (wrap-extrema x min-indexed-bytes c/max-bytes (key-sym-bytes x)))
 
 (defn- data-bytes
   [v]
@@ -656,9 +664,15 @@
     :db.value/sysMax c/max-bytes
     (serialize v)))
 
+(defn bigint-key
+  "Use the stored representation for integer probes. Converting a fractional
+  bound with biginteger would silently truncate it to a different key."
+  [v]
+  (if (integer? v) (biginteger v) v))
+
 (defn- bigint-bytes
   [v]
-  (wrap-extrema v c/min-bytes c/max-bytes (encode-bigint v)))
+  (wrap-extrema v c/min-bytes c/max-bytes (encode-bigint (bigint-key v))))
 
 (defn- bigdec-bytes
   [v]
@@ -911,11 +925,40 @@
         :db.type/keyword :keyword
         :db.type/symbol  :symbol} t t))
 
+(defn- tuple-ref-slot?
+  [x]
+  (or (nil? x)
+      (integer? x)
+      (identical? x :db.value/sysMin)
+      (identical? x :db.value/sysMax)))
+
+(defn- check-tuple-value
+  "Reject a tuple that the schema's element types cannot encode. Typed
+  encoding would otherwise drop extra elements or fail on a lookup ref."
+  [v t]
+  (when-not (sequential? v)
+    (raise "Tuple value must be a vector, got: " v {:value v :types t}))
+  (when (and (< 1 (count t))
+             (not= (count t) (count v)))
+    (raise "Tuple value " v " has " (count v) " elements, expected "
+           (count t) {:value v :types t}))
+  (dorun
+    (map (fn [tt x]
+           (when (and (identical? tt :db.type/ref)
+                      (not (tuple-ref-slot? x)))
+             (raise "Tuple ref slots take entity ids, got: " x " in " v
+                    ". Lookup refs and idents are not resolved inside "
+                    "tuple values; resolve the entity id with entid first"
+                    {:value v :types t})))
+         (if (= 1 (count t)) (repeat (nth t 0)) t)
+         v)))
+
 (defn- tuple-bytes
   [v t]
   (wrap-extrema
     v c/min-bytes c/max-bytes
-    (let [t (into [] (map dl-type->raw) t)]
+    (let [_ (check-tuple-value v t)
+          t (into [] (map dl-type->raw) t)]
       (loop [^ByteBuffer tuple-bf (bf/get-array-buffer)]
         (let [encoded (try
                         (if (= 1 (count t))
@@ -1035,6 +1078,11 @@
   (.write w "#datalevin/Indexable ")
   (.write w (pr-str (pr-indexable i))))
 
+(defn- giant-payload?
+  [^bytes vb]
+  (and vb
+       (> (alength vb) c/+val-bytes-wo-hdr+)))
+
 (defn indexable
   "Turn datom parts into a form that is suitable for putting in indices,
   where aid is the integer id of an attribute, vt is its :db/valueType
@@ -1047,15 +1095,10 @@
      (indexable eid aid val vt max-gt (value-bytes val vt))))
   ([eid aid val vt max-gt vb]
    (let [hdr (long (or (val-header val vt) c/type-nil))]
-     (if vb
-       (let [bl   (alength ^bytes vb)
-             cut? (> bl c/+val-bytes-wo-hdr+)
-             bas  (if cut?
-                    (Arrays/copyOf ^bytes vb c/+val-bytes-trunc+)
-                    vb)
-             gid  (if cut? max-gt c/normal)]
-         (Indexable. eid aid val hdr bas gid))
-       (Indexable. eid aid val hdr nil c/normal)))))
+     (if (giant-payload? vb)
+       (Indexable. eid aid val hdr
+                   (Arrays/copyOf ^bytes vb c/+val-bytes-trunc+) max-gt)
+       (Indexable. eid aid val hdr vb c/normal)))))
 
 (defn giant? [^Indexable i] (not= (.-g i) c/normal))
 
@@ -1089,27 +1132,21 @@
 
 (defn- data-avg
   [aid value]
-  (when (instance? java.lang.Class value)
-    (raise "Unfreezable type: java.lang.Class" {}))
-  (let [allowlist (serialization-allowlist)
-        write     (fn [bb dout_]
-                    (nippy-io/write-typed+meta value bb dout_)
-                    true)
-        finish    (fn [^ByteBuffer bb]
-                    (let [n (.position bb)]
-                      (if (<= n c/+val-bytes-wo-hdr+)
-                        (BufOps/avgBytes (int aid) bb c/separator c/false-value)
-                        (EncodedGiant.
-                          (Arrays/copyOfRange (.array bb) (.arrayOffset bb)
-                                              (+ (.arrayOffset bb) n))))))]
+  (let [write  (fn [bb dout_]
+                 (nippy-io/write-typed+meta value bb dout_)
+                 true)
+        finish (fn [^ByteBuffer bb]
+                 (let [n (.position bb)]
+                   (if (<= n c/+val-bytes-wo-hdr+)
+                     (BufOps/avgBytes (int aid) bb c/separator c/false-value)
+                     (EncodedGiant.
+                       (Arrays/copyOfRange (.array bb) (.arrayOffset bb)
+                                           (+ (.arrayOffset bb) n))))))]
     ;; Use fast-freeze's writer, cache scope and growing buffer. Its finalizer
     ;; runs only after encoding settles, so custom writers are never replayed
     ;; merely to switch from inline framing to giant construction.
-    (nippy/with-cache
-      (if (identical? allowlist nippy/*freeze-serializable-allowlist*)
-        (nippy-io/with-bb 512 write finish)
-        (binding [nippy/*freeze-serializable-allowlist* allowlist]
-          (nippy-io/with-bb 512 write finish))))))
+    (with-freeze-allowlist value
+      (nippy/with-cache (nippy-io/with-bb 512 write finish)))))
 
 (defn- utf8-encoder
   ^BufOps$Utf8Encoder [^objects context]
@@ -1219,6 +1256,16 @@
     (fixed-avg aid value vt buffer)
 
     :else (encode-avg aid value vt buffer utf8-context)))
+
+(defn ^:no-doc encode-storage-value
+  "Encode a built-in value as inline AVG bytes or an EncodedGiant with the
+  complete payload. Only the writer can assign or resolve a giant ID."
+  [aid value vt ^ByteBuffer buffer utf8-context]
+  (or (encode-storage-avg aid value vt buffer utf8-context)
+      (let [vb (value-bytes value vt)]
+        (if (giant-payload? vb)
+          (EncodedGiant. vb)
+          (indexable-bytes (indexable nil aid value vt c/normal vb) buffer)))))
 
 (defn- put-utf8-prefix
   [^ByteBuffer buffer ^String value]

@@ -18,15 +18,15 @@
    [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause
     :as clause
-    :refer [bound-arg-indices clause-bound-vars clause-required-vars
-            context-bound-vars ensure-src ensure-src-where external-rule-heads
-            recursive-branch? rename-rule rule-call? stable-head-idxs]]
+    :refer [context-bound-vars ensure-src ensure-src-where external-rule-heads
+            rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
    [datalevin.rules.fixed-point :as fixed-point]
    [datalevin.rules.fusion :as fusion]
@@ -195,24 +195,10 @@
 
 (defn dependency-graph
   [rules]
-  (let [graph
-        (reduce-kv
-          (fn [g head branches]
-            (reduce
-              (fn [g branch]
-                (let [[_ & clauses] branch]
-                  (reduce
-                    (fn [g clause]
-                      (if (sequential? clause)
-                        (let [sym (first clause)]
-                          (if (rules sym)
-                            (update g head (fnil conj #{}) sym)
-                            g))
-                        g))
-                    g clauses)))
-              (update g head #(or % #{})) ;; Ensure node exists
-              branches))
-          {} rules)]
+  (let [graph (reduce-kv
+                (fn [g head branches]
+                  (assoc g head (clause/branch-dependencies rules branches)))
+                {} rules)]
     (with-meta graph {:sccs (delay (tarjans-scc graph))})))
 
 (defn dependency-sccs
@@ -309,16 +295,57 @@
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
+(defn- delta-sites
+  "Select one delta per top-level clause. Multiple recursive calls inside
+  one logical clause share a resolver context and need the full relation."
+  [stratum body]
+  (let [inputs (keep (fn [form]
+                       (when-let [calls (seq (clause/rule-calls stratum form))]
+                         [form calls]))
+                     body)]
+    (cond
+      (some (comp next second) inputs) :full
+      (next inputs)
+      (into {} (map (fn [[form calls]]
+                      [form (shape/clause-head (first calls))]))
+            inputs))))
+
 (defn- plan-recursive-branches
-  [context branches-by-rule]
+  [context branches-by-rule stratum]
   (reduce-kv
     (fn [plans rule-name branches]
       (let [context (assoc context :current-rule rule-name)]
         (assoc plans rule-name
                (mapv (fn [branch]
-                       [branch (plan-recursive-body (rest branch) context)])
+                       (let [body (rest branch)]
+                         [branch (plan-recursive-body body context)
+                          (delta-sites stratum body)]))
                      branches))))
     {} branches-by-rule))
+
+(defn- eval-nonlinear-branch
+  "Take the delta at each recursive call in turn. Other occurrences,
+  including calls to the same rule, read all rows derived so far."
+  [context sites clauses args resolve-fn seen-set result]
+  (let [deltas (:rule-rels context)
+        totals (:iteration-totals context)
+        full   (merge deltas totals)]
+    (reduce-kv
+      (fn [result i clause]
+        (let [head (sites clause)]
+          (if (and head
+                   (r/rel-not-empty (get deltas head)))
+            (let [body (reduce-kv
+                         (fn [ctx j form]
+                           (let [rels (if (= i j) deltas full)]
+                             (resolve-fn (assoc ctx :rule-rels rels) form)))
+                         context clauses)
+                  rows (reduce j/hash-join (:rels body))]
+              (r/sum-rel result
+                         (r/difference-with-seen!
+                           (project-rule-result rows args) seen-set)))
+            result)))
+      result clauses)))
 
 (defn- eval-rule-body-with-dedup
   [context rule-name rule-branches resolve-fn ^HashSet seen-set]
@@ -326,12 +353,23 @@
                        :current-rule rule-name
                        :single-recursive-branch? (= 1 (count rule-branches)))]
     (reduce
-      (fn [rel [branch order-body]]
-        (if-let [fast-rel (when seen-set
-                            (eval-linear-eav-branch-with-dedup
-                              context branch seen-set))]
-          (r/sum-rel rel fast-rel)
-          (let [ordered-clauses  (order-body context)
+      (fn [rel [branch order-body sites]]
+        (or
+          (when (and (map? sites)
+                     (:iteration-totals context))
+            (eval-nonlinear-branch
+              context sites (order-body context) (rest (first branch))
+              resolve-fn seen-set rel))
+          (when-let [fast-rel (when (and seen-set
+                                         (nil? sites))
+                                (eval-linear-eav-branch-with-dedup
+                                  context branch seen-set))]
+            (r/sum-rel rel fast-rel))
+          (let [context          (if (= sites :full)
+                                   (update context :rule-rels merge
+                                           (:iteration-totals context))
+                                   context)
+                ordered-clauses  (order-body context)
                 delta-bounds     (extract-delta-bound-values
                                    context ordered-clauses)
                 branch-context   (cond-> context
@@ -340,8 +378,7 @@
                 args             (rest (first branch))
                 body-res-context (reduce resolve-fn branch-context
                                          ordered-clauses)
-                body-rel         (reduce j/hash-join
-                                     (:rels body-res-context))
+                body-rel         (reduce j/hash-join (:rels body-res-context))
                 projected-rel    (project-rule-result body-rel args)]
             (if seen-set
               (r/sum-rel rel (r/difference-with-seen! projected-rel seen-set))
@@ -357,39 +394,14 @@
               [clause]))
           clauses))
 
-(defn- branch-requires?
-  "True when `var` must come from outside the branch: no order of the
-   branch's clauses binds it before a clause that needs it. Decided on the
-   clause set by fixpoint, never on the written clause order."
-  [branch var context]
-  (let [clauses (flatten-and (rest branch))]
-    (loop [bound     #{}
-           remaining clauses]
-      (let [ready (filter #(and (set/subset?
-                                  (disj (set (clause-required-vars % context))
-                                        var)
-                                  bound)
-                                (not (some #{var}
-                                           (clause-required-vars % context))))
-                          remaining)]
-        (if (seq ready)
-          (let [bound' (into bound
-                             (mapcat #(clause-bound-vars % context))
-                             ready)]
-            (if (bound' var)
-              false
-              (recur bound' (remove (set ready) remaining))))
-          (boolean (some #(some #{var} (clause-required-vars % context))
-                         remaining)))))))
-
 (defn- required-seeds
   [branches head-vars context]
-  (into #{}
-        (keep-indexed
-          (fn [idx var]
-            (when (some #(branch-requires? % var context) branches)
-              idx)))
-        head-vars))
+  (let [needed (into #{}
+                     (mapcat #(req/external-inputs
+                                (mapv (partial req/clause-deps context)
+                                      (flatten-and (rest %)))))
+                     branches)]
+    (into #{} (keep-indexed (fn [i v] (when (needed v) i))) head-vars)))
 
 (def ^:dynamic *temporal-elimination* false)
 
@@ -419,73 +431,55 @@
   "Compile eligible scalar recurrences to a JVM loop."
   true)
 
-;; magic set rewrite
+(defn- searchable-db [context]
+  (let [database (get-in context [:sources '$])]
+    (when (db/-searchable? database) database)))
 
-(defn- bound-linear-eav-plan
-  [context rule-name args]
-  (when (and *bound-linear-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name])))
-    (let [pattern    (binding-pattern args (context-bound-vars context))
-          bound-idxs (vec (bound-indices pattern))]
-      (when (= 1 (count bound-idxs))
-        (let [bound-idx (long (first bound-idxs))]
-          (when-let [links (linear-eav-rule-path context rule-name)]
-            (let [database (get-in context [:sources '$])]
-              (when (and database
-                         (db/-searchable? database)
-                         (every?
-                           #(identical? :db.type/ref
-                                        (get-in (db/-schema database)
-                                                [(:attr %) :db/valueType]))
-                           links))
-                (when-let [bound
-                           (singleton-bound-argument
-                             context (nth args bound-idx))]
-                  (when-let [traversal-value
-                             (db/entid database (:value bound))]
-                    (assoc
-                      {:db database
-                       :head-vars
-                       (vec (rest (ffirst
-                                    (get-in context [:rules rule-name]))))
-                       :links links}
-                      :bound-idx bound-idx
-                      :bound-value (:value bound)
-                      :pending-tx? (db/pending-tx-cache? database)
-                      :traversal-value traversal-value)))))))))))
+(defn- ref-plan [database kind plan attrs]
+  (let [schema (db/-schema database)]
+    (when (every? #(identical? :db.type/ref
+                               (get-in schema [% :db/valueType]))
+                  attrs)
+      (assoc plan :kind kind :db database))))
 
-(defn- transitive-ref-plan
-  [context rule-name]
-  (when-let [{:keys [attr] :as plan}
-             (transitive-eav-rule-plan context rule-name)]
-    (let [database (get-in context [:sources '$])]
-      (when (and database
-                 (db/-searchable? database)
-                 (identical? :db.type/ref
-                             (get-in (db/-schema database)
-                                     [attr :db/valueType])))
-        (assoc plan :db database)))))
+(defn- transitive-ref-plan [context rule-name database]
+  (when-let [plan (transitive-eav-rule-plan context rule-name)]
+    (ref-plan database :transitive plan [(:attr plan)])))
 
-(defn- bound-transitive-eav-plan
-  [context rule-name args]
-  (when (and *bound-transitive-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name])))
-    (let [pattern    (binding-pattern args (context-bound-vars context))
-          bound-idxs (vec (bound-indices pattern))]
-      (when (= 1 (count bound-idxs))
-        (let [bound-idx (long (first bound-idxs))]
-          (when-let [{database :db :as plan}
-                     (transitive-ref-plan context rule-name)]
-            (when-let [bound (singleton-bound-argument
-                               context (nth args bound-idx))]
-              (when-let [traversal-value (db/entid database (:value bound))]
-                (assoc plan
-                       :bound-idx bound-idx
-                       :bound-value (:value bound)
-                       :pending-tx? (db/pending-tx-cache? database)
-                       :traversal-value traversal-value)))))))))
+(defn- linear-ref-plan [context rule-name database bound?]
+  (when-let [links (linear-eav-rule-path context rule-name)]
+    ;; Only the full path builds an adjacency for every link.
+    (when (or bound?
+              (and (< 1 (count links))
+                   (db/native-tuples? database)))
+      (let [head (ffirst (get-in context [:rules rule-name]))
+            path {:links links :head-vars (vec (rest head))}]
+        (ref-plan database :linear path (map :attr links))))))
+
+(defn- specialized-eav-plan
+  [context rule-name bound?]
+  (when-let [database (searchable-db context)]
+    (case (count (get-in context [:rules rule-name]))
+      1 (when (if bound? *bound-linear-eav?* *full-linear-eav?*)
+          (linear-ref-plan context rule-name database bound?))
+      2 (or (when (if bound? *bound-transitive-eav?* *full-transitive-eav?*)
+              (transitive-ref-plan context rule-name database))
+            (when (if bound? *bound-synchronized-eav?* *full-synchronized-eav?*)
+              (when-let [{:keys [base links] :as plan}
+                         (synchronized-eav-rule-plan context rule-name)]
+                (ref-plan database :synchronized plan
+                          (into [(:attr base)] (map :attr) links)))))
+      nil)))
+
+(defn- bind-eav-plan
+  "Keep the caller's singleton value for output and resolve its traversal ID."
+  [context args idx {:keys [db kind] :as plan}]
+  (when-let [bound (singleton-bound-argument context (nth args idx))]
+    (when-let [id (db/entid db (:value bound))]
+      (cond-> (assoc plan :bound-idx idx :bound-value (:value bound)
+                     :traversal-value id)
+        (not= kind :synchronized)
+        (assoc :pending-tx? (db/pending-tx-cache? db))))))
 
 (defn- dense-transitive-frontier?
   [^long pending ^long observations ^long observed-edges ^long scan-count]
@@ -507,9 +501,8 @@
         traversal-node (long traversal-value)
         queue          (LongArrayList.)
         seen           (LongHashSet.)
-        cycle?         (boolean-array 1)
         full-scan?     (and *bound-transitive-full-scan?*
-                            (db/local-ref-attr-adjacency? db))
+                            (db/local-db? db))
         output-domain-size
         (when (and *bound-transitive-saturation?*
                    (not pending-tx?)
@@ -518,8 +511,15 @@
           ;; value of this attribute. Once all such values have been reached,
           ;; expanding the remaining queue cannot add an answer.
           (long (db/-cardinality db attr)))
-        tuples         (FastList.)]
-    (.add seen traversal-node)
+        tuples         (FastList.)
+        ;; Track emitted answers. A cycle emits the start once, but the
+        ;; initial queue entry already covers its outgoing edges.
+        visit!
+        (fn [^long neighbor]
+          (when (.add seen neighbor)
+            (when-not (== neighbor traversal-node)
+              (.add queue neighbor))
+            (add-bound-transitive-tuple! tuples neighbor)))]
     (.add queue traversal-node)
     (if pending-tx?
       ;; Transaction overlays are small and must use transaction-aware datom
@@ -533,17 +533,10 @@
                 datoms  ^List (db/-search db pattern)]
             (when datoms
               (dotimes [i (.size datoms)]
-                (let [datom    ^Datom (.get datoms i)
-                      neighbor (long (if (= bound-side :e)
-                                       (.-v datom)
-                                       (.-e datom)))]
-                  (if (== neighbor traversal-node)
-                    (when-not (aget cycle? 0)
-                      (aset cycle? 0 true)
-                      (add-bound-transitive-tuple! tuples neighbor))
-                    (when (.add seen neighbor)
-                      (.add queue neighbor)
-                      (add-bound-transitive-tuple! tuples neighbor))))))
+                (let [datom ^Datom (.get datoms i)]
+                  (visit! (long (if (= bound-side :e)
+                                  (.-v datom)
+                                  (.-e datom)))))))
             (recur (inc cursor)))))
       (let [switch-cursor
             ;; Indexed probes are optimal while the reachable subgraph is
@@ -565,15 +558,7 @@
                       n         (long (if neighbors (.size neighbors) 0))]
                   (when neighbors
                     (dotimes [i n]
-                      (let [neighbor
-                            (long (aget ^objects (.get neighbors i) 0))]
-                        (if (== neighbor traversal-node)
-                          (when-not (aget cycle? 0)
-                            (aset cycle? 0 true)
-                            (add-bound-transitive-tuple! tuples neighbor))
-                          (when (.add seen neighbor)
-                            (.add queue neighbor)
-                            (add-bound-transitive-tuple! tuples neighbor))))))
+                      (visit! (long (aget ^objects (.get neighbors i) 0)))))
                   (let [next-cursor  (inc cursor)
                         observations next-cursor
                         observed     (+ observed-edges n)
@@ -616,99 +601,9 @@
                       values ^LongArrayList (.get adjacency node)]
                   (when values
                     (dotimes [i (.size values)]
-                      (let [neighbor (.get values i)]
-                        (if (== neighbor traversal-node)
-                          (when-not (aget cycle? 0)
-                            (aset cycle? 0 true)
-                            (add-bound-transitive-tuple! tuples neighbor))
-                          (when (.add seen neighbor)
-                            (.add queue neighbor)
-                            (add-bound-transitive-tuple! tuples neighbor))))))
+                      (visit! (.get values i))))
                   (recur (inc cursor)))))))))
     (singleton-bound-binary-result tuples args bound-idx)))
-
-(defn- full-synchronized-eav-plan
-  [context rule-name args]
-  (when (and *full-synchronized-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name]))
-             (every? #{:f}
-                     (binding-pattern args (context-bound-vars context))))
-    (when-let [{:keys [base links] :as plan}
-               (synchronized-eav-rule-plan context rule-name)]
-      (let [database (get-in context [:sources '$])
-            attrs    (into [(:attr base)] (map :attr) links)]
-        (when (and database
-                   (db/-searchable? database)
-                   (every?
-                     #(identical? :db.type/ref
-                                  (get-in (db/-schema database)
-                                          [% :db/valueType]))
-                     attrs))
-          (assoc plan :db database))))))
-
-(defn- full-transitive-eav-plan
-  [context rule-name args]
-  (when (and *full-transitive-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name]))
-             (every? #{:f}
-                     (binding-pattern args (context-bound-vars context))))
-    (transitive-ref-plan context rule-name)))
-
-(defn- full-linear-eav-plan
-  [context rule-name args]
-  (when (and *full-linear-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name]))
-             (every? #{:f}
-                     (binding-pattern args (context-bound-vars context))))
-    (when-let [links (linear-eav-rule-path context rule-name)]
-      (let [database (get-in context [:sources '$])]
-        (when (and (< 1 (count links))
-                   database
-                   (db/-searchable? database)
-                   (db/local-ref-attr-adjacency? database)
-                   (not (db/pending-tx-cache? database))
-                   (every?
-                     #(identical? :db.type/ref
-                                  (get-in (db/-schema database)
-                                          [(:attr %) :db/valueType]))
-                     links))
-          {:db        database
-           :head-vars (vec (rest (ffirst
-                                   (get-in context [:rules rule-name]))))
-           :links     links})))))
-
-(defn- bound-synchronized-eav-plan
-  [context rule-name args]
-  (when (and *bound-synchronized-eav?*
-             (= 2 (count args))
-             (nil? (get-in context [:rule-rels rule-name])))
-    (let [pattern    (binding-pattern args (context-bound-vars context))
-          bound-idxs (vec (bound-indices pattern))]
-      (when (= 1 (count bound-idxs))
-        (let [bound-idx (long (first bound-idxs))]
-          (when-let [{:keys [base links] :as plan}
-                     (synchronized-eav-rule-plan context rule-name)]
-            (let [database (get-in context [:sources '$])
-                  attrs    (into [(:attr base)] (map :attr) links)]
-              (when (and database
-                         (db/-searchable? database)
-                         (every?
-                           #(identical? :db.type/ref
-                                        (get-in (db/-schema database)
-                                                [% :db/valueType]))
-                           attrs))
-                (when-let [bound (singleton-bound-argument
-                                   context (nth args bound-idx))]
-                  (when-let [traversal-value
-                             (db/entid database (:value bound))]
-                    (assoc plan
-                           :db database
-                           :bound-idx bound-idx
-                           :bound-value (:value bound)
-                           :traversal-value traversal-value)))))))))))
 
 (defn- advances
   "All direct unit advances in a branch, independent of clause order."
@@ -785,11 +680,8 @@
 
 (defn- nested-call?
   [scc clause]
-  (and (seq? clause)
-       (#{'and 'or 'or-join 'not 'not-join} (shape/clause-head clause))
-       (some #(and (sequential? %)
-                   (scc (shape/clause-head %)))
-             (tree-seq sequential? seq clause))))
+  (and (not (contains? scc (shape/clause-head clause)))
+       (seq (clause/rule-calls scc clause))))
 
 (defn round-plan
   "Infer one round slot per predicate and an offset per recursive call.
@@ -910,33 +802,19 @@
 (defn- build-stratum-seeds
   [context args entry-renamed-branches entry-renamed-head stratum-set
    stratum-recursive?]
-  (let [required-indices     (required-seeds entry-renamed-branches
-                                             entry-renamed-head context)
-        bound-indices        (bound-arg-indices args context)
-        ;; When recursion preserves certain head vars unchanged, we can
-        ;; safely seed on those bound args (lightweight magic-set style)
-        stable-indices       (stable-head-idxs entry-renamed-branches
-                                               stratum-set)
-        magic-indices        (set/intersection bound-indices stable-indices)
-        constant-indices     (into #{}
-                                   (keep-indexed
-                                     (fn [idx arg]
-                                       (when (not (shape/free-var? arg))
-                                         idx)))
-                                   args)
-        stable-const-indices (set/intersection stable-indices
-                                               constant-indices)
-        ;; Seeding recursive strata with constant arguments can drop
-        ;; necessary intermediate bindings (e.g. recursive calls that
-        ;; introduce new head values), so only seed on required vars
-        ;; when recursion is involved. Constants are also safe if the
-        ;; corresponding head var is stable through recursion.
-        seed-indices         (sort
-                               (if stratum-recursive?
-                                 (set/union required-indices magic-indices
-                                            stable-const-indices)
-                                 (set/union required-indices constant-indices
-                                            bound-indices)))
+  (let [required     (required-seeds entry-renamed-branches
+                                     entry-renamed-head context)
+        ;; Use the same binding classification as magic rewriting. Wildcards
+        ;; must never seed an entity lookup with the literal symbol _.
+        pattern      (binding-pattern args (context-bound-vars context))
+        bound        (set (bound-indices pattern))
+        ;; Seeding changing recursive arguments can lose intermediate rows.
+        seedable     (if stratum-recursive?
+                       (set/intersection
+                         bound
+                         (stable-head-idxs entry-renamed-branches stratum-set))
+                       bound)
+        seed-indices (sort (set/union required seedable))
         ;; warm start: only when a single outer relation already covers
         ;; all head vars
         warm-start
@@ -982,50 +860,32 @@
 
 (defn- partition-stratum-branches
   [renamed-rules-map stratum stratum-set full-renamed-rules]
-  (let [base-branches-map
+  (let [empty-rels (into {} (map (fn [name]
+                                   [name (empty-rel-for-rule
+                                           name full-renamed-rules)]))
+                         stratum)]
+    (reduce-kv
+      (fn [plan name branches]
         (reduce
-          (fn [m rname]
-            (let [branches (renamed-rules-map rname)
-                  base     (filterv
-                             #(not (recursive-branch? % stratum-set))
-                             branches)]
-              (if (seq base) (assoc m rname base) m)))
-          {} stratum)
-        rec-branches-map
-        (reduce
-          (fn [m rname]
-            (let [branches (renamed-rules-map rname)
-                  rec      (filterv
-                             #(recursive-branch? % stratum-set)
-                             branches)]
-              (if (seq rec) (assoc m rname rec) m)))
-          {} stratum)
-        ;; Track recursive dependencies so we can skip work when no
-        ;; relevant deltas arrived in an iteration.
-        stratum-deps
-        (reduce
-          (fn [m rname]
-            (assoc m rname (reduce
-                             (fn [acc branch]
-                               (reduce
-                                 (fn [acc clause]
-                                   (if (sequential? clause)
-                                     (let [head (shape/clause-head clause)]
-                                       (if (stratum-set head)
-                                         (conj acc head)
-                                         acc))
-                                     acc))
-                                 acc (rest branch)))
-                             #{} (renamed-rules-map rname))))
-          {} stratum)
-        empty-stratum-rels
-        (zipmap stratum
-                (mapv #(empty-rel-for-rule % full-renamed-rules)
-                      stratum))]
-    {:base-branches-map  base-branches-map
-     :rec-branches-map   rec-branches-map
-     :stratum-deps       stratum-deps
-     :empty-stratum-rels empty-stratum-rels}))
+          (fn [plan branch]
+            (let [body    (rest branch)
+                  direct? (some #(stratum-set (shape/clause-head %)) body)
+                  deps    (clause/branch-dependencies stratum-set [branch])]
+              ;; An or arm can seed the recursion even if another arm
+              ;; depends on this stratum. Evaluate it against empty inputs.
+              (cond-> plan
+                (not direct?)
+                (update-in [:base-branches-map name] (fnil conj []) branch)
+                (seq deps)
+                (update-in [:rec-branches-map name] (fnil conj []) branch)
+                (seq deps)
+                (update-in [:stratum-deps name] into deps))))
+          plan branches))
+      {:base-branches-map  {}
+       :rec-branches-map   {}
+       :stratum-deps       (zipmap stratum (repeat #{}))
+       :empty-stratum-rels empty-rels}
+      renamed-rules-map)))
 
 (defn- eval-stratum-base-cases
   [_context rule-name stratum base-branches-map clean-context
@@ -1150,11 +1010,18 @@
                          :rules full-renamed-rules
                          :rels seed-rels
                          :rule-totals base-rule-rels)
-          prepare (fn [_ deltas]
-                    (assoc context :rule-rels
+          ;; The first delta already contains all rows. A selected temporal
+          ;; round reads only the immediately preceding round.
+          prepare (fn [totals deltas]
+                    (assoc context
+                           :iteration-totals
+                           (when-not (or round-selection
+                                         (identical? totals deltas))
+                             totals)
+                           :rule-rels
                            (merge base-rule-rels empty-stratum-rels deltas)))
           plans   (plan-recursive-branches (prepare nil start-totals)
-                                           rec-branches-map)]
+                                           rec-branches-map empty-stratum-rels)]
       (fixed-point/run! start-totals (vec stratum)
         {:dependencies stratum-deps
          :check! (when timeout/*deadline* timeout/assert-time-left)
@@ -1202,11 +1069,8 @@
                 ;; Check if any args are bound (either constants or vars with
                 ;; values). If so, skip precomputation - filtering will be more
                 ;; efficient.
-                has-bound-args?    (some (fn [arg]
-                                           (or (not (shape/free-var? arg))
-                                               (some #(contains? (:attrs %) arg)
-                                                     (:rels context))))
-                                         args)
+                has-bound-args?
+                (some #{:b} (binding-pattern args (context-bound-vars context)))
                 precompute?        (and stratum-recursive?
                                         (get context :precompute-rule-rels?
                                              true)
@@ -1262,7 +1126,9 @@
                 magic-seeds        (:magic-seeds context)
                 start-totals       (eval-stratum-base-cases
                                      context rule-name stratum base-branches-map
-                                     clean-context full-renamed-rules seed-rels
+                                     (update clean-context :rule-rels merge
+                                             empty-stratum-rels)
+                                     full-renamed-rules seed-rels
                                      base-rule-rels warm-start magic-seeds
                                      stratum-set resolve-clause-fn)
 
@@ -1291,24 +1157,31 @@
 
 (def ^:private no-specialized-rule-result (Object.))
 
+(defn- full-eav-result [context rule-name args]
+  (when-let [plan (specialized-eav-plan context rule-name false)]
+    (case (:kind plan)
+      :linear       (eval-full-linear-eav plan args)
+      :transitive   (eval-full-transitive-eav plan args)
+      :synchronized (eval-full-synchronized-eav plan args))))
+
+(defn- bound-eav-result [context rule-name args idx]
+  (when-let [plan (specialized-eav-plan context rule-name true)]
+    (when-let [bound (bind-eav-plan context args idx plan)]
+      (case (:kind plan)
+        :linear       (eval-bound-linear-eav bound args)
+        :transitive   (eval-bound-transitive-eav bound args)
+        :synchronized (eval-bound-synchronized-eav bound args)))))
+
 (defn- specialized-rule-result
   [context rule-name args]
-  (if-let [plan (bound-transitive-eav-plan context rule-name args)]
-    (eval-bound-transitive-eav plan args)
-    (if-let [plan (bound-synchronized-eav-plan context rule-name args)]
-      (eval-bound-synchronized-eav plan args)
-      (if-let [plan (bound-linear-eav-plan context rule-name args)]
-        (eval-bound-linear-eav plan args)
-        (if-let [plan (full-linear-eav-plan context rule-name args)]
-          (or (eval-full-linear-eav plan args)
-              no-specialized-rule-result)
-          (if-let [plan (full-transitive-eav-plan context rule-name args)]
-            (or (eval-full-transitive-eav plan args)
-                no-specialized-rule-result)
-            (if-let [plan (full-synchronized-eav-plan context rule-name args)]
-              (or (eval-full-synchronized-eav plan args)
-                  no-specialized-rule-result)
-              no-specialized-rule-result)))))))
+  (or (when (and (= 2 (count args))
+                 (nil? (get-in context [:rule-rels rule-name])))
+        (case (binding-pattern args (context-bound-vars context))
+          [:f :f] (full-eav-result context rule-name args)
+          [:b :f] (bound-eav-result context rule-name args 0)
+          [:f :b] (bound-eav-result context rule-name args 1)
+          nil))
+      no-specialized-rule-result))
 
 (defn- lookup-argument
   "Inspect literals and single-row bindings without scanning a domain."
@@ -1328,9 +1201,10 @@
    as for edges read from the index. Other rules can carry literal vectors."
   [context rule-name args]
   (let [refs (mapv #(lookup-argument context %) args)]
-    (if-let [{database :db} (when (some some? refs)
-                              (transitive-ref-plan context rule-name))]
-      (mapv (fn [arg ref] (or (when ref (db/entid database ref)) arg))
+    (if-let [{:keys [db]} (when (some some? refs)
+                            (some->> (searchable-db context)
+                                     (transitive-ref-plan context rule-name)))]
+      (mapv (fn [arg ref] (or (when ref (db/entid db ref)) arg))
             args refs)
       args)))
 
@@ -1455,9 +1329,10 @@
 
 (defn- recursive?
   [deps rule-name]
-  (let [sccs    (dependency-sccs deps)
-        scc-map (into {} (mapcat (fn [scc] (map #(vector % scc) scc))) sccs)]
-    (recursive-stratum? (scc-map rule-name) deps rule-name)))
+  (or (contains? (get deps rule-name) rule-name)
+      (some #(and (< 1 (count %))
+                  (contains? % rule-name))
+            (dependency-sccs deps))))
 
 (defn- rule-needs-set-boundary?
   "A nested rule needs its predicate boundary when evaluating a branch can
@@ -1517,6 +1392,39 @@
               (rest branch)))
       (get rules head))))
 
+(defn- expanded-branch [clauses]
+  (if (= 1 (count clauses))
+    (first clauses)
+    (cons 'and clauses)))
+
+(defn- binds-head-var?
+  "Check only binding forms, including nested tuples and join declarations.
+  Call arguments and pattern terms can accept literals."
+  [bound form]
+  (let [head     (shape/clause-head form)
+        args     (shape/clause-args form)
+        binding? #(some bound (tree-seq sequential? seq %))]
+    (case (when (symbol? head) (name head))
+      ("and" "or" "not") (some #(binds-head-var? bound %) args)
+      ("or-join" "not-join")
+      (or (binding? (first args))
+          (some #(binds-head-var? bound %) (next args)))
+      (and (sequential? (first form))
+           (dp/parse-fn form)
+           (binding? (second form))))))
+
+(defn- literal-in-binding?
+  "Keep the rule boundary when substitution would put a literal in a
+  binding form. The caller then unifies with the resulting rows."
+  [branches args]
+  (let [literal? #(not (or (shape/free-var? %) (= '_ %)))]
+    (when (some literal? args)
+      (some (fn [[head & body]]
+              (let [bound (set (keep (fn [[v x]] (when (literal? x) v))
+                                     (map vector (rest head) args)))]
+                (some #(binds-head-var? bound %) body)))
+            branches))))
+
 (defn- expand-rule
   [context rules deps src head args]
   (let [branches (rules head)
@@ -1533,13 +1441,7 @@
     (if (= 1 (count expanded))
       (first expanded)
       (let [join-vars (filterv shape/free-var? args)]
-        [(apply list 'or-join join-vars
-                (mapv (fn [ex]
-                        (if (and (seq ex)
-                                 (nil? (next ex)))
-                          (first ex)
-                          (cons 'and ex)))
-                      expanded))]))))
+        [(apply list 'or-join join-vars (mapv expanded-branch expanded))]))))
 
 (defn expand-nonrecursive-rule-call-for-planning
   "Expand one non-recursive rule call for cardinality planning. The expansion
@@ -1554,6 +1456,7 @@
           head (shape/clause-head clause)
           args (shape/clause-args clause)]
       (when-not (or (recursive? deps head)
+                    (literal-in-binding? (rules head) args)
                     (clause/aggregate-plan (rules head)))
         (expand-rule context rules deps src head args)))))
 
@@ -1578,85 +1481,41 @@
                ;; body may produce a required variable, which cannot satisfy
                ;; the caller's obligation to supply that argument.
                (not (required-heads-rule? rules head))
+               (not (literal-in-binding? (rules head) args))
                (not (and (rule-needs-set-boundary? rules head)
                          (or nested-rule?
                              (rule-depends-on-derived-relation?
                                context rules deps head)))))
           (expand-rule context rules deps src head args)
 
-          ;; (or ...)
-          (and (sequential? head)
-               (= 'or (first head)))
-          (let [[_ & branches] head]
-            [(ensure-src
-               src
-               (cons
-                 'or
-                 (mapv
-                   (fn [branch]
-                     (let [expanded
-                           (expand-clauses context rules deps [branch]
-                                           nested-rule?)]
-                       (if (and (seq expanded)
-                                (nil? (next expanded)))
-                         (first expanded)
-                         (cons 'and expanded))))
-                   branches)))])
+          :let [op (when (sequential? head) (first head))]
 
-          ;; (and ...)
-          (and (sequential? head)
-               (= 'and (first head)))
-          (let [[_ & sub-clauses] head]
-            [(ensure-src
-               src
-               (cons 'and
-                     (expand-clauses context rules deps sub-clauses
-                                     nested-rule?)))])
+          (or (= 'or op) (= 'or-join op))
+          (let [join?    (= 'or-join op)
+                branches (if join? (nnext head) (next head))
+                expanded (mapv #(expanded-branch
+                                  (expand-clauses context rules deps [%]
+                                                  nested-rule?))
+                               branches)]
+            [(ensure-src src (if join?
+                               (apply list op (second head) expanded)
+                               (cons op expanded)))])
 
-          ;; (not ...): its head is the symbol, as for not-join.
+          (= 'and op)
+          (let [body (expand-clauses context rules deps (rest head)
+                                     nested-rule?)]
+            [(ensure-src src (cons 'and body))])
+
           (= 'not head)
-          [(ensure-src
-             src
-             (cons 'not
-                   (expand-clauses context rules deps args nested-rule?)))]
+          (let [body (expand-clauses context rules deps args nested-rule?)]
+            [(ensure-src src (cons 'not body))])
 
-          ;; not-join
-          (= 'not-join head)
-          (let [[vars & sub-clauses] args]
-            [(ensure-src
-               src
-               (apply list 'not-join (filterv shape/free-var? vars)
-                      (expand-clauses context rules deps sub-clauses
-                                      nested-rule?)))])
-
-          ;; (not-join ...)
-          (and (sequential? head)
-               (= 'not-join (first head)))
-          (let [[_ vars & sub-clauses] head]
-            [(ensure-src
-               src
-               (apply list 'not-join (filterv shape/free-var? vars)
-                      (expand-clauses context rules deps sub-clauses
-                                      nested-rule?)))])
-
-          ;; (or-join ...)
-          (and (sequential? head)
-               (= 'or-join (first head)))
-          (let [[_ vars & branches] head]
-            [(ensure-src
-               src
-               (apply
-                 list 'or-join vars
-                 (mapv
-                   (fn [branch]
-                     (let [expanded
-                           (expand-clauses context rules deps [branch]
-                                           nested-rule?)]
-                       (if (and (seq expanded)
-                                (nil? (next expanded)))
-                         (first expanded)
-                         (cons 'and expanded))))
-                   branches)))])
+          (or (= 'not-join head) (= 'not-join op))
+          (let [[vars & body] (if (= 'not-join head) args (rest head))]
+            [(ensure-src src
+                         (apply list 'not-join (filterv shape/free-var? vars)
+                                (expand-clauses context rules deps body
+                                                nested-rule?)))])
 
           :else [clause])))
     clauses))
@@ -1666,10 +1525,7 @@
   [context clause]
   (or (rule-call? context clause)
       (and (vector? clause)
-           (let [x (first clause)
-                 c (if (and (symbol? x) (.startsWith (name x) "$"))
-                     (rest clause)
-                     clause)]
+           (let [c (shape/strip-clause-source clause)]
              (or (not (sequential? (first c)))
                  (nil? (next c)))))))
 
@@ -1829,9 +1685,11 @@
           old-where (get-in context [:parsed-q :qorig-where])
           new-where (expand-clauses
                       context rules deps old-where false)]
-      (-> context
-          ;; Expansion changes clauses, not rule definitions. Reuse their
-          ;; graph together with its already computed stratification state.
-          (assoc :rules-deps deps)
-          (assoc-in [:parsed-q :qorig-where] new-where)
-          (assoc-in [:parsed-q :qwhere] (dp/parse-where new-where))))))
+      ;; Retained calls already have parsed clauses. Compare by identity
+      ;; because lists and vectors can be equal but parse differently.
+      (cond-> (assoc context :rules-deps deps)
+        (not (and (get-in context [:parsed-q :qwhere])
+                  (= (count old-where) (count new-where))
+                  (every? true? (map identical? old-where new-where))))
+        (update :parsed-q assoc :qorig-where new-where
+                :qwhere (dp/parse-where new-where))))))

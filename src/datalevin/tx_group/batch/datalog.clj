@@ -5,6 +5,7 @@
   reads use LMDB; connection values and caches are published after commit."
   (:require
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.constants :as c]
    [datalevin.interface :as i]
    [datalevin.db.tx.common :as txcommon]
@@ -12,7 +13,8 @@
    [datalevin.lmdb :as l]
    [datalevin.storage :as s]
    [datalevin.tx-group.batch :as batch]
-   [datalevin.tx-group.batch.embedded :as embedded])
+   [datalevin.tx-group.batch.embedded :as embedded]
+   [datalevin.util :as u])
   (:import
    [datalevin.db DB TxReport]
    [datalevin.datom Datom]
@@ -166,17 +168,22 @@
           changed?     (some #(not (identical? (i/schema (:store (:before %)))
                                               (i/schema store)))
                              (.values connections))
+          _            (s/publish-batch-opts! store)
           committed-store
           (if changed?
             (s/transfer-after-schema-change store raw)
             (s/transfer store raw))
           committed    (db/transfer current committed-store)]
       (doseq [entry (.entrySet connections)]
-        (let [conn  (.getKey ^java.util.Map$Entry entry)
+        (let [conn   (.getKey ^java.util.Map$Entry entry)
               {:keys [before publications]}
               (.getValue ^java.util.Map$Entry
                          entry)
-              after (db/carry-runtime-opts committed before)]
+              reader (s/batch-reader committed-store (:store before))
+              view   (if (identical? reader committed-store)
+                       committed
+                       (db/transfer committed reader))
+              after  (db/carry-runtime-opts view before)]
           (reset! conn after)
           (doseq [publication publications] (vreset! publication after))))
       (db/adopt-current-db! committed)
@@ -247,7 +254,7 @@
                                             store   (:store current)]
                                         (when (> (long (i/max-tx store))
                                                  (long (:max-tx current)))
-                                          (db/refresh-cache
+                                          (cache/refresh-cache
                                             store
                                             (s/observed-state-sync-ms store)))
                                         (db/invalidate-write-group! store group)
@@ -321,9 +328,8 @@
         same-writer? (identical? (kv/raw-lmdb (.-lmdb store)) native)
         tx-store     (if same-writer?
                        store (s/transfer store lmdb))
-        ;; Option publication can race the earlier queue checks. Transfer owns
-        ;; the options snapshot this writer will use; validate that exact Store
-        ;; before user code or secondary indexing can mutate external state.
+        ;; Validate the writer's actual options, including changes made
+        ;; by earlier members, before invoking user code.
         _            (check-store-isolation! (:batch context) request tx-store)
         tx-db
         (cond-> (cond
@@ -413,8 +419,7 @@
         ;; state for the next inner request. Rebuild from accepted datoms.
         (try (txcommon/restore-preparation! txcommon/*batch-prepare* tx-db)
              (catch Throwable restore-error
-               (when-not (identical? t restore-error)
-                 (.addSuppressed t restore-error))))
+               (u/suppress! t restore-error)))
         (reset! conn before)
         (throw t))
       (finally

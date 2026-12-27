@@ -403,6 +403,7 @@
 (def ^:const default-server-max-unauthenticated-connections 64)
 (def ^:const default-server-authentication-timeout-ms 10000)
 (def ^:const default-server-read-timeout-ms 60000)
+(def ^:const default-server-read-transaction-timeout-ms 60000)
 (def ^:const default-server-write-timeout-ms 60000)
 
 (def ^:const default-connection-pool-size
@@ -737,15 +738,19 @@
              {:option k})
     k))
 
+(defn ^:no-doc validate-wal-shared!
+  "Accept only false for the retired :wal-shared? option."
+  [value]
+  (when-not (false? value)
+    (raise "Shared-WAL mode is no longer supported"
+           {:option :wal-shared? :value value})))
+
 (defn ^:no-doc canonicalize-wal-opts
   [opts]
   (reduce-kv
    (fn [m k v]
      (if (= k :wal-shared?)
-       (if (false? v)
-         m
-         (raise "Shared-WAL mode is no longer supported"
-                {:option k :value v}))
+       (do (validate-wal-shared! v) m)
        (assoc m (canonical-wal-option-key k) v)))
    {}
    (or opts {})))
@@ -787,8 +792,8 @@
   *datalog-async-coalesce-ms* 0)
 
 (def ^{:dynamic true
-       :doc     "Datalog DB starts background sampling or not"}
-  *db-background-sampling?* true)
+       :doc     "Deprecated. Background sampling has been removed."}
+  *db-background-sampling?* false)
 
 (def ^{:dynamic true
        :doc     "Maximum async secondary index jobs processed by each
@@ -820,6 +825,14 @@ Set to 0 to validate every cached read against the server."}
   *remote-db-last-modified-check-interval-ms* 0)
 
 ;; HA control plane (consensus lease)
+
+(def ^:no-doc ha-local-option-keys
+  "Top-level HA options supplied by each node and excluded from storage."
+  #{:ha-node-id :ha-client-credentials :ha-fencing-hook :ha-clock-skew-hook})
+
+(def ^:no-doc ha-local-control-plane-option-keys
+  "Node-local fields within :ha-control-plane, excluded from storage."
+  #{:local-peer-id :raft-dir})
 
 (def ^{:dynamic true
        :doc
@@ -891,6 +904,8 @@ Set to 0 to validate every cached read against the server."}
   *ha-control-plane* nil)
 
 ;; datalog query engine
+
+(def ^:const ^:no-doc legacy-fanout-limit 256)
 
 (def ^{:dynamic true
        :doc
@@ -999,8 +1014,13 @@ must be capable of saving before the planner expands their placement states."}
   hash-join-batched-probes? true)
 
 (def ^{:dynamic true
-       :doc     "Maximum distinct keys considered for a batched hash target."}
+       :doc     "Maximum distinct keys for a batched hash target or a
+                 materialized point lookup filtering a grouped scan."}
   hash-join-max-probe-keys 32768)
+
+(def ^{:dynamic true
+       :doc "Maximum entity IDs in a per-query posting membership set."}
+  posting-membership-limit 262144)
 
 (def ^{:dynamic true
        :doc     "Maximum size of a small runtime SIP domain. In a hash join,
@@ -1012,16 +1032,6 @@ must be capable of saving before the planner expands their placement states."}
        :doc     "Ratio threshold for SIP optimization. SIP is applied when the
                  consumer size is at least the domain size times this ratio."}
   sip-ratio-threshold 5)
-
-(def ^{:dynamic true
-       :doc     "Time interval between sample processing, in seconds "}
-  sample-processing-interval 10)
-
-(def ^{:dynamic true
-       :doc     "Change ratio of an attribute's values, beyond which
-  re-sampling will be done"}
-  sample-change-ratio 0.05)
-
 
 (def ^{:dynamic true
        :doc     "Max milliseconds to wait for a tuple before failing. nil to

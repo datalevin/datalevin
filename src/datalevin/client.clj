@@ -21,6 +21,7 @@
    [datalevin.client.response :as response]
    [datalevin.client.routing :as routing]
    [datalevin.client.session :as session]
+   [datalevin.client.snapshot :as snapshot]
    [datalevin.client.transport :as transport]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
@@ -152,9 +153,7 @@
             (try
               (.close ch)
               (catch Throwable t
-                (when selector
-                  (cr/cleanup-after-failure! t #(.close selector)))
-                (throw t)))
+                (u/close-on-failure t #(when selector (.close selector)))))
             (when selector (.close selector))
             (finally
               (vreset! read-selector nil)
@@ -200,7 +199,7 @@
   (^SocketChannel [host port timeout-ms factories]
    (transport/connect-socket host port timeout-ms *resolve-address* factories)))
 
-(defn- ^:redef new-connection
+(defn- new-connection
   ([host port time-out]
    (new-connection host port time-out time-out))
   ([host port connect-time-out receive-time-out]
@@ -210,11 +209,9 @@
        (->Connection ch (long receive-time-out)
                      (bf/allocate-buffer c/+buffer-size+))
        (catch Throwable t
-         (cr/cleanup-after-failure! t #(try (.close ch)
-                                         (finally
-                                           (connection/clear-wire-options!
-                                             ch))))
-         (throw t))))))
+         (u/close-on-failure
+           t #(try (.close ch)
+                   (finally (connection/clear-wire-options! ch)))))))))
 
 (defn- set-client-id
   [conn client-id wire-options]
@@ -227,24 +224,13 @@
     (set-conn-wire-opts!
       conn (p/negotiate-wire-opts wire-capabilities wire-options))))
 
-(defn- new-registered-connection
-  "Own a new connection until registration succeeds and a pool can adopt it."
-  [host port client-id time-out wire-options]
-  (let [conn (new-connection host port time-out)]
-    (try
-      (set-client-id conn client-id wire-options)
-      conn
-      (catch Throwable t
-        (cr/cleanup-after-failure! t #(close conn))
-        (throw t)))))
-
 (defprotocol ^:no-doc IConnectionPool
   (get-connection [this] "Get a connection from the pool")
   (release-connection [this connection] "Return the connection back to pool")
   (close-pool [this])
   (closed-pool? [this]))
 
-(defn- ^:redef connection-ready?
+(defn- connection-ready?
   "Probe an exclusively borrowed, idle socket without sending a request.
   isOpen only describes the local channel; a peer's FIN can already be waiting.
   An idle connection has no outstanding response, so unexpected bytes also
@@ -262,7 +248,7 @@
 (declare borrow-connection)
 
 (deftype ^:no-doc ConnectionPool [host port client-id pool-size time-out
-                                  wire-options
+                                  wire-options ops
                                   ^objects slots
                                   ^ConcurrentHashMap owners
                                   ^ThreadLocal preferred
@@ -320,18 +306,28 @@
     (.set reference conn))
   conn)
 
+(defn- new-registered-connection
+  "Own a new connection until registration succeeds and a pool can adopt it."
+  [^ConnectionPool pool]
+  (let [connect (:connect (.-ops pool))
+        conn    (connect (.-host pool) (.-port pool) (.-time-out pool))]
+    (try
+      (set-client-id conn (.-client-id pool) (.-wire-options pool))
+      conn
+      (catch Throwable t
+        (u/close-on-failure t #(close conn))))))
+
 (defn- replace-pool-connection
   [^ConnectionPool pool ^ConnectionSlot slot conn]
   (pool/replace-connection!
-    pool conn #'close
-    #(new-registered-connection (.-host pool) (.-port pool) (.-client-id pool)
-                                (.-time-out pool) (.-wire-options pool))
+    pool conn #'close #(new-registered-connection pool)
     (fn [replacement]
       (check-pool-open! pool)
       (install-pool-connection! pool slot replacement))))
 
 (def ^:private pool-ops
-  {:check-open! check-pool-open!
+  {:connect new-connection
+   :check-open! check-pool-open!
    :claim-slot! claim-connection-slot
    :await-slot! await-connection-slot
    :slot-connection (fn [^ConnectionSlot slot]
@@ -346,15 +342,18 @@
                       (when (pos? (.get waiters))
                         (locking waiters (.notify waiters)))))})
 
-(defn- borrow-connection [pool probe?]
-  (pool/borrow! pool probe? pool-ops))
+(defn- borrow-connection [^ConnectionPool pool probe?]
+  (pool/borrow! pool probe? (.-ops pool)))
 
 (defn- connection-pool
   ([host port client-id pool-size time-out]
    (connection-pool host port client-id pool-size time-out
                     (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
-   (->ConnectionPool host port client-id pool-size time-out wire-options
+   (connection-pool host port client-id pool-size time-out wire-options
+                    pool-ops))
+  ([host port client-id pool-size time-out wire-options ops]
+   (->ConnectionPool host port client-id pool-size time-out wire-options ops
                      (into-array ConnectionSlot
                                  (repeatedly pool-size
                                              #(ConnectionSlot.
@@ -368,13 +367,16 @@
    (new-connectionpool host port client-id pool-size time-out
                        (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
+   (new-connectionpool host port client-id pool-size time-out wire-options
+                       pool-ops))
+  ([host port client-id pool-size time-out wire-options ops]
    (assert (> ^long pool-size 0)
            "Number of connections must be greater than zero")
    (let [^ConnectionPool pool (connection-pool host port client-id pool-size
-                                               time-out wire-options)]
+                                               time-out wire-options ops)]
      (pool/populate!
        pool (.-slots pool)
-       #(new-registered-connection host port client-id time-out wire-options)
+       #(new-registered-connection pool)
        install-pool-connection! #'close-pool))))
 
 (deftype ^:no-doc ClientState [^AtomicReference readers
@@ -419,10 +421,7 @@
     (if (instance? IClientInternals client)
       (.clientState ^IClientInternals client)
       (locking fallback-client-states
-        (or (.get fallback-client-states client)
-            (let [state (new-client-state)]
-              (.put fallback-client-states client state)
-              state))))))
+        (u/get-or-put! fallback-client-states client (new-client-state))))))
 
 (defn- native-reader-cache ^ConcurrentHashMap
   [client]
@@ -461,15 +460,6 @@
 (defmacro ^:private with-cache-invalidation
   [client req & body]
   `(call-with-cache-invalidation ~client ~req (fn [] ~@body)))
-
-(def ^:private ^java.util.Map ha-retry-clients
-  routing/ha-retry-clients)
-
-(def ^:private ^java.util.Map ha-known-db-endpoints
-  routing/ha-known-db-endpoints)
-
-(def ^:private ^java.util.Map ha-retry-open-targets
-  routing/ha-retry-open-targets)
 
 (defonce ^:private ^java.util.Map ha-retry-disabled-clients
   (Collections/synchronizedMap (WeakHashMap.)))
@@ -586,11 +576,31 @@
       (raise "Unable to copy in:" e
                {:req req :count (count data)}))))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private reject-unsafe-transport-replay!
-  ha/reject-unsafe-transport-replay!)
-
 (declare exchange-ops)
+
+(defn- snapshot-exchange!
+  "Never reopen, replay or switch endpoints after borrowing the reader."
+  [{:keys [connection db-name]} req]
+  (try
+    (let [{:keys [type] :as reply} (send-n-receive connection req)]
+      (cr/response! req reply)
+      (case type
+        :copy-out-response (copy-out connection req reply)
+        (:command-complete :error-response) reply
+        (raise "Remote read session ended" {:type type})))
+    (catch Throwable t
+      (cr/cleanup-after-failure! t #(close connection))
+      (cr/rethrow-interrupted! t)
+      (when (or (instance? Error t) (nv/decoding-error? t)) (throw t))
+      (throw (ex-info "Remote read snapshot lost"
+                      {:error :transaction/snapshot-lost
+                       :db-name db-name :retryable? false} t)))))
+
+(defn- check-unreserved-request! [req]
+  ;; Returning a socket with a live reader would pin the next borrower's reads.
+  (when (= :open-read-transaction (:type req))
+    (raise "Use with-read-transaction to reserve a reader"
+           {:error :transaction/invalid-open})))
 
 (deftype ^:no-doc Client [username password host port pool-size time-out
                           ^:volatile-mutable ^UUID id
@@ -624,7 +634,12 @@
   (disposeClient [client] (disconnect-client! client false))
 
   (requestBound [client req]
-    (session/request-bound! client req host port exchange-ops))
+    (check-unreserved-request! req)
+    (let [scope (snapshot/current client (ha/request-db-name req))]
+      (snapshot/check-request! scope (:type req) (:writing? req))
+      (if (:connection scope)
+        (snapshot-exchange! scope req)
+        (session/request-bound! client req host port exchange-ops))))
 
   IClient
   (request
@@ -640,6 +655,9 @@
 
   (copy-in
     [client req data batch-size]
+    (check-unreserved-request! req)
+    (when (snapshot/current client (ha/request-db-name req))
+      (snapshot/read-only!))
     (with-cache-invalidation client req
       (call-with-request
         client req
@@ -678,11 +696,10 @@
     (try
       (initialize! (vreset! client (make-client)))
       (catch Throwable t
-        (cr/cleanup-after-failure!
+        (u/close-on-failure
           t #(if-let [client @client]
                (.disposeClient ^IClientInternals client)
-               (close-pool pool)))
-        (throw t)))))
+               (close-pool pool)))))))
 
 (defn- open-replacement-pool!
   [^Client client observed-pool]
@@ -752,7 +769,7 @@
                                 {:error              :client/closed
                                  :termination-reason :client-disconnected})))
             (.notifyAll ^Object client)
-            [(get-pool client) (.remove ha-retry-clients client)
+            [(get-pool client) (.remove routing/ha-retry-clients client)
              (vec (mapcat #(get-in % [:transport-owner :resources])
                           attempts))]))]
     (cr/with-local-budget budget
@@ -770,7 +787,7 @@
                       (disconnect child)))
                  (when owned (.values ^ConcurrentHashMap owned)))
             [(fn []
-               (.remove ha-retry-open-targets client)
+               (.remove routing/ha-retry-open-targets client)
                (.remove ha-write-retry-settings client)
                (.set ^AtomicReference (.-readers state) nil)
                ;; Derived clients share this map with other live clients.
@@ -780,14 +797,11 @@
                (.remove ha-retry-disabled-clients client)
                (.set ^AtomicReference (.-endpoint state) nil)
                (.clear ^ConcurrentHashMap (.-read-endpoints state))
-               (.remove ha-known-db-endpoints client))]))))))
-
-(def ^:private normalize-ha-write-retry-settings
-  ha/normalize-ha-write-retry-settings)
+               (.remove routing/ha-known-db-endpoints client))]))))))
 
 (defn- set-client-ha-write-retry-settings!
   [client time-out opts]
-  (let [settings (normalize-ha-write-retry-settings time-out opts)]
+  (let [settings (ha/normalize-ha-write-retry-settings time-out opts)]
     (.put ha-write-retry-settings client settings)
     (.set ^AtomicReference (.-retry-settings (client-state client)) settings))
   client)
@@ -796,7 +810,7 @@
   [client]
   (if (instance? Client client)
     (or (.get ^AtomicReference (.-retry-settings (client-state client)))
-        (normalize-ha-write-retry-settings (.-time-out ^Client client) nil))
+        (ha/normalize-ha-write-retry-settings (.-time-out ^Client client) nil))
     (.get ha-write-retry-settings client)))
 
 (defn ^:no-doc request-budget
@@ -811,6 +825,9 @@
   "Share one budget and mutation outcome across routing and nested opens. HA's
   extra allowance is allocated once, and activated only when HA retry begins."
   [client req f]
+  ;; Reject writes before mutation retry or copy-in can select a new client.
+  (snapshot/check-request! (snapshot/current client (ha/request-db-name req))
+                           (:type req) (:writing? req))
   (with-request client req (f)))
 
 (defn- renew-client-session!
@@ -838,7 +855,6 @@
    :admin-support-for-pool? #'admin-support-for-pool?
    :ensure-admin-support! #'ensure-admin-support!})
 
-
 (def ^:dynamic *ha-read-min-tx*
   "Minimum datalog tx a remote HA read must observe."
   nil)
@@ -846,7 +862,6 @@
 (declare read-preferred-ha-endpoint
          set-preferred-ha-endpoint!
          clear-preferred-ha-endpoint!
-         cached-retry-client
          retry-client-disconnected?
          evict-retry-client!)
 
@@ -879,15 +894,9 @@
     (and client
          (.get ha-retry-disabled-clients client))))
 
-(def ^:private raise-normal-request-error response/raise-request-error)
-
 (defn- preferred-ha-read-endpoint-cache
   ^ConcurrentHashMap [client]
   (.-read-endpoints (client-state client)))
-
-(def ^:private known-ha-db-endpoints routing/known-ha-db-endpoints)
-(def ^:private cache-known-ha-db-endpoints!
-  routing/cache-known-ha-db-endpoints!)
 
 (defn- read-preferred-ha-read-endpoint
   [client db-name]
@@ -921,11 +930,6 @@
   (or (read-preferred-ha-read-endpoint client db-name)
       (read-preferred-ha-endpoint client)))
 
-;; The sibling client tests exercise this policy directly.
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private next-ha-write-retry-round-delay-ms
-  ha/next-ha-write-retry-round-delay-ms)
-
 (defn ^:no-doc sync-ha-routing!
   "Internal routing API: copy the preferred write endpoint from source-client
   to target-client, clearing stale routing when source has none. Returns
@@ -944,7 +948,7 @@
   session."
   [client]
   (if-let [endpoint (read-preferred-ha-endpoint client)]
-    (if-let [retry-client (cached-retry-client client endpoint)]
+    (if-let [retry-client (routing/cached-retry-client client endpoint)]
       (if (retry-client-disconnected? retry-client)
         (do
           (evict-retry-client! client endpoint disconnect)
@@ -967,7 +971,7 @@
        :wire-options (pool-wire-options (get-pool client))}
       (client-ha-write-retry-settings client))))
 
-(defn- ^:redef client-retry-context
+(defn- client-retry-context
   [client]
   (when-not (ha-write-retry-disabled? client)
     (client-routing-context client)))
@@ -1016,9 +1020,6 @@
         (inherit-index-options! (:client retry-context))
         (set-client-ha-write-retry-settings! time-out retry-context))))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private request-db-type ha/request-db-type)
-
 (defn- check-retry-parent-open!
   [client]
   (when (and (instance? Client client)
@@ -1029,12 +1030,10 @@
             :error              :client/closed
             :termination-reason :client-disconnected})))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- retry-client-cache
+(defn ^:no-doc retry-client-cache
+  "Return or create the retry cache for an open parent client."
   ^ConcurrentHashMap [client]
   (routing/retry-client-cache client check-retry-parent-open!))
-
-(def ^:private cached-retry-client routing/cached-retry-client)
 
 (defn- retry-client-timeout-mismatch?
   [retry-client retry-context]
@@ -1052,8 +1051,8 @@
              (not= expected-retry-timeout-ms
                    (long (:ha-write-retry-timeout-ms settings)))))))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- cache-retry-client!
+(defn ^:no-doc cache-retry-client!
+  "Cache a retry client for an endpoint while the parent is open."
   [client endpoint retry-client]
   (routing/cache-retry-client!
     client endpoint retry-client check-retry-parent-open!))
@@ -1075,8 +1074,8 @@
   (routing/evict-retry-client! client endpoint disconnect-fn
                                dispose-retry-client!))
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- disconnect-retry-clients!
+(defn ^:no-doc disconnect-retry-clients!
+  "Detach the retry cache and disconnect its clients."
   [client disconnect-fn]
   (routing/disconnect-retry-clients! client disconnect-fn
                                      dispose-retry-client!))
@@ -1093,8 +1092,8 @@
    :retry-client-timeout-mismatch? retry-client-timeout-mismatch?
    :dispose-client! dispose-retry-client!})
 
-#_{:clj-kondo/ignore [:unused-private-var]}
-(defn- prepare-retry-client
+(defn ^:no-doc prepare-retry-client
+  "Reuse or create an endpoint client for a retry within the request budget."
   [req retry-context host port disconnect-fn new-client-fn]
   (routing/prepare-retry-client
     req retry-context host port disconnect-fn new-client-fn retry-client-ops))
@@ -1118,14 +1117,14 @@
                                     request-fn disconnect-fn new-client-fn))
      on-success-endpoint!)))
 
-(defn- ^:redef try-preferred-ha-write-request*
+(defn- try-preferred-ha-write-request*
   [client req retry-context request-fn disconnect-fn new-client-fn retry-fn]
   (routing/try-preferred-write
     client req retry-context request-fn disconnect-fn new-client-fn retry-fn
     preferred-ha-endpoint attempt-ha-endpoint-request
     set-preferred-ha-endpoint! clear-preferred-ha-endpoint!))
 
-(defn ^:no-doc ^:redef retry-ha-write-request
+(defn ^:no-doc retry-ha-write-request
   "Internal retry API: handle a failed write using the client's HA settings.
   Returns the successful result and remembers its endpoint. Raises a normal
   request error if the rejection is not retryable, retries are disabled, or the
@@ -1143,41 +1142,25 @@
       req message err-data retry-context request-fn disconnect
       #'new-client-for-endpoint
       #(#'set-preferred-ha-endpoint! client %))
-     (raise-normal-request-error req message err-data nil))))
+     (response/raise-request-error req message err-data nil))))
 
 (defn ^:no-doc retry-ha-transport-failure
   "Internal retry API for replay-safe remote writes after a transport failure.
   The caller must establish replay safety (for example, a client operation ID).
-  request-fn takes [client request] and returns a wire response. Starts with
-  known
-  endpoints other than the failed client's endpoint, returning a
-  command-complete
-  response with transaction metadata, or nil when no retry is available. Native
-  decoding errors, indeterminate writes, and exhausted retries propagate."
+  request-fn takes [client request] and returns a wire response. Tries known
+  endpoints other than the failed client's endpoint. Returns a command-complete
+  response with transaction metadata, or nil when no retry is available.
+  Decoding errors, indeterminate writes, and exhausted retries propagate."
   [client req request-fn known-endpoints throwable]
   (when (or (nv/decoding-error? throwable) (ha/write-indeterminate? throwable))
     (throw throwable))
   (when-let [retry-context (client-retry-context client)]
-    (let [self-endpoint   (ha/endpoint-key (:host retry-context)
-                                        (:port retry-context))
-          retry-endpoints (->> known-endpoints
-                               (remove #(= self-endpoint %))
-                               vec)]
-      (when (seq retry-endpoints)
-        (let [retry-result
-              (#'retry-ha-write-request*
-                req
-                (or (ex-message throwable)
-                    "HA write target became unavailable")
-                {:error              :ha/write-rejected
-                 :reason             :endpoint-unreachable
-                 :retryable?         true
-                 :ha-retry-endpoints retry-endpoints}
-                retry-context request-fn disconnect #'new-client-for-endpoint
-                #(#'set-preferred-ha-endpoint! client %))]
-          (cond-> {:type :command-complete :result retry-result}
-            (map? retry-result)
-            (merge (select-keys retry-result [:db-info :new-attributes]))))))))
+    (routing/retry-transport-failure
+      retry-context known-endpoints throwable
+      (fn [message err-data]
+        (retry-ha-write-request*
+          req message err-data retry-context request-fn disconnect
+          new-client-for-endpoint #(set-preferred-ha-endpoint! client %))))))
 
 (declare routing-ops)
 
@@ -1200,12 +1183,10 @@
   [client req message routing-context known-endpoints
    request-fn disconnect-fn new-client-fn]
   (when-let [db-name (ha/request-db-name req)]
-    (let [self-endpoint   (ha/endpoint-key (:host routing-context)
-                                        (:port routing-context))
-          retry-endpoints (->> (or known-endpoints
-                                   (known-ha-db-endpoints client db-name))
-                               (remove #(= self-endpoint %))
-                               vec)]
+    (let [endpoints       (or known-endpoints
+                              (routing/known-ha-db-endpoints client db-name))
+          retry-endpoints
+          (routing/other-endpoints routing-context endpoints)]
       (when (seq retry-endpoints)
         (retry-ha-write-request*
           req
@@ -1231,36 +1212,108 @@
       new-client-for-endpoint)))
 
 (defn- retry-ha-read-reject
-  [client req message err-data]
-  (when-let [db-name (ha/request-db-name req)]
-    (when-let [routing-context (client-routing-context client)]
-      (retry-ha-write-request*
-        req
-        message
-        err-data
-        routing-context
-        request
-        disconnect
-        new-client-for-endpoint
-        #(set-preferred-ha-read-endpoint! client db-name %)))))
+  ([client req message err-data]
+   (retry-ha-read-reject client req message err-data request))
+  ([client req message err-data send!]
+   (when-let [db-name (ha/request-db-name req)]
+     (when-let [routing-context (client-routing-context client)]
+       (retry-ha-write-request*
+         req message err-data routing-context send! disconnect
+         new-client-for-endpoint
+         #(set-preferred-ha-read-endpoint! client db-name %))))))
 
 (def ^:private routing-ops
   {:request #'request
    :disconnect #'disconnect
    :client-routing-context client-routing-context
-   :client-retry-context #'client-retry-context
+   :client-retry-context client-retry-context
    :preferred-ha-read-endpoint preferred-ha-read-endpoint
    :read-preferred-ha-endpoint read-preferred-ha-endpoint
    :clear-preferred-ha-endpoint! clear-preferred-ha-endpoint!
    :try-preferred-ha-read-request* try-preferred-ha-read-request*
-   :try-preferred-ha-write-request* #'try-preferred-ha-write-request*
+   :try-preferred-ha-write-request* try-preferred-ha-write-request*
    :new-client-for-endpoint #'new-client-for-endpoint
    :attempt-ha-endpoint-request attempt-ha-endpoint-request
-   :cache-known-ha-db-endpoints! cache-known-ha-db-endpoints!
-   :known-ha-db-endpoints known-ha-db-endpoints
-   :retry-ha-write-request #'retry-ha-write-request
+   :cache-known-ha-db-endpoints! routing/cache-known-ha-db-endpoints!
+   :known-ha-db-endpoints routing/known-ha-db-endpoints
+   :retry-ha-write-request retry-ha-write-request
    :retry-ha-read-reject retry-ha-read-reject
    :retry-ha-read-request retry-ha-read-request})
+
+(defn- checked-result [req {:keys [type result message err-data]}]
+  (if (= type :command-complete)
+    result
+    (response/raise-request-error req message err-data nil)))
+
+(defn- reserve-reader! [^Client client req]
+  (session/request-bound! client req (.-host client) (.-port client)
+                          (assoc exchange-ops :reserve-reader? true)))
+
+(defn- open-snapshot! [client db-name db-type floor min-lsn]
+  ;; Session recovery and HA routing end before the callback starts.
+  (let [req (cond-> {:type :open-read-transaction :args [db-name]
+                     :db-type db-type :writing? false}
+              floor (assoc :ha-read-min-tx floor)
+              min-lsn (assoc :ha-min-lsn min-lsn))]
+    (with-request client req
+      (if min-lsn
+        (checked-result req (reserve-reader! client req))
+        (let [preferred
+              (when (preferred-ha-read-endpoint client db-name)
+                (try-preferred-ha-read-request*
+                  client req (client-routing-context client)
+                  reserve-reader! disconnect new-client-for-endpoint))]
+          (if (:handled? preferred)
+            (:result preferred)
+            (let [{:keys [message err-data] :as reply}
+                  (reserve-reader! client req)]
+              (or (when (ha/retryable-ha-read-reject? err-data)
+                    (retry-ha-read-reject client req message err-data
+                                          reserve-reader!))
+                  (checked-result req reply)))))))))
+
+(defn- close-snapshot! [{:keys [client db-name] :as scope}]
+  (let [req {:type :close-read-transaction :args [db-name] :writing? false}]
+    (with-request client req
+      (cr/check! :request)
+      (checked-result req (snapshot-exchange! scope req)))))
+
+(defn- run-snapshot! [{:keys [pool connection] :as scope} f]
+  (let [failure (volatile! nil)]
+    (try
+      (snapshot/with-scope scope f)
+      (catch Throwable t
+        (vreset! failure t)
+        (throw t))
+      (finally
+        (try
+          (close-snapshot! scope)
+          (catch Throwable t
+            ;; Never return an unconfirmed reader to the pool.
+            (cr/cleanup-after-failure! t #(close connection))
+            (if-let [primary @failure]
+              (u/suppress! primary t)
+              (throw t)))
+          (finally (release-connection pool connection)))))))
+
+(defn ^:no-doc with-read-transaction
+  ([client db-name db-type writing? floor f]
+   (with-read-transaction client db-name db-type writing? floor nil f))
+  ([client db-name db-type writing? floor min-lsn f]
+   (let [active (snapshot/current client db-name)
+         scope  {:client client :db-name db-name}]
+     (when (and min-lsn
+                (or active writing?)
+                (< (long (or (:ha-snapshot-lsn active) 0)) (long min-lsn)))
+       (raise "The active transaction cannot satisfy this LSN floor"
+              {:error :ha/read-rejected :reason :read-lsn-not-satisfied}))
+     (cond
+       active (snapshot/with-scope active f)
+       ;; A writer already owns a session and includes staged changes.
+       writing? (snapshot/with-scope scope f)
+       :else
+       (let [reader (open-snapshot! client db-name db-type floor min-lsn)]
+         (run-snapshot! (merge scope reader) f))))))
 
 (defn- normal-request-impl
   [client call args writing? prepared-request]
@@ -1273,7 +1326,10 @@
   ([client call args writing? prepared-request]
    (with-request client {:type call :args args :writing? writing?}
      (cr/check! :request)
-     (let [cache   (when (and
+     (let [scope   (snapshot/current client (first args))
+           _       (snapshot/check-request! scope call writing?)
+           cache   (when (and
+                           (nil? scope)
                            (not writing?)
                            (read-cache/cacheable-call? call args)
                            ;; Receiver bindings can change without storage
@@ -1282,14 +1338,21 @@
                      (request-read-cache client (first args)))
            execute #(normal-request-impl client call args writing?
                                          prepared-request)]
-       (if (and cache
-                (not (disconnected? client)))
+       (cond
+         (:connection scope)
+         (let [req (cond-> {:type call :args args :writing? false}
+                     prepared-request
+                     (with-meta (.-metadata ^Request prepared-request)))]
+           (checked-result req (request client req)))
+
+         (and cache
+              (not (disconnected? client)))
          (read-cache/read-result
            cache [call args] c/*remote-db-last-modified-check-interval-ms*
            #(normal-request-impl client :kv-read-cache-token [(first args)]
                                  false nil)
            execute)
-         (execute))))))
+         :else (execute))))))
 
 (defn ^:no-doc normal-prepared-request
   "Use normal routing and replay rules with connection-local preparation."
@@ -1332,8 +1395,8 @@
       (.clear ^ConcurrentHashMap (.-read-endpoints state))
       (.set ^AtomicReference (.-retry-settings state) nil)
       (.set ^AtomicReference (.-endpoint state) nil)))
-  (doseq [^Map m [fallback-client-states ha-retry-clients
-                  ha-known-db-endpoints ha-retry-open-targets
+  (doseq [^Map m [fallback-client-states routing/ha-retry-clients
+                  routing/ha-known-db-endpoints routing/ha-retry-open-targets
                   ha-retry-disabled-clients ha-write-retry-settings
                   index-open-options]]
     (.clear m))
@@ -1449,7 +1512,7 @@
                                 (if (= db-type "index")
                                   :new-vector-index :new-search-engine)
                                 [db-name opts]))
-     (cache-known-ha-db-endpoints!
+     (routing/cache-known-ha-db-endpoints!
        client db-name
        (concat
          (or (map :endpoint (:ha-members opts)) [])
@@ -1664,7 +1727,7 @@
    (let [session                                (admin-session client)
          {:keys [type message result err-data]} (request client req)]
      (if (= type :error-response)
-       (raise-normal-request-error req message err-data nil)
+       (response/raise-request-error req message err-data nil)
        (do
          (when (= :admin-status (:type req))
            (remember-admin-support! client session result))

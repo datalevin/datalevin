@@ -36,10 +36,8 @@
 (defn- normalize-attr-set
   [x field]
   (cond
-    (nil? x)        nil
-    (set? x)        (into #{} (map #(request/require-keyword % field)) x)
-    (sequential? x) (into #{} (map #(request/require-keyword % field)) x)
-    (instance? java.util.Collection x)
+    (nil? x) nil
+    (or (set? x) (sequential? x) (instance? java.util.Collection x))
     (into #{} (map #(request/require-keyword % field)) x)
     :else
     (raise (str field " must be a collection of attributes.")

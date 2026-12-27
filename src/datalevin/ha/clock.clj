@@ -13,7 +13,6 @@
    [clojure.string :as s]
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
-   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [java.util.concurrent Callable ExecutorService Future]))
@@ -39,47 +38,11 @@
              "Clock skew hook output must be an integer millisecond value"
            :output  output})))))
 
-(defn- run-command-with-timeout
-  [cmd env timeout-ms]
-  (try
-    (let [process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))
-          env-map         (.environment process-builder)
-          _               (doseq [[k v] env]
-                            (.put env-map (str k) (str v)))
-          _               (.redirectErrorStream process-builder true)
-          process         (.start process-builder)
-          finished?       (.waitFor process
-                              (long timeout-ms)
-                              java.util.concurrent.TimeUnit/MILLISECONDS)]
-      (if finished?
-        (let [exit   (.exitValue process)
-              output (try
-                       (slurp (.getInputStream process) :encoding "UTF-8")
-                       (catch Exception _
-                         ""))]
-          {:ok?    (zero? exit)
-           :exit   exit
-           :output output})
-        (do
-          (.destroy process)
-          (when-not (.waitFor process
-                              200
-                              java.util.concurrent.TimeUnit/MILLISECONDS)
-            (.destroyForcibly process))
-          {:ok?        false
-           :reason     :timeout
-           :timeout-ms timeout-ms})))
-    (catch Exception e
-      {:ok?     false
-       :reason  :exception
-       :message (ex-message e)})))
-
 (defn run-ha-clock-skew-hook
   [db-name m]
   (let [budget-ms (long (or (:ha-clock-skew-budget-ms m)
                             c/*ha-clock-skew-budget-ms*))
-        {:keys [cmd timeout-ms retries retry-delay-ms]}
-        (:ha-clock-skew-hook m)]
+        {:keys [cmd] :as hook} (:ha-clock-skew-hook m)]
     (if-not (and (vector? cmd)
                  (seq cmd))
       {:ok?       true
@@ -93,36 +56,16 @@
              "DTLV_HA_ENDPOINT"
              (str (or (:ha-local-endpoint m) ""))
              "DTLV_CLOCK_SKEW_BUDGET_MS" (str budget-ms)}
-            max-attempts   (inc (long (or retries 0)))
-            timeout-ms     (long (or timeout-ms 3000))
-            retry-delay-ms (long (or retry-delay-ms 1000))]
-        (loop [attempt 1]
-          (let [result  (run-command-with-timeout cmd env timeout-ms)
-                parsed  (if (:ok? result)
-                          (merge result
-                                 (parse-ha-clock-skew-output
-                                   (:output result)))
-                          result)
-                paused? (if (:ok? parsed)
-                          (> (long (or (:clock-skew-ms parsed) 0))
-                             budget-ms)
-                          true)]
-            (if (:ok? parsed)
-              (assoc parsed
-                     :attempt attempt
-                     :budget-ms budget-ms
-                     :paused? paused?
-                     :reason (if paused?
-                               :clock-skew-budget-breached
-                               :clock-skew-within-budget))
-              (if (< attempt max-attempts)
-                (do
-                  (Thread/sleep retry-delay-ms)
-                  (recur (u/long-inc attempt)))
-                (assoc parsed
-                       :attempt attempt
-                       :budget-ms budget-ms
-                       :paused? true)))))))))
+            result (hu/run-hook hook env parse-ha-clock-skew-output)]
+        (if (:ok? result)
+          (let [paused? (> (long (:clock-skew-ms result)) budget-ms)]
+            (assoc result
+                   :budget-ms budget-ms
+                   :paused? paused?
+                   :reason (if paused?
+                             :clock-skew-budget-breached
+                             :clock-skew-within-budget)))
+          (assoc result :budget-ms budget-ms :paused? true))))))
 
 (defn ha-clock-skew-hook-configured?
   [m]

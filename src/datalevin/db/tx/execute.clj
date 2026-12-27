@@ -17,7 +17,8 @@
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.datom :as d :refer [datom]]
-   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.compile.blind :as blind]
+   [datalevin.db.tx.compile.scalar :as scalar]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.prepare :as txprep]
    [datalevin.db.tx.plan :as plan]
@@ -38,8 +39,7 @@
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
-   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-   [java.util Arrays HashSet List]))
+   [java.util Arrays HashSet List SortedSet]))
 
 (defn- select-scalar-rows
   [store ids ^ScalarEntityRead layout]
@@ -64,7 +64,7 @@
                       values))
                   nil names))))
     (when (txcommon/resolver-index-active? db)
-      (let [^TreeSortedSet index (:eavt db)]
+      (let [^SortedSet index (:eavt db)]
         (when-not (.isEmpty index)
           (fn [eid names]
             (when-not (.isEmpty (.subSet index (datom eid nil nil c/tx0)
@@ -645,7 +645,7 @@
   "Require distinct normalized unique AVs before probing the current view."
   ([db avs] (blind-unique-values-absent? db avs nil))
   ([db avs proof]
-   (and (compile/blind-unique-avs-distinct? avs proof)
+   (and (blind/blind-unique-avs-distinct? avs proof)
         (nil? (first-blind-owner db avs)))))
 
 (defn- append-blind-identity-upsert!
@@ -722,7 +722,7 @@
                       (when (.-stored? owner)
                         (if layouts
                           (nth layouts (mod i (count layouts)))
-                          (compile/blind-projection-attrs
+                          (blind/blind-projection-attrs
                             (.get entities i) (.-attr owner))))]
                   (recur (inc i) (if layout (assoc! out eid layout) out)))
                 (persistent! out)))]
@@ -732,7 +732,7 @@
                   (reduce-projected-rows
                     (projection-reader db) entity-layouts
                     (if layouts layout-attributes identity)
-                    (if layouts identity #(compile/prepare-scalar-entity-read
+                    (if layouts identity #(scalar/prepare-scalar-entity-read
                                            store-schema %))
                     (fn [out eid _ row] (assoc! out eid (or row {})))
                     (transient {})))]
@@ -836,7 +836,7 @@
   [db entities ^List identity-avs store-schema proof ^BlindOwnerHit first-owner
    ^FastList resolutions]
   (let [n         (count entities)
-        seen-avs  (when-not (compile/proven-unique-avs? identity-avs proof)
+        seen-avs  (when-not (blind/proven-unique-avs? identity-avs proof)
                     (QueryKey$EquivSet.))
         ;; Only immutable, row-aligned AVs can reuse the absence scan.
         hit-row   (if (and first-owner
@@ -856,7 +856,7 @@
         (when-let [[a v :as av]
                    (if identity-avs
                      (.get identity-avs i)
-                     (compile/blind-identity-upsert-av
+                     (blind/blind-identity-upsert-av
                        store-schema (.get ^FastList entities i)))]
           (when (or (nil? seen-avs)
                     (.add seen-avs (plan/unique-av-key av)))
@@ -939,13 +939,12 @@
   (let [db           (:db-after initial-report)
         entry        (assoc (first (:entries prepared)) 0 e)
         [_ attr ops] entry
-        tx-id        (inc (long (:max-tx db)))
-        base-report  (txcommon/stamped-report initial-report db tx-id [])]
+        tx-id        (inc (long (:max-tx db)))]
     (if (empty? ops)
-      base-report
+      (txcommon/stamped-report initial-report db tx-id [])
       (let [add      (prepare-patch-addition
                        (:ctx prepared) entry old-doc tx-id (:store db))
-            db-after (cond-> (:db-after base-report)
+            db-after (cond-> db
                        (nil? old-doc)
                        (assoc :max-eid
                               (max (long (:max-eid db)) (long e))))
@@ -955,7 +954,8 @@
               (= (idx/logical-value old-doc)
                  (.-v ^Datom add)) []
               :else                [(idx/retraction e attr old-doc tx-id) add])]
-        (assoc base-report :db-after db-after :tx-data tx-data)))))
+        ;; Stamp the final datoms: an unchanged document is a no-op.
+        (txcommon/stamped-report initial-report db-after tx-id tx-data)))))
 
 (defn execute-patch-region
   "Execute a single-document patch plan under the current writer. Empty patches
@@ -973,8 +973,8 @@
   "Clear request-owned resolver overlays outside collected preparation."
   [db]
   (when-not txcommon/*batch-prepare*
-    (.clear ^TreeSortedSet (:eavt db))
-    (.clear ^TreeSortedSet (:avet db)))
+    (.clear ^SortedSet (:eavt db))
+    (.clear ^SortedSet (:avet db)))
   db)
 
 (defn staged-resolver-trace?

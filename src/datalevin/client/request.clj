@@ -10,7 +10,8 @@
 (ns ^:no-doc datalevin.client.request
   "A caller-owned budget shared by transport, restoration, and HA attempts."
   (:require
-   [datalevin.command :as cmd])
+   [datalevin.command :as cmd]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
    [java.util Set]
@@ -29,8 +30,7 @@
   (try
     (cleanup)
     (catch Throwable cleanup-error
-      (when-not (identical? failure cleanup-error)
-        (.addSuppressed failure cleanup-error)))))
+      (u/suppress! failure cleanup-error))))
 
 (defn untrack-transport!
   "Forget a closed provisional socket or selector in each enclosing recovery."
@@ -221,11 +221,20 @@
          (= (or (:db-name request) (nth (:args request) 0 nil))
             (or (:db-name message) (nth (:args message) 0 nil))))))
 
+(defn- mutation? [{:keys [type]}]
+  ;; Snapshot controls cannot be replayed on another connection, but losing
+  ;; their response never leaves a database write in doubt.
+  (and (not (cmd/read-only? type))
+       (not (#{:open-read-transaction :close-read-transaction} type))))
+
 (defn sending!
   []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
-      (when (and (not (cmd/read-only? (:type message)))
+      ;; Copy-in batches are sequences. The opening request already tracks
+      ;; the write until the final response.
+      (when (and (instance? java.util.Map message)
+                 (mutation? message)
                  (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 
@@ -254,7 +263,7 @@
   progress. Conservatively retain uncertainty when their exchange fails."
   [request]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request)))
+    (when (and (mutation? request)
                (original? b request)
                (not (.get ^AtomicBoolean (.-tracked? b))))
       (.set ^AtomicBoolean (.-uncertain? b) true)))
@@ -263,7 +272,7 @@
 (defn response!
   [request response]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request)))
+    (when (and (mutation? request)
                (original? b request))
       (when-not (#{:copy-in-response :copy-out-response} (:type response))
         (.set ^AtomicBoolean (.-sent? b) false))

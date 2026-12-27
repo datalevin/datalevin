@@ -1,7 +1,6 @@
 ;; Separate-process receiver for the Python and JavaScript wire tests. These
 ;; bindings deliberately have no access to either client's classes or codec IDs.
-(require '[datalevin.server :as srv]
-         '[datalevin.udf :as udf]
+(require '[datalevin.udf :as udf]
          '[jsonista.core :as json])
 
 (let [registry (udf/create-registry)]
@@ -22,5 +21,4 @@
       (udf/register! registry (descriptor :deserializer :native/decode)
                      #(datalevin.NativeValue. "separate-server" type-name %
                                               equality))))
-  (alter-var-root #'srv/*server-runtime-opts-fn*
-                  (constantly (fn [_ _ _ _] {:udf-registry registry}))))
+  (fn [_ _ _ _] {:udf-registry registry}))

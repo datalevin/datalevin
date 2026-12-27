@@ -26,7 +26,10 @@
    [datalevin.query.resolve :as resolve]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.arithmetic :as arithmetic]
+   [datalevin.query.source.common
+    :refer [canonical canonical-columns input-seeds schedule-operations]]
    [datalevin.query.source.collection :as collection]
+   [datalevin.query.source.contract :refer [by-variable]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.cursor :as cursor]
    [datalevin.query.source.context :as context]
@@ -51,21 +54,18 @@
    [datalevin.query.source.session :as session]
    [datalevin.query.source.semijoin :as semijoin]
    [datalevin.query.source.site-join :as site-join]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
    [datalevin.relation :as relation]
    [datalevin.rules :as rules]
    [datalevin.spill :as spill]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser Constant DefaultSrc FindColl FindRel FindScalar FindTuple
     Function Not Pattern Predicate RuleExpr SrcVar Variable]
    [datalevin.utl QueryKey QueryKey$KeySet]
    [java.util AbstractList List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :execution)))
-
-(defn- unsupported! [] (fail! :query-source/unsupported :planning))
 
 (defn- fail-program!
   [runtime compilation error]
@@ -75,19 +75,9 @@
                 error)]
     (control/cancel!
       (:control runtime) (control/reason (ex-data error)))
-    (try
-      ((:close compilation))
-      (catch Throwable secondary
-        (.addSuppressed ^Throwable error secondary)))
-    (throw error)))
-
-(defn- columns-map [columns] (into {} (map (juxt :variable identity)) columns))
+    (u/close-on-failure error (:close compilation))))
 
 (defn- child-id [branch] (if (map? branch) (:region-id branch) branch))
-
-(defn- canonical
-  [variables check!]
-  (vec (sort #(access/compare-keys %1 %2 check!) variables)))
 
 (defn- column [v t nullable?] {:variable v :type t :nullable? nullable?})
 
@@ -117,8 +107,6 @@
       (fail! :query-source/limit :reserve
              {:category :retained-bytes :maximum maximum :attempted attempted}))
     (control/reserve! ctl {:retained-bytes bytes})))
-
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
 
 (defn- containers!
   [runtime ^long rows ^long width]
@@ -153,7 +141,7 @@
   (join/hash-join-bounded left right
                           {:check!   check!
                            :reserve! #(reserve! runtime %1 %2)
-                           :retain!  #(retain! runtime %)
+                           :retain!  #(rt/retain! runtime %)
                            :release! control/release!}))
 
 (defrecord ^:private StepFactory [in cols build]
@@ -185,9 +173,11 @@
   (let [variables (mapv :variable (:columns spec))]
     (->StepFactory (set (map :variable (:requires spec))) variables
       (fn [input-cols]
-        (let [_         (retain! runtime (containers! runtime 0
-                                                      (+ (count input-cols)
-                                                         (count (:args node)))))
+        (let [_         (rt/retain!
+                          runtime
+                          (containers! runtime 0
+                                       (+ (count input-cols)
+                                          (count (:args node)))))
               positions (native-rules/select-inputs spec node input-cols)
               _         (reset! (:selected-inputs spec) positions)
               output-cols
@@ -207,7 +197,8 @@
                                  (relation/relation! (zipmap input-cols (range))
                                                      tuples) result)]
                     (ensure! (= output-cols
-                                (mapv key (sort-by val (:attrs result)))))
+                                (mapv key (sort-by val (:attrs result))))
+                             :execution)
                     (:tuples result))))))))))
 
 (defn- negation-factory [runtime check! {:keys [requires program]}]
@@ -223,7 +214,7 @@
                     (let [result
                           (rt/with-workspace runtime [(:runtime program)]
                             (fn [workspace]
-                              (retain! workspace
+                              (rt/retain! workspace
                                 (reserve! workspace (.size tuples)
                                   (value/add-charge
                                     (+ 2048 (* 128 (count variables)))
@@ -246,7 +237,8 @@
                                                               variables))]
                                 (ensure! (or (.isEmpty ^List (:tuples body))
                                              (= (set variables)
-                                                (set (keys (:attrs bad))))))
+                                                (set (keys (:attrs bad)))))
+                                         :execution)
                                 (join/subtract-rel-bounded outer bad
                                   {:check! check!
                                    :reserve! #(reserve! workspace %1 %2)
@@ -255,7 +247,7 @@
                                    ;; resources.
                                    :retain! #(vreset! output-token %)
                                    :release! control/release!}))))]
-                      (retain! runtime @output-token)
+                      (rt/retain! runtime @output-token)
                       (:tuples result))
                     (catch Throwable e
                       (when-let [token @output-token] (control/release! token))
@@ -268,7 +260,7 @@
                         args)
         ;; A local predicate consumes bindings, including nulls, before a fact
         ;; can narrow their schema. Possible fact outputs are not its inputs.
-        inputs    (mapv #(column % :data true) (canonical variables check!))]
+        inputs    (mapv #(column % :data true) (canonical check! variables))]
     (when-not (expression/flat-scalar? node)
       (unsupported!))
     (cond
@@ -362,7 +354,7 @@
                               (object-array
                                 (mapv #(aget row (int (get (:attrs result) %)))
                                       output-cols)))))
-                    (retain! runtime token)
+                    (rt/retain! runtime token)
                     (vreset! success? true)
                     output)
                   (finally (when-not @success?
@@ -399,14 +391,16 @@
                                     (do (ensure! (and (or (not renamed?)
                                                           (= :var tag))
                                                       (contains?
-                                                        attrs source)))
+                                                        attrs source))
+                                                 :execution)
                                         (aget outer (int (attrs source)))))]
                               (ensure! (if (nil? x) nullable?
-                                         (value/matches-type? type x check!)))
+                                         (value/matches-type? type x check!))
+                                       :execution)
                               x)) columns)]
                 (when (.add seen values)
                   (.add output (object-array values)))))))
-        (retain! runtime token)
+        (rt/retain! runtime token)
         (vreset! success? true)
         (relation/relation! (zipmap (map :variable columns) (range)) output))
       (finally (when-not @success? (control/release! token))))))
@@ -434,7 +428,8 @@
                   result (scope/finish! runtime boundary results)
                   outer  (relation/relation! (zipmap input-cols (range)) tuples)
                   result (joined! runtime check! outer result)]
-              (ensure! (= output-cols (mapv key (sort-by val (:attrs result)))))
+              (ensure! (= output-cols (mapv key (sort-by val (:attrs result))))
+                       :execution)
               (:tuples result))))))))
 
 (declare finish-relation!)
@@ -456,8 +451,10 @@
                                  {} (doto (FastList.) (.add (object-array 0)))))
                     rows   (finish-relation! runtime (:query site)
                                              (run-region child seed) nil)
-                    _      (retain! runtime (containers! runtime (count rows)
-                                                         (count variables)))
+                    _      (rt/retain!
+                             runtime
+                             (containers! runtime (count rows)
+                                          (count variables)))
                     tuples (FastList. (count rows))]
                 (doseq [row rows] (check!) (.add tuples (object-array row)))
                 (:tuples (joined! runtime check!
@@ -559,7 +556,7 @@
     (fn [schemas r]
       (let [id       (:region-id r)
             initial  (if (= id (:root-region compiled))
-                       (columns-map root-columns)
+                       (by-variable root-columns)
                          (into {} (map #(vector % (column % :data true)))
                                (:input-vars r)))
             fact-columns
@@ -617,7 +614,7 @@
                                                  (apply = (map :type cs)))
                                             (:type (first cs)) :data)
                                           (boolean (some :nullable? cs)))))
-                              (canonical (:exports site) check!))]
+                              (canonical check! (:exports site)))]
                     (add-columns schema outputs)))) initial
               (filter #(and (= id (:parent-region %))
                             (not= :negation (:kind %))) (:sites compiled)))
@@ -640,13 +637,14 @@
           width  (count (:available-vars region))]
       ;; The returned column vector survives the temporary proof workspace.
       ;; Keep its container lease with the compilation until cleanup.
-      (retain! runtime (containers! runtime 1 width))
+      (rt/retain! runtime (containers! runtime 1 width))
       (rt/with-workspace runtime
         (fn [workspace]
           ;; Bound all retained proof maps/queues before iterative propagation.
-          (retain! workspace (containers! workspace (inc (count nodes))
-                                          (+ width (count nodes))))
-          (loop [known   (columns-map inputs)
+          (rt/retain! workspace
+                      (containers! workspace (inc (count nodes))
+                                   (+ width (count nodes))))
+          (loop [known   (by-variable inputs)
                  pending nodes]
             (check!)
             (let [[columns pending progressed?]
@@ -671,7 +669,7 @@
                     [known [] false] pending)]
               (if (and progressed?
                        (seq pending)) (recur columns pending)
-                  (mapv columns (canonical (keys columns) check!))))))))))
+                  (mapv columns (canonical check! (keys columns)))))))))))
 
 (defn- scope-required-vars [site region-inputs]
   (if (= :rule (:kind site))
@@ -697,11 +695,13 @@
           (fn [workspace]
             (let [sites (filter #(= (:region-id r) (:parent-region %))
                                 (:sites compiled))
-                  _     (retain! workspace (containers! workspace
-                                             (+ (count sites)
-                                                (count (:core-clauses r))
-                                                (count (:patterns r)))
-                                             (count (:available-vars r))))
+                  _     (rt/retain!
+                          workspace
+                          (containers! workspace
+                                       (+ (count sites)
+                                          (count (:core-clauses r))
+                                          (count (:patterns r)))
+                                       (count (:available-vars r))))
                   operations
                   (into (mapv (fn [{:keys [node path]}]
                                 (check!)
@@ -729,25 +729,11 @@
                                  sites)))]
               (loop [required #{}]
                 (check!)
-                (let [[known pending]
-                      (loop [known   (into required (keys (:bindings r)))
-                             pending operations]
-                        (check!)
-                        (if-let [ready (some
-                                         #(when (set/subset? (:requires %)
-                                                             known) %) pending)]
-                          (recur (into known (:columns ready))
-                                 (filterv #(not (identical? ready %)) pending))
-                          [known pending]))
-                      missing
-                      (set/difference (into #{} (mapcat :requires)
-                                            pending) known)
-                      roots (set/difference missing (into #{} (mapcat :columns)
-                                                          pending))
-                      next  (into required
-                                  (set/intersection (:input-vars r)
-                                                    (if (seq roots) roots
-                                                      missing)))]
+                (let [initial (into required (keys (:bindings r)))
+                      [_ pending missing]
+                      (schedule-operations check! initial operations)
+                      seeds   (input-seeds (:input-vars r) pending missing)
+                      next    (into required seeds)]
                   (if (= required next) required (recur next)))))))))
     {} (reverse (:regions compiled))))
 
@@ -764,7 +750,7 @@
 
 (defn- scope-parent-columns [site schema known-inputs child-schemas
                              region-inputs check!]
-  (let [actual   (columns-map known-inputs)
+  (let [actual   (by-variable known-inputs)
         required (scope-required-vars site region-inputs)
         needed
         (if (= :rule (:kind site))
@@ -784,7 +770,7 @@
     ;; An optional caller seed cannot require its own future body output type.
     (mapv #(or (when (contains? required %) (schema %)) (actual %) (schema %)
                (column % :data true))
-      (canonical needed check!))))
+      (canonical check! needed))))
 
 (defn- conditional-union
   "Capture optional typed interfaces for a flat positive external union.
@@ -836,7 +822,7 @@
                                            (every? #(= (:type c) (:type %))
                                                    columns))
                                   (assoc c :nullable? false)))))
-                      (canonical (:exports site) check!))]
+                      (canonical check! (:exports site)))]
         (when (<= 1 (count keys) 3)
           {:columns keys :branches ids
            :build (fn [inputs]
@@ -888,12 +874,11 @@
         maximal       (scope/interfaces! runtime compiled index potential
                                          branch-outputs)
         columns       (:inputs maximal)]
-    (retain! runtime (containers! runtime (inc (count region-inputs))
-                                  (+ (count columns)
-                                     (long
-                                       (reduce + 0
-                                               (map count
-                                                    (vals region-inputs)))))))
+    (rt/retain!
+      runtime
+      (containers! runtime (inc (count region-inputs))
+                   (+ (count columns)
+                      (long (reduce + 0 (map count (vals region-inputs)))))))
     {:boundary maximal
      :columns columns :optional? (not= (set (map :variable columns))
                                        (set (map :variable (:inputs boundary))))
@@ -902,13 +887,12 @@
                                         inputs)
                     parent (scope-parent-columns site schema seeds all-schemas
                                                  region-inputs check!)
-                    parent (vals (merge (columns-map selected)
-                                        (columns-map parent)))
+                    parent (vals (merge (by-variable selected)
+                                        (by-variable parent)))
                     b
                     (scope/interfaces! runtime compiled index
-                      (vec (sort #(access/compare-keys (:variable %1)
-                                                       (:variable %2) check!)
-                                 parent)) branch-outputs)]
+                                       (canonical-columns check! parent)
+                                       branch-outputs)]
                 {:boundary b :step (boundary-factory runtime check! b
                                                      run-region)}))}))
 
@@ -1036,40 +1020,44 @@
                 (ensure! (or (nil? x) (= -1 x)
                              (and (integer? x)
                                   (<= (if (= key :qlimit) 1 0) x
-                                      Long/MAX_VALUE))))
+                                      Long/MAX_VALUE)))
+                         :execution)
                 (assoc parsed key x))) parsed [:qlimit :qoffset])))
 
 (defn- input! [runtime check! compiled input-columns input-tuples]
   (let [root       (:root-region compiled)
         constants  (get-in compiled [:regions root :bindings])
-        supplied   (columns-map input-columns)
+        supplied   (by-variable input-columns)
         columns
         (into input-columns
           (map (fn [v] (column v (value/inferred-type (get constants v))
                                (nil? (get constants v)))))
-          (canonical (set/difference (set (keys constants))
-                                     (set (keys supplied))) check!))
+          (canonical check! (set/difference (set (keys constants))
+                                            (set (keys supplied)))))
         _
         (ensure! (set/subset? (set (map :variable columns))
-                             (get-in compiled [:regions root :input-vars])))
+                             (get-in compiled [:regions root :input-vars]))
+                 :execution)
         tuples     (FastList.)
-        source     (if (nil? input-tuples) (do (ensure! (empty? input-columns))
+        source     (if (nil? input-tuples) (do (ensure! (empty? input-columns)
+                                                        :execution)
                                              [[]]) input-tuples)
         input-vars (mapv :variable input-columns)
         read-item! (inputs/item-reader source)]
     (loop []
       (check!)
       (when-let [[tuple] (read-item!)]
-        (retain! runtime (containers! runtime 1 (count columns)))
+        (rt/retain! runtime (containers! runtime 1 (count columns)))
         (let [row    (inputs/tuple-row (:control runtime) input-vars tuple)
               values (mapv (fn [{:keys [variable type nullable?]}]
                              (let [x (if (contains? row variable)
                                        (get row variable)
                                        (get constants variable))]
                                (ensure! (if (nil? x) nullable?
-                                          (value/matches-type? type x check!)))
+                                          (value/matches-type? type x check!))
+                                        :execution)
                                x)) columns)]
-          (retain! runtime (rt/charge-copy! runtime values))
+          (rt/retain-copy! runtime values)
           (.add tuples (object-array (value/owned-copy values check!))))
         (recur)))
     {:columns columns :relation
@@ -1129,7 +1117,8 @@
                         (:regions compiled))]
     (if (empty? empty-ids) compilation
         (do
-          (retain! runtime (containers! runtime (count (:regions compiled)) 4))
+          (rt/retain!
+            runtime (containers! runtime (count (:regions compiled)) 4))
           (planning/refine! runtime
             (assoc compilation :compiled
                    (update compiled :regions
@@ -1138,21 +1127,406 @@
                                  (assoc :empty? true))) %)))
             [])))))
 
+(declare compile-program!)
+
+(defn- compile-body!
+  [runtime compilation snapshots check! parsed context body-rules bindings
+   columns]
+  (let [body    (planning/capture! runtime
+                                   (filterv :native (:entries compilation))
+                                   parsed body-rules bindings
+                                   (set (map :variable columns)) nil context)
+        program (compile-program! runtime body columns
+                                  (when (seq columns) []) snapshots nil)]
+    {:runtime    (:runtime program)
+     :compiled   (get-in program [:compilation :compiled])
+     :core-specs (:core-specs program)
+     :run!       (fn [seeds]
+                   (check!)
+                   (ensure! (= :ready @(:state program)) :execution)
+                   (if (get (:regions program) (:root program))
+                     (@(:runner program) (:root program)
+                      (or seeds (:input program)))
+                     (relation/relation! {} (FastList.))))}))
+
+(defn- negation-spec! [compiled check! compile-body! r node source]
+  (let [variables (canonical check! (::region/negation-inputs (meta node)))
+        columns   (mapv #(column % :data true) variables)
+        parsed    (parser/map->Query
+                    {:qfind  (parser/->FindRel
+                               (mapv parser/->Variable variables))
+                     :qin    []
+                     :qwhere (:clauses node)})
+        context   {:default-source source
+                   :rule-relations (or (:rule-relations compiled) {})
+                   :literal-vars (::region/negation-literals (meta node))}]
+    {:requires columns :columns [] :negation? true
+     :program (compile-body! parsed context (:rules compiled)
+                             (select-keys (:bindings r) variables) columns)}))
+
+(defn- native-rule-spec!
+  [runtime snapshots compilation entries compile-body! node source]
+  (let [compiled (:compiled compilation)]
+    (or (native-rules/reference-spec compiled node source)
+        (native-rules/prepare!
+          runtime (:entries compilation) (:rules compiled) node source
+          (fn [pattern source]
+            (let [database (:native (get entries source))]
+              (if (collection/owned? database)
+                #{}
+                (into #{} (map :variable)
+                      (:requires (native-plan/spec!
+                                   runtime snapshots database pattern []))))))
+          (fn [parsed context body-rules columns]
+            (compile-body! parsed context body-rules {} columns))))))
+
+(defn- native-specs! [runtime compilation snapshots check!]
+  (let [compiled      (:compiled compilation)
+        entries       (into {} (map (juxt :symbol identity))
+                            (:entries compilation))
+        compile-body! (partial compile-body! runtime compilation snapshots
+                               check!)]
+    (into {}
+          (for [r (:regions compiled)
+                {:keys [node path literal-terms]} (:core-clauses r)
+                :when (or (instance? Pattern node)
+                          (instance? RuleExpr node)
+                          (instance? Not node))
+                :let [src      (:source node)
+                      source   (if (or (nil? src) (instance? DefaultSrc src))
+                                 (:default-source r)
+                                 (:symbol src))
+                      database (:native (get entries source))
+                      spec
+                      (cond
+                        (instance? Not node)
+                        (negation-spec! compiled check! compile-body! r node
+                                        source)
+                        (instance? RuleExpr node)
+                        (native-rule-spec! runtime snapshots compilation entries
+                                           compile-body! node source)
+                        (collection/owned? database)
+                        (collection/spec! runtime database node)
+                        :else
+                        (native-plan/spec! runtime snapshots database node
+                                           literal-terms))]]
+            [path (assoc spec :database database :source-symbol source
+                         :region-id (:region-id r)
+                         :selected-inputs (when (instance? RuleExpr node)
+                                            (atom nil)))]))))
+
+(defn- require-literal-output [spec output]
+  (if output
+    (-> spec
+        (update :requires
+                #(conj (filterv (fn [c] (not= output (:variable c))) %)
+                       (column output :data true)))
+        (assoc :columns []))
+    spec))
+
+(defn- add-core-clauses!
+  [runtime check! snapshots native-specs r schema add!]
+  (doseq [{:keys [node path]} (:core-clauses r)]
+    (let [native? (or (instance? Pattern node)
+                      (instance? RuleExpr node)
+                      (instance? Not node))
+          output  (get-in node [:binding :variable :symbol])
+          literal (when (contains? (:literal-vars r) output) output)
+          spec    (require-literal-output
+                    (if native?
+                      (get native-specs path)
+                      (pure-spec node schema check!))
+                    literal)
+          factory
+          (cond
+            (:negation? spec) (negation-factory runtime check! spec)
+            (:collection? spec) (collection-factory runtime check! spec)
+            (or (:rule-reference spec) (:native-rule-program spec))
+            (rule-factory runtime check! node spec)
+            native?
+            (native-plan/factory! runtime snapshots (:database spec) node spec
+                                  (:core-clauses r) (:bindings r) check!
+                                  #(joined! runtime check! %1 %2))
+            :else (pure-factory runtime check! node spec literal))]
+      (add! path (:requires spec) (:columns spec)
+            (cond-> factory
+              (and (not native?)
+                   (#{'identity 'ground} (get-in node [:fn :symbol])))
+              (assoc :scalar-estimate :at-most-one))))))
+
+(defn- add-grouped-site!
+  [runtime check! compiled all-schemas run-region r site region! add!]
+  (let [child-id (first (:branches site))]
+    (region! child-id [])
+    (add! (:path site) []
+          (grouped/columns
+            site (get all-schemas child-id))
+          (cond->
+            (grouped-factory
+              runtime check! site run-region
+              nil)
+            (= 1 (count (:sites compiled)))
+            (assoc :conditional-group
+              (conditional-group
+                runtime check! site r
+                (nth (:regions compiled)
+                     child-id)
+                (get all-schemas child-id)
+                run-region))))))
+
+(defn- add-scope-site!
+  [runtime check! compiled all-schemas region-inputs native-specs run-region
+   caller-bindings? id schema seeds index site region! add!]
+  (let [parent   (scope-parent-columns
+                   site schema seeds
+                   all-schemas region-inputs
+                   check!)
+        branch-outputs
+        (mapv (fn [b]
+                (let [id (child-id b)]
+                  (branch-output
+                    id
+                    (get all-schemas id))))
+              (:branches site))
+        boundary (scope/interfaces!
+                   runtime compiled index
+                   parent branch-outputs)
+        bindings (when caller-bindings?
+                   (scope-bindings
+                     runtime check! compiled
+                     native-specs index site
+                     schema
+                     all-schemas
+                     region-inputs
+                     branch-outputs boundary
+                     run-region))
+        captured (or (:boundary bindings)
+                     boundary)]
+    (doseq [branch (:branches captured)
+            :when (get-in compiled
+                          [:regions
+                           (:region-id
+                             branch)
+                           :live?])]
+      (region! (:region-id branch)
+               (:inputs branch)))
+    (add! (:path site) (:inputs boundary)
+          (if (= :negation (:kind site)) []
+            (:columns boundary))
+          (cond->
+            (boundary-factory
+              runtime check! boundary
+              run-region)
+            bindings
+            (assoc :scope-bindings
+                   (dissoc bindings
+                           :boundary))
+            (not= :negation (:kind site))
+            (assoc :conditional-union
+              (conditional-union
+                runtime check! compiled id
+                site boundary
+                branch-outputs
+                run-region))))))
+
+(defn- compile-region-interface!
+  [runtime check! compiled snapshots native-specs all-schemas region-inputs
+   caller-bindings? run-region region! id inputs]
+  (check!)
+  (let [r         (nth (:regions compiled) id)
+        schema    (add-columns (get all-schemas id) inputs)
+        seeds     (core-seeds! runtime check! compiled id native-specs inputs)
+        core      (volatile! {})
+        operators (volatile! [])
+        add!      (fn [path requires columns step]
+                    (let [op-id (count @operators)
+                          op    (access/core-operator!
+                                  runtime id op-id requires columns #{} step)]
+                      (vswap! core assoc path op-id)
+                      (vswap! operators conj op)))]
+    (add-core-clauses! runtime check! snapshots native-specs r schema add!)
+    (doseq [[index site] (map-indexed vector (:sites compiled))
+            :when        (= id (:parent-region site))]
+      (if (= :grouped-query (:kind site))
+        (add-grouped-site! runtime check! compiled all-schemas run-region
+                           r site region! add!)
+        (add-scope-site! runtime check! compiled all-schemas region-inputs
+                         native-specs run-region caller-bindings?
+                         id schema seeds index site region! add!)))
+    {:inputs inputs :operators @operators :core @core}))
+
+(defn- compile-interfaces!
+  [check! snapshots native-specs root root-columns caller-bindings? run-region
+   tables runtime compiled]
+  (let [all-schemas (schemas compiled native-specs root-columns check!)
+        interfaces  (atom {})]
+    (with-region-inputs! runtime check! compiled native-specs all-schemas
+      (fn [region-inputs]
+        (letfn [(region! [id inputs]
+                  (let [interface
+                        (compile-region-interface!
+                          runtime check! compiled snapshots native-specs
+                          all-schemas region-inputs caller-bindings?
+                          run-region region! id inputs)]
+                    (swap! interfaces assoc id interface)))]
+          (when (:live? (nth (:regions compiled) root))
+            (region! root root-columns))
+          (vreset! tables @interfaces)
+          @interfaces)))))
+
+(defn- explain-sources!
+  [runtime compilation planned]
+  (when (:diagnostics runtime)
+    (let [groups       (:groups planned)
+          descriptions (session/explain! runtime groups)
+          entries      (into {} (map (juxt :symbol identity))
+                             (:entries compilation))]
+      (diagnostics/sources! runtime
+        (mapv (fn [description]
+                (let [descriptor (:descriptor
+                                   (entries (:source description)))]
+                  (assoc description :definition-id
+                         (:definition-id descriptor)
+                    :definition-fingerprint
+                         (:definition-fingerprint descriptor)
+                    :scope-id (get-in descriptor [:scope :id]))))
+              descriptions)))))
+
+(defn- reserve-operators! [runtime operators]
+  (let [size (fn [{:keys [kind value]}]
+               (let [o (if (= :access kind) (get-in value [:path :options])
+                           value)]
+                 (+ (count (:requires o)) (count (:columns o)))))
+        n    (reduce + (count operators) (map size operators))]
+    (rt/retain! runtime (reserve! runtime 0 (+ 2048 (* 512 (long n)))))))
+
+(defn- instantiate-operator [cols live index {:keys [kind value]}]
+  (let [step
+        (if (= :access kind)
+          (plan/access-step (:expr value) (:path value)
+                            (query-access/complete-demand :exact nil)
+                            (:bounds value) (:work value) cols)
+          (let [step (:step value)]
+            (if (inl/implements-protocol? plan/IStepFactory step)
+              (plan/-instantiate-step step cols)
+              step)))]
+    (if (and (= :access kind)
+             (seq (get-in value [:path :options :requires])))
+      (let [cols (filterv (nth live index) (:cols step))]
+        (assoc step :cols cols :out (set cols)))
+      step)))
+
+(defn- build-region!
+  [runtime compiled native-specs tables program-id schedule]
+  (let [id        (:region-id schedule)
+        inputs    (or (:input-columns schedule) (get-in tables [id :inputs]))
+        operators (:operators schedule)
+        _         (reserve-operators! runtime operators)
+        region    (get-in compiled [:regions id])
+        live      (boundary-variables operators (:required-vars region))
+        core      (get-in tables [id :core])
+        paths     (when (:diagnostics runtime)
+                    (into {} (map (fn [[path id]] [id path])) core))
+        [cols steps descriptions]
+        (or (witness-lookup runtime region core (mapv :variable inputs)
+                            operators)
+            (reduce
+              (fn [[cols steps descriptions] [index operator]]
+                (let [step (instantiate-operator cols live index operator)]
+                  [(:cols step) (conj steps step)
+                   (cond-> descriptions
+                     (:diagnostics runtime)
+                     (conj (operator-description
+                             compiled native-specs id paths index operator
+                             cols (:cols step))))]))
+              [(mapv :variable inputs) [] []]
+              (map-indexed vector operators)))]
+    (when (:diagnostics runtime)
+      (diagnostics/region!
+        runtime (assoc (access/explain! runtime schedule)
+                       :program-id program-id :operators descriptions)))
+    [id {:inputs (mapv :variable inputs) :cols cols :steps steps}]))
+
+(defn- build-executable!
+  [runtime compiled native-specs tables schedules program-id]
+  (into {} (map #(build-region! runtime compiled native-specs tables
+                                program-id %))
+        schedules))
+
+(defn- execute-steps! [runtime check! program-id id steps input]
+  (loop [tuples (:tuples input)
+         index  0]
+    (check!)
+    (if (= index (count steps))
+      tuples
+      (let [started (when (get-in runtime [:diagnostics :intermediate?])
+                      (System/nanoTime))
+            result  (plan/-execute (nth steps index) nil tuples)]
+        (check!)
+        (when started
+          (diagnostics/operator! runtime program-id id index
+                                 (.size ^List tuples) (.size ^List result)
+                                 (- (System/nanoTime) (long started))))
+        (recur result (inc index))))))
+
+(defn- make-runner [runtime check! executable program-id]
+  (fn [id input]
+    (check!)
+    (let [{:keys [inputs cols steps]} (get executable id)]
+      (ensure! (and inputs
+                    (= inputs (mapv key (sort-by val (:attrs input)))))
+               :execution)
+      (relation/relation! (zipmap cols (range))
+                          (execute-steps! runtime check! program-id id
+                                          steps input)))))
+
+(defn- refine-input!
+  [runtime check! compilation native-specs root input-columns input-tuples
+   prepared-input]
+  (let [pruned   (prune-empty-collections! runtime compilation native-specs)
+        input    (or prepared-input
+                     (input! runtime check! (:compiled pruned)
+                             input-columns input-tuples))
+        ;; Only complete invocation input proves emptiness. Body templates
+        ;; receive real seeds later, so their placeholder rows cannot.
+        seeded   (if (and prepared-input
+                          (.isEmpty ^List (get-in input [:relation :tuples])))
+                   (planning/refine!
+                     runtime
+                     (update-in pruned [:compiled :regions root]
+                                assoc :empty? true)
+                     [])
+                   pruned)
+        compiled (:compiled seeded)
+        proofs   (boundaries! runtime check! compiled native-specs
+                              (:columns input))
+        refined  (planning/refine! runtime seeded proofs)]
+    (doseq [proof proofs] ((:close proof)))
+    ;; Operator factories use the schemas from before boundary refinement.
+    {:compilation refined :input input :compiled compiled}))
+
+(defn- selected-core-specs [native-specs]
+  (into {}
+        (map (fn [[path spec]]
+               [path
+                (if-let [selected (:selected-inputs spec)]
+                  (-> spec
+                      (dissoc :selected-inputs)
+                      (assoc :selected-input-positions @selected))
+                  spec)]))
+        native-specs))
+
 (defn- compile-program!
   "Compile captured regions and real typed input tuples into executable shared
-  steps. This is the revised internal compiler, not a caller-supplied interface
-  fixture. Scalar predicates/functions and positive rule/union/attribute sites
+  steps. Scalar predicates/functions and positive rule/union/attribute sites
   use existing engine operators. Negation uses shared bounded subtraction;
   external fact bodies remain regions in the same acquired source sessions.
-  Unsupported core operators reject before
-  acquisition. Local collections use controlled shared pattern emission.
+  Unsupported operators fail before acquisition. Local collections use
+  controlled shared pattern emission.
   Native initializations use the existing planner and the explicit controlled
   storage boundary within the caller's pinned views."
   [runtime compilation input-columns input-tuples snapshots prepared-input]
-  (ensure! (and (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id]))))
+  (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
   (let [runtime      (:runtime compilation)
         compiled     (:compiled compilation)
         root         (:root-region compiled)
@@ -1160,9 +1534,9 @@
         state        (atom :compiling)
         program-id   (diagnostics/program! runtime)
         check!       #(do (control/check-active! (:control runtime))
-                          (ensure! (not= :closed @state)))
+                          (ensure! (not= :closed @state) :execution))
         run-region
-        (fn [id input] (check!) (ensure! @runner) (@runner id input))
+        (fn [id input] (check!) (ensure! @runner :execution) (@runner id input))
         _
         (rt/own! runtime #(do (reset! state :closed) (reset! runner nil)))
         _            (terminal-query! compiled)
@@ -1171,513 +1545,54 @@
                                       (get-in compilation
                                               [:prepared
                                                :ignore-nil-extrema]))
-        entries
-        (into {} (map (juxt :symbol identity)) (:entries compilation))
-        compile-body!
-        (fn [parsed context body-rules bindings columns]
-          (let [body (planning/capture! runtime
-                                        (filterv :native (:entries compilation))
-                                        parsed body-rules
-                       bindings (set (map :variable columns)) nil context)
-                program
-                (compile-program! runtime body columns
-                                  (when (seq columns) []) snapshots
-                                  nil)]
-            {:runtime (:runtime program)
-             :compiled (get-in program [:compilation :compiled])
-             :core-specs (:core-specs program)
-             :run! (fn [seeds]
-                     (check!)
-                     (ensure! (= :ready @(:state program)))
-                     (if (get (:regions program) (:root program))
-                       (@(:runner program) (:root program)
-                         (or seeds (:input program)))
-                       (relation/relation! {} (FastList.))))}))
-        native-specs
-        (into {} (for [r (:regions compiled)
-                       {:keys [node path literal-terms]} (:core-clauses r)
-                       :when (or (instance? Pattern node)
-                                 (instance? RuleExpr node) (instance? Not node))
-                       :let [source   (:source node)
-                             source   (if (or (nil? source)
-                                              (instance? DefaultSrc source))
-                                        (:default-source r) (:symbol source))
-                             database (:native (get entries source))]]
-                   [path (assoc (cond
-                                  (instance? Not node)
-                                  (let [variables
-                                        (canonical
-                                          (::region/negation-inputs
-                                            (meta node)) check!)
-                                        columns (mapv #(column % :data true)
-                                                      variables)
-                                        parsed  (parser/map->Query
-                                                  {:qfind (parser/->FindRel
-                                                            (mapv
-                                                              parser/->Variable
-                                                              variables))
-                                                   :qin []
-                                                   :qwhere (:clauses node)})
-                                        context {:default-source source
-                                                 :rule-relations
-                                                   (or (:rule-relations
-                                                         compiled) {})
-                                                 :literal-vars
-                                                   (::region/negation-literals
-                                                     (meta node))}]
-                                    {:requires columns :columns []
-                                     :negation? true
-                                     :program (compile-body!
-                                                parsed context (:rules compiled)
-                                                (select-keys (:bindings r)
-                                                             variables)
-                                                columns)})
-                                  (instance? RuleExpr node)
-                                  (or (native-rules/reference-spec
-                                        compiled node source)
-                                      (native-rules/prepare!
-                                        runtime (:entries compilation)
-                                        (:rules compiled) node source
-                                        (fn [pattern source]
-                                          (let [database
-                                                (:native (get entries source))]
-                                            (if (collection/owned? database) #{}
-                                              (into #{} (map :variable)
-                                                (:requires
-                                                  (native-plan/spec!
-                                                    runtime snapshots database
-                                                    pattern []))))))
-                                        (fn [parsed context body-rules columns]
-                                          (compile-body! parsed context
-                                                         body-rules {}
-                                                         columns))))
-                                  :else
-                                  (if (collection/owned? database)
-                                    (collection/spec! runtime database node)
-                                    (native-plan/spec! runtime snapshots
-                                                       database node
-                                                       literal-terms)))
-                                :database database :source-symbol source
-                                :region-id (:region-id r)
-                                :selected-inputs (when (instance? RuleExpr node)
-                                                   (atom nil)))]))
-        compilation  (prune-empty-collections! runtime compilation native-specs)
-        compiled     (:compiled compilation)
-        input
-        (or prepared-input (input! runtime check! compiled input-columns
-                                   input-tuples))
-        ;; An ordinary invocation's complete owned input is an exact empty
-        ;; proof, even when an empty column has no narrow type. Body templates
-        ;; use placeholder rows during compilation and receive real seeds later.
-        compilation  (if (and prepared-input
-                              (.isEmpty ^List
-                                        (get-in input [:relation :tuples])))
-                       (planning/refine! runtime
-                         (update-in compilation [:compiled :regions root] assoc
-                                    :empty? true) [])
-                       compilation)
-        compiled     (:compiled compilation)
+        native-specs (native-specs! runtime compilation snapshots check!)
+        {:keys [compilation input compiled]}
+        (refine-input! runtime check! compilation native-specs root
+                       input-columns input-tuples prepared-input)
         root-columns (:columns input)
-        proofs
-        (boundaries! runtime check! compiled native-specs root-columns)
-        compilation  (planning/refine! runtime compilation proofs)
-        _            (doseq [proof proofs] ((:close proof)))
-        caller-bindings?
-        (caller-bindings? compiled)
         tables       (volatile! nil)
         planned
-        (planning/plan! runtime (assoc compilation :root-input-rows
-                                       (.size ^List
-                                              (get-in input
-                                                      [:relation :tuples])))
-          (fn [runtime compiled]
-              (let [all-schemas (schemas compiled native-specs root-columns
-                                         check!)
-                    interfaces  (atom {})]
-                (with-region-inputs! runtime check! compiled native-specs
-                                     all-schemas
-                  (fn [region-inputs]
-                    (letfn [(region! [id inputs]
-                              (check!)
-                              (let [r     (nth (:regions compiled) id)
-                                    schema
-                                    (add-columns (get all-schemas id)
-                                                 inputs)
-                                    seeds (core-seeds! runtime check! compiled
-                                                       id native-specs inputs)
-                                    core  (volatile! {})
-                                    operators
-                                    (volatile! [])
-                                    add!  (fn [path requires columns step]
-                                            (let [op-id (count @operators)
-                                                  op    (access/core-operator!
-                                                          runtime id op-id
-                                                          requires columns #{}
-                                                          step)]
-                                              (vswap! core assoc path op-id)
-                                              (vswap! operators conj op)))]
-                                (doseq [{:keys [node path]} (:core-clauses r)]
-                                  (let [native?
-                                        (or
-                                          (instance? Pattern node)
-                                          (instance? RuleExpr node)
-                                          (instance? Not node))
-                                        spec
-                                        (if native?
-                                          (get native-specs path)
-                                          (pure-spec node schema check!))
-                                        output
-                                        (get-in
-                                          node
-                                          [:binding :variable :symbol])
-                                        literal-output
-                                        (when
-                                          (contains?
-                                            (:literal-vars r)
-                                            output)
-                                          output)
-                                        spec
-                                        (if literal-output
-                                          (->
-                                            spec
-                                            (update
-                                              :requires
-                                              #(conj
-                                                 (filterv
-                                                   (fn [c]
-                                                     (not=
-                                                       literal-output
-                                                       (:variable c)))
-                                                   %)
-                                                 (column
-                                                   literal-output
-                                                   :data
-                                                   true)))
-                                            (assoc :columns []))
-                                          spec)
-                                        factory
-                                        (cond
-                                          (:negation? spec)
-                                          (negation-factory
-                                            runtime
-                                            check!
-                                            spec)
-
-                                          (:collection? spec)
-                                          (collection-factory
-                                            runtime
-                                            check!
-                                            spec)
-
-                                          (or
-                                            (:rule-reference spec)
-                                            (:native-rule-program
-                                              spec))
-                                          (rule-factory
-                                            runtime
-                                            check!
-                                            node
-                                            spec)
-
-                                          native?
-                                          (native-plan/factory!
-                                            runtime
-                                            snapshots
-                                            (:database spec)
-                                            node
-                                            spec
-                                            (:core-clauses r)
-                                            (:bindings r)
-                                            check!
-                                            #(joined!
-                                               runtime
-                                               check!
-                                               %1
-                                               %2))
-
-                                          :else
-                                          (pure-factory
-                                            runtime
-                                            check!
-                                            node
-                                            spec
-                                            literal-output))]
-                                    (add! path (:requires spec)
-                                          (:columns spec)
-                                          (cond-> factory
-                                            (and (not native?)
-                                                 (#{'identity 'ground}
-                                                   (get-in node
-                                                           [:fn :symbol])))
-                                            (assoc :scalar-estimate
-                                                   :at-most-one)))))
-                                (doseq [[index site]
-                                        (map-indexed vector (:sites compiled))
-                                        :when (= id (:parent-region site))]
-                                  (if (= :grouped-query (:kind site))
-                                    (let [child-id (first (:branches site))]
-                                      (region! child-id [])
-                                      (add! (:path site) []
-                                            (grouped/columns
-                                              site (get all-schemas child-id))
-                                            (cond->
-                                              (grouped-factory
-                                                runtime check! site run-region
-                                                nil)
-                                              (= 1 (count (:sites compiled)))
-                                              (assoc :conditional-group
-                                                (conditional-group
-                                                  runtime check! site r
-                                                  (nth (:regions compiled)
-                                                       child-id)
-                                                  (get all-schemas child-id)
-                                                  run-region)))))
-                                    (let [parent   (scope-parent-columns
-                                                     site schema seeds
-                                                     all-schemas region-inputs
-                                                     check!)
-                                          branch-outputs
-                                          (mapv (fn [b]
-                                                  (let [id (child-id b)]
-                                                    (branch-output
-                                                      id
-                                                      (get all-schemas id))))
-                                                (:branches site))
-                                          boundary (scope/interfaces!
-                                                     runtime compiled index
-                                                     parent branch-outputs)
-                                          bindings (when caller-bindings?
-                                                     (scope-bindings
-                                                       runtime check! compiled
-                                                       native-specs index site
-                                                       schema
-                                                       all-schemas
-                                                       region-inputs
-                                                       branch-outputs boundary
-                                                       run-region))
-                                          captured (or (:boundary bindings)
-                                                       boundary)]
-                                      (doseq [branch (:branches captured)
-                                              :when (get-in compiled
-                                                            [:regions
-                                                             (:region-id
-                                                               branch)
-                                                             :live?])]
-                                        (region! (:region-id branch)
-                                                 (:inputs branch)))
-                                      (add! (:path site) (:inputs boundary)
-                                            (if (= :negation (:kind site)) []
-                                              (:columns boundary))
-                                            (cond->
-                                              (boundary-factory
-                                                runtime check! boundary
-                                                run-region)
-                                              bindings
-                                              (assoc :scope-bindings
-                                                     (dissoc bindings
-                                                             :boundary))
-                                              (not= :negation (:kind site))
-                                              (assoc :conditional-union
-                                                (conditional-union
-                                                  runtime check! compiled id
-                                                  site boundary
-                                                  branch-outputs
-                                                  run-region)))))))
-                                (swap! interfaces assoc id
-                                       {:inputs inputs :operators @operators
-                                        :core @core})))]
-                      (when (:live? (nth (:regions compiled) root))
-                        (region! root root-columns))
-                      (vreset! tables @interfaces)
-                      @interfaces))))))
+        (planning/plan!
+          runtime
+          (assoc compilation :root-input-rows
+                 (.size ^List (get-in input [:relation :tuples])))
+          (partial compile-interfaces! check! snapshots native-specs root
+                   root-columns (caller-bindings? compiled)
+                   run-region tables))
         schedules    (planning/schedules runtime planned)
-        _
-        (when (:diagnostics runtime)
-          (let [groups       (:groups planned)
-                descriptions (session/explain! runtime groups)
-                entries      (into {} (map (juxt :symbol identity))
-                                   (:entries compilation))]
-            (diagnostics/sources! runtime
-              (mapv (fn [description]
-                      (let [descriptor (:descriptor
-                                         (entries (:source description)))]
-                        (assoc description :definition-id
-                               (:definition-id descriptor)
-                          :definition-fingerprint
-                               (:definition-fingerprint descriptor)
-                          :scope-id (get-in descriptor [:scope :id]))))
-                    descriptions))))
+        _            (explain-sources! runtime compilation planned)
         demand       (some :key-demand schedules)
-        build-executable
-        (fn [schedules program-id]
-        (into {}
-              (map (fn [schedule]
-                     (let [id   (:region-id schedule)
-                           inputs
-                           (or (:input-columns schedule)
-                               (get-in @tables [id :inputs]))
-                           operators
-                           (:operators schedule)
-                           _    (retain!
-                                  runtime
-                                  (reserve!
-                                    runtime
-                                    0
-                                    (+
-                                      2048
-                                      (*
-                                        512
-                                        (long
-                                          (reduce
-                                            +
-                                            (count operators)
-                                            (map
-                                              (fn
-                                                [{:keys [kind value]}]
-                                                (let
-                                                  [o
-                                                   (if (= :access kind)
-                                                     (get-in
-                                                       value
-                                                       [:path :options])
-                                                     value)]
-                                                  (+
-                                                    (count (:requires o))
-                                                    (count (:columns o)))))
-                                              operators)))))))
-                           live (boundary-variables operators
-                                                    (get-in compiled
-                                                            [:regions id
-                                                             :required-vars]))
-                           paths
-                           (when (:diagnostics runtime)
-                             (into {} (map (fn [[path id]] [id path]))
-                                   (get-in @tables [id :core])))
-                           [cols steps descriptions]
-                           (or (witness-lookup runtime
-                                               (get-in compiled [:regions id])
-                                               (get-in @tables [id :core])
-                                               (mapv :variable inputs)
-                                               operators)
-                               (reduce (fn [[cols steps descriptions]
-                                            [index {:keys [kind value]
-                                                    :as operator}]]
-                                     (let [step
-                                           (if (= :access kind)
-                                             (plan/access-step
-                                               (:expr value)
-                                               (:path value)
-                                               (query-access/complete-demand
-                                                 :exact
-                                                 nil)
-                                               (:bounds value)
-                                               (:work value)
-                                               cols)
-                                             (let [step (:step value)]
-                                               (if
-                                                 (inl/implements-protocol?
-                                                   plan/IStepFactory
-                                                   step)
-                                                 (plan/-instantiate-step
-                                                   step
-                                                   cols)
-                                                 step)))
-                                           step
-                                           (if
-                                             (and
-                                               (= :access kind)
-                                               (seq
-                                                 (get-in
-                                                   value
-                                                   [:path
-                                                    :options
-                                                    :requires])))
-                                             (let [cols (filterv
-                                                          (nth
-                                                            live
-                                                            index)
-                                                          (:cols step))]
-                                               (assoc
-                                                 step
-                                                 :cols cols
-                                                 :out  (set cols)))
-                                             step)]
-                                       [(:cols step) (conj steps step)
-                                        (cond-> descriptions
-                                          (:diagnostics runtime)
-                                          (conj (operator-description
-                                                  compiled native-specs id
-                                                  paths index operator cols
-                                                  (:cols step))))]))
-                                   [(mapv :variable inputs) [] []]
-                                       (map-indexed vector operators)))
-                           _    (when (:diagnostics runtime)
-                                  (diagnostics/region!
-                                    runtime
-                                    (assoc (access/explain! runtime schedule)
-                                     :program-id program-id :operators
-                                           descriptions)))]
-                       [id {:inputs (mapv :variable inputs) :cols cols
-                            :steps steps}]))) schedules))
-        executable   (build-executable schedules program-id)
+        executable
+        (build-executable! runtime compiled native-specs @tables
+                           schedules program-id)
         demand-id    (when demand (diagnostics/program! runtime))
         demand-executable
-        (when demand (build-executable (:schedules demand)
-                                       demand-id))
-        make-runner
-        (fn [executable program-id]
-        (fn [id input]
-        (check!)
-        (let [{:keys [inputs cols steps]} (get executable id)]
-          (ensure!
-            (and inputs
-                 (= inputs (mapv key (sort-by val (:attrs input))))))
-          (let [tuples (loop [tuples (:tuples input)
-                              index  0]
-                         (check!)
-                         (if (= index (count steps)) tuples
-                             (let [started
-                                   (when
-                                     (get-in runtime
-                                             [:diagnostics
-                                              :intermediate?])
-                                     (System/nanoTime))
-                                   result (plan/-execute (nth steps index) nil
-                                                         tuples)]
-                               (check!)
-                               (when started
-                                 (diagnostics/operator! runtime program-id id
-                                                        index
-                                   (.size ^List tuples) (.size ^List result)
-                                                        (- (System/nanoTime)
-                                                           (long started))))
-                               (recur result (inc index)))))]
-            (relation/relation! (zipmap cols (range)) tuples)))))
-        normal-run   (make-runner executable program-id)
-        demand-run   (when demand (make-runner demand-executable demand-id))]
-      (reset! runner normal-run)
-      (reset! state :ready)
-      (assoc (->Program runtime compilation planned root (:relation input)
-                        executable state runner)
-             :program-id program-id
-             :key-demand (when demand
-                           (assoc demand
-                             :qualify! (fn [input] (reset! runner demand-run)
-                                         (demand-run root input))
-                             :fallback! (fn [] (reset! runner normal-run)
-                                          (normal-run root (:relation input)))))
-             :native-extrema (extrema/prepare! runtime compilation
-                                               (:groups planned))
-             :ignore-nil-extrema (get-in compilation
-                                         [:prepared :ignore-nil-extrema])
-             :core-specs (into {} (map (fn [[path spec]]
-                                        [path
-                                         (if-let [selected (:selected-inputs
-                                                             spec)]
-                                           (-> spec (dissoc :selected-inputs)
-                                               (assoc :selected-input-positions
-                                                      @selected)) spec)]))
-                               native-specs))))
+        (when demand
+          (build-executable! runtime compiled native-specs @tables
+                             (:schedules demand) demand-id))
+        normal-run   (make-runner runtime check! executable program-id)
+        demand-run
+        (when demand
+          (make-runner runtime check! demand-executable demand-id))]
+    (reset! runner normal-run)
+    (reset! state :ready)
+    (assoc (->Program runtime compilation planned root (:relation input)
+                      executable state runner)
+           :program-id program-id
+           :key-demand
+           (when demand
+             (assoc demand
+                    :qualify! (fn [input]
+                                (reset! runner demand-run)
+                                (demand-run root input))
+                    :fallback! (fn []
+                                 (reset! runner normal-run)
+                                 (normal-run root (:relation input)))))
+           :native-extrema (extrema/prepare! runtime compilation
+                                             (:groups planned))
+           :ignore-nil-extrema
+           (get-in compilation [:prepared :ignore-nil-extrema])
+           :core-specs (selected-core-specs native-specs))))
 
 (defn compile!
   "Compile a captured region graph and typed input rows into shared steps.
@@ -1685,10 +1600,7 @@
   ([runtime compilation input-columns input-tuples]
    (compile! runtime compilation input-columns input-tuples {}))
   ([runtime compilation input-columns input-tuples snapshots]
-   (ensure! (and (identical? (:control runtime)
-                             (get-in compilation [:runtime :control]))
-                 (= (:query-id runtime) (get-in compilation
-                                                [:runtime :query-id]))))
+   (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
    (try (compile-program! runtime compilation input-columns input-tuples
                           snapshots nil)
         (catch Throwable e (fail-program! (:runtime compilation) compilation
@@ -1699,11 +1611,10 @@
   Return an owned internal Relation; public result shaping runs before cleanup."
   [runtime program]
   (ensure! (and (instance? Program program)
-                (identical? (:control runtime)
-                            (get-in program [:runtime :control]))
-                (= (:query-id runtime) (get-in program [:runtime :query-id]))
+                (rt/same-query? runtime (:runtime program))
                 (= :planned @(get-in program [:compilation :state]))
-                (compare-and-set! (:state program) :ready :running)))
+                (compare-and-set! (:state program) :ready :running))
+           :execution)
   (control/check-active! (:control runtime))
   (try
     (if (get (:regions program) (:root program))
@@ -1736,7 +1647,7 @@
         token    (reserve! runtime n
                    (value/add-charge (+ 8192 (* 512 width))
                      (value/multiply-charge n (+ 512 (* 64 width)))))
-        _        (retain! runtime token)
+        _        (rt/retain! runtime token)
         collected
         (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE
                                       :initial-capacity n})
@@ -1779,7 +1690,7 @@
         raw      (process parsed context)
         ;; Rows are charged one by one but reserved in chunks.
         owner    (if public-program (:result-owner runtime runtime) runtime)
-        charge!  (rt/chunked-charger owner #(retain! owner %))
+        charge!  (rt/chunked-charger owner #(rt/retain! owner %))
         own-row! (fn [row]
                    (check!)
                    (if public-program
@@ -1806,9 +1717,8 @@
   sessions."
   [runtime program]
   (ensure! (and (instance? Program program)
-                (identical? (:control runtime)
-                            (get-in program [:runtime :control]))
-                (= (:query-id runtime) (get-in program [:runtime :query-id]))))
+                (rt/same-query? runtime (:runtime program)))
+           :execution)
   (try
    (let [rel    (execute! runtime program)
          parsed (terminal-query! (get-in program [:compilation :compiled]))]
@@ -1820,10 +1730,7 @@
   "Compile and finish a captured query inside native read views pinned for the
   entire invocation. No borrowed native context may escape this callback."
   [runtime compilation input-columns input-tuples]
-  (ensure! (and (identical? (:control runtime)
-                            (get-in compilation [:runtime :control]))
-                (= (:query-id runtime) (get-in compilation
-                                               [:runtime :query-id]))))
+  (ensure! (rt/same-query? runtime (:runtime compilation)) :execution)
   (try
     (native/with-views (filter db/db? (keep :native (:entries compilation)))
       (fn [snapshots]
@@ -1839,7 +1746,7 @@
         body    (planning/capture! runtime [] parsed [] {} (set fetched) nil)
         program (compile! runtime body columns [])]
     (fn [rows]
-      (retain! runtime (containers! runtime (count rows) (count fetched)))
+      (rt/retain! runtime (containers! runtime (count rows) (count fetched)))
       (let [tuples (FastList. (count rows))]
         (doseq [row rows]
           (control/check-active! (:control runtime))
@@ -1908,7 +1815,7 @@
         inlined (when (seq raw) (rules/inline-calls raw where))]
     (if (or (nil? inlined) (= inlined where))
       input
-      (let [_     (retain! runtime (rt/charge-copy! runtime inlined))
+      (let [_     (rt/retain-copy! runtime inlined)
             where (:where (normalize/normalize runtime {:where inlined}
                                                check!))]
         (assoc input
@@ -1924,11 +1831,11 @@
 
 (defn- prepare-query!
   [runtime query options explain-options check!]
-  (retain! runtime (rt/charge-metadata! runtime options :context))
-  (retain! runtime (rt/charge-copy! runtime options))
+  (rt/retain! runtime (rt/charge-metadata! runtime options :context))
+  (rt/retain-copy! runtime options)
   (let [options (value/owned-copy options check!)
         query   (value/query-form query check!)
-        _       (retain! runtime (rt/charge-copy! runtime query))
+        _       (rt/retain-copy! runtime query)
         query   (value/owned-copy query check!)
         parsed  (input-program/parse!
                   #(parser/parse-query (normalize/normalize runtime % check!))
@@ -1938,13 +1845,12 @@
                       (:qin parsed))
         session-options (session/invocation-options! runtime options aliases)]
     (when (some? explain-options)
-      (retain! runtime (rt/charge-metadata! runtime explain-options :explain))
-      (when-not (value/plain-map? explain-options)
-        (fail! :query-source/invalid :explain))
+      (rt/retain!
+        runtime (rt/charge-metadata! runtime explain-options :explain))
+      (ensure! (value/plain-map? explain-options) :explain)
       (when-not (every? #{:run? :intermediate-counts?} (keys explain-options))
         (fail! :query-source/unsupported :explain))
-      (when-not (every? boolean? (vals explain-options))
-        (fail! :query-source/invalid :explain)))
+      (ensure! (every? boolean? (vals explain-options)) :explain))
     [parsed session-options query]))
 
 (defn- with-program-views
@@ -2064,7 +1970,7 @@
   "Negotiate and price a delegated aggregate without opening a cursor.
   The selected stage runs the exact plan in its original workspace."
   [runtime query arguments explain-options]
-  (ensure! (::snapshots runtime))
+  (ensure! (::snapshots runtime) :execution)
   (let [estimate (::estimate runtime)
         {:keys [estimate-max-requests estimate-budget-ms]} (estimate)]
     (when (and (pos? (long estimate-max-requests))
@@ -2107,7 +2013,7 @@
   Only its output reservations survive the stage's workspace."
   ([runtime query arguments] (stage! runtime query arguments nil))
   ([runtime query arguments mode]
-   (ensure! (::snapshots runtime))
+   (ensure! (::snapshots runtime) :execution)
    (let [stage (assoc runtime :result-owner runtime :cleanup (atom []))]
      (rt/with-workspace stage
        (fn [child]
@@ -2128,9 +2034,7 @@
                      (reset! (:cleanup child) [])
                      (doseq [f held]
                        (try (f) (catch Throwable e
-                                  (if-let [first-error @error]
-                                    (.addSuppressed ^Throwable first-error e)
-                                    (vreset! error e)))))
+                                  (u/record-failure! error e))))
                      (when-let [e @error] (throw e))))]
     (try
       (let [{:keys [runtime options deadline]}
@@ -2154,7 +2058,7 @@
         (try (close)
              (catch Throwable e
                (if-let [error @primary]
-                 (.addSuppressed ^Throwable error e)
+                 (u/suppress! error e)
                  (let [error     (rt/redacted-error child :close e)
                        cancelled (try (control/check-active! (:control child))
                                    nil

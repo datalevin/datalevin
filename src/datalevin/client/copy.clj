@@ -38,7 +38,7 @@
      ~@body
      (catch Exception failure#
        (if (some #(instance? IOException %)
-                 (take-while some? (iterate ex-cause failure#)))
+                 (u/cause-chain failure#))
          (throw (ex-info (ex-message failure#)
                          (merge {:error :copy/local-io} (ex-data failure#)
                                 {:copy/local-io? true})
@@ -280,8 +280,7 @@
                 (vswap! (:state receiver) update :chunks inc))
               (recur))))))
     (catch Throwable failure
-      (cr/cleanup-after-failure! failure #(close! receiver))
-      (throw failure))))
+      (u/close-on-failure failure #(close! receiver)))))
 
 (defn receive-result!
   "Assemble a copy-out result or stream payloads to the bound file receiver."
@@ -291,32 +290,27 @@
     (try
       (receive! *receiver* receive-message copy-out-response)
       (catch Throwable failure
-        (cr/cleanup-after-failure! failure close-connection!)
-        (throw failure)))
+        (u/close-on-failure failure close-connection!)))
     (try
-      (let [data (transient [])]
-        (loop []
-          (let [msg (receive-message)]
-            (if (map? msg)
-              (let [{:keys [type]} msg]
-                (case type
-                  ;; A read can lose HA admission between result batches.
-                  ;; Discard the partial result and use normal request routing.
-                  :error-response msg
-                  :copy-done
-                  (merge
-                    {:type   :command-complete
-                     :result (let [items (persistent! data)]
-                               (case (:copy-result-type copy-out-response)
-                                 :map (into {} items)
-                                 :set (set items)
-                                 items))}
-                    (when (map? copy-out-response)
-                      (dissoc copy-out-response :type :copy-result-type))
-                    (dissoc msg :type))
-                  (raise "Server error while copying out data" {:msg msg})))
-              (do (doseq [d msg] (conj! data d))
-                  (recur))))))
+      (loop [data (transient [])]
+        (let [msg (receive-message)]
+          (if (map? msg)
+            (case (:type msg)
+              ;; A read can lose HA admission between result batches.
+              ;; Discard the partial result and use normal request routing.
+              :error-response msg
+              :copy-done
+              (let [items  (persistent! data)
+                    result (case (:copy-result-type copy-out-response)
+                             :map (into {} items)
+                             :set (set items)
+                             items)]
+                (merge {:type :command-complete :result result}
+                       (when (map? copy-out-response)
+                         (dissoc copy-out-response :type :copy-result-type))
+                       (dissoc msg :type)))
+              (raise "Server error while copying out data" {:msg msg}))
+            (recur (reduce conj! data msg)))))
       (catch Exception e
         (close-connection!)
         (when (nv/decoding-error? e) (throw e))

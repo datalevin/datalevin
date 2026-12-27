@@ -152,6 +152,9 @@ jobs:
         run: |
           call script\compile-native.bat
 
+      - name: Check native CLI startup
+        run: ./dtlv --version
+
       - name: Run Native Tests
         if: matrix.os != 'windows-2022'
         run: ./dtlv-test0

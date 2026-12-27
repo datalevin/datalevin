@@ -2,6 +2,8 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-state.lifetime
   "Environment lifetime barrier. Fencing never frees native resources."
+  (:require
+   [datalevin.util :refer [with-lock]])
   (:import
    [java.lang AutoCloseable]
    [datalevin.utl NativeUsers]
@@ -20,16 +22,11 @@
                    ^NativeUsers users
                    ^Volatile state])
 
-(defn ^:redef nano-time ^long [] (System/nanoTime))
+(defn nano-time ^long [] (System/nanoTime))
 
 (defn teardown-owner? [^Lifetime lifetime]
   (let [^Volatile tt (.-teardown-thread lifetime)]
     (identical? (Thread/currentThread) @tt)))
-
-(defmacro with-lock [lock & body]
-  `(let [^ReentrantLock lock# ~lock]
-     (.lock lock#)
-     (try ~@body (finally (.unlock lock#)))))
 
 (defn deadline
   "An absolute monotonic deadline; nil means no deadline."

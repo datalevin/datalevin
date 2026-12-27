@@ -10,58 +10,43 @@
  :aliases
  {:dev
   {:extra-paths ["target/classes"]
-   :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                 "--enable-native-access=ALL-UNNAMED"
-                 "-Dclojure.compiler.direct-linking=true"]}
+   :jvm-opts    ["@../datalevin.jvmopts"]}
 
   :test
   {:extra-paths ["test"]
-   :jvm-opts    ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-                 "--enable-native-access=ALL-UNNAMED"
-                 "-Dclojure.compiler.direct-linking=true"]
+   :jvm-opts    ["@../datalevin.jvmopts"]
    :extra-deps  {io.github.cognitect-labs/test-runner
                  {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
    :main-opts   ["-m" "cognitect.test-runner"]
    :exec-fn     cognitect.test-runner.api/test}
 
   :datalevin-db
-  {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-              "--enable-native-access=ALL-UNNAMED"
-              "-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts ["@../datalevin.jvmopts"]
    :exec-fn  datalevin-tpch.datalevin/db}
 
   :datalevin-bench
-  {:jvm-opts  ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-               "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-               "--enable-native-access=ALL-UNNAMED"
-               "-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts  ["@../datalevin.jvmopts"]
    :main-opts ["-m" "datalevin-tpch.datalevin"]
    :exec-fn   datalevin-tpch.datalevin/bench}
 
   :sqlite-db
-  {:jvm-opts ["-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts ["@../datalevin.jvmopts"]
    :exec-fn  datalevin-tpch.sqlite/db}
 
   :sqlite-bench
-  {:jvm-opts  ["-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts  ["@../datalevin.jvmopts"]
    :main-opts ["-m" "datalevin-tpch.sqlite"]
    :exec-fn   datalevin-tpch.sqlite/bench}
 
   :pg-db
-  {:jvm-opts ["-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts ["@../datalevin.jvmopts"]
    :exec-fn  datalevin-tpch.postgres/db}
 
   :pg-bench
-  {:jvm-opts  ["-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts  ["@../datalevin.jvmopts"]
    :main-opts ["-m" "datalevin-tpch.postgres"]
    :exec-fn   datalevin-tpch.postgres/bench}
 
   :verify
-  {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
-              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-              "--enable-native-access=ALL-UNNAMED"
-              "-Dclojure.compiler.direct-linking=true"]
+  {:jvm-opts ["@../datalevin.jvmopts"]
    :exec-fn  datalevin-tpch.verify/verify}}}

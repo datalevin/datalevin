@@ -19,13 +19,7 @@
 
 (declare node-sexpr)
 
-(defn defcomp
-  [{:keys [node]}]
-  (let [[_ sym args & body] (:children node)]
-    {:node (api/list-node
-             (list* (token 'defn) sym args body))}))
-
-(defn defpodfn
+(defn defn-like
   [{:keys [node]}]
   (let [[_ sym args & body] (:children node)]
     {:node (api/list-node
@@ -47,12 +41,6 @@
     {:node (api/list-node
              (list* (token 'fn) args body))}))
 
-(defn definterfn
-  [{:keys [node]}]
-  (let [[_ sym args & body] (:children node)]
-    {:node (api/list-node
-             (list* (token 'defn) sym args body))}))
-
 (defn with-binding
   [{:keys [node]}]
   (let [[_ binding & body] (:children node)
@@ -71,13 +59,12 @@
                       (token 'cur) (nil-node)
                       (token 'e) (api/list-node [(token 'Throwable.)])
                       (token '_) lmdb
-                      (token '_) dbi-name]
-                     body)}))
-
-(defn candidate-array
-  [{:keys [node]}]
-  (let [[_ & body] (:children node)]
-    {:node (let-node [(token 'lst) (nil-node)]
+                      (token '_) dbi-name
+                      ;; The macro releases the cursor even when the scan
+                      ;; body only needs the transaction or the DBI.
+                      (token '_) (api/list-node
+                                   [(token 'datalevin.lmdb/return-cursor)
+                                    (token 'dbi) (token 'cur)])]
                      body)}))
 
 (defn- node-sexpr
@@ -143,7 +130,8 @@
                 (list* (token 'fn) binding body))])}))
 
 (def ^:private deftype-plus-markers
-  '#{defremote-forward defremote-txlog-methods def-read-kv-forwarders})
+  '#{defremote-forward defremote-txlog-methods def-read-kv-forwarders
+     def-scan-methods})
 
 (defn- sexpr->node
   [x]
@@ -229,6 +217,11 @@
       (map #(remote-forward-method-sexpr '(cl/normal-request client) %)
            remote-txlog-specs)
       remote-txlog-shims)
+
+    ;; The full signatures are supplied by the protocol at compile time.
+    def-scan-methods
+    (for [op (rest s)]
+      (list (symbol op) '[_] (symbol "scan" (name op))))
 
     def-read-kv-forwarders
     (let [[_ store lmdb & specs] s]

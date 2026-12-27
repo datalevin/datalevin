@@ -128,7 +128,9 @@
 
 (defn- ensure-registers-initialized!
   [test key-count]
-  (let [cluster-id (:datalevin/cluster-id test)]
+  (let [cluster-id (:datalevin/cluster-id test)
+        wait!      (get test ::wait-for-seed!
+                        wait-for-registers-visible-on-live-nodes!)]
     (when-not (contains? @initialized-clusters cluster-id)
       (locking initialized-clusters
         (when-not (contains? @initialized-clusters cluster-id)
@@ -140,7 +142,7 @@
                                              default-setup-timeout-ms)
             (fn [conn]
               (ensure-registers! conn key-count)))
-          (wait-for-registers-visible-on-live-nodes! cluster-id key-count)
+          (wait! cluster-id key-count)
           (swap! initialized-clusters conj cluster-id))))))
 
 (defn- keyed-value

@@ -20,15 +20,14 @@
    [datalevin.query.source.inputs :as inputs]
    [datalevin.query.source.native :as native]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
-   [datalevin.relation :as relation])
+   [datalevin.query.source.value :as value :refer [ensure! fail!]]
+   [datalevin.relation :as relation]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser BindColl BindIgnore BindScalar BindTuple Constant Function
     Predicate RulesVar SrcVar Variable]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :inputs)))
 
 (defn parse!
   "Keep ordinary parser diagnostics inside the invocation boundary."
@@ -39,18 +38,13 @@
            (fail! :query-source/invalid :syntax)
            (throw e)))))
 
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
-
 (defn- containers!
   [runtime ^long rows ^long width]
-  (retain!
+  (rt/retain-bytes!
     runtime
-    (control/reserve!
-      (:control runtime)
-      {:retained-bytes
-       (value/add-charge
-         512
-         (value/multiply-charge rows (+ 192 (* 32 width))))})))
+    (value/add-charge
+      512
+      (value/multiply-charge rows (+ 192 (* 32 width))))))
 
 (defn- layout!
   [runtime binding ^long depth]
@@ -93,7 +87,7 @@
 
 (defn- singleton!
   [runtime check! columns values]
-  (retain! runtime (rt/charge-copy! runtime values))
+  (rt/retain-copy! runtime values)
   (run! #(value/execution-value! % check!) values)
   (owned-singleton! runtime columns (value/owned-copy values check!)))
 
@@ -116,7 +110,7 @@
                     (check!)
                     (if-let [[x] (read!)]
                       (if (= :ignore kind) values
-                          (do (retain! runtime (rt/charge-copy! runtime x))
+                          (do (rt/retain-copy! runtime x)
                               (value/execution-value! x check!)
                               (conj values (value/owned-copy x check!))))
                       (fail! :query-source/invalid :inputs)))
@@ -140,7 +134,7 @@
         ;; Scalars and flat tuples become rows directly. Each row is charged
         ;; once, as the owned copy of its values; the copy's container
         ;; charge covers the row array and its list slot.
-        (let [charge! (rt/chunked-charger runtime #(retain! runtime %))
+        (let [charge! (rt/chunked-charger runtime #(rt/retain! runtime %))
               kinds   (if (= :scalar (:kind child))
                         [:scalar]
                         (mapv :kind (:children child)))]
@@ -214,10 +208,7 @@
 
     (collection/collection? input)
     {:symbol symbol
-     :native (or (.get sources input)
-                 (let [captured (collection/capture! runtime input)]
-                   (.put sources input captured)
-                   captured))}
+     :native (u/get-or-put! sources input (collection/capture! runtime input))}
 
     :else (fail! :query-source/unsupported :inputs)))
 
@@ -243,7 +234,7 @@
           (fn [result {:keys [kind symbol columns single?] :as layout}]
             (check!)
             (let [item (read!)]
-              (ensure! item)
+              (ensure! item :inputs)
               (let [input (first item)]
                 (case kind
                   :source
@@ -254,7 +245,7 @@
                             (source-entry! runtime sources symbol input)))
                   :rules
                   (do
-                    (retain! runtime (rt/charge-copy! runtime input))
+                    (rt/retain-copy! runtime input)
                     (when-not (or (nil? input) (sequential? input))
                       (fail! :query-source/unsupported :inputs))
                     (let [owned  (value/owned-copy input check!)
@@ -277,7 +268,7 @@
                       (= :scalar kind) (update :scalars merge constants)))))))
           initial layouts)]
     ;; Pull only one extra argument to detect arity; never count an unused tail.
-    (ensure! (nil? (read!)))
+    (ensure! (nil? (read!)) :inputs)
     (let [parsed  (window! parsed (:scalars prepared))
           plain   (into #{}
                         (remove #(.startsWith (name %) "?"))

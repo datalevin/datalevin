@@ -55,7 +55,7 @@
     (catch Throwable _
       nil)))
 
-(defn- ^:redef probe-node*
+(defn- probe-node*
   [cluster-id db-name logical-node]
   (let [client* (volatile! nil)]
     (try

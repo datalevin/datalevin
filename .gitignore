@@ -114,7 +114,4 @@ bindings/python/src/*.dist-info/
 bindings/python/**/__pycache__/
 bindings/python/**/*.py[cod]
 /doc/access-planning.md
-/doc/query-optimization.md
-/doc/query-optimizations.md
-/doc/rules-optimization.md
 /doc/cidr2027.md

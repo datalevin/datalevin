@@ -136,6 +136,23 @@
            cleanup)
     (fn [] (cleanup))))
 
+(defn retain!
+  "Attach an existing reservation to this runtime and return its cleanup."
+  [runtime token]
+  (own! runtime #(control/release! token)))
+
+(defn retain-bytes!
+  "Reserve retained bytes until runtime cleanup or explicit release."
+  [runtime bytes]
+  (retain! runtime (control/reserve! (:control runtime)
+                                     {:retained-bytes bytes})))
+
+(defn same-query?
+  "Child runtimes share the query ID and the same control object."
+  [runtime owner]
+  (and (identical? (:control runtime) (:control owner))
+       (= (:query-id runtime) (:query-id owner))))
+
 (defn with-workspace
   "Run synchronous work with an isolated cleanup stack on the same control.
   Consume or copy borrowed results before returning. Completed workspaces do
@@ -146,10 +163,7 @@
     (let [_       (source/check-active! (:control runtime))
           _
           (when-not (and (vector? owners)
-                         (every?
-                           #(and (identical? (:control runtime) (:control %))
-                                 (= (:query-id runtime) (:query-id %)))
-                           owners))
+                         (every? #(same-query? runtime %) owners))
             (value/fail! :query-source/invalid :execution))
           token   (source/reserve! (:control runtime)
                                    {:retained-bytes (+ 1024
@@ -267,6 +281,11 @@
   ([runtime x overhead]
    (charge-value! runtime x value/copy-charge overhead 1 false)))
 
+(defn retain-copy!
+  "Keep the reservation for an owned copy until runtime cleanup."
+  [runtime x]
+  (retain! runtime (charge-copy! runtime x)))
+
 (defn charge-result!
   "Check all output limits while sizing, then atomically reserve one result row
   and its retained/result bytes. A quota overflow is never a semantic limit.
@@ -381,13 +400,8 @@
   [runtime f]
   (let [ctl       (:control runtime)
         remaining (control/remaining-time-ms ctl)
-        local
-        (when remaining
-          (try
-            (Math/addExact (System/currentTimeMillis) (long remaining))
-            (catch ArithmeticException _ Long/MAX_VALUE)))
-        deadlines (keep identity [timeout/*deadline* (:deadline runtime) local])
-        deadline  (when (seq deadlines) (reduce min deadlines))
+        deadline  (timeout/min-millis (:deadline runtime)
+                                      (timeout/effective-deadline remaining))
         runtime   (assoc runtime :deadline deadline)
         previous  (QueryKey/setBudget
                     (reify QueryKey$Budget

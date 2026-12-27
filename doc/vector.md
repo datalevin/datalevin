@@ -463,6 +463,12 @@ Vector indexing is synchronous by default: a transaction updates the source
 datoms and vector index before returning. This preserves read-your-writes
 behavior for `vec-neighbors`.
 
+Datalevin stores vector changes and their reference mappings in the same
+LMDB transaction. These changes take extra space until the next vector
+checkpoint replaces them with the updated graph. Reopening the index or
+reading an older snapshot can replay the changes from its checkpoint.
+Existing checkpoints work without migration.
+
 Vector domains can opt into asynchronous indexing with `:indexing-mode :async`:
 
 ```Clojure

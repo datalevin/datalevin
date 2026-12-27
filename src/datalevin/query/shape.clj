@@ -209,6 +209,21 @@
       (walk clause)
       @vars)))
 
+(defn shared-vars
+  "Return variables owned by multiple groups, given their group counts."
+  [counts]
+  (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) counts))
+
+(defn fresh-var
+  "Choose the first unused numbered variable, starting at zero."
+  ([taken prefix] (fresh-var taken prefix ""))
+  ([taken prefix suffix]
+   (loop [i 0]
+     (let [v (symbol (str prefix i suffix))]
+       (if (contains? taken v)
+         (recur (inc i))
+         v)))))
+
 (defn collect-fn-arg-vars
   "Collect variables read by query function arguments. Collection literals
   are constants, while lists are evaluated as nested function calls."
@@ -236,69 +251,6 @@
   [[f & args]]
   (cond-> (collect-fn-arg-vars args)
     (binding-var? f) (conj f)))
-
-(declare clause-deps)
-
-(defn- branch-inputs
-  "Variables a disjunct cannot bind before a clause of its own needs them.
-  Found by fixpoint over the clause set, so the order the branch lists its
-  clauses in does not matter."
-  [branch]
-  (loop [bound     #{}
-         remaining (mapv clause-deps (branch-clauses branch))]
-    (let [ready? (fn [{:keys [requires requires-any]}]
-                   (and (every? bound requires)
-                        (or (empty? requires-any)
-                            (some bound requires-any))))
-          ready  (filter ready? remaining)]
-      (if (seq ready)
-        (recur (into bound (mapcat :provides) ready)
-               (into [] (remove ready?) remaining))
-        (into #{}
-              (comp (mapcat #(concat (:requires %) (:requires-any %)))
-                    (remove bound))
-              remaining)))))
-
-(defn- disjunction-deps
-  "An or/or-join needs a joined variable as input when some branch cannot
-  bind it; it provides the rest."
-  [declared-required visible branches]
-  (let [needed   (into (set declared-required)
-                       (comp (mapcat branch-inputs)
-                             (filter visible))
-                       branches)]
-    {:requires needed
-     :provides (into #{} (remove needed) visible)}))
-
-(defn logical-clause-deps
-  "Binding dependencies of a source-stripped not, not-join, or, or or-join
-  clause."
-  [clause]
-  (when (sequential? clause)
-    (case (first clause)
-      not      {:requires-any (collect-vars (next clause))}
-      not-join {:requires (collect-vars (second clause))}
-      or       (disjunction-deps nil (collect-vars (next clause))
-                                 (next clause))
-      or-join  (let [vars-form (second clause)
-                     required  (when (and (sequential? vars-form)
-                                          (sequential? (first vars-form)))
-                                 (first vars-form))]
-                 (disjunction-deps (collect-vars required)
-                                   (collect-vars vars-form)
-                                   (nnext clause)))
-      nil)))
-
-(defn clause-deps
-  "Inputs and outputs visible to the scheduler for a raw where clause."
-  [clause]
-  (let [clause (strip-clause-source clause)
-        head   (when (sequential? clause) (first clause))]
-    (if (sequential? head)
-      {:requires (call-vars head)
-       :provides (collect-vars (second clause))}
-      (or (logical-clause-deps clause)
-          {:provides (collect-vars clause)}))))
 
 (defn looks-like?
   "Match a resolver form against a structural pattern with wildcards and

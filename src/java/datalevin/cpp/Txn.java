@@ -11,11 +11,12 @@ import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
+import org.eclipse.collections.impl.map.mutable.primitive.IntLongHashMap;
 
 /**
  * Wrap a DTLV MDB_txn
  */
-public class Txn {
+public class Txn implements AutoCloseable {
 
     private State state;
 
@@ -23,6 +24,7 @@ public class Txn {
     private final boolean readOnly;
     private final Thread writerOwner;
     private boolean kvInfoChanged;
+    private IntLongHashMap distinctChanges;
     private Runnable commitGate;
     private IdentityHashMap<Dbi, ReadCursorPool> cursorPools;
 
@@ -91,6 +93,19 @@ public class Txn {
         return kvInfoChanged;
     }
 
+    /** Accumulate AVE key transitions within one native write batch. */
+    public void recordDistinctChange(int aid, long delta) {
+        if (distinctChanges == null) distinctChanges = new IntLongHashMap();
+        distinctChanges.addToValue(aid, delta);
+    }
+
+    /** Detach before publishing, or discard on a failed write attempt. */
+    public IntLongHashMap takeDistinctChanges() {
+        IntLongHashMap changes = distinctChanges;
+        distinctChanges = null;
+        return changes;
+    }
+
     public void abort() {
         checkReady();
         closeCursorPools();
@@ -99,6 +114,7 @@ public class Txn {
         DTLV.mdb_txn_abort(ptr);
     }
 
+    @Override
     public void close() {
         if (state == RELEASED) return;
         closeCursorPools();

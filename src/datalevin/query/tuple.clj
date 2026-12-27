@@ -142,51 +142,55 @@
                         value])
          (object-array (doc-ref->eav lmdb aid->attr doc-ref)))))))
 
+(defn- make-ref-emitter
+  "Emit the requested EAV columns in projection order. Results that need
+  only search metadata can skip decoding the document reference."
+  [lmdb aid->attr ^ints needed]
+  (let [n     (alength needed)
+        ref-n (loop [i   0
+                     cnt 0]
+                (if (< i n)
+                  (recur (inc i) (if (< (aget needed i) 3) (inc cnt) cnt))
+                  cnt))]
+    (when (pos? (long ref-n))
+      (let [ref-needed (int-array ref-n)]
+        (loop [i 0
+               j 0]
+          (when (< i n)
+            (let [idx (aget needed i)]
+              (if (< idx 3)
+                (do
+                  (aset-int ref-needed j idx)
+                  (recur (inc i) (inc j)))
+                (recur (inc i) j)))))
+        (make-datom-emitter lmdb aid->attr ref-needed)))))
+
 (defn make-fulltext-emitter
   "Build an emitter for full-text results, preserving optional score, text, or
   offsets columns while compacting ignored reference columns."
   [lmdb aid->attr display ^ints needed]
   (if needed
     (let [n          (alength needed)
-          ref-n      (loop [i   0,
-                            cnt 0]
-                       (if (< i n)
-                         (recur (inc i)
-                                (if (< (aget needed i) 3)
-                                  (inc cnt)
-                                  cnt))
-                         cnt))
-          ref-needed (int-array ref-n)]
-      (loop [j     0,
-             ref-j 0]
-        (when (< j n)
-          (let [idx (aget needed j)]
-            (if (< idx 3)
-              (do
-                (aset-int ref-needed ref-j idx)
-                (recur (inc j) (inc ref-j)))
-              (recur (inc j) ref-j)))))
-      (let [refs-only? (= :refs display)
-            emit-ref   (when (pos? (long ref-n))
-                         (make-datom-emitter lmdb aid->attr ref-needed))]
-        (fn [result]
-          (let [doc-ref        (if refs-only? result (nth result 0))
-                ^objects tuple (when emit-ref (emit-ref doc-ref))
-                ^objects arr   (object-array n)]
-            (loop [j     0,
-                   ref-j 0]
-              (when (< j n)
-                (let [idx (aget needed j)]
-                  (if (< idx 3)
-                    (do
-                      (aset arr j (aget tuple ref-j))
-                      (recur (inc j) (inc ref-j)))
-                    (do
-                      (aset arr j
-                            (when-not refs-only?
-                              (nth result (- idx 2) nil)))
-                      (recur (inc j) ref-j))))))
-            arr))))
+          refs-only? (= :refs display)
+          emit-ref   (make-ref-emitter lmdb aid->attr needed)]
+      (fn [result]
+        (let [doc-ref        (if refs-only? result (nth result 0))
+              ^objects tuple (when emit-ref (emit-ref doc-ref))
+              ^objects arr   (object-array n)]
+          (loop [j     0
+                 ref-j 0]
+            (when (< j n)
+              (let [idx (aget needed j)]
+                (if (< idx 3)
+                  (do
+                    (aset arr j (aget tuple ref-j))
+                    (recur (inc j) (inc ref-j)))
+                  (do
+                    (aset arr j
+                          (when-not refs-only?
+                            (nth result (- idx 2) nil)))
+                    (recur (inc j) ref-j))))))
+          arr)))
     (let [refs-only? (= :refs display)
           extra-n    (case display
                        :texts+offsets 2
@@ -209,43 +213,24 @@
   [lmdb aid->attr display ^ints needed]
   (if (= :refs+dists display)
     (if needed
-      (let [n          (alength needed)
-            ref-n      (loop [j   0,
-                              cnt 0]
-                         (if (< j n)
-                           (recur (inc j)
-                                  (if (< (aget needed j) 3)
-                                    (inc cnt)
-                                    cnt))
-                           cnt))
-            ref-needed (int-array ref-n)]
-        (loop [j     0,
-               ref-j 0]
-          (when (< j n)
-            (let [idx (aget needed j)]
-              (if (< idx 3)
-                (do
-                  (aset-int ref-needed ref-j idx)
-                  (recur (inc j) (inc ref-j)))
-                (recur (inc j) ref-j)))))
-        (let [emit-ref (when (pos? (long ref-n))
-                         (make-datom-emitter lmdb aid->attr ref-needed))]
-          (fn [result]
-            (let [doc-ref        (nth result 0)
-                  dist           (nth result 1)
-                  ^objects tuple (when emit-ref (emit-ref doc-ref))
-                  ^objects arr   (object-array n)]
-              (loop [j     0,
-                     ref-j 0]
-                (when (< j n)
-                  (if (== 3 (aget needed j))
-                    (do
-                      (aset arr j dist)
-                      (recur (inc j) ref-j))
-                    (do
-                      (aset arr j (aget tuple ref-j))
-                      (recur (inc j) (inc ref-j))))))
-              arr))))
+      (let [n        (alength needed)
+            emit-ref (make-ref-emitter lmdb aid->attr needed)]
+        (fn [result]
+          (let [doc-ref        (nth result 0)
+                dist           (nth result 1)
+                ^objects tuple (when emit-ref (emit-ref doc-ref))
+                ^objects arr   (object-array n)]
+            (loop [j     0
+                   ref-j 0]
+              (when (< j n)
+                (if (== 3 (aget needed j))
+                  (do
+                    (aset arr j dist)
+                    (recur (inc j) ref-j))
+                  (do
+                    (aset arr j (aget tuple ref-j))
+                    (recur (inc j) (inc ref-j))))))
+            arr)))
       (let [emit-ref (make-datom-emitter lmdb aid->attr nil)]
         (fn [result]
           (let [^objects tuple (emit-ref (nth result 0))]

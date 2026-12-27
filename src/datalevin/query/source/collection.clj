@@ -15,7 +15,7 @@
    [datalevin.query.source.control :as control]
    [datalevin.query.source.inputs :as inputs]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [fail! unsupported!]]
    [datalevin.util :as u])
   (:import
    [datalevin.parser Constant Placeholder Variable]
@@ -28,14 +28,7 @@
 
 (defn collection? [x] (or (owned? x) (u/seqable? x) (u/array? x)))
 
-(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
-
 (defn- row-bytes ^long [^long width] (+ 1024 192 (* 32 width)))
-
-(defn- reserve-container! [runtime ^long bytes]
-  (retain!
-    runtime
-    (control/reserve! (:control runtime) {:retained-bytes bytes})))
 
 (defn check!
   "An owned source is usable only within its capturing invocation."
@@ -57,7 +50,7 @@
     (let [check!  #(control/check-active! (:control runtime))
           read!   (inputs/item-reader input)
           closed? (atom false)
-          _       (reserve-container! runtime 1024)
+          _       (rt/retain-bytes! runtime 1024)
           rows    (FastList.)]
       (rt/own! runtime #(do (reset! closed? true) (.clear rows)))
       (loop []
@@ -65,14 +58,14 @@
         (when-let [[input-row] (read!)]
           (when (= (.size rows) Integer/MAX_VALUE)
             (fail! :query-source/limit :inputs))
-          (reserve-container! runtime (row-bytes 0))
+          (rt/retain-bytes! runtime (row-bytes 0))
           (let [read-value! (inputs/item-reader input-row)
                 row
                 (loop [row []]
                   (check!)
                   (if-let [[x] (read-value!)]
-                    (do (reserve-container! runtime (row-bytes 1))
-                        (retain! runtime (rt/charge-copy! runtime x))
+                    (do (rt/retain-bytes! runtime (row-bytes 1))
+                        (rt/retain-copy! runtime x)
                         (value/execution-value! x check!)
                         (recur (conj row (value/owned-copy x check!)))) row))]
             (.add rows row))
@@ -89,9 +82,7 @@
         (if (and (contains? entry :native)
                  (not (db/db? (:native entry))))
           (let [input    (:native entry)
-                captured (or (.get seen input)
-                             (let [source (capture! runtime input)]
-                               (.put seen input source) source))]
+                captured (u/get-or-put! seen input (capture! runtime input))]
             (assoc entry :native captured)) entry))
       entries)))
 
@@ -124,13 +115,13 @@
   ([runtime terms rows check!] (match! runtime terms rows check! nil))
   ([runtime terms rows check! {:keys [positions key-values key-equalities]}]
    (check!)
-   (let [_         (reserve-container! runtime (row-bytes (count terms)))
+   (let [_         (rt/retain-bytes! runtime (row-bytes (count terms)))
          _
          (when-not (every?
                      #(or (instance? Constant %) (instance? Variable %)
                           (instance? Placeholder %))
                      terms)
-           (fail! :query-source/unsupported :planning))
+           (unsupported!))
 
          variables (vec (distinct
                           (keep #(when (instance? Variable %) (:symbol %))
@@ -168,7 +159,7 @@
                       :key-values     key-values
                       :key-equalities key-equalities
                       :invalid!       #(fail! :query-source/invalid :inputs)
-                      :admit-row!     #(reserve-container! runtime bytes)})]
+                      :admit-row!     #(rt/retain-bytes! runtime bytes)})]
      (check!) rel)))
 
 (defn spec!

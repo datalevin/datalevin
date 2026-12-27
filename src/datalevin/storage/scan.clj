@@ -12,6 +12,7 @@
   (:require
    [datalevin.binding.cpp :as cpp]
    [datalevin.binding.cpp.iter :as cpp-iter]
+   [datalevin.binding.cpp.list-seek :as seek]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
@@ -20,20 +21,21 @@
    [datalevin.index :as idx
     :refer [datom->indexable index->ktype index->vtype gt->datom retrieved->v]]
    [datalevin.interface :as i
-    :refer [visit-list-sample visit-list-key-range near-list get-list attrs]]
+    :refer [visit-list-sample visit-list-key-range near-list get-list]]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.snapshot :as snapshot]
    [datalevin.relation :as r]
    [datalevin.scan :as scan :refer [visit-list*]]
+   [datalevin.storage.schema :as schema]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [java.util ArrayList List Comparator Collection Map Arrays Iterator]
-   [datalevin.utl QueryKey QueryKey$KeyMap TupleSort]
-   [java.util.concurrent Callable ExecutionException ForkJoinPool
-    ForkJoinWorkerThread Future]
+   [java.util List Comparator Collection Map Arrays Iterator]
+   [datalevin.utl BufOps QueryKey QueryKey$KeyMap TupleSort]
+   [java.util.concurrent ExecutionException]
    [java.nio ByteBuffer]
+   [java.nio.charset StandardCharsets]
    [java.lang AutoCloseable]
    [java.lang.reflect Array]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -42,10 +44,6 @@
    [datalevin.cpp ColumnBuild$Writer Cursor EavProjection
     EavProjection$DoubleCell
     EavProjection$EntityCell EavStringCache]))
-
-(defn e-aid-v->datom
-  [store e-aid-v]
-  (d/datom (nth e-aid-v 0) ((attrs store) (nth e-aid-v 1)) (peek e-aid-v)))
 
 (defn retrieved->attr [attrs ^Retrieved r] (attrs (.-a r)))
 
@@ -152,31 +150,155 @@
                                (= lv hv)) c/g0 c/gmax))
        (b/indexable nil aid hv vt c/gmax)])))
 
+(defn- ranked-visitor
+  "Apply sorted ranks to the entries that passed full-value equality."
+  [^longs ranks work]
+  (let [position (long-array 2)
+        n        (alength ranks)]
+    (fn [entry]
+      (let [rank (aget position 0)
+            i    (aget position 1)]
+        (aset-long position 0 (inc rank))
+        (when (== rank (aget ranks i))
+          (aset-long position 1 (inc i))
+          (let [result (work entry)]
+            (if (== (inc i) n) :datalevin/terminate-visit result)))))))
+
+(defn- visit-matching-point
+  "Giant prefixes and custom order keys can include other values. Count only
+  full matches toward a rank, before any additional query predicate."
+  [lmdb k-range value ^longs ranks work]
+  (when (or (nil? ranks) (pos? (alength ranks)))
+    (let [emit (if ranks (ranked-visitor ranks work) work)]
+      (visit-list-key-range
+        lmdb c/ave
+        (fn [entry]
+          (let [entry (cd/copy-kv entry)
+                v     (idx/avg-buffer->v lmdb (lmdb/k entry))]
+            (when (giant-value-equal? value v) (emit entry))))
+        k-range :avg :id))))
+
+(defn- point-range?
+  [[[cl lv] [ch hv]]]
+  (and (identical? cl :closed)
+       (identical? ch :closed)
+       (= lv hv)))
+
+(defn- checked-point? [vt interval bounds]
+  (and (point-range? interval)
+       (or (map? vt) (b/giant? (second bounds)))))
+
+(defn- range-population
+  ^long [lmdb vt interval bounds]
+  (if (checked-point? vt interval bounds)
+    (let [n (volatile! 0)]
+      (visit-matching-point lmdb bounds (second (first interval)) nil
+                            (fn [_] (vswap! n #(inc (long %)))))
+      (long @n))
+    (i/key-range-list-count lmdb c/ave bounds :avg)))
+
+(defn- rank-offset
+  "Native list ranks include the start key even for an open lower bound.
+  Skip its entire posting for both sampling and parallel split points."
+  ^long [lmdb [op lo] charge!]
+  (if (#{:open :open-closed} op)
+    (do (when charge! (charge!))
+        (long (i/list-count lmdb c/ave lo :avg)))
+    0))
+
+(defn- visit-ranked-ranges
+  "Partition sorted global ranks across the concatenated AVE spans.
+  Count with the scan's actual endpoints, including full-value checks.
+  Never mutate the caller's ranks, which can be shared between samples."
+  [lmdb aid vt ranges draw charge! visit!]
+  (let [sizes
+        (mapv (fn [interval]
+                (parallel/check!)
+                (when charge! (charge!))
+                (range-population lmdb vt interval
+                                  (ave-key-range aid vt interval)))
+              ranges)
+        population   (reduce + 0 sizes)
+        ^longs ranks (draw population)
+        n            (alength ranks)]
+    (loop [i      0
+           offset 0
+           start  0]
+      (when (and (< start n)
+                 (< i (count sizes)))
+        (let [end  (+ offset (long (sizes i)))
+              stop (long (loop [j start]
+                           (if (and (< j n)
+                                    (< (aget ranks j) end))
+                             (recur (inc j))
+                             j)))]
+          (when (< start stop)
+            (let [interval (nth ranges i)
+                  bounds   (ave-key-range aid vt interval)
+                  skip     (rank-offset lmdb bounds charge!)
+                  local    (long-array (- stop start))]
+              (dotimes [j (alength local)]
+                (aset-long local j (+ skip (- (aget ranks (+ start j))
+                                             offset))))
+              (visit! interval bounds local)))
+          (recur (inc i) end stop))))
+    {:population population :drawn n}))
+
+(defn measure-spans?
+  "Planner counts include both endpoints. Open or multiple spans need
+  exact counts to draw ranks from the rows the scan actually visits."
+  [ranges]
+  (boolean (or (next ranges)
+               (some #(= :open (first %)) (first ranges)))))
+
+(defn- visit-ave-interval
+  [lmdb vt interval bounds ranks work]
+  (if (checked-point? vt interval bounds)
+    (visit-matching-point lmdb bounds (second (first interval)) ranks work)
+    (let [visit (if (map? vt) (comp work cd/copy-kv) work)]
+      (if ranks
+        (visit-list-sample lmdb c/ave ranks visit bounds :avg :id)
+        (visit-list-key-range lmdb c/ave visit bounds :avg :id)))))
+
+(defn sample-ave-ranges
+  "Return the population used for the draw and its pre-predicate size."
+  [lmdb aid vt ranges population limit charge! work]
+  (let [draw  (fn [^long n]
+                (u/reservoir-sampling n (min n (long limit))))
+        read! (fn [interval bounds ranks]
+                (visit-ave-interval lmdb vt interval bounds ranks work))]
+    (if (measure-spans? ranges)
+      (visit-ranked-ranges lmdb aid vt ranges draw charge! read!)
+      (let [^longs ranks (draw population)
+            interval     (first ranges)]
+        (when (and interval
+                   (pos? (alength ranks)))
+          (read! interval (ave-key-range aid vt interval) ranks))
+        {:population population :drawn (alength ranks)}))))
+
 (defn ave-tuples-scan*
   [lmdb aid vt val-ranges sample-indices work]
-  (doseq [val-range val-ranges]
-    (let [[[cl lv] [ch hv]]
-          val-range
-          k-range (ave-key-range aid vt val-range)
-          ;; Query equality is represented as a closed singleton range. The
-          ;; order bucket alone cannot decide complete-value equality.
-          work    (if (or (map? vt)
-                          (and (= cl ch :closed)
-                               (= lv hv)
-                               (b/giant? (second k-range))))
-                    (fn [entry]
-                      (let [entry (cd/copy-kv entry)]
-                        (when (or (not (and (= cl ch :closed)
-                                            (= lv hv)))
-                                  (giant-value-equal?
-                                    lv (idx/avg-buffer->v lmdb (lmdb/k entry))))
-                          (work entry))))
-                    work)]
-      (if sample-indices
-        (visit-list-sample
-         lmdb c/ave sample-indices work k-range :avg :id)
-        (visit-list-key-range
-         lmdb c/ave work k-range :avg :id)))))
+  (if (and sample-indices
+           (measure-spans? val-ranges))
+    (:drawn
+      (visit-ranked-ranges
+        lmdb aid vt val-ranges (constantly sample-indices) nil
+        (fn [interval bounds ranks]
+          (visit-ave-interval lmdb vt interval bounds ranks work))))
+    (doseq [interval val-ranges]
+      (visit-ave-interval lmdb vt interval (ave-key-range aid vt interval)
+                          sample-indices work))))
+
+(defn- possible-string-match?
+  "Only reject inline strings. A giant key may omit the matching suffix."
+  [^ByteBuffer key ^objects literals]
+  (let [end (- (.limit key) 2)]
+    (or (not= c/normal (b/avg->giant-id key))
+        (not= c/type-string (.get key 4))
+        (loop [i 0]
+          (and (< i (alength literals))
+               (or (BufOps/contains key 5 end (aget literals i))
+                   (recur (inc i))))))))
 
 (defn ave-tuple-visitor
   "Return a visitor that adds one tuple per AVE entry to out. Read the entity
@@ -184,6 +306,16 @@
   buffers."
   [lmdb ^Collection out vpred get-v?]
   (cond
+    (::qpred/literals (meta vpred))
+    (let [literals (::qpred/literals (meta vpred))]
+      (fn [kv]
+        (let [key (lmdb/k kv)]
+          (when (possible-string-match? key literals)
+            (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
+                  v (idx/avg-buffer->v lmdb key)]
+              (when (vpred v)
+                (.add out (object-array (if get-v? [e v] [e])))))))))
+
     (and vpred
          get-v?)
     (fn [kv]
@@ -211,8 +343,28 @@
 
 (defn ave-tuples-scan-need-v
   [lmdb ^Collection out aid vt val-ranges sample-indices]
-  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
-                    (ave-tuple-visitor lmdb out nil true)))
+  (let [visit (ave-tuple-visitor lmdb out nil true)]
+    (if (and (= vt :db.type/string)
+             (nil? sample-indices))
+      (doseq [interval val-ranges]
+        (let [bounds (ave-key-range aid vt interval)
+              key    ^Indexable (second bounds)]
+          (if (and (point-range? interval)
+                   (string? (.-v key))
+                   (not (b/giant? key)))
+            ;; Decode the stored representation once for the whole posting.
+            ;; An unpaired surrogate need not round-trip through UTF-8.
+            (let [v (String. ^bytes (.-b key) StandardCharsets/UTF_8)]
+              (i/visit-list
+                lmdb c/ave
+                (fn [^ByteBuffer row]
+                  (let [tuple (object-array 2)]
+                    (aset tuple 0 (Long/valueOf (.getLong row 0)))
+                    (aset tuple 1 v)
+                    (.add out tuple)))
+                key :avg :id true))
+            (visit-ave-interval lmdb vt interval bounds nil visit))))
+      (ave-tuples-scan* lmdb aid vt val-ranges sample-indices visit))))
 
 (defn- posting-string
   [lmdb rtx ^ByteBuffer key]
@@ -267,37 +419,46 @@
     (scan! policy)))
 
 (defn ave-tuples-scan-controlled
-  "Read an attribute through the ordinary AVE scan driver with
-  explicit row admission and a bounded raw-value visitor. This execution-only
-  API neither samples nor populates native tuple/result caches. The policy's
-  visitor must complete synchronously before the cursor advances."
+  "Read an attribute or selected ranks with explicit row admission and a
+  bounded raw-value visitor. The visitor must complete synchronously before
+  the cursor advances. No native tuple or result caches are populated."
   [lmdb ^Collection out aid get-v? {:keys [check! key value-first?] :as policy}]
   (check!)
   (let [failure (volatile! nil)]
     (try
       (controlled-key! policy key
-        (fn [{:keys [index-range admit-row! visit-value!]}]
+        (fn [{:keys [index-range admit-row! visit-value! sample-indices
+                     sample-ranges]}]
           (let [[key-range key-type] (or index-range
                                           [[:closed-open (int aid)
                                             (unchecked-inc-int (int aid))]
-                                           :int])]
-            (visit-list-key-range
-              lmdb c/ave
-              (fn [kv]
-                (try
-                  (check!)
-                  (let [eid (.getLong ^ByteBuffer (lmdb/v kv) 0)]
-                    (if get-v?
-                      (visit-value! (lmdb/k kv) eid
-                                    (fn [value]
-                                      (check!) (admit-row!)
-                                      (.add out
-                                            (object-array
-                                              (if value-first? [value eid]
-                                                [eid value])))))
-                      (do (admit-row!) (.add out (object-array [eid])))))
-                  (catch Throwable e (vreset! failure e) (throw e))))
-              key-range key-type :id))))
+                                           :int])
+                visit
+                (fn [kv]
+                  (try
+                    (check!)
+                    (let [eid (.getLong ^ByteBuffer (lmdb/v kv) 0)]
+                      (if get-v?
+                        (visit-value!
+                          (lmdb/k kv) eid
+                          (fn [value]
+                            (check!) (admit-row!)
+                            (.add out (object-array
+                                        (if value-first? [value eid]
+                                            [eid value])))))
+                        (do (admit-row!) (.add out (object-array [eid])))))
+                    (catch Throwable e (vreset! failure e) (throw e))))]
+            (cond
+              sample-ranges
+              (let [{:keys [type ranges population limit charge!]}
+                    sample-ranges]
+                (sample-ave-ranges lmdb aid type ranges population limit
+                                   charge! visit))
+              sample-indices
+              (visit-list-sample lmdb c/ave sample-indices visit
+                                 key-range key-type :id)
+              :else
+              (visit-list-key-range lmdb c/ave visit key-range key-type :id)))))
       ;; The ordinary storage visitor adds native context to failures. Preserve
       ;; the original controlled admission/cancellation error after that scan
       ;; has unwound its cursor and transaction leases.
@@ -469,28 +630,12 @@
 
 (defn parallel-scan-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots]
-  (let [cpu-capacity      (max 1 cpu-count)
-        executor-capacity (inc (max 0 pool-slots))
-        useful-work       (max
-                            1
-                            (quot (+ n
-                                     (dec parallel-scan-target-chunk-size))
-                                  parallel-scan-target-chunk-size))]
-    (long (min cpu-capacity executor-capacity useful-work))))
+  (parallel/participant-capacity n cpu-count pool-slots
+                                 parallel-scan-target-chunk-size))
 
 (defn parallel-scan-participant-count
   ^long [^long n]
-  (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
-        ^Thread thread     (Thread/currentThread)
-        parallelism        (long (.getParallelism pool))
-        pool-slots         (if (and (instance? ForkJoinWorkerThread thread)
-                                    (identical?
-                                      pool
-                                      (.getPool ^ForkJoinWorkerThread thread)))
-                             (max 0 (dec parallelism))
-                             parallelism)]
-    (parallel-scan-participant-capacity
-      n (.availableProcessors (Runtime/getRuntime)) pool-slots)))
+  (parallel/participant-count n parallel-scan-target-chunk-size))
 
 (defn ordered-parallel-list-chunks
   [^List in ^long requested-participants f]
@@ -498,36 +643,14 @@
         participants (long (max 1 (min requested-participants (max 1 n))))]
     (if (== 1 participants)
       (f in)
-      (let [^ForkJoinPool pool (ForkJoinPool/commonPool)
-            active             (snapshot/current)
-            bindings           (get-thread-bindings)
-            futures            (ArrayList. (dec participants))]
-        (dotimes [offset (dec participants)]
-          (let [i     (inc offset)
-                start (quot (* i n) participants)
-                end   (quot (* (inc i) n) participants)
-                chunk (.subList in (int start) (int end))]
-            (.add futures
-                  (.submit
-                    pool
-                    ^Callable
-                    (reify Callable
-                      (call [_]
-                        (with-bindings bindings
-                          (snapshot/task active #(f chunk)))))))))
-        (try
-          (let [first-end   (quot n participants)
-                first-chunk (.subList in 0 (int first-end))
-                out         (FastList. n)]
-            (.addAll out ^Collection (f first-chunk))
-            (dotimes [i (.size futures)]
-              (.addAll out ^Collection
-                       (snapshot/complete (.get ^Future (.get futures i)))))
-            out)
-          (catch Throwable e
-            (dotimes [i (.size futures)]
-              (.cancel ^Future (.get futures i) true))
-            (throw e)))))))
+      (let [chunks (mapv (fn [^long i]
+                           (let [start (quot (* i n) participants)
+                                 end   (quot (* (inc i) n) participants)]
+                             (.subList in (int start) (int end))))
+                         (range participants))
+            out    (FastList. n)]
+        (snapshot/run-chunks! chunks f #(.addAll out ^Collection %))
+        out))))
 
 (defn- avg-bytes
   ^bytes [x]
@@ -550,15 +673,16 @@
   [lmdb [op lo hi :as k-range] ^long total ^long chunks]
   (let [splits (FastList.)]
     (when (< 1 chunks)
-      (visit-list-sample
-        lmdb c/ave
-        (long-array (map #(quot (* total (long %)) chunks) (range 1 chunks)))
-        (fn [kv]
-          (let [^bytes k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
-            (when-not (and (pos? (.size splits))
-                           (Arrays/equals ^bytes (.getLast splits) k))
-              (.add splits k))))
-        k-range :avg :id true))
+      (let [skip (rank-offset lmdb k-range nil)
+            rank (fn [^long j] (+ skip (quot (* total j) chunks)))]
+        (visit-list-sample
+          lmdb c/ave (long-array (map rank (range 1 chunks)))
+          (fn [kv]
+            (let [^bytes k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
+              (when-not (and (pos? (.size splits))
+                             (Arrays/equals ^bytes (.getLast splits) k))
+                (.add splits k))))
+          k-range :avg :id true)))
     (let [bounds (doto (FastList.)
                    (.add (avg-bytes lo))
                    (.addAll splits)
@@ -642,11 +766,10 @@
         (parallel/check!)
         (.finish writer)))))
 
-(defn- point-range?
-  [[[cl lv] [ch hv]]]
-  (and (identical? cl :closed)
-       (identical? ch :closed)
-       (= lv hv)))
+(def ^:dynamic *ave-scan-participants*
+  "Optional test function of the live range size. Only the number of
+  chunks changes. Rank calculations always use the real population."
+  nil)
 
 (defn ave-tuples-parallel
   "Scan large AVE value ranges in rank-split key chunks on the common pool.
@@ -664,7 +787,9 @@
                                       lmdb c/ave % :avg))
                              k-ranges)
           total        (long (reduce + 0 totals))
-          participants (parallel-scan-participant-count total)]
+          participants (if *ave-scan-participants*
+                         (min total (long (*ave-scan-participants* total)))
+                         (parallel-scan-participant-count total))]
       (when (< 1 participants)
         (let [^List chunks
               (into []
@@ -683,31 +808,12 @@
                     (ave-tuple-visitor
                       lmdb out (qpred/fork-predicate vpred) get-v?)
                     k-range :raw :id true)
-                  out))
-              ^ForkJoinPool pool (ForkJoinPool/commonPool)
-              active             (snapshot/current)
-              bindings           (get-thread-bindings)
-              futures            (ArrayList.)]
+                  out))]
           (try
-            (dotimes [i (dec (.size chunks))]
-              (let [k-range (.get chunks (inc i))]
-                (.add futures
-                      (.submit pool
-                               ^Callable
-                               (reify Callable
-                                 (call [_]
-                                   (with-bindings bindings
-                                     (snapshot/task
-                                       active #(scan-chunk k-range)))))))))
-            (emit (scan-chunk (.get chunks 0)))
-            (dotimes [i (.size futures)]
-              (emit (snapshot/complete (.get ^Future (.get futures i)))))
+            (snapshot/run-chunks! chunks scan-chunk emit)
             true
             (catch ExecutionException e
-              (throw (or (.getCause e) e)))
-            (finally
-              (dotimes [i (.size futures)]
-                (.cancel ^Future (.get futures i) true)))))))))
+              (throw (or (.getCause e) e)))))))))
 
 (defn group-counts
   [aids]
@@ -735,11 +841,54 @@
       :avg true)
     (aget seen 0)))
 
-(defn- snapshot-schema-revision [lmdb rtx]
-  (let [dbi (i/get-dbi lmdb c/meta false)]
-    (lmdb/put-key rtx :schema-revision :attr)
-    (if-let [buffer (lmdb/get-kv dbi rtx)]
-      (b/read-buffer buffer :long) 0)))
+(defn legacy-fanout
+  "Estimate fanout when the attribute has no stored distinct count.
+  A posting of length d is d times as likely to be sampled as a singleton.
+  The mean inverse posting length estimates distinct keys divided by rows."
+  ^double [lmdb schema attr ^long rows]
+  (let [limit c/legacy-fanout-limit
+        seen  (bounded-attribute-cardinality lmdb schema attr limit)]
+    (cond
+      (zero? seen)    1.0
+      (<= seen limit) (/ (double rows) seen)
+      :else
+      (let [keys  (FastList. (int limit))
+            ;; This prior is shared across queries, independent of their seeds.
+            ranks (binding [u/*reservoir-sampling-seed* (:db/aid (schema attr))]
+                    (u/reservoir-sampling rows limit))]
+        (visit-list-sample
+          lmdb c/ave ranks
+          (fn [kv]
+            (.add keys (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))))
+          [:closed
+           (datom->indexable lmdb schema (d/datom c/e0 attr nil) false)
+           (datom->indexable lmdb schema (d/datom c/emax attr nil) true)]
+          :avg :id true)
+        (loop [i   0
+               sum 0.0]
+          (if (< i (.size keys))
+            (let [n (long (i/list-count lmdb c/ave (.get keys i) :raw))]
+              (recur (inc i) (+ sum (/ 1.0 n))))
+            (min (/ (double rows) seen) (/ (double i) sum))))))))
+
+(defn bounded-ea-count
+  "Count just the EAV duplicates for one attribute of one entity. Stop at
+  cap without decoding values or fetching giant datoms."
+  [lmdb schema e attr cap]
+  (let [seen (long-array 1)
+        cap  (long cap)
+        key  (d/datom e attr nil)]
+    (i/visit-list-range
+      lmdb c/eav
+      (fn [_]
+        (let [n (inc (aget seen 0))]
+          (aset seen 0 n)
+          (when (zero? (bit-and n 4095)) (parallel/check!))
+          (when (= n cap) :datalevin/terminate-visit)))
+      [:closed e e] :id
+      [:closed (datom->indexable lmdb schema key false)
+       (datom->indexable lmdb schema key true)] :avg true)
+    (aget seen 0)))
 
 (def ^:dynamic *project-entity-rows?*
   "Use native EAV projection when the binding and uncompressed DBI support it."
@@ -838,6 +987,11 @@
         :avg :id true)
       (mapv #(long (i/list-count lmdb c/eav % :id)) @entities))))
 
+(defn- sparse-projection?
+  [^long requested ^long width]
+  (and (<= 12 width)
+       (< (* 2 requested) width)))
+
 (defn entity-materialization-plan
   "Estimate row width from at most eight entities carrying the anchor attribute.
   Count EAV duplicates, including cardinality-many values, without materializing
@@ -859,8 +1013,7 @@
         ;; rows can regress despite cheaper JNI arguments. Keep dense rows full.
         selective? (if auto?
                      (and width
-                          (<= 12 (long width))
-                          (< (* 2 (long requested)) (long width)))
+                          (sparse-projection? requested width))
                      (true? *selective-materialization?*))
         mode       (cond
                      (not native?) :ordinary
@@ -979,10 +1132,10 @@
                     (if-let [[start end] entity-range]
                       (if end [:closed-open start end] [:at-least start])
                       [:all]) :id))]
-      (let [^Iterator iterator
-            iterator
-            borrowed (when (instance? datalevin.lmdb.IBorrowedKVIterator iterator)
-                       (lmdb/current-kv iterator))]
+      (let [^Iterator iterator iterator
+            borrowed
+            (when (instance? datalevin.lmdb.IBorrowedKVIterator iterator)
+              (lmdb/current-kv iterator))]
         (loop [entity       (long -1)
                seen         (long 0)
                previous-aid (long -1)
@@ -1047,7 +1200,8 @@
     string-cache-capacities entity-range]
    (check!)
    (scan/scan lmdb c/eav
-     (when (or (nil? revision) (= revision (snapshot-schema-revision lmdb rtx)))
+     (when (or (nil? revision)
+               (= revision (schema/schema-revision-at lmdb rtx)))
        (if (and *project-entity-rows?*
                 (EavProjection/available (true? *selective-materialization?*))
                 (nil? (cpp-iter/dbi-key-codec dbi))
@@ -1090,18 +1244,60 @@
 
 (deftype EavScanDimensions [^int attr-count ^int value-count ^int entity-index])
 
-(defn read-entity-values
-  "Read and filter one entity's scalar attributes in aid order. Returns a values
-  array, :skip when no values are requested, :reject when a predicate or fidx
-  check fails, or nil when a required attribute is missing."
+(defn eav-iterator
+  "Sample one entity in a large scalar batch. Its width estimates whether
+  selective reads pay off. Closely spaced aids favor ordinary cursor steps.
+  Both estimates affect cost only."
+  ([dbi rtx cur aids single?]
+   (eav-iterator dbi rtx cur aids single? nil 0))
+  ([dbi rtx cur ^ints aids single? ^List rows index]
+   (let [n     (alength aids)
+         width (when (and single?
+                          (< 1 n)
+                          rows
+                          (<= 128 (.size rows)))
+                 (let [row (.get rows (quot (.size rows) 2))
+                       eid (aget ^objects row (int index))]
+                   (cpp/list-count-at rtx cur eid :id)))]
+     (cond
+       ;; For a few fields the combined cursor seek costs less than
+       ;; preparing and filling the projection descriptors.
+       (and (<= 4 n)
+            width
+            *project-entity-rows?*
+            (EavProjection/seekAvailable)
+            (sparse-projection? n width)
+            (>= (- (aget aids (dec n)) (aget aids 0)) (* 2 (dec n)))
+            (lmdb/read-only? rtx)
+            (nil? (cpp-iter/dbi-key-codec dbi))
+            (nil? (cpp-iter/dbi-value-codec dbi)))
+       (seek/projected-values cur aids)
+
+       (or (not single?)
+           (>= n 16)
+           (and width
+                (< (long width) 12)))
+       (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))
+
+       :else (seek/eav-iterator dbi rtx cur (aget aids 0))))))
+
+(defn- read-scalar-attributes
+  "Fill the scalar columns after an optional input prefix. A missing
+  attribute returns nil, a failed check returns :reject, and a successful
+  presence check without projected columns returns :skip."
   [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips]
-  (let [na          (.-attr-count dimensions)
-        nvs         (.-value-count dimensions)
-        ^objects vs (when (pos? nvs) (Array/newInstance Object nvs))]
+   ^objects preds ^objects fidxs ^booleans skips include-input?]
+  (let [na           (.-attr-count dimensions)
+        nvs          (.-value-count dimensions)
+        base         (long (if include-input? (alength tuple) 0))
+        ^objects res (when (pos? nvs)
+                       (Array/newInstance Object (int (+ base nvs))))]
+    (when (and res
+               include-input?)
+      (System/arraycopy tuple 0 res 0 base))
     (loop [next? (lmdb/seek-key iter eid :id)
            ai    0
-           vi    0]
+           vi    base]
       (if (and next?
                (< ai na))
         (let [vb ^ByteBuffer (lmdb/next-val iter)
@@ -1126,18 +1322,41 @@
                       (recur (and (< (inc ai) na)
                                   (lmdb/has-next-val iter))
                              (u/long-inc ai) vi)
-                      (do (aset vs (int vi) v)
+                      (do (aset res (int vi) v)
                           ;; Stop moving the cursor after the final match.
                           (recur (and (< (inc ai) na)
                                       (lmdb/has-next-val iter))
                                  (u/long-inc ai) (u/long-inc vi))))
                     :reject))))
             (< ^int a ^int (aget aids ai))
-            (recur (lmdb/has-next-val iter) ai vi)
+            (recur (seek/skip-to-aid iter a (aget aids ai)) ai vi)
             ;; Past a required attribute: it is missing, so stop walking.
             :else nil))
         (when (== ai na)
-          (if (zero? nvs) :skip vs))))))
+          (if (zero? nvs) :skip res))))))
+
+(defn prepare-scalar-row
+  "Read required scalar fields in aid order without a batch or input
+  prefix. Return a fresh array, or nil if the entity lacks a field."
+  [schema attrs]
+  (let [fields (mapv schema attrs)
+        aids   (mapv :db/aid fields)
+        n      (count aids)]
+    (when (and (pos? n)
+               (every? some? aids)
+               (apply < aids)
+               (not-any? #(= :db.cardinality/many (:db/cardinality %))
+                         fields))
+      (let [dimensions (EavScanDimensions. n n 0)
+            ids        (int-array aids)
+            empty-opts (object-array n)
+            skips      (boolean-array n)]
+        (fn [lmdb eid]
+          (scan/scan lmdb c/eav
+            (with-open [^AutoCloseable iter (eav-iterator dbi rtx cur ids true)]
+              (read-scalar-attributes lmdb iter dimensions nil eid ids
+                                      empty-opts empty-opts skips false))
+            (raise "Fail to read scalar fields: " e {:eid eid})))))))
 
 (defn filter-projected-reference
   "Read a scalar projection once, decoding its payload only for references
@@ -1155,7 +1374,7 @@
                              #(ByteBuffer/allocate c/+max-key-size+)))]
     (scan/scan lmdb c/eav
       (with-open [^AutoCloseable iter
-                  (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
+                  (eav-iterator dbi rtx cur aids true input entity-index)]
         (dotimes [i n]
           (when (zero? (bit-and i 4095)) (check!))
           (let [^objects tuple (.get input i)]
@@ -1166,7 +1385,8 @@
                       aid               (.getInt value 0)
                       expected          (aget aids pos)]
                   (cond
-                    (< aid expected) (recur (lmdb/has-next-val iter) pos)
+                    (< aid expected)
+                    (recur (seek/skip-to-aid iter aid expected) pos)
                     (= aid expected)
                     (if (< pos payload-size)
                       (let [^ByteBuffer saved (aget buffers pos)]
@@ -1187,59 +1407,6 @@
                             (.add out (aclone row)))))))))))))
       (throw e))
     out))
-
-(defn read-entity-joined
-  "Read one entity's scalar attributes directly into a new tuple prefixed by the
-  input tuple. Returns the tuple, :skip when no values are requested, :reject on
-  a failed predicate/fidx check, or nil when a required attribute is missing.
-  Avoids a separate values array when the entity is not repeated."
-  [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips]
-  (let [na           (.-attr-count dimensions)
-        nvs          (.-value-count dimensions)
-        base         (alength tuple)
-        ^objects res (when (pos? nvs)
-                       (Array/newInstance Object (int (+ base nvs))))]
-    (when res (System/arraycopy tuple 0 res 0 base))
-    (loop [next? (lmdb/seek-key iter eid :id)
-           ai    0
-           vi    0]
-      (if (and next?
-               (< ai na))
-        (let [vb ^ByteBuffer (lmdb/next-val iter)
-              a  (.getInt vb 0)]
-          (cond
-            (== ^int a ^int (aget aids ai))
-            (let [pred (aget preds ai)
-                  fidx (aget fidxs ai)
-                  skip (aget skips ai)]
-              (if (and skip
-                       (nil? pred)
-                       (nil? fidx))
-                ;; Presence-only attribute: the value is never needed.
-                (recur (and (< (inc ai) na)
-                            (lmdb/has-next-val iter))
-                       (u/long-inc ai) vi)
-                (let [v (idx/avg-buffer->v lmdb vb)]
-                  (if (and (or (nil? pred) (pred v))
-                           (or (nil? fidx)
-                               (QueryKey/equiv v (aget tuple (int fidx)))))
-                    (if skip
-                      (recur (and (< (inc ai) na)
-                                  (lmdb/has-next-val iter))
-                             (u/long-inc ai) vi)
-                      (do (aset res (+ base vi) v)
-                          ;; Stop moving the cursor after the final match.
-                          (recur (and (< (inc ai) na)
-                                      (lmdb/has-next-val iter))
-                                 (u/long-inc ai) (u/long-inc vi))))
-                    :reject))))
-            (< ^int a ^int (aget aids ai))
-            (recur (lmdb/has-next-val iter) ai vi)
-            ;; Past a required attribute: it is missing, so stop walking.
-            :else nil))
-        (when (== ai na)
-          (if (zero? nvs) :skip res))))))
 
 (defn read-entity-many-values
   "Read and group one entity's multi-valued attributes. Returns the many-tuples
@@ -1297,8 +1464,8 @@
       (if (identical? ts :skip)
         (.add out tuple)
         (.add out (r/join-tuples tuple ts)))
-      (let [x (read-entity-values lmdb iter dimensions tuple eid aids preds
-                                  fidxs skips)]
+      (let [x (read-scalar-attributes lmdb iter dimensions tuple eid aids
+                                      preds fidxs skips false)]
         (cond
           (identical? x :reject) nil
           (nil? x) nil
@@ -1318,33 +1485,39 @@
         ts  (when seen (.get seen te))]
     (if ts
       (.addAll out (r/prod-tuples (r/single-tuples tuple) ts))
-      (let [vst (read-entity-many-values lmdb iter dimensions tuple eid aids preds
-                                         fidxs skips gstarts gcounts)]
+      (let [vst (read-entity-many-values
+                  lmdb iter dimensions tuple eid aids preds fidxs skips
+                  gstarts gcounts)]
         (when vst
           (when seen (.put seen te vst))
           (.addAll out (r/prod-tuples (r/single-tuples tuple) vst)))))))
 
-(defn visit-ave-entities
-  "Visit entity ids for fixed-width indexed value keys using one cursor.
-   The caller supplies the pinned aid/type and checks cancellation. Returning
-   :datalevin/terminate-visit stops only the current key's witness scan."
-  [lmdb aid vt ^List keys check! visitor]
+(defn visit-ave-postings
+  "Visit fixed-width AVE keys using one cursor. Pass each input and matching
+  entity to the visitor. Termination stops only the current posting."
+  [lmdb ^List inputs input-key index-key check! visitor]
   (scan/scan lmdb c/ave
     (with-open [^AutoCloseable iter
                 (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
-      (dotimes [i (.size keys)]
+      (dotimes [i (.size inputs)]
         (check!)
-        (let [value (aget ^objects (.get keys i) 0)]
-          (loop [next? (lmdb/seek-key iter (b/indexable nil aid value vt c/g0)
-                                      :avg)]
+        (let [input (input-key (.get inputs i))]
+          (loop [next? (lmdb/seek-key iter (index-key input) :avg)]
             (when next?
               (check!)
               (let [^ByteBuffer value-buffer
                     (lmdb/next-val iter)
-                    result (visitor value (.getLong value-buffer 0))]
+                    result (visitor input (.getLong value-buffer 0))]
                 (when-not (identical? result :datalevin/terminate-visit)
                   (recur (lmdb/has-next-val iter)))))))))
     (throw e)))
+
+(defn visit-ave-entities
+  "Probe one pinned attribute with the values in the first input column."
+  [lmdb aid vt keys check! visitor]
+  (visit-ave-postings
+    lmdb keys #(aget ^objects % 0) #(b/indexable nil aid % vt c/g0)
+    check! visitor))
 
 (defn- append-postings
   [^Collection out tuple ^List entities]
@@ -1433,7 +1606,8 @@
 
 (defn eav-scan-v-list-chunk
   [lmdb ^List in ^EavScanDimensions dimensions attrs-v single? ^ints aids
-   ^objects preds ^objects fidxs ^booleans skips cache-eids? ^ints gstarts ^ints gcounts]
+   ^objects preds ^objects fidxs ^booleans skips cache-eids?
+   ^ints gstarts ^ints gcounts]
   (let [eid-idx         (.-entity-index dimensions)
         nt              (.size in)
         out             (FastList. nt)
@@ -1454,8 +1628,7 @@
         dbi-name        c/eav]
     (scan/scan lmdb dbi-name
       (with-open [^AutoCloseable iter
-                  (lmdb/val-iterator
-                    (lmdb/iterate-list-val-full dbi rtx cur))]
+                  (eav-iterator dbi rtx cur aids single? in eid-idx)]
         (if single?
           (dotimes [i nt]
             (let [^objects tuple
@@ -1474,9 +1647,9 @@
                   x       (cond
                             hit? (aget ^objects last-val 0)
                             repeat?
-                            (let [x (read-entity-values
+                            (let [x (read-scalar-attributes
                                       lmdb iter dimensions tuple eid aids preds
-                                      fidxs skips)]
+                                      fidxs skips false)]
                               (when (and cached?
                                          (or reuse-failure?
                                              (identical? x :skip)
@@ -1487,9 +1660,9 @@
                                 (aset ^booleans cached? 0 true))
                               x)
                             :else
-                            (read-entity-joined
+                            (read-scalar-attributes
                               lmdb iter dimensions tuple eid aids preds fidxs
-                              skips))]
+                              skips true))]
               (cond
                 (identical? x :reject) nil
                 (nil? x) nil

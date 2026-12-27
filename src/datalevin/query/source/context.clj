@@ -63,17 +63,6 @@
     (if (sequential? form) (recur (first form) (inc depth))
         (input-program/parse! parser/parse-timeout form))))
 
-(defn- deadline
-  [millis]
-  (let [local (when millis
-                (try
-                  (Math/addExact (System/currentTimeMillis) (long millis))
-                  (catch ArithmeticException _ Long/MAX_VALUE)))]
-    (cond (nil? local)              timeout/*deadline*
-          (nil? timeout/*deadline*) local
-          :else                     (min (long timeout/*deadline*)
-                                         (long local)))))
-
 (defn- options!
   [options]
   (let [options (or options {})]
@@ -106,14 +95,12 @@
   values. The caller still owns this syntax; limits are validated on control
   creation and complete context validation precedes provider callbacks."
   [runtime query options]
-  (let [header    (header! runtime query)
-        options   (options! (if (nil? options) (:query-source header) options))
-        millis    (timeout! runtime (:timeout header))
-        inherited (timeout/time-left)
-        duration  (cond (nil? millis)    inherited
-                        (nil? inherited) millis
-                        :else            (min (long millis) (long inherited)))]
-    {:options options :timeout-ms duration :deadline (deadline millis)}))
+  (let [header  (header! runtime query)
+        options (options! (if (nil? options) (:query-source header) options))
+        millis  (timeout! runtime (:timeout header))]
+    {:options    options
+     :timeout-ms (timeout/min-millis millis (timeout/time-left))
+     :deadline   (timeout/effective-deadline millis)}))
 
 (defn open!
   "Create the invocation's child control before copying query values. Explicit
