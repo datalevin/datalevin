@@ -12,7 +12,9 @@ from prepare import digest
 
 def compare(directory, report, fresh=False, sequence=False):
     path = directory / "manifest.json"
-    cases = json.loads(path.read_text())["cases"]
+    manifest = json.loads(path.read_text())
+    cases = manifest["cases"]
+    snapshot = manifest.get("profile") == "snapshot"
     ids = [case["id"] for case in cases]
     rows = report["results"]
     if (not ids or len(ids) != len(set(ids))
@@ -25,14 +27,20 @@ def compare(directory, report, fresh=False, sequence=False):
     if not first or len(first) != report["rounds"]:
         raise ValueError("Expected all timed rounds")
     remote = "virtuoso" in first[0]
+    if snapshot and (remote or sequence or fresh
+                     or report.get("profile") != "snapshot"
+                     or report.get("synthetic") is not False):
+        raise ValueError("Snapshot reports compare shared and fresh plans")
     if remote and (fresh or sequence):
         raise ValueError("Plan cache modes require an embedded comparison")
-    peer = "virtuoso" if remote else "jena"
+    peer = "fresh" if snapshot else "virtuoso" if remote else "jena"
     engine = "remote" if remote else "fresh" if fresh else "datalevin"
     if sequence:
         engine = "sequence"
 
     def latency(samples, key):
+        if any(key not in s for s in samples):
+            raise ValueError(f"Missing {key} timings")
         values = [s[key] for s in samples]
         if len(values) != len(first) or not all(
                 math.isfinite(v) and v > 0 for v in values):
@@ -43,8 +51,6 @@ def compare(directory, report, fresh=False, sequence=False):
     for case, row in zip(cases, rows):
         if sequence and "param" not in case:
             continue
-        if any(engine not in s for s in row["samples-ms"]):
-            raise ValueError(f"Missing {engine} timings for {row['id']}")
         dl = latency(row["samples-ms"], engine)
         other = latency(row["samples-ms"], peer)
         results.append((row["id"], row["rows"], dl, other, dl / other,
@@ -64,7 +70,8 @@ if __name__ == "__main__":
     parser.add_argument("--ratio", action="store_true")
     args = parser.parse_args()
     data = json.loads(args.report.read_text())
-    engine, peer, rows = compare(args.directory, data, args.fresh, args.sequence)
+    engine, peer, rows = compare(args.directory, data, args.fresh,
+                                 args.sequence)
     wins = sum(row[-1] < 0 for row in rows)
     ties = sum(row[-1] == 0 for row in rows)
     print(data["suite"], data["split"], "synthetic" if data["synthetic"]

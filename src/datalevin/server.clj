@@ -1823,29 +1823,39 @@
               _           (when-not (pos-int? transaction-limit)
                             (raise "Server transaction limit must be positive"
                                    {:transaction-threads transaction-threads}))
-              dispatcher  (own! (Executors/newSingleThreadExecutor)
-                                 #(shutdown-executor! % "Server dispatcher"))
-              maintenance (own! (Executors/newSingleThreadExecutor)
-                                 #(shutdown-executor!
-                                   % "Server session maintenance"))
+              dispatcher  (own! :server/dispatcher
+                                #(Executors/newSingleThreadExecutor)
+                                #(shutdown-executor! % "Server dispatcher"))
+              maintenance (own! :server/session-maintenance
+                                #(Executors/newSingleThreadExecutor)
+                                #(shutdown-executor!
+                                  % "Server session maintenance"))
               connection-maintenance
-              (own! (Executors/newSingleThreadExecutor)
+              (own! :server/connection-maintenance
+                    #(Executors/newSingleThreadExecutor)
                     #(shutdown-executor! % "Server connection maintenance"))
-              background  (own! (bounded-runner-executor
-                                  (or background-threads threads)
-                                  :background-threads)
+              background  (own! :server/background
+                                 #(bounded-runner-executor
+                                    (or background-threads threads)
+                                    :background-threads)
                                  #(shutdown-executor!
                                    % "Server background executor"))
               ^ServerSocketChannel server-socket
-              (own! (open-port host port) #(.close ^ServerSocketChannel %))
+              (own! :server/socket #(open-port host port)
+                    #(.close ^ServerSocketChannel %))
               ^Selector selector
-              (own! (Selector/open) #(.close ^Selector %))
+              (own! :server/selector #(Selector/open) #(.close ^Selector %))
               sys-conn
-              (own! (init-sys-db root (get-default-password)) d/close)
-              clients     (sess/load-sessions sys-conn)
-              dbs         (own! (ConcurrentHashMap.) close-reopened-dbs!)]
-          (sess/reopen-dbs session root clients dbs migration-threads)
-          (.register server-socket selector SelectionKey/OP_ACCEPT)
+              (own! :server/system-db #(init-sys-db root (get-default-password))
+                    d/close)
+              clients (own! :server/sessions #(sess/load-sessions sys-conn) nil)
+              dbs     (own! :server/stores #(ConcurrentHashMap.)
+                            close-reopened-dbs!)]
+          (own! :server/restore
+                #(sess/reopen-dbs session root clients dbs migration-threads)
+                nil)
+          (own! :server/register
+                #(.register server-socket selector SelectionKey/OP_ACCEPT) nil)
           (make-server
             {:port          port
              :root          root

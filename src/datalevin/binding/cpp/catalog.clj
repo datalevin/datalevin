@@ -32,12 +32,15 @@
 (defn- create-dbi!
   "Create the DBI and its metadata under the same commit guard. The writer
   needs cleanup even when the native open fails before returning a handle."
-  [lmdb write-txn dbi-name opts open!]
-  (i/open-transact-kv lmdb)
+  [lmdb write-txn dbi-name opts open! own!]
+  (own! :dbi/writer #(i/open-transact-kv lmdb) nil)
   (try
     (let [dbi (open! (iter/rtx-txn @write-txn))]
-      (transact-kv lmdb [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
-                                  [:keyword :string])])
+      (own! :dbi/metadata
+            #(transact-kv lmdb
+                          [(l/kv-tx :put c/kv-info [:dbis dbi-name] opts
+                                    [:keyword :string])])
+            nil)
       (let [status (i/close-transact-kv lmdb)]
         (when-not (= :committed status)
           (raise "DBI creation transaction did not commit"
@@ -130,24 +133,28 @@
           ;; The registry owns the buffers and handle only after publication.
           (u/with-acquired
             (fn [own!]
-              (let [bufval!  #(own! (buffer/new-bufval %)
-                                    (fn [^BufVal v] (.close v)))
-                    scratch! #(own! (bf/allocate-buffer %) bf/release-buffer!)
-                    kp       (bufval! key-size)
-                    vp       (bufval! val-size)
-                    kc       (scratch! key-size)
-                    vc       (scratch! val-size)
+              (let [bufval!  (fn [site size]
+                               (own! site #(buffer/new-bufval size)
+                                     (fn [^BufVal v] (.close v))))
+                    scratch! (fn [site size]
+                               (own! site #(bf/allocate-buffer size)
+                                     bf/release-buffer!))
+                    kp       (bufval! :dbi/key key-size)
+                    vp       (bufval! :dbi/value val-size)
+                    kc       (scratch! :dbi/key-scratch key-size)
+                    vc       (scratch! :dbi/value-scratch val-size)
                     reuse?   (and (not create?)
                                   reader
                                   existing-opts)
                     mask     (buffer/kv-flags (cond-> flags
                                                 reuse? (disj :create)))
                     open!    (fn [^Txn txn]
-                               (own! (Dbi/open txn dbi-name mask) close-dbi!))
+                               (own! :dbi/handle #(Dbi/open txn dbi-name mask)
+                                     close-dbi!))
                     dbi
                     (cond
                       create?
-                      (create-dbi! lmdb write-txn dbi-name opts open!)
+                      (create-dbi! lmdb write-txn dbi-name opts open! own!)
 
                       ;; Reuse the reader for persisted slots to respect TLS.
                       reuse?
@@ -160,7 +167,8 @@
                           dbi))
 
                       :else
-                      (own! (Dbi/create env dbi-name mask) close-dbi!))
+                      (own! :dbi/handle #(Dbi/create env dbi-name mask)
+                            close-dbi!))
                     db
                     (buffer/->DBI
                       lmdb (when-not raw? k-comp)

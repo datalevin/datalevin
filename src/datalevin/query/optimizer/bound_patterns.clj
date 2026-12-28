@@ -888,86 +888,73 @@
         (recur (next candidates) (+ cost stage-cost)))
       cost)))
 
+(defn- propagation-candidate
+  "Price the next scan or lookup without materializing any output."
+  [context ^double remaining]
+  (if-let [group (input-bound-scan-group context)]
+    {:projected-cost (bound-scan-projected-cost context group remaining)
+     :guardrail      {:strategy (bound-scan-strategy group)
+                      :patterns (mapv :pattern group)}
+     :materialize!
+     (fn []
+       (let [{:keys [context stage]}
+             (materialize-input-bound-scan-group context group)
+             output-cost (materialized-output-cost
+                           (long (:output-tuples stage)) (count group))]
+         (when trace/*trial*
+           (trace/charge! (:input-tuples stage) (:output-tuples stage)))
+         {:context context :stage stage :cost output-cost}))}
+    (when-let [{:keys [clause-idx source pattern]}
+               (cost-materializable-bound-pattern context)]
+      (let [rows   (bounded-pattern-output-count
+                     context source pattern (affordable-output-cap remaining))
+            probes (bound-pattern-probe-count context pattern)]
+        {:projected-cost (projected-pattern-materialization-cost
+                           source (second pattern) probes rows)
+         :guardrail      {:pattern pattern :projected-rows rows}
+         :clause-idx     clause-idx
+         :materialize!   #(materialize-pattern-with-cost
+                            context source pattern probes)}))))
+
+(defn- stopped-propagation [context cost stages guardrail]
+  {:context context :cost cost :stages stages
+   :eligible? false :guardrail guardrail})
+
 (defn materialize-bound-patterns-with-cost
+  "Admit each projected stage before reading its rows. Charge the higher
+  of projected and actual cost, stopping when the budget is reached."
   [context ^double budget]
   (loop [context context
          cost    0.0
          stages  []]
-    (if-let [group (input-bound-scan-group context)]
-      (let [remaining-cost (double (max 0.0 (- budget cost)))
-            projected-cost (double
-                             (bound-scan-projected-cost
-                               context group remaining-cost))]
-        (if (or (<= budget (+ cost projected-cost))
-                (not (allowance/admit! :trials :propagation 1)))
-          {:context   context
-           :cost      cost
-           :stages    stages
-           :eligible? false
-           :guardrail {:strategy         (bound-scan-strategy group)
-                       :patterns         (mapv :pattern group)
-                       :projected-cost   projected-cost
-                       :accumulated-cost cost
-                       :budget           budget}}
-          (let [{:keys [context stage]}
-                (materialize-input-bound-scan-group context group)
-                output-cost  (double
-                              (materialized-output-cost
-                                (long (:output-tuples stage))
-                                (count group)))
-                charged-cost (double (max projected-cost output-cost))
-                new-cost     (double (+ cost charged-cost))
-                stage        (assoc stage
-                             :projected-cost projected-cost
-                             :output-cost output-cost
-                             :charged-cost charged-cost)]
-            (when trace/*trial*
-              (trace/charge! (:input-tuples stage) (:output-tuples stage)))
-            (if (<= budget new-cost)
-              {:context   context
-               :cost      new-cost
-               :stages    (conj stages stage)
-               :eligible? false
-               :guardrail {:strategy    (bound-scan-strategy group)
-                           :patterns    (:patterns stage)
-                           :actual-cost new-cost
-                           :budget      budget}}
-              (recur context new-cost (conj stages stage))))))
-      (if-let [{:keys [^long clause-idx source pattern]}
-               (cost-materializable-bound-pattern context)]
-        (let [remaining-cost (max 0.0 (- budget cost))
-              output-count   (bounded-pattern-output-count
-                             context source pattern
-                             (affordable-output-cap remaining-cost))
-              probe-count    (bound-pattern-probe-count context pattern)
-              projected-cost (projected-pattern-materialization-cost
-                               source (second pattern)
-                               probe-count output-count)]
-          (if (or (<= budget (+ cost projected-cost))
-                (not (allowance/admit! :trials :propagation 1)))
-            {:context   context
-             :cost      cost
-             :stages    stages
-             :eligible? false
-             :guardrail {:pattern          pattern
-                         :projected-rows   output-count
-                         :projected-cost   projected-cost
-                         :accumulated-cost cost
-                         :budget           budget}}
-            (let [result       (materialize-pattern-with-cost
-                             context source pattern probe-count)
-                  charged-cost (max projected-cost (double (:cost result)))
-                  new-cost     (+ cost charged-cost)]
-              (if (<= budget new-cost)
-                {:context   (:context result)
-                 :cost      new-cost
-                 :stages    (conj stages (:stage result))
-                 :eligible? false
-                 :guardrail {:pattern     pattern
-                             :actual-cost new-cost
-                             :budget      budget}}
-                (recur (remove-materialized-clause
-                         (:context result) clause-idx)
-                       new-cost
-                       (conj stages (:stage result)))))))
-        {:context context :cost cost :stages stages :eligible? true}))))
+    (if-let [{:keys [^double projected-cost guardrail materialize! clause-idx]}
+             (propagation-candidate context (max 0.0 (- budget cost)))]
+      (if (or (<= budget (+ cost projected-cost))
+              (not (allowance/admit! :trials :propagation 1)))
+        (stopped-propagation
+          context cost stages
+          (assoc guardrail :projected-cost projected-cost
+                           :accumulated-cost cost
+                           :budget budget))
+        (let [{:keys [context stage] actual :cost} (materialize!)
+              charged-cost (max projected-cost (double actual))
+              new-cost     (+ cost charged-cost)
+              stage        (cond-> stage
+                             (:patterns stage)
+                             (assoc :projected-cost projected-cost
+                                    :output-cost actual
+                                    :charged-cost charged-cost))
+              stages       (conj stages stage)]
+          (if (<= budget new-cost)
+            ;; A group reports its patterns in materialized scan order.
+            (stopped-propagation
+              context new-cost stages
+              (assoc (select-keys stage [:strategy :patterns :pattern])
+                     :actual-cost new-cost :budget budget))
+            ;; Scans already replaced their clauses. A lookup removes its
+            ;; clause only when continuing with the resulting relation.
+            (recur (cond-> context
+                     (some? clause-idx)
+                     (remove-materialized-clause (long clause-idx)))
+                   new-cost stages))))
+      {:context context :cost cost :stages stages :eligible? true})))

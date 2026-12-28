@@ -20,6 +20,11 @@
   "Emit numeric comparisons on guarded primitives in query loops."
   true)
 
+(def object-type (Type/getType Object))
+(def array-type (Type/getType (class (object-array 0))))
+(def fn-type (Type/getType IFn))
+(def list-type (Type/getType List))
+
 (def reject-when
   {'< GeneratorAdapter/GE '<= GeneratorAdapter/GT
    '> GeneratorAdapter/LE '>= GeneratorAdapter/LT})
@@ -46,7 +51,7 @@
     (let [gen (GeneratorAdapter. Opcodes/ACC_PUBLIC ctor nil nil writer)]
       (.visitCode gen)
       (.loadThis gen)
-      (.invokeConstructor gen (Type/getType Object) ctor)
+      (.invokeConstructor gen object-type ctor)
       (.returnValue gen)
       (.endMethod gen))
     (emit! writer)
@@ -57,10 +62,6 @@
           klass  (.lookupClass lookup)]
       (.newInstance (.getDeclaredConstructor klass (make-array Class 0))
                     (object-array 0)))))
-
-(def ^:private object-type (Type/getType Object))
-(def ^:private array-type (Type/getType (class (object-array 0))))
-(def ^:private list-type (Type/getType List))
 
 (defn local
   "Store the top of the stack in a fresh typed local and return its index."
@@ -116,7 +117,7 @@
       (.ifICmp gen GeneratorAdapter/GE done)
       (when check
         (.loadLocal gen (int check))
-        (.invokeInterface gen (Type/getType IFn)
+        (.invokeInterface gen fn-type
                           (Method. "invoke" "()Ljava/lang/Object;"))
         (.pop gen))
       (emit-row rows index skip)

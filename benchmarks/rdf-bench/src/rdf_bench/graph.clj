@@ -56,6 +56,34 @@
 (defn- variable? [^String token]
   (.startsWith token "?"))
 
+(defn- wd-constant [position term]
+  (or (if (= 1 position)
+        (when-let [[_ p] (re-matches
+                           #"<http://www\.wikidata\.org/prop/direct/P(\d+)>"
+                           term)]
+          (keyword "rdf" (str "p" p)))
+        (when-let [[_ q] (re-matches
+                           #"<http://www\.wikidata\.org/entity/Q(\d+)>" term)]
+          (parse-long q)))
+      (throw (ex-info "Unsupported WDBench constant" {:term term}))))
+
+(defn wd-snapshot
+  "The snapshot uses Q numbers directly and a sparse dictionary for the
+  other terms in the checked answers."
+  [entries]
+  (let [terms (into {} entries)]
+    {:encode wd-constant
+     :decode
+     (fn [x]
+       (cond
+         (keyword? x)
+         (str "<http://www.wikidata.org/prop/direct/P" (subs (name x) 1) ">")
+         (< 0 (long x) 150000000)
+         (str "<http://www.wikidata.org/entity/Q" x ">")
+         :else
+         (or (terms x)
+             (throw (ex-info "Unknown WDBench term" {:id x})))))}))
+
 (defn compile-case
   "Find all hidden variables too. SPARQL projection can repeat a row even
   though the complete solutions of a basic graph pattern are distinct."
@@ -66,6 +94,7 @@
                   (cond
                     (= param text) '?input
                     (variable? text) (symbol text)
+                    (:encode graph) ((:encode graph) i text)
                     (= i 1) (attr! graph text)
                     :else (intern! graph text)))
         clauses (mapv #(mapv lookup (range) %) where)
@@ -83,14 +112,15 @@
 
 (defn project
   "Project complete solutions back to RDF terms, preserving bag semantics."
-  [{:keys [^ArrayList terms]} {:keys [select distinct]} rows]
+  [{:keys [^ArrayList terms decode]} {:keys [select distinct]} rows]
   (when-not (coll? rows)
     (throw (ex-info "Missing relation" {})))
-  (let [decode (fn [x]
-                 (let [id (if (keyword? x)
-                            (parse-long (subs (name x) 1))
-                            x)]
-                   (.get terms (int id))))
+  (let [decode (or decode
+                   (fn [x]
+                     (let [id (if (keyword? x)
+                                (parse-long (subs (name x) 1))
+                                x)]
+                       (.get terms (int id)))))
         result (mapv #(mapv decode (take (count select) %)) rows)]
     (if distinct (set result) result)))
 

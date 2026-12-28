@@ -6,10 +6,11 @@
    [rdf-bench.graph :as graph]
    [rdf-bench.sparql :as sparql])
   (:import
-   [java.io File Writer]
+   [java.io File InputStream Writer]
    [java.lang ProcessBuilder$Redirect]
    [java.net URLEncoder]
    [java.nio.charset StandardCharsets]
+   [org.apache.commons.compress.compressors.bzip2 BZip2CompressorInputStream]
    [org.apache.jena.graph Node NodeFactory Triple]
    [org.apache.jena.riot Lang RDFParser]
    [org.apache.jena.riot.lang LabelToNode]
@@ -49,7 +50,11 @@
   "Emit one canonical N-Triples line per input statement for external sort.
   Labels are scoped to the one input document and retained across batches."
   [file ^Writer out]
-  (with-open [in (io/input-stream file)]
+  (with-open [src (io/input-stream file)
+              ^InputStream in
+              (if (.endsWith (str file) ".bz2")
+                (BZip2CompressorInputStream. src true)
+                src)]
     (-> (RDFParser/create)
         (.source in)
         (.lang Lang/NTRIPLES)

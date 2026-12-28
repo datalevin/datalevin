@@ -18,6 +18,7 @@
    [sci.core :as sci]
    [taoensso.nippy :as nippy]
    [datalevin.query-util :as qu]
+   [datalevin.udf :as udf]
    [datalevin.util :refer [raise]]
    [datalevin.core]
    [datalevin.analyzer]
@@ -580,7 +581,7 @@
       (if *inter-fn-cache*
         (cached-inter-fn src *inter-fn-cache*)
         (sci/eval-form (inter-fn-context src) src))
-      {:type   :datalevin/inter-fn
+      {:type   udf/inter-fn-type
        :source src})))
 
 (defn- source->inter-fn
@@ -603,28 +604,30 @@
   [_args & _body]
   `(compile-inter-fn-source ~(save-env (keys &env) &form)))
 
-(defn inter-fn?
-  "Return true if `x` is an `inter-fn`"
-  [x]
-  (= (:type (meta x)) :datalevin/inter-fn))
+(def ^{:arglists '([x])
+       :doc      "Return true if `x` is an `inter-fn`"}
+  inter-fn? udf/inter-fn?)
 
 (defmacro definterfn
   "Create a named `inter-fn`"
   [fn-name args & body]
   `(def ~fn-name (inter-fn ~args ~@body)))
 
-(nippy/extend-freeze AFn :datalevin/inter-fn
-    [^AFn x ^DataOutput out]
-  (if (inter-fn? x)
-    (nippy/freeze-to-out! out (:source (meta x)))
-    (raise "Can only freeze an inter-fn" {:x x})))
+;; Nippy requires a literal type ID at macro expansion time.
+(defmacro ^:private register-inter-fn-codec []
+  `(do
+     (nippy/extend-freeze AFn ~udf/inter-fn-type
+         [^AFn x# ^DataOutput out#]
+       (if (udf/inter-fn? x#)
+         (nippy/freeze-to-out! out# (:source (meta x#)))
+         (raise "Can only freeze an inter-fn" {:x x#})))
+     (nippy/extend-thaw ~udf/inter-fn-type
+         [^DataInput in#]
+       (source->inter-fn (nippy/thaw-from-in! in#)))))
 
-(nippy/extend-thaw :datalevin/inter-fn
-    [^DataInput in]
-  (let [src (nippy/thaw-from-in! in)]
-    (source->inter-fn src)))
+(register-inter-fn-codec)
 
-(defmethod print-method :datalevin/inter-fn [f, ^Writer w]
+(defmethod print-method udf/inter-fn-type [f, ^Writer w]
   (.write w "#datalevin/inter-fn ")
   (binding [*out* w] (p/pprint (:source (meta f)))))
 

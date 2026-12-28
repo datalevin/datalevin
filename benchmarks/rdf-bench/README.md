@@ -1,10 +1,9 @@
 # WatDiv and WDBench
 
-These two suites compare Datalevin Datalog with SPARQL on the same RDF
-graph. WatDiv varies query shape and selectivity. WDBench uses patterns
-from difficult Wikidata queries. Both runners check complete answers,
-including repeated rows, against Apache Jena TDB2. The WDBench server
-comparison also checks Virtuoso Open Source.
+WatDiv varies query shape and selectivity. WDBench uses patterns from
+difficult Wikidata queries. Both suites check complete answers, including
+repeated rows, against Apache Jena. Imported graphs use Jena TDB2. The
+WDBench server comparison also checks Virtuoso Open Source.
 
 Use JDK 21, Clojure CLI, Python 3.10+, curl and a sort utility with `-T`.
 From the repository root run `clojure -T:build compile-java`, then
@@ -43,6 +42,51 @@ Use `--profile release` to reproduce the original 34 cases.
 
 ## WDBench
 
+### Preloaded Wikidata snapshot
+
+Use `--profile snapshot` to query all **1,253,567,798 distinct triples**
+from the [WDBench direct-property archive][archive]. This profile runs
+20 fixed development queries with saved Jena ARQ answers. It measures
+embedded queries only. The selection does not represent the entire suite.
+
+From `benchmarks/rdf-bench`, prepare once in an empty directory. Repeat
+the remaining commands to rerun the benchmark and collect a separate trace.
+
+```sh
+WD=.cache/wd-snapshot
+python3 prepare.py wdbench "$WD" --profile snapshot
+clojure -M:bench "$WD" "$WD/results.json" 3
+python3 report.py "$WD" "$WD/results.json"
+clojure -M:bench "$WD" "$WD/trace.json" trace
+```
+
+The preloaded bundle defaults to `.cache/wdbench/`. Use `--data DIR` for
+another location. It must contain the following files.
+
+* `truthy_direct_properties.nt.bz2` is the original Figshare archive.
+* `store/data.mdb` and `store/VERSION` are the closed, bulk-loaded
+  Datalevin database. Q numbers identify items and P31 maps to `:rdf/p31`.
+  The native import bypassed ordinary transactions. Use it only for reads.
+* `term-ids.tsv` maps the other IDs in the answers to serialized RDF terms.
+* `results/*-arq.json` holds one array of answer rows per pattern, named
+  by upstream ID, for example `results/single-37-arq.json`.
+
+Preparation checks the archive and reference answers against pinned SHA-256
+digests and copies the store without its locks. Allow 52 GiB for the copy
+on filesystems without copy-on-write cloning. The runner checks both index
+sizes before executing queries. If you have only the archive, use the
+[N-Triples import](#importing-n-triples) below.
+
+The reference graph contains candidate triples extracted in two passes over
+the archive, including the intermediate bindings for `multiple/658` and
+all matching predicates for variable-predicate queries. Every warmup,
+timed round and trace checks complete decoded rows against ARQ. Since ARQ
+ran on a subset, the CSV compares Datalevin with a shared plan cache
+(`datalevin_ms`) to a fresh plan cache (`fresh_ms`). A ratio below one
+favors reuse. Omit `--fresh` and `--sequence` for this profile.
+
+### Synthetic fixture and Virtuoso
+
 The default command builds a **synthetic correctness fixture** for 90
 development patterns. It creates one to four witness assignments per
 pattern and includes queries with variable predicates. This small graph
@@ -75,8 +119,10 @@ clojure -M:bench /tmp/dtlv-wd /tmp/servers.json 5 http://127.0.0.1:8890/sparql
 python3 report.py /tmp/dtlv-wd /tmp/servers.json
 ```
 
-For real data use the [WDBench direct-property snapshot][wd] in N-Triples
-format. The suite uses unlimited
+### Importing N-Triples
+
+For a new comparison against Jena TDB2, supply an N-Triples file or
+a bzip2-compressed `.nt.bz2` archive. The suite uses unlimited
 `SELECT *` over the original basic graph patterns. It preserves the
 upstream single and multiple IDs. Optional patterns and paths are excluded.
 
@@ -85,7 +131,7 @@ python3 prepare.py wdbench /tmp/dtlv-wiki --profile full --data /data/wd.nt
 clojure -M:bench /tmp/dtlv-wiki /tmp/wiki.json 3
 ```
 
-With `--data`, preparation parses the source, normalizes language tags and
+For this import, preparation parses the source, normalizes language tags and
 uses an external sort to remove duplicate triples across the entire file.
 Keep the source in a separate directory. Allow space for the sorted graph
 and temporary runs. **Load the prepared `graph.nt` into Virtuoso** using
@@ -108,6 +154,13 @@ with `clojure -J-Xmx32g -M:bench ...` as needed. Large Wikidata snapshots
 may require substantially more memory. Allow disk for TDB2 and Datalevin.
 
 ## Development results
+
+On the preloaded Wikidata snapshot, all 20 queries matched the 23,433
+reference rows. In two runs on an Apple M3 Pro with JDK 21, an 8 GiB heap
+and `-J-XX:ActiveProcessorCount=4`, the sums of per-query medians were
+195 and 137 ms with a shared plan cache, and 212 and 141 ms with fresh
+plans. Each run used one warmup and three measured rounds per mode.
+Run-to-run variation exceeded the difference between cache modes.
 
 On an Apple M3 Pro with JDK 21, all 34 original WatDiv executions on the bounded
 graph and all 90 WDBench fixture cases matched Jena. The WDBench answers
@@ -160,7 +213,7 @@ well as the sum of medians since one large result can dominate the sum.
 
 ## Reproducing the query sets
 
-The manifest records the graph digest, upstream IDs, split assignments,
+The manifest records input digests, upstream IDs, split assignments,
 patterns and parameters. The default split is `dev`. Keep calibration and
 reserved cases separate under the [evaluation protocol][study]. Use
 `--profile full --split calibration` or `--profile full --split reserved`
@@ -206,5 +259,6 @@ WDBench uses the [MillenniumDB query corpus][wd].
 [wat]: https://dsg-uwaterloo.github.io/watdiv/
 [paper]: https://doi.org/10.1007/978-3-319-11964-9_13
 [wd]: https://github.com/MillenniumDB/WDBench
+[archive]: https://figshare.com/ndownloader/files/34816081
 [study]: ../../doc/conference-submissions/optimizer-research.md
 [results]: ../../doc/measurements/rdf-2026-12-26/README.md

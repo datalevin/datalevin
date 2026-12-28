@@ -22,6 +22,7 @@
    [datalevin.search :as sc]
    [datalevin.server.copy :as scopy]
    [datalevin.server.prepared :as prepared]
+   [datalevin.udf :as udf]
    [datalevin.util :refer [raise]]
    [datalevin.vector :as v])
   (:import
@@ -104,7 +105,7 @@
     (walk/prewalk
       (fn [x]
         (cond
-          (= :datalevin/inter-fn (:type (meta x)))
+          (udf/inter-fn? x)
           {:datalevin/inter-fn-source (:source (meta x))}
 
           (instance? Pattern x)

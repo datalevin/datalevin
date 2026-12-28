@@ -240,7 +240,9 @@
         (check (< -1 (long index) (count previous))
                :bad-lookup-slot {:step step :previous previous}))
       (when (seq target)
-        (check-component needs initial target))
+        (let [indexed? (and (= :semi-join (:op step))
+                            (= :index (:access step)))]
+          (check-component needs (if indexed? previous initial) target)))
       cols)
     initial steps))
 

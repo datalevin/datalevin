@@ -15,6 +15,7 @@
    [datalevin.txlog.weights :as weights]
    [datalevin.util :refer [raise]])
   (:import
+   [java.util.concurrent TimeUnit]
    [java.util.concurrent.locks LockSupport]))
 
 (def collect-window-ns
@@ -602,62 +603,49 @@
   [e]
   (= :txlog/commit-timeout (:type (ex-data e))))
 
-(defn await-durable-lsn!
-  ([manager lsn timeout-ms]
-   (await-durable-lsn! manager lsn timeout-ms (now-ms)))
-  ([{:keys [monitor] :as manager} lsn timeout-ms start-ms]
-   (locking monitor
-     (loop [deadline (+ ^long start-ms (max 0 ^long timeout-ms))]
-       (let [last-durable-lsn (long @(:last-durable-lsn manager))
-             healthy?         (boolean @(:healthy? manager))
-             failure          @(:failure manager)]
-         (cond
-           (<= ^long lsn ^long last-durable-lsn)
-           {:durable? true :last-durable-lsn last-durable-lsn}
-
-           (not healthy?)
-           (throw (ex-info "Txn-log sync manager is unhealthy"
-                           {:type :txlog/unhealthy
-                            :lsn lsn}
-                           failure))
-
-           :else
-           (let [now       (now-ms)
-                 remaining (- ^long deadline ^long now)]
-             (if (pos? remaining)
-               (do
-                 (.wait monitor remaining)
-                 (recur deadline))
-               (raise-commit-timeout! lsn timeout-ms)))))))))
-
-(defn await-durable-or-sync-available!
-  [{:keys [monitor] :as manager} lsn timeout-ms deadline-ns]
+(defn- await-durable-until!
+  "Wait against one monotonic deadline, rechecking state after every wake-up."
+  [{:keys [monitor last-durable-lsn healthy? failure sync-in-progress?]}
+   lsn timeout-ms deadline-ns return-on-idle?]
   (locking monitor
     (loop []
-      (let [last-durable-lsn  (long @(:last-durable-lsn manager))
-            healthy?          (boolean @(:healthy? manager))
-            failure           @(:failure manager)
-            sync-in-progress? (boolean @(:sync-in-progress? manager))]
+      (let [durable (long @last-durable-lsn)]
         (cond
-          (<= ^long lsn ^long last-durable-lsn)
-          {:durable? true :last-durable-lsn last-durable-lsn}
+          (<= (long lsn) durable)
+          {:durable? true :last-durable-lsn durable}
 
-          (not healthy?)
+          (not @healthy?)
           (throw (ex-info "Txn-log sync manager is unhealthy"
-                          {:type :txlog/unhealthy
-                           :lsn lsn}
-                          failure))
+                          {:type :txlog/unhealthy :lsn lsn}
+                          @failure))
 
-          (not sync-in-progress?)
-          {:durable? false :last-durable-lsn last-durable-lsn}
+          (and return-on-idle?
+               (not @sync-in-progress?))
+          {:durable? false :last-durable-lsn durable}
 
           :else
           (let [remaining (- (long deadline-ns) (lifetime/nano-time))]
-            (if (pos? remaining)
-              (do
-                (.wait monitor (max 1 (quot remaining 1000000)))
-                (recur))
-              (raise-commit-timeout! lsn timeout-ms))))))))
+            (when-not (pos? remaining)
+              (raise-commit-timeout! lsn timeout-ms))
+            (.timedWait TimeUnit/NANOSECONDS monitor remaining)
+            (recur)))))))
+
+(defn await-durable-lsn!
+  "Wait for durability. Charge time since an optional wall-clock start once,
+  before entering the monotonic wait."
+  ([manager lsn timeout-ms]
+   (await-durable-until! manager lsn timeout-ms
+                         (lifetime/deadline timeout-ms) false))
+  ([manager lsn timeout-ms start-ms]
+   (let [elapsed   (max 0 (- (long (now-ms)) (long start-ms)))
+         remaining (- (max 0 (long timeout-ms)) elapsed)]
+     (await-durable-until! manager lsn timeout-ms
+                           (lifetime/deadline remaining) false))))
+
+(defn await-durable-or-sync-available!
+  "Also return when the caller can claim the next sync round."
+  [manager lsn timeout-ms deadline-ns]
+  (await-durable-until! manager lsn timeout-ms deadline-ns true))
 
 (defn await-durable-retry-window!
   [sync-manager lsn wait-ms]

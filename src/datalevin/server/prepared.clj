@@ -82,6 +82,13 @@
           (assoc (meta message) ::entry entry)))
       message)))
 
+(defn- handles! ^LinkedHashMap [^SelectionKey skey]
+  (let [attachment (.attachment skey)]
+    (or (:prepared-handles @attachment)
+        (let [cache (prepared/handle-cache)]
+          (vswap! attachment assoc :prepared-handles cache)
+          cache))))
+
 (defn reader!
   "Return a prepared reader, registering fixed arguments on a cold execution.
   Call only inside the original operation's authorized handler."
@@ -111,14 +118,8 @@
                                           (nth args 4) (nth args 5))
               :pull (pull/pull-reader (nth args 1) (nth args 3)
                                       response-writer)
-              :q (q/query-reader (nth args 1)))
-            attachment           (.attachment skey)
-            ^LinkedHashMap cache (or (:prepared-handles @attachment)
-                                     (let [cache (prepared/handle-cache)]
-                                       (vswap! attachment assoc
-                                               :prepared-handles cache)
-                                       cache))]
-        (prepared/remember! cache prepare-id
+              :q (q/query-reader (nth args 1)))]
+        (prepared/remember! (handles! skey) prepare-id
                             (Entry. type (assoc args 2 nil) reader
                                     response-writer))
         reader))))
@@ -133,21 +134,9 @@
                  (true? (get-in @(.attachment skey)
                                 [:wire-opts :prepared-update?])))
         (check-id! prepare-id)
-        (let [attachment           (.attachment skey)
-              ^LinkedHashMap cache (or (:prepared-handles @attachment)
-                                      (let [cache (prepared/handle-cache)]
-                                        (vswap! attachment assoc
-                                                :prepared-handles cache)
-                                        cache))]
-          (prepared/remember! cache prepare-id
-                             (Entry. :update-kv (assoc args 2 nil) f nil))))
+        (prepared/remember! (handles! skey) prepare-id
+                            (Entry. :update-kv (assoc args 2 nil) f nil)))
       f)))
-
-(defn- handles! [^SelectionKey skey]
-  (let [attachment (.attachment skey)]
-    (or (:prepared-handles @attachment)
-        (let [cache (prepared/handle-cache)]
-          (vswap! attachment assoc :prepared-handles cache) cache))))
 
 (defn- current-operation [^WriteOperation operation ctx]
   (let [captured @(.-compiled operation)]
@@ -183,8 +172,7 @@
                                [:wire-opts :prepared-write?]))
         (raise "Prepared writes were not negotiated"
                {:error :prepared/unsupported}))
-      (let [^LinkedHashMap cache
-            (handles! skey)
+      (let [cache      (handles! skey)
             operations (mapv (fn [{:keys [id] :as descriptor}]
                                 (when id (check-id! id))
                                 (let [definition-hash (when id

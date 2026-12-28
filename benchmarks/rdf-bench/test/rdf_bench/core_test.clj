@@ -3,6 +3,7 @@
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :as t :refer [deftest is]]
+   [datalevin.core :as d]
    [datalevin.query.plan-cache :as pc]
    [datalevin.util :as u]
    [jsonista.core :as json]
@@ -11,8 +12,10 @@
    [rdf-bench.sparql :as sparql])
   (:import
    [clojure.lang ExceptionInfo]
+   [java.io Closeable]
    [java.nio.file Files]
-   [java.nio.file.attribute FileAttribute]))
+   [java.nio.file.attribute FileAttribute]
+   [org.apache.commons.compress.compressors.bzip2 BZip2CompressorOutputStream]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -116,6 +119,65 @@
       (spit path "<urn:datalevin:rdf:blank:b> <urn:p> _:b .\n")
       (is (thrown-with-msg? Exception #"reserved blank node"
                             (prep/prepare-graph! path target dir)))
+      (finally (u/delete-files dir)))))
+
+(deftest compressed-ntriples
+  (let [dir   (.toFile (Files/createTempDirectory
+                         "rdf-bz-" (make-array FileAttribute 0)))
+        src   (io/file dir "input.nt.bz2")
+        plain (io/file dir "input.nt")
+        dst   (io/file dir "graph.nt")
+        other (io/file dir "plain.nt")]
+    (try
+      (with-open [out (BZip2CompressorOutputStream. (io/output-stream src))]
+        (.write out (.getBytes ^String facts "UTF-8")))
+      (spit plain facts)
+      (prep/prepare-graph! plain other dir)
+      (prep/prepare-graph! src dst dir)
+      (is (= (slurp other) (slurp dst)))
+      (finally (u/delete-files dir)))))
+
+(deftest preloaded-wdbench
+  (let [dir    (.toFile (Files/createTempDirectory
+                          "rdf-wd-" (make-array FileAttribute 0)))
+        path   (io/file dir "answers.json")
+        schema {:rdf/p31 {:db/valueType :db.type/ref
+                          :db/cardinality :db.cardinality/many}}
+        p      "<http://www.wikidata.org/prop/direct/P31>"
+        q      "<http://www.wikidata.org/entity/Q76>"
+        text   "\"two\"@en"
+        cases  [{:id "p" :split "dev" :select ["?p"] :where [[q "?p" q]]}
+                {:id "v" :split "dev" :select ["?v"] :where [[q p "?v"]]}]
+        save   (fn [values]
+                 (json/write-value path {:terms [[200000000 text]]
+                                         :answers [["p" [[p]]] ["v" values]]})
+                 (json/write-value
+                   (io/file dir "manifest.json")
+                   {:suite "wdbench" :split "dev" :profile "snapshot"
+                    :encoding "wdbench-ids-v1" :synthetic false :triples 2
+                    :cases cases :answers "answers.json"
+                    :sha256 (bench/sha256 path)})
+                 (bench/read-input dir))]
+    (try
+      (let [input (save [[text] [q]])]
+        (is (thrown? ExceptionInfo (bench/benchmark! input nil 1)))
+        (with-open [^Closeable conn
+                    (d/create-conn (str (io/file dir "store")) schema
+                                   {:wal? false})]
+          (d/fill-db @conn [(d/datom 76 :rdf/p31 76)
+                            (d/datom 76 :rdf/p31 200000000)]))
+        (is (thrown-with-msg? ExceptionInfo #"index size"
+                              (bench/benchmark! (assoc input :triples 3)
+                                                nil 1)))
+        (let [rows (bench/benchmark! input nil 1)]
+          (is (= [1 2] (mapv :rows rows)))
+          (is (= #{:fresh :datalevin}
+                 (set (keys (get-in rows [0 :samples-ms 0]))))))
+        (is (= [1 2] (mapv :rows (bench/benchmark! input nil :trace))))
+        (is (= :mismatch
+               (:failure (last (bench/benchmark! (save [[q] [q]]) nil 1)))))
+        (spit path "[]")
+        (is (thrown? ExceptionInfo (bench/read-input dir))))
       (finally (u/delete-files dir)))))
 
 (deftest each-round-replays-bindings-in-a-new-cache

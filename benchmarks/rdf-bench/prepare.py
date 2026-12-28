@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 from collections import Counter, defaultdict
@@ -12,6 +13,12 @@ from pathlib import Path
 WAT = "https://dsg.uwaterloo.ca/watdiv/"
 WD_REV = "6767ee2612ad0cde510c3e2791f4ad7acf7794ab"
 WD = f"https://raw.githubusercontent.com/MillenniumDB/WDBench/{WD_REV}/Queries/"
+WD_ARCHIVE = "truthy_direct_properties.nt.bz2"
+WD_SHA256 = "0239d18eda11a7de05ee525918c1ecc49d92a6a55db0a8d51a87eff37526475e"
+WD_ORACLE = "8371dbfbcb169b6364d6ef37f3a501365a955d4685384a224f4549bb71680ca4"
+WD_CASES = {f"single/{i}" for i in (37, 41, 42)} | {
+    f"multiple/{i}" for i in (42, 52, 61, 119, 130, 131, 134, 164, 165, 186,
+                               195, 202, 328, 382, 427, 658, 680)}
 SOURCES = {
     "wat.tar": (WAT + "watdiv_v06.tar",
         "fb8d930b74b3fbc8f948101bfaf658a90d2f74002f1fefda465c45ffd33a71d2"),
@@ -136,7 +143,8 @@ def wat_data(cache, path, full):
 def normalize(src, graph):
     """Deduplicate parsed statements globally, including across load batches."""
     if src.resolve() == graph.resolve():
-        raise ValueError("Use a separate output directory for the prepared graph")
+        raise ValueError(
+            "Use a separate output directory for the prepared graph")
     with tempfile.TemporaryDirectory(dir=graph.parent.resolve()) as tmp:
         subprocess.run(["clojure", "-M:prepare", "normalize",
                         str(src.resolve()), tmp],
@@ -220,8 +228,56 @@ def witnesses(cases, path):
     path.write_text("".join(sorted(lines)))
 
 
+def snapshot_oracle(root, cases):
+    """Keep RDF term identity and multiplicity, ignoring ARQ row order."""
+    terms = []
+    with (root / "term-ids.tsv").open(encoding="utf-8") as src:
+        for line in src:
+            number, term = line.rstrip("\n").split("\t", 1)
+            terms.append([int(number), term])
+    answers = []
+    for case in cases:
+        name = case["id"].replace("/", "-") + "-arq.json"
+        rows = json.loads((root / "results" / name).read_bytes())
+        answers.append([case["id"], sorted(rows)])
+    return json.dumps(dict(terms=sorted(terms), answers=answers),
+                      separators=(",", ":")).encode()
+
+
+def prepare_snapshot(root, out, cases):
+    if {c["id"] for c in cases} != WD_CASES:
+        raise ValueError("WDBench snapshot requires the pinned dev cases")
+    if root.name == WD_ARCHIVE:
+        root = root.parent
+    store = root / "store"
+    if not (store / "data.mdb").is_file():
+        raise ValueError(f"Expected a preloaded WDBench bundle in {root}")
+    if any(out.iterdir()):
+        raise ValueError("Use an empty output directory for the snapshot")
+    oracle = snapshot_oracle(root, cases)
+    if hashlib.sha256(oracle).hexdigest() != WD_ORACLE:
+        raise ValueError("WDBench dictionary or Jena answers changed")
+    if digest(root / WD_ARCHIVE) != WD_SHA256:
+        raise ValueError("Unexpected WDBench archive")
+    # Opening the database can write metadata. Clone only the closed store's
+    # data and version marker, never the live locks or the source directory.
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        target = Path(tmp) / "store"
+        target.mkdir()
+        copy = ["cp", "-c"] if sys.platform == "darwin" else ["cp"]
+        subprocess.run([*copy, store / "data.mdb", store / "VERSION", target],
+                       check=True)
+        target.rename(out / "store")
+    (out / "answers.json").write_bytes(oracle)
+    return dict(encoding="wdbench-ids-v1", triples=1253567798,
+                answers="answers.json", sha256=WD_ORACLE,
+                source_sha256=WD_SHA256, synthetic=False)
+
+
 def prepare(args):
     wd = args.suite == "wdbench"
+    if args.profile == "snapshot" and (not wd or args.split != "dev"):
+        raise ValueError("The snapshot profile requires WDBench dev")
     all_cases = list((wdbench if wd else watdiv)(args.cache))
     cases = [c for c in all_cases if c["split"] == args.split]
     out = args.out
@@ -230,13 +286,17 @@ def prepare(args):
     if not args.profile:
         args.profile = "release" if wd else "study"
     if wd and args.profile == "study":
-        raise ValueError("Use release or full for WDBench")
+        raise ValueError("Use release, snapshot or full for WDBench")
     if args.profile == "release" and args.split != "dev":
         raise ValueError("Release comparisons use development queries only")
     if wd and args.profile == "release":
         # Include a representative of each development shape.
         cases = list({c["group"]: c for c in cases}.values())
-    if args.data:
+    if args.profile == "snapshot":
+        cases = [c for c in cases if c["id"] in WD_CASES]
+        extra = prepare_snapshot(args.data or args.cache / "wdbench", out,
+                                 cases)
+    elif args.data:
         normalize(args.data, graph)
     else:
         if wd:
@@ -252,17 +312,20 @@ def prepare(args):
     if not cases:
         raise ValueError("No cases selected")
     inventory = {c["id"]: c["split"] for c in all_cases}
-    manifest = dict(suite=args.suite, split=args.split, profile=args.profile,
-                    graph="graph.nt",
-                    sha256=digest(graph), inventory=inventory, cases=cases,
-                    synthetic=wd and not args.data)
-    if args.data:
-        manifest["encoding"] = "rdf-terms-v1"
-        manifest["source_sha256"] = digest(args.data)
-    elif args.profile != "release":
-        manifest["encoding"] = "ntriples"
+    manifest = dict(suite=args.suite, split=args.split, profile=args.profile)
+    if args.profile == "snapshot":
+        manifest.update(extra, inventory=inventory, cases=cases)
+    else:
+        manifest.update(graph="graph.nt", sha256=digest(graph),
+                        inventory=inventory, cases=cases,
+                        synthetic=wd and not args.data)
+        if args.data:
+            manifest["encoding"] = "rdf-terms-v1"
+            manifest["source_sha256"] = digest(args.data)
+        elif args.profile != "release":
+            manifest["encoding"] = "ntriples"
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(args.suite, Counter(inventory.values()), len(cases), "cases", graph)
+    print(args.suite, Counter(inventory.values()), len(cases), "cases", out)
 
 
 if __name__ == "__main__":
@@ -270,8 +333,10 @@ if __name__ == "__main__":
     parser.add_argument("suite", choices=["wdbench", "watdiv"])
     parser.add_argument("out", type=Path)
     parser.add_argument("--cache", type=Path, default=Path(".cache"))
-    parser.add_argument("--data", type=Path, help="Existing N-Triples file")
+    parser.add_argument("--data", type=Path,
+                        help="N-Triples file or preloaded snapshot directory")
     parser.add_argument("--split", choices=["dev", "calibration", "reserved"],
                         default="dev")
-    parser.add_argument("--profile", choices=["release", "study", "full"])
+    parser.add_argument("--profile",
+                        choices=["release", "study", "full", "snapshot"])
     prepare(parser.parse_args())

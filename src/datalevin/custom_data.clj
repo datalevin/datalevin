@@ -29,8 +29,6 @@
 (def ^:private revision-key :custom-types-revision)
 (def ^:private registry-key-type [:keyword :keyword])
 
-(defn- inter-fn? [x] (= :datalevin/inter-fn (:type (meta x))))
-
 (defn- function-source
   [f]
   (let [source (:source (meta f))]
@@ -53,7 +51,7 @@
 (defn- normalize-callable
   [f kind]
   (cond
-    (inter-fn? f)
+    (udf/inter-fn? f)
     (let [source         (function-source f)
           ;; interpret depends on core, so resolve it only at API call time.
           compile-source (requiring-resolve
@@ -125,8 +123,8 @@
   [a b]
   (cond
     (identical? a b) true
-    (and (inter-fn? a)
-         (inter-fn? b))
+    (and (udf/inter-fn? a)
+         (udf/inter-fn? b))
     (same-source? (function-source a) (function-source b))
     (and (map? a)
          (map? b))

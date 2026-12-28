@@ -4,6 +4,7 @@
    [clojure.java.io :as io]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.server :as server]
@@ -34,7 +35,8 @@
 (defn read-input [dir]
   (let [file (io/file dir "manifest.json")
         data (json/read-value file json/keyword-keys-object-mapper)
-        {:keys [graph cases split suite]} data
+        {:keys [cases split suite profile]} data
+        graph (if (= "snapshot" profile) (:answers data) (:graph data))
         path (io/file graph)
         path (if (.isAbsolute path) path (io/file dir graph))
         ids  (map :id cases)]
@@ -153,18 +155,17 @@
                                 :max-intermediate-size])
            (select-keys (:evidence report) fields))))
 
-(defn- run-cases [input conn ds endpoint rounds]
-  (let [graph  (graph/load-graph! conn (:file input))
-        cases  (mapv #(graph/compile-case % graph) (:cases input))
-        jena   (sparql/runner ds nil)
+(defn- run-cases [input conn graph oracle endpoint rounds]
+  (let [cases  (mapv #(graph/compile-case % graph) (:cases input))
         dl     (partial graph/run @conn graph)
         remote (some? endpoint)
-        runs   (if remote
-                 {:remote dl :virtuoso (sparql/runner nil endpoint)}
-                 {:datalevin dl :jena jena
-                  :fresh (fn [example]
-                           (with-bindings {plan-cache (LRUCache. 16)}
-                             (dl example)))})]
+        fresh  (fn [example]
+                 (with-bindings {plan-cache (LRUCache. 16)}
+                   (dl example)))
+        runs   (cond
+                 remote {:remote dl :virtuoso (sparql/runner nil endpoint)}
+                 (= "snapshot" (:profile input)) {:datalevin dl :fresh fresh}
+                 :else {:datalevin dl :jena oracle :fresh fresh})]
     (with-bindings {#'q/*cache?* false
                     #'cache/*cache?* false
                     plan-cache (LRUCache. 128)
@@ -175,8 +176,8 @@
                 (try
                   (if (= :trace rounds)
                     (with-bindings {plan-cache (LRUCache. 128)}
-                      (mapv #(diagnose @conn graph jena %) group))
-                    (check-group group jena
+                      (mapv #(diagnose @conn graph oracle %) group))
+                    (check-group group oracle
                                  (cond-> runs
                                    (and (not remote)
                                         (:param (first group)))
@@ -207,12 +208,32 @@
       (prep/prepare-graph! (:file input) target root)
       (assoc input :file target))))
 
-(defn benchmark! [input endpoint rounds]
-  (when-not (or (and (= rounds :trace)
-                     (nil? endpoint))
-                (and (pos-int? rounds)
-                     (or (nil? endpoint) (= "wdbench" (:suite input)))))
-    (throw (ex-info "Expected positive rounds and WDBench for Virtuoso" {})))
+(defn- run-snapshot [{:keys [file cases triples] :as input} rounds]
+  (let [store (io/file (.getParentFile (io/file file)) "store")
+        {:keys [terms answers]}
+        (json/read-value file json/keyword-keys-object-mapper)
+        rows  (into {} answers)]
+    (when-not (and (= "wdbench" (:suite input))
+                   (= "dev" (:split input))
+                   (false? (:synthetic input))
+                   (= "wdbench-ids-v1" (:encoding input))
+                   (pos-int? triples)
+                   (.isFile (io/file store "data.mdb"))
+                   (.isFile (io/file store "VERSION"))
+                   (= (map :id cases) (map first answers))
+                   (every? vector? (vals rows)))
+      (throw (ex-info "Invalid WDBench snapshot" {:store store})))
+    (with-open [^Closeable conn (d/create-conn (str store) nil
+                                               {:wal? false :cache-limit 0})]
+      (doseq [index [:eav :ave]]
+        (let [n (i/datom-count (:store @conn) index)]
+          (when-not (= triples n)
+            (throw (ex-info "Wrong WDBench index size"
+                            {:index index :expected triples :actual n})))))
+      (run-cases input conn (graph/wd-snapshot terms) (comp rows :id)
+                 nil rounds))))
+
+(defn- run-import [input endpoint rounds]
   (let [root (.toFile (Files/createTempDirectory
                         "rdf-bench-" (make-array FileAttribute 0)))
         run  (fn [path]
@@ -221,12 +242,26 @@
                  (let [prepared (prepared-input input root)]
                    (sparql/with-store
                      (io/file root "tdb") (:file prepared)
-                     #(run-cases prepared conn % endpoint rounds)))))]
+                     #(run-cases prepared conn
+                                 (graph/load-graph! conn (:file prepared))
+                                 (sparql/runner % nil) endpoint rounds)))))]
     (try
       (if endpoint
         (with-server root run)
         (run (str (io/file root "dl"))))
       (finally (u/delete-files root)))))
+
+(defn benchmark! [input endpoint rounds]
+  (when-not (or (and (= rounds :trace)
+                     (nil? endpoint))
+                (and (pos-int? rounds)
+                     (or (nil? endpoint) (= "wdbench" (:suite input)))))
+    (throw (ex-info "Expected positive rounds and WDBench for Virtuoso" {})))
+  (if (= "snapshot" (:profile input))
+    (if endpoint
+      (throw (ex-info "WDBench snapshot runs are embedded only" {}))
+      (run-snapshot input rounds))
+    (run-import input endpoint rounds)))
 
 (defn- check-results! [rows]
   (when-let [errors (seq (filter :failure rows))]

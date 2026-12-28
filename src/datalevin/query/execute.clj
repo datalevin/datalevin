@@ -824,7 +824,9 @@
                  :op (qplan/step-type step))
     (:attrs-v step) (assoc :attributes (mapv first (:attrs-v step)))
     (:tgt-steps step) (assoc :target (mapv schedule-step (:tgt-steps step)))
-    (:join-steps step) (assoc :target (mapv schedule-step (:join-steps step)))))
+    (:join-steps step)
+    (assoc :access (if (:scan-key-index step) :scan :index)
+           :target (mapv schedule-step (:join-steps step)))))
 
 (defn- explain-schedule! [{:keys [plan rels parsed-q result-set]}]
   (let [components (for [[_ components] plan

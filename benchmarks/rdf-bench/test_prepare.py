@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from prepare import bind, digest, shape, triples, witnesses
+from prepare import (WD_CASES, bind, digest, prepare_snapshot, shape,
+                     snapshot_oracle, triples, witnesses)
 from report import compare
 
 
@@ -77,6 +78,41 @@ class FixtureTest(unittest.TestCase):
         data["results"][1]["samples-ms"] = [sample]
         with self.assertRaises(ValueError):
             compare(self.root, data, sequence=True)
+
+    def test_snapshot_answers_preserve_bags(self):
+        case = {"id": "single/37"}
+        (self.root / "term-ids.tsv").write_text("200000000\t<urn:b>\n")
+        results = self.root / "results"
+        results.mkdir()
+        rows = [["<urn:b>"], ["<urn:a>"], ["<urn:b>"]]
+        (results / "single-37-arq.json").write_text(json.dumps(rows))
+        oracle = json.loads(snapshot_oracle(self.root, [case]))
+        self.assertEqual(oracle["terms"], [[200000000, "<urn:b>"]])
+        self.assertEqual(oracle["answers"], [["single/37", sorted(rows)]])
+        with self.assertRaisesRegex(ValueError, "pinned dev"):
+            prepare_snapshot(self.root, self.root, [case])
+        with self.assertRaisesRegex(ValueError, "preloaded"):
+            cases = [{"id": i} for i in WD_CASES]
+            prepare_snapshot(self.root, self.root, cases)
+
+    def test_snapshot_report_compares_plan_modes(self):
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({"profile": "snapshot",
+                                    "cases": [{"id": "single/37"}]}))
+        sample = {"datalevin": 2, "fresh": 5}
+        row = {"id": "single/37", "rows": 1, "samples-ms": [sample]}
+        data = {"manifest": digest(path), "profile": "snapshot",
+                "synthetic": False, "rounds": 1, "results": [row]}
+        self.assertEqual(compare(self.root, data),
+                         ("datalevin", "fresh", [("single/37", 1, 2, 5,
+                                                   0.4, -3)]))
+        with self.assertRaises(ValueError):
+            compare(self.root, dict(data, synthetic=True))
+        with self.assertRaises(ValueError):
+            compare(self.root, data, sequence=True)
+        del sample["fresh"]
+        with self.assertRaisesRegex(ValueError, "Missing fresh"):
+            compare(self.root, data)
 
     def test_incomplete_comparison(self):
         path = self.root / "manifest.json"

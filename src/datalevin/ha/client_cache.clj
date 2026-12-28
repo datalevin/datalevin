@@ -126,12 +126,6 @@
    (long (or (:pool-size client-opts) 1))
    (long (or (:time-out client-opts) c/default-connection-timeout))])
 
-(defn- ha-client-cache-ordered-keys
-  ([]
-   (ha-client-cache-ordered-keys nil))
-  ([m-or-state]
-   (.orderedKeys ^LRUCache (:lru (ha-client-cache-state m-or-state)))))
-
 (defn- pending-ha-client-cache-entry?
   [entry]
   (and entry
@@ -201,79 +195,44 @@
                              (when opened-client
                                (close-ha-client! opened-client))))))))))
 
-(defn- failed-ha-client-cache-entry?
-  [entry]
-  (and entry
-       (not (pending-ha-client-cache-entry? entry))
-       (nil? (ha-client-cache-entry-client entry))))
+(defn- evict!
+  "Remove stale LRU keys and close eligible clients only if the cache still
+  holds the entry we inspected."
+  [^ConcurrentHashMap cache ^LRUCache lru cache-key protected-entry eligible?]
+  (let [entry (.get cache cache-key)]
+    (cond
+      (nil? entry)
+      (.remove lru cache-key)
 
-(defn- expired-ha-client-cache-entry?
-  [entry now-ms]
-  (and entry
-       (not (pending-ha-client-cache-entry? entry))
-       (> (nonnegative-long-diff
-            now-ms (ha-client-cache-entry-last-used-ms entry))
-          (long *ha-client-cache-ttl-ms*))))
+      (or (identical? entry protected-entry)
+          (pending-ha-client-cache-entry? entry))
+      nil
 
-(defn- prune-expired-ha-client-cache-entries!
-  ([now-ms protected-entry]
-   (prune-expired-ha-client-cache-entries! nil now-ms protected-entry))
-  ([m-or-state now-ms protected-entry]
-   (let [cache-state              (ha-client-cache-state m-or-state)
-         ^ConcurrentHashMap cache (:cache cache-state)
-         ^LRUCache lru            (:lru cache-state)]
-     (doseq [cache-key (ha-client-cache-ordered-keys cache-state)]
-       (let [entry (.get cache cache-key)]
-         (cond
-           (nil? entry)
-           (.remove lru cache-key)
-
-           (or (identical? entry protected-entry)
-               (pending-ha-client-cache-entry? entry))
-           nil
-
-           (or (failed-ha-client-cache-entry? entry)
-               (expired-ha-client-cache-entry? entry now-ms))
-           (when (.remove cache cache-key entry)
-             (.remove lru cache-key)
-             (close-ha-client-cache-entry! entry))
-
-           :else
-           nil))))))
-
-(defn- prune-overflow-ha-client-cache-entries!
-  ([protected-entry]
-   (prune-overflow-ha-client-cache-entries! nil protected-entry))
-  ([m-or-state protected-entry]
-   (let [cache-state              (ha-client-cache-state m-or-state)
-         ^ConcurrentHashMap cache (:cache cache-state)
-         ^LRUCache lru            (:lru cache-state)
-         max-size                 (max 0 (long *ha-client-cache-max-size*))]
-     (loop [[cache-key & remaining] (seq (ha-client-cache-ordered-keys
-                                          cache-state))]
-       (when (and (> (.size cache) max-size)
-                  cache-key)
-         (let [entry (.get cache cache-key)]
-           (cond
-             (nil? entry)
-             (.remove lru cache-key)
-
-             (or (identical? entry protected-entry)
-                 (pending-ha-client-cache-entry? entry))
-             nil
-
-             :else
-             (when (.remove cache cache-key entry)
-               (.remove lru cache-key)
-               (close-ha-client-cache-entry! entry))))
-         (recur remaining))))))
+      (and (eligible? entry)
+           (.remove cache cache-key entry))
+      (do
+        (.remove lru cache-key)
+        (close-ha-client-cache-entry! entry)))))
 
 (defn prune-ha-client-cache!
   ([now-ms protected-entry]
    (prune-ha-client-cache! nil now-ms protected-entry))
   ([m-or-state now-ms protected-entry]
-   (prune-expired-ha-client-cache-entries! m-or-state now-ms protected-entry)
-   (prune-overflow-ha-client-cache-entries! m-or-state protected-entry)))
+   (let [cache-state              (ha-client-cache-state m-or-state)
+         ^ConcurrentHashMap cache (:cache cache-state)
+         ^LRUCache lru            (:lru cache-state)
+         stale?
+         (fn [entry]
+           (or (nil? (ha-client-cache-entry-client entry))
+               (> (nonnegative-long-diff
+                    now-ms (ha-client-cache-entry-last-used-ms entry))
+                  (long *ha-client-cache-ttl-ms*))))]
+     (doseq [cache-key (.orderedKeys lru)]
+       (evict! cache lru cache-key protected-entry stale?))
+     (let [max-size (max 0 (long *ha-client-cache-max-size*))]
+       (doseq [cache-key (.orderedKeys lru)
+               :while (> (.size cache) max-size)]
+         (evict! cache lru cache-key protected-entry any?))))))
 
 (defn- ha-client-cache-prune-due?
   ([now-ms]

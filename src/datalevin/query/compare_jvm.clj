@@ -10,7 +10,7 @@
 (ns ^:no-doc datalevin.query.compare-jvm
   "Emit fixed-column comparisons for primitive paths and ordered results."
   (:require
-   [datalevin.query.jvm :as jvm])
+   [datalevin.query.jvm :as jvm :refer [array-type object-type]])
   (:import
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
@@ -57,8 +57,6 @@
                      checks))
     (jvm/implementation Predicate #(emit-path % columns checks))))
 
-(def ^:private object-type (Type/getType Object))
-(def ^:private array-type (Type/getType (class (object-array 0))))
 (def ^:private args "(Ljava/lang/Object;Ljava/lang/Object;)")
 
 (defn- emit-compare

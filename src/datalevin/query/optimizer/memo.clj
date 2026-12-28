@@ -244,7 +244,7 @@
   (if-let [rival (::rival best)] [best rival] [best]))
 
 (defn- offer-rival
-  [prefer best other]
+  [prefer smaller best other]
   (let [saved (::rival best)
         keep? (cond
                 (useful-rival? other best)
@@ -258,23 +258,28 @@
                 (>= (long (:size other)) (long (:size best))) false
                 (nil? saved) true
                 (useful-rival? saved best) false
-                :else (identical? other (prefer-prefix saved other)))]
+                :else (identical? other (smaller saved other)))]
     (if keep? (assoc best ::rival (dissoc other ::rival)) best)))
 
 (defn retain-rival
   "Reserve at most one alternative per subset. Prefer a useful property
   missing from the winner, otherwise keep its smaller rival. Each entry
   owns its predecessor."
-  [prefer best loser]
-  (let [best (offer-rival prefer best loser)]
-    (if-let [other (::rival loser)]
-      (offer-rival prefer best other)
-      best)))
+  ([prefer best loser]
+   (retain-rival prefer prefer-prefix best loser))
+  ([prefer smaller best loser]
+   (let [best (offer-rival prefer smaller best loser)]
+     (if-let [other (::rival loser)]
+       (offer-rival prefer smaller best other)
+       best))))
 
-(defn merge-prefixes [prefer left right]
-  (if (identical? left (prefer left right))
-    (retain-rival prefer left right)
-    (retain-rival prefer right left)))
+(defn merge-prefixes
+  ([prefer left right]
+   (merge-prefixes prefer prefer-prefix left right))
+  ([prefer smaller left right]
+   (if (identical? left (prefer left right))
+     (retain-rival prefer smaller left right)
+     (retain-rival prefer smaller right left))))
 
 (defn winner [frontier]
   (cost/winner frontier))

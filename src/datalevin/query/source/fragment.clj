@@ -728,18 +728,23 @@
       (finally
         (close-after! @primary close-permission)))))
 
-(defn- close-scope!
-  [runtime]
-  (let [actions (reverse
-                  (first (swap-vals! (:cleanup runtime) (constantly []))))
-        error   (volatile! nil)]
+(defn- close-all!
+  "Run every action in order, preserving the first failure."
+  [primary actions]
+  (let [failure (volatile! primary)]
     (doseq [action actions]
       (try
         (action)
         (catch Throwable e
-          (u/record-failure! error e))))
-    (when-let [e @error]
-      (throw e))))
+          (u/record-failure! failure e))))
+    (when-not primary
+      (when-let [e @failure]
+        (throw e)))))
+
+(defn- close-scope!
+  [runtime]
+  (let [[actions] (swap-vals! (:cleanup runtime) (constantly []))]
+    (close-all! nil (reverse actions))))
 
 (defn- grouped-query
   "The original query over partial rows: each aggregate combines its
@@ -1099,6 +1104,64 @@
               :qwith (when aggregate? (:qwith parsed))
               :qlimit nil :qoffset nil :qreturn-map nil)})))
 
+(defn- with-branches!
+  "Prepare all prefixes before acquisition, declining if any cannot run.
+  The body runs branches by index, optionally filtering relational rows.
+  It may release internal rows as soon as the next stage owns them."
+  [runtime compilation execute? compile-prefix
+   {:keys [compilations inputs shapes plans acquired]} f]
+  (when (every? some? (map #(or %1 %2) shapes plans))
+    (let [closes   (volatile! ())
+          primary  (volatile! nil)
+          branches (volatile! [])
+          releases (volatile! [])
+          hold!    #(vswap! branches conj %)
+          release! (fn []
+                     (release-stage! branches)
+                     (run! #(%) @releases)
+                     (vreset! releases []))
+          ;; Compile local functions before acquiring, unless pricing
+          ;; already acquired the groups.
+          groups   (delay (or acquired
+                              (session/acquire! runtime
+                                                (:prepared compilation))))]
+      (try
+        (when-let [prepared
+                   (reduce
+                     (fn [out [shape input]]
+                       (if-not shape
+                         (conj out nil)
+                         (if-let [ready (prepare-run! runtime shape input
+                                                      execute? compile-prefix)]
+                           (do (vswap! closes conj (:close ready))
+                               (conj out ready))
+                           (reduced nil))))
+                     [] (map vector shapes inputs))]
+          (letfn [(run-branch! [i & [retain-row?]]
+                    (let [branch   (nth compilations i)
+                          sessions @groups]
+                      (if-let [ready (nth prepared i)]
+                        (:result (run-prepared! runtime branch ready sessions
+                                                execute? nil true hold!))
+                        (let [plan (nth plans i)]
+                          (describe! runtime branch plan sessions
+                                     :relational-v1 :relational)
+                          (when execute?
+                            (relational/rows!
+                              runtime
+                              (cond-> (assoc plan
+                                             :group (first sessions)
+                                             :row-releases releases)
+                                retain-row?
+                                (assoc :retain-row? retain-row?))))))))]
+            {:result (f run-branch! release!) :fragment? true}))
+        (catch Throwable e
+          (vreset! primary e)
+          (throw e))
+        (finally
+          ;; The list holds prefix closes in reverse preparation order.
+          (close-all! @primary (cons release! @closes)))))))
+
 (defn try-union!
   "Run a `where` that is one `or-join` of whole conjunctions as one fragment
   per branch, on sessions acquired once: each branch reads the same
@@ -1124,119 +1187,59 @@
                          (when (and (nil? shape) (not aggregate?))
                            (relational/branch-plan! runtime branch input)))
                        shapes compilations)]
-      (when (every? some? (map #(or %1 %2) shapes plans))
-        (let [readies (volatile! [])
-              primary (volatile! nil)]
-          (try
-            (when-let [prepared
-                       (reduce
-                         (fn [out shape]
-                           (if (nil? shape)
-                             (conj out nil)
-                             (if-let [ready (prepare-run! runtime shape input
-                                                          execute?
-                                                          compile-prefix)]
-                               (do (vswap! readies conj ready)
-                                   (conj out ready))
-                               (reduced nil))))
-                         [] shapes)]
-              (let [groups  (session/acquire! runtime (:prepared compilation))
-                    parsed  (get-in compilation [:compiled :parsed])
-                    ;; The result of a plain relation is the merged rows
-                    ;; themselves.
-                    direct? (and (not aggregate?)
-                                 (instance? FindRel (:qfind parsed))
-                                 (empty? (:qwith parsed))
-                                 (nil? (:qlimit parsed))
-                                 (nil? (:qoffset parsed))
-                                 (nil? (:qreturn-map parsed)))
-                    ;; Branch rows feed the merged result, the only one
-                    ;; charged as a result: a row two branches return is one
-                    ;; result. Plain rows are merged as they are, under
-                    ;; their branches' charges; tagged partials are charged
-                    ;; until the result holds them.
-                    branches (volatile! [])
-                    releases (volatile! [])
-                    release! (fn []
-                               (release-stage! branches)
-                               (run! #(%) @releases)
-                               (vreset! releases []))
-                    merged   (volatile! [])]
+      (with-branches!
+        runtime compilation execute? compile-prefix
+        {:compilations compilations :inputs (repeat input)
+         :shapes shapes :plans plans}
+        (fn [run-branch! release!]
+          (let [results (mapv run-branch! (range (count branches)))]
+            (when execute?
+              (let [parsed    (get-in compilation [:compiled :parsed])
+                    direct?   (and (not aggregate?)
+                                   (instance? FindRel (:qfind parsed))
+                                   (empty? (:qwith parsed))
+                                   (nil? (:qlimit parsed))
+                                   (nil? (:qoffset parsed))
+                                   (nil? (:qreturn-map parsed)))
+                    collected (spill/new-spillable-set
+                                nil {:spill-threshold Long/MAX_VALUE})
+                    taken     (into (set (:qwith query))
+                                    (map :variable) elements)
+                    tag       (fresh taken "branch")
+                    merged    (volatile! [])]
                 (try
-                  (let [hold!   #(vswap! branches conj %)
-                        results
-                        (mapv (fn [branch ready plan]
-                                (if ready
-                                  (:result (run-prepared!
-                                             runtime branch ready groups
-                                             execute? nil true hold!))
-                                  (do (describe! runtime branch plan groups
-                                                 :relational-v1 :relational)
-                                      (when execute?
-                                        (relational/rows!
-                                          runtime
-                                          (assoc plan
-                                                 :group (first groups)
-                                                 :row-releases releases))))))
-                              compilations prepared plans)]
-                    (if-not execute?
-                      {:result nil :fragment? true}
-                      (let [collected (spill/new-spillable-set
-                                        nil {:spill-threshold Long/MAX_VALUE})
-                            taken     (into (set (:qwith query))
-                                            (map :variable) elements)
-                            tag       (fresh taken "branch")]
-                        (doseq [[i rows] (map-indexed vector results)
-                                row      rows]
-                          (control/check-active! (:control runtime))
-                          (.cons ^clojure.lang.IPersistentCollection collected
-                                 (if aggregate?
-                                   (staged! runtime merged (conj (vec row) i))
-                                   (vec row))))
-                        ;; The result charges these rows itself next, or
-                        ;; the stage holds their tagged copies.
-                        (when (or aggregate? direct?) (release!))
-                        {:fragment? true
-                         :result
-                         (if aggregate?
-                           ;; Disjoint branches: each count is the sum of
-                           ;; theirs. The tag keeps equal partials of two
-                           ;; branches apart.
-                           (relational/finish!
-                             runtime
-                             (grouped-query
-                               parsed
-                               {:boundary [tag]
-                                :find     (into [{:kind     :variable
-                                                  :variable tag}]
-                                                elements)
-                                :columns
-                                (into [{:variable tag}]
-                                      (map-indexed
-                                        (fn [i e]
-                                          {:variable
-                                           (if (= :aggregate (:kind e))
-                                             (fresh taken (str "partial" i))
-                                             (:variable e))}))
-                                      elements)})
-                             nil collected false)
-                           (relational/finish! runtime parsed nil collected
-                                               false))})))
-                (finally
-                  (release!)
-                  (release-stage! merged)))))
-            (catch Throwable e
-              (vreset! primary e)
-              (throw e))
-            (finally
-              ;; Close every prefix scope; the first failure is primary.
-              (doseq [ready (reverse @readies)]
-                (try
-                  (close-after! @primary (:close ready))
-                  (catch Throwable e
-                    (vreset! primary e))))
-              (when-let [e @primary]
-                (throw e)))))))))
+                  (doseq [[i rows] (map-indexed vector results)
+                          row      rows]
+                    (control/check-active! (:control runtime))
+                    (.cons ^clojure.lang.IPersistentCollection collected
+                           (if aggregate?
+                             (staged! runtime merged (conj (vec row) i))
+                             (vec row))))
+                  ;; Direct results take over the branch charges. Tagged
+                  ;; partials have their own charges until the merge ends.
+                  (when (or aggregate? direct?) (release!))
+                  (if aggregate?
+                    ;; The tag keeps equal partial counts from disjoint
+                    ;; branches apart until they are summed.
+                    (relational/finish!
+                      runtime
+                      (grouped-query
+                        parsed
+                        {:boundary [tag]
+                         :find     (into [{:kind :variable :variable tag}]
+                                         elements)
+                         :columns
+                         (into [{:variable tag}]
+                               (map-indexed
+                                 (fn [i e]
+                                   {:variable
+                                    (if (= :aggregate (:kind e))
+                                      (fresh taken (str "partial" i))
+                                      (:variable e))}))
+                               elements)})
+                      nil collected false)
+                    (relational/finish! runtime parsed nil collected false))
+                  (finally (release-stage! merged)))))))))))
 
 (defn- anti-shape
   "For a relation whose `where` holds one top-level `not`, the negated body
@@ -1390,107 +1393,33 @@
                                  (nil? shape)
                                  (relational/branch-plan! runtime branch in)))
                              shapes compilations inputs)]
-      (when (every? some? (map #(or %1 %2) shapes plans))
-        (let [readies (volatile! [])
-              primary (volatile! nil)]
-          (try
-            (when-let [prepared
-                       (reduce
-                         (fn [out [shape in]]
-                           (if (nil? shape)
-                             (conj out nil)
-                             (if-let [ready (prepare-run! runtime shape in
-                                                          execute?
-                                                          compile-prefix)]
-                               (do (vswap! readies conj ready)
-                                   (conj out ready))
-                               (reduced nil))))
-                         [] (map vector shapes inputs))]
-              (let [groups   (session/acquire! runtime
-                                               (:prepared compilation))
-                    parsed   (get-in compilation [:compiled :parsed])
-                    ;; Both parts' rows are internal; only the surviving
-                    ;; rows are results, charged by the result itself.
-                    branches (volatile! [])
-                    releases (volatile! [])
-                    release! (fn []
-                               (release-stage! branches)
-                               (run! #(%) @releases)
-                               (vreset! releases []))]
-                (try
-                  (let [hold!   #(vswap! branches conj %)
-                        ctl     (:control runtime)
-                        ;; The body runs first; its shared values then
-                        ;; filter the rest's rows as they arrive.
-                        seen    (QueryKey$KeySet.)
-                        absent? (fn [row]
-                                  (.contains seen
-                                             (mapv #(nth row %)
-                                                   key-positions)))
-                        ;; The body's rows only fill seen.
-                        [_ rows]
-                        (mapv
-                          (fn [branch ready plan]
-                            (let [rest?  (identical? branch
-                                                     (peek compilations))
-                                  result
-                                  (cond
-                                    ready
-                                    (:result (run-prepared!
-                                               runtime branch ready groups
-                                               execute? nil true hold!))
-                                    (= ::native plan)
-                                    body-rows
-                                    :else
-                                    (do (describe! runtime branch plan groups
-                                                   :relational-v1 :relational)
-                                        (when execute?
-                                          (relational/rows!
-                                            runtime
-                                            (cond-> (assoc plan
-                                                           :group
-                                                           (first groups)
-                                                           :row-releases
-                                                           releases)
-                                              rest? (assoc :retain-row?
-                                                           (complement
-                                                             absent?)))))))]
-                              (when-not rest?
-                                (doseq [row result]
-                                  (control/check-active! ctl)
-                                  (.add seen (vec row))))
-                              result))
-                          compilations prepared plans)]
-                    (if-not execute?
-                      {:result nil :fragment? true}
-                      (let [collected (spill/new-spillable-set
-                                        nil {:spill-threshold
-                                             Long/MAX_VALUE})]
-                        (doseq [row rows]
-                          (control/check-active! ctl)
-                          (let [row (vec row)]
-                            (when-not (.contains seen
-                                                 (mapv row key-positions))
-                              (.cons ^clojure.lang.IPersistentCollection
-                                     collected
-                                     (subvec row 0 width)))))
-                        ;; The result charges the surviving rows next.
-                        (release!)
-                        {:fragment? true
-                         :result    (relational/finish! runtime parsed nil
-                                                        collected false)})))
-                  (finally (release!)))))
-            (catch Throwable e
-              (vreset! primary e)
-              (throw e))
-            (finally
-              (doseq [ready (reverse @readies)]
-                (try
-                  (close-after! @primary (:close ready))
-                  (catch Throwable e
-                    (vreset! primary e))))
-              (when-let [e @primary]
-                (throw e)))))))))
+      (with-branches!
+        runtime compilation execute? compile-prefix
+        {:compilations compilations :inputs inputs :shapes shapes :plans plans}
+        (fn [run-branch! release!]
+          (let [ctl   (:control runtime)
+                seen  (QueryKey$KeySet.)
+                keep? (fn [row]
+                        (not (.contains seen
+                                        (mapv #(nth row %) key-positions))))]
+            ;; Only the body's keys survive. Filter relational rows as
+            ;; they arrive, and check fragment rows before projection.
+            (doseq [row (if native-body? body-rows (run-branch! 0))]
+              (control/check-active! ctl)
+              (.add seen (vec row)))
+            (let [rows (run-branch! 1 keep?)]
+              (when execute?
+                (let [collected (spill/new-spillable-set
+                                  nil {:spill-threshold Long/MAX_VALUE})
+                      parsed    (get-in compilation [:compiled :parsed])]
+                  (doseq [row rows]
+                    (control/check-active! ctl)
+                    (when (keep? row)
+                      (.cons ^clojure.lang.IPersistentCollection collected
+                             (subvec (vec row) 0 width))))
+                  (release!)
+                  (relational/finish!
+                    runtime parsed nil collected false))))))))))
 
 (defn- projection [variables]
   (parser/->FindRel (mapv parser/->Variable variables)))
@@ -1623,46 +1552,11 @@
           [plan columns acquired]
           (when-not shape
             (local-projection! runtime branch input fetched inputs))]
-      (when (or shape plan)
-        (let [primary (volatile! nil)
-              ready   (when shape
-                        (prepare-run! runtime shape input execute?
-                                      compile-prefix))]
-          (when (or plan ready)
-            (try
-              (let [compute! (compile-locals runtime locals
-                                             (or columns fetched))
-                    groups   (or acquired
-                                 (session/acquire! runtime
-                                                   (:prepared compilation)))
-                    branches (volatile! [])
-                    releases (volatile! [])]
-                (try
-                  (let [rows (if ready
-                               (:result (run-prepared!
-                                          runtime branch ready groups
-                                          execute? nil true
-                                          #(vswap! branches conj %)))
-                               (do (describe! runtime branch plan groups
-                                              :relational-v1 :relational)
-                                   (when execute?
-                                     (relational/rows!
-                                       runtime
-                                       (assoc plan
-                                              :group (first groups)
-                                              :row-releases releases)))))]
-                    {:result (when execute? (compute! rows)) :fragment? true})
-                  (finally
-                    (release-stage! branches)
-                    (run! #(%) @releases))))
-              (catch Throwable e
-                (vreset! primary e)
-                (throw e))
-              (finally
-                (when ready
-                  (try
-                    (close-after! @primary (:close ready))
-                    (catch Throwable e
-                      (vreset! primary e))))
-                (when-let [e @primary]
-                  (throw e))))))))))
+      (with-branches!
+        runtime compilation execute? compile-prefix
+        {:compilations [branch] :inputs [input] :shapes [shape] :plans [plan]
+         :acquired acquired}
+        (fn [run-branch! _]
+          (let [compute! (compile-locals runtime locals (or columns fetched))
+                rows     (run-branch! 0)]
+            (when execute? (compute! rows))))))))

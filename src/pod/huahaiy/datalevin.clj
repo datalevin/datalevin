@@ -1358,26 +1358,37 @@
       (str w))
     (apply csv/write-csv writer data opts)))
 
-(defmacro with-conn
-  [spec & body]
-  `(let [r#      (list ~@(rest spec))
-         dir#    (first r#)
-         schema# (second r#)
-         opts#   (second (rest r#))
-         conn#   (get-conn dir# schema# opts#)]
-     (try
-       (let [~(first spec) conn#] ~@body)
-       (finally (close conn#)))))
+(defmacro ^:private defpod-macro
+  "Compile the macro here and keep its definition for the pod descriptor."
+  [[_ sym & body :as form]]
+  (let [code (binding [*print-length* nil
+                       *print-level*  nil]
+               (pr-str form))]
+    `(defmacro ~sym {::pod-var {"name" ~(name sym) "code" ~code}}
+       ~@body)))
 
-(defmacro with-kv
-  [spec & body]
-  `(let [r#    (list ~@(rest spec))
-         dir#  (first r#)
-         opts# (second r#)
-         db#   (open-kv dir# opts#)]
-     (try
-       (let [~(first spec) db#] ~@body)
-       (finally (close-kv db#)))))
+(defpod-macro
+  (defmacro with-conn
+    [spec & body]
+    `(let [r#      (list ~@(rest spec))
+           dir#    (first r#)
+           schema# (second r#)
+           opts#   (second (rest r#))
+           conn#   (get-conn dir# schema# opts#)]
+       (try
+         (let [~(first spec) conn#] ~@body)
+         (finally (close conn#))))))
+
+(defpod-macro
+  (defmacro with-kv
+    [spec & body]
+    `(let [r#    (list ~@(rest spec))
+           dir#  (first r#)
+           opts# (second r#)
+           db#   (open-kv dir# opts#)]
+       (try
+         (let [~(first spec) db#] ~@body)
+         (finally (close-kv db#))))))
 
 (defn- apply-resource-fn
   [f resource]
@@ -1659,29 +1670,8 @@
                   (catch Throwable abort-error#
                     (.addSuppressed t# abort-error#)))
                 (throw t#)))))"}
-     {"name" "with-conn"
-      "code"
-      "(defmacro with-conn
-          [spec & body]
-          `(let [r#      (list ~@(rest spec))
-                 dir#    (first r#)
-                 schema# (second r#)
-                 opts#   (second (rest r#))
-                 conn#   (get-conn dir# schema# opts#)]
-             (try
-               (let [~(first spec) conn#] ~@body)
-               (finally (close conn#)))))"}
-     {"name" "with-kv"
-      "code"
-      "(defmacro with-kv
-          [spec & body]
-          `(let [r#    (list ~@(rest spec))
-                 dir#  (first r#)
-                 opts# (second r#)
-                 db#   (open-kv dir# opts#)]
-             (try
-               (let [~(first spec) db#] ~@body)
-               (finally (close-kv db#)))))"}
+     (::pod-var (meta #'with-conn))
+     (::pod-var (meta #'with-kv))
      {"name" "with-transaction-fn"
       "code"
       "(defn with-transaction-fn

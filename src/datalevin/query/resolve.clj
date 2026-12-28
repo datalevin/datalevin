@@ -50,6 +50,7 @@
    [datalevin.rules.clause :as rule-clause]
    [datalevin.storage :as storage]
    [datalevin.timeout :as timeout]
+   [datalevin.udf :as udf]
    [datalevin.util :as u :refer [raise concatv]])
   (:import
    [java.util HashMap HashSet IdentityHashMap List Set]
@@ -319,10 +320,6 @@
   [f]
   (get built-ins/query-fns f))
 
-(defn- inter-fn?
-  [f]
-  (= (:type (meta f)) :datalevin/inter-fn))
-
 (defn- validate-server-safe-apply!
   [f args]
   (when (and (server-safe-resolver?)
@@ -336,7 +333,7 @@
 (defn resolve-pred
   [f context]
   (let [fun (cond
-              (inter-fn? f)
+              (udf/inter-fn? f)
               f
 
               (fn? f)

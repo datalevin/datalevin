@@ -42,7 +42,7 @@
   "A missing entity ends the chain. A different value type requires
    replay through the general evaluator, discarding all private rows."
   [^GeneratorAdapter gen slots x slot ^Label done ^Label fallback]
-  (let [value (.newLocal gen (Type/getType Object))]
+  (let [value (.newLocal gen jvm/object-type)]
     (.loadArg gen 0)
     (.checkCast gen callback)
     (.push gen (long slot))

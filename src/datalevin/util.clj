@@ -257,15 +257,36 @@
   (close-suppressing! primary close)
   (throw primary))
 
+(def ^:dynamic *acquisition-observer*
+  "Optional observer of named initialization steps. Receives event, site
+  and resource. Inject failures at :before, before ownership changes."
+  nil)
+
 (defn with-acquired
-  "Call f with (own! resource close!). On failure, close acquired resources
-  in reverse order. On success, ownership transfers to the caller."
+  "Call f with (own! resource close!) or (own! site acquire! close!).
+  Named steps with no cleanup may pass nil for close!. On failure, close
+  resources in reverse order. On success, ownership transfers to the caller."
   [f]
-  (let [cleanups (volatile! ())]
-    (try
-      (f (fn [resource close!]
+  (let [cleanups (volatile! ())
+        own!
+        (fn own!
+          ([resource close!]
            (vswap! cleanups conj #(close! resource))
-           resource))
+           resource)
+          ([site acquire! close!]
+           (let [observe *acquisition-observer*]
+             (when observe (observe :before site nil))
+             (let [resource (acquire!)]
+               (when close!
+                 (if observe
+                   (do (own! resource (fn [r]
+                                        (close! r)
+                                        (observe :released site r)))
+                       (observe :acquired site resource))
+                   (own! resource close!)))
+               resource))))]
+    (try
+      (f own!)
       (catch Throwable t
         (doseq [close! @cleanups]
           (close-suppressing! t close!))

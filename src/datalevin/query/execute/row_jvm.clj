@@ -10,7 +10,7 @@
 (ns ^:no-doc datalevin.query.execute.row-jvm
   "Specialize scheduled filters and arithmetic on the scan's borrowed row."
   (:require
-   [datalevin.query.jvm :as jvm]
+   [datalevin.query.jvm :as jvm :refer [array-type object-type]]
    [datalevin.query.plan.physical-ir :as ir])
   (:import
    [clojure.asm ClassWriter Opcodes Type]
@@ -24,7 +24,6 @@
 (def ^:private arithmetic {'+ "add" '- "minus" '* "multiply"})
 (def ^:private primitive {:long Type/LONG_TYPE :double Type/DOUBLE_TYPE})
 (def ^:private boxed {:long Long :double Double :string String})
-(def ^:private object-type (Type/getType Object))
 
 (defn- load-slot [^GeneratorAdapter gen index]
   (.loadArg gen 0)
@@ -133,7 +132,6 @@
         gen    (GeneratorAdapter. Opcodes/ACC_PUBLIC method nil nil writer)
         miss   (.newLabel gen)
         reject (.newLabel gen)
-        array  (Type/getType (class (object-array 0)))
         cell   (Type/getType EavProjection$DoubleCell)
         locals (when adds
                  (into {}
@@ -145,7 +143,7 @@
                            [index (.newLocal gen (primitive (first expr)))]))))]
     (.visitCode gen)
     (.loadArg gen 0)
-    (.checkCast gen array)
+    (.checkCast gen array-type)
     (.storeArg gen 0)
     ;; Validate all operands before changing any scratch cells. A miss
     ;; runs the ordinary program once on this row.

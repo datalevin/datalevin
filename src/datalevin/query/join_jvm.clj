@@ -10,20 +10,16 @@
 (ns ^:no-doc datalevin.query.join-jvm
   "Compile distinct projections over single and duplicate buckets."
   (:require
-   [datalevin.query.jvm :as jvm :refer [argument local]])
+   [datalevin.query.jvm :as jvm
+    :refer [argument array-type fn-type list-type local object-type]])
   (:import
    [clojure.asm ClassWriter Type]
    [clojure.asm.commons GeneratorAdapter Method]
-   [clojure.lang IFn]
    [datalevin.utl QueryKey$RowSet]
    [java.util List]
    [java.util.function BiConsumer]))
 
-(def ^:private object-type (Type/getType Object))
-(def ^:private array-type (Type/getType (class (object-array 0))))
-(def ^:private list-type (Type/getType List))
 (def ^:private set-type (Type/getType QueryKey$RowSet))
-(def ^:private fn-type (Type/getType IFn))
 (def ^:private add (Method. "add" "(Ljava/lang/Object;)Z"))
 
 (defn- emit-matches

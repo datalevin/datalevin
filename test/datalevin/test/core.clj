@@ -78,19 +78,22 @@
   (.getLocalPort (.socket ^ServerSocketChannel (.-server-socket server))))
 
 (defn server-fixture
-  "Run a remote test against a temporary server on an available port."
-  [f]
-  (let [dir    (u/tmp-dir (str "server-test-" (random-uuid)))
-        server (srv/create {:port 0 :root dir})
-        port   (server-port server)]
-    (log/set-min-level! :report)
-    (binding [cl/*default-port* port]
-      (try
-        (srv/start server)
-        (f)
-        (finally
-          (srv/stop server)
-          (u/delete-files dir))))))
+  "Run f against a temporary server on an available port. Optionally
+  bind a dynamic Var to the server with (partial server-fixture #'*server*)."
+  ([f] (server-fixture nil f))
+  ([server-var f]
+   (let [dir    (u/tmp-dir (str "server-test-" (random-uuid)))
+         server (srv/create {:port 0 :root dir})
+         vars   (cond-> {#'cl/*default-port* (server-port server)}
+                  server-var (assoc server-var server))]
+     (log/set-min-level! :report)
+     (with-bindings vars
+       (try
+         (srv/start server)
+         (f)
+         (finally
+           (srv/stop server)
+           (u/delete-files dir)))))))
 
 (defn client-request-once
   "Send one wire request so server assertions can inspect retryable rejections."

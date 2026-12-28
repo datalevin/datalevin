@@ -12,22 +12,20 @@
   (:require
    [datalevin.built-ins :as built-ins]
    [datalevin.query.execute.pipeline :as pipeline]
-   [datalevin.query.jvm :as jvm :refer [argument local]]
+   [datalevin.query.jvm :as jvm
+    :refer [argument array-type fn-type local object-type]]
    [datalevin.query.explain :as qe]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.timeout :as timeout])
   (:import
    [clojure.asm ClassWriter Type]
    [clojure.asm.commons GeneratorAdapter Method]
-   [clojure.lang IFn Numbers]
+   [clojure.lang Numbers]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
    [java.util List]
    [java.util.function BiConsumer]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
 
-(def ^:private object-type (Type/getType Object))
-(def ^:private array-type (Type/getType (class (object-array 0))))
-(def ^:private fn-type (Type/getType IFn))
 (def ^:private sink-type (Type/getType GroupedAggregate))
 (def ^:private group-type (Type/getType GroupedAggregate$Group))
 (def ^:private table-type (Type/getType LongObjectHashMap))

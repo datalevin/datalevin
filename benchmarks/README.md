@@ -38,8 +38,9 @@ The current benchmark suite includes:
   bindings at SF1 and checks the answers against the reference SQL.
 * [WatDiv](rdf-bench#watdiv) compares Datalog with Apache Jena TDB2 on
   star, linear, snowflake and complex RDF query templates.
-* [WDBench](rdf-bench#wdbench) compares Datalevin with Virtuoso and checks
-  Wikidata query patterns against Jena. The default fixture is synthetic.
+* [WDBench](rdf-bench#wdbench) checks Wikidata queries against Jena.
+  The [preloaded snapshot](rdf-bench#preloaded-wikidata-snapshot) runs
+  20 patterns on 1.25 billion triples. The default fixture is synthetic.
 * [Pokec](Pokec-bench) compares Datalevin and Cozo on social graph reads
   and exercises Datalevin rules for friends of friends, aggregation and
   PageRank.

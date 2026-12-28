@@ -365,34 +365,38 @@
                      gt (WeakReference. writer) avg))
            datom))))))
 
+(defn- inline-avg-value
+  "Read an inline value from an AVG buffer or a Retrieved instance.
+  Only custom references need the attribute ID."
+  [lmdb avg]
+  (let [retrieved? (instance? Retrieved avg)
+        v          (if retrieved?
+                     (.-v ^Retrieved avg)
+                     (b/avg->inline-value avg))]
+    (if (instance? CustomReference v)
+      (let [aid (if retrieved? (.-a ^Retrieved avg) (b/avg->aid avg))]
+        (cd/read-value lmdb aid v))
+      v)))
+
 (defn retrieved->v
   [lmdb ^Retrieved r]
   (let [g (.-g r)]
     (if (= g c/normal)
-      (let [v (.-v r)]
-        (if (instance? CustomReference v)
-          (cd/read-value lmdb (.-a r) v)
-          v))
+      (inline-avg-value lmdb r)
       (d/datom-v (gt->datom lmdb g)))))
 
 (defn avg-buffer->v
   [lmdb ^ByteBuffer bf]
   (let [g (b/avg->giant-id bf)]
     (if (= g c/normal)
-      (let [v (b/avg->inline-value bf)]
-        (if (instance? CustomReference v)
-          (cd/read-value lmdb (b/avg->aid bf) v)
-          v))
+      (inline-avg-value lmdb bf)
       (d/datom-v (gt->datom lmdb g)))))
 
 (defn avg-buffer->prepared-value
   [lmdb ^ByteBuffer bf]
   (let [g (b/avg->giant-id bf)]
     (if (= g c/normal)
-      (let [v (b/avg->inline-value bf)]
-        (if (instance? CustomReference v)
-          (cd/read-value lmdb (b/avg->aid bf) v)
-          v))
+      (inline-avg-value lmdb bf)
       ;; Giant lookup and decoding can reuse or invalidate the cursor buffer.
       ;; Detach the complete logical AVG key before either operation occurs.
       (let [avg (when (owned-writer lmdb)

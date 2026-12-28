@@ -32,6 +32,7 @@
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
+   [clojure.lang IFn$LO]
    [java.util List Comparator Collection Map Arrays Iterator]
    [datalevin.utl BufOps QueryKey QueryKey$KeyMap TupleSort]
    [java.util.concurrent ExecutionException]
@@ -615,42 +616,42 @@
 
 (declare val-eq-scan-e-bound* val-eq-filter-e*)
 
-(defn ave-filter-bound-id-chunk
-  [lmdb ^List in value-idx aid value-type bound-id]
-  (let [out      (FastList. (.size in))
-        dbi-name c/ave]
-    (scan/scan lmdb dbi-name
+(defn- ave-filter-id-chunk
+  [lmdb ^List in value-idx value-type filter-tuple! filter-list! fail!]
+  (let [out (FastList. (.size in))]
+    (scan/scan lmdb c/ave
       (if (or (map? value-type)
               (some #(content-scan? value-type (aget ^objects % value-idx)) in))
         (do
           (doseq [^objects tuple in]
-            (val-eq-scan-e-bound* lmdb rtx cur out tuple aid
-                                  (aget tuple value-idx) value-type bound-id))
+            (filter-tuple! rtx cur out tuple (aget tuple value-idx)))
           out)
-        (cpp/filter-list-avg-bound-id!
-          rtx cur in value-idx aid value-type bound-id out lmdb
-          giant-av-match?))
-      (raise "Fail to filter AVE by bound entity: " e
-               {:value-idx value-idx :aid aid :bound-id bound-id}))))
+        (filter-list! rtx cur out))
+      (fail! e))))
+
+(defn ave-filter-bound-id-chunk
+  [lmdb in value-idx aid value-type bound-id]
+  (ave-filter-id-chunk lmdb in value-idx value-type
+    (fn [rtx cur out tuple v]
+      (val-eq-scan-e-bound* lmdb rtx cur out tuple aid v value-type bound-id))
+    (fn [rtx cur out]
+      (cpp/filter-list-avg-bound-id!
+        rtx cur in value-idx aid value-type bound-id out lmdb giant-av-match?))
+    #(raise "Fail to filter AVE by bound entity: " %
+            {:value-idx value-idx :aid aid :bound-id bound-id})))
 
 (defn ave-filter-tuple-id-chunk
-  [lmdb ^List in value-idx entity-idx aid value-type]
-  (let [out      (FastList. (.size in))
-        dbi-name c/ave]
-    (scan/scan lmdb dbi-name
-      (if (or (map? value-type)
-              (some #(content-scan? value-type (aget ^objects % value-idx)) in))
-        (do
-          (doseq [^objects tuple in]
-            (val-eq-filter-e* lmdb rtx cur out tuple aid
-                              (aget tuple value-idx) value-type
-                              (aget tuple entity-idx)))
-          out)
-        (cpp/filter-list-avg-tuple-id!
-          rtx cur in value-idx entity-idx aid value-type out lmdb
-          giant-av-match?))
-      (raise "Fail to filter AVE by tuple entity: " e
-               {:value-idx value-idx :entity-idx entity-idx :aid aid}))))
+  [lmdb in value-idx entity-idx aid value-type]
+  (ave-filter-id-chunk lmdb in value-idx value-type
+    (fn [rtx cur out ^objects tuple v]
+      (val-eq-filter-e* lmdb rtx cur out tuple aid v value-type
+                        (aget tuple entity-idx)))
+    (fn [rtx cur out]
+      (cpp/filter-list-avg-tuple-id!
+        rtx cur in value-idx entity-idx aid value-type out lmdb
+        giant-av-match?))
+    #(raise "Fail to filter AVE by tuple entity: " %
+            {:value-idx value-idx :entity-idx entity-idx :aid aid})))
 
 (defn parallel-scan-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots]
@@ -1055,9 +1056,38 @@
       (set! (.-value ^EavProjection$EntityCell cell) (.entity projection))
       (aset row 0 (Long/valueOf (.entity projection))))))
 
-(defn- fold-projected-uncached-rows
-  [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
-   entity-value?]
+(defn- specialized-decoder
+  "Retire string caches individually when their contents exceed the limits."
+  [^EavProjection projection lmdb ^objects decoders ^ints active]
+  (fn [^long i]
+    (let [value   (.value projection i)
+          decoder (aget decoders i)]
+      (cond
+        (instance? EavProjection$DoubleCell decoder)
+        (if (b/inline-double? value)
+          (do
+            (set! (.-value ^EavProjection$DoubleCell decoder)
+                  (b/avg->double value))
+            decoder)
+          (idx/avg-buffer->v lmdb value))
+
+        decoder
+        (let [^EavStringCache cache decoder]
+          (or (.lookup cache value)
+              (let [v (idx/avg-buffer->v lmdb value)]
+                (if (.isEnabled cache)
+                  (.remember cache v)
+                  (do
+                    (aset decoders i nil)
+                    (aset active 0 (dec (aget active 0)))
+                    v)))))
+
+        :else (idx/avg-buffer->v lmdb value)))))
+
+(defn- fold-projected-rows
+  "Select a decoder once per complete row and keep column indices unboxed."
+  [^EavProjection projection ^ints columns ^objects row consume! check!
+   entity-value? ^ints active ordinary specialized]
   (let [n (alength columns)]
     (loop [visited (long 0)]
       (timeout/check-every! visited (check!))
@@ -1067,53 +1097,12 @@
           (do
             (when (pos? status)
               (when entity-value? (put-entity! row projection))
-              (dotimes [i n]
-                (aset row (aget columns i)
-                      (idx/avg-buffer->v lmdb (.value projection i))))
+              (let [^IFn$LO decode (if (zero? (aget active 0))
+                                     ordinary specialized)]
+                (dotimes [i n]
+                  (aset row (aget columns i) (.invokePrim decode i))))
               (consume! row))
             (recur (inc visited))))))))
-
-(defn- fold-projected-specialized-rows
-  [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
-   entity-value? ^objects decoders ^ints active]
-  (let [n (alength columns)]
-    (loop [visited (long 0)]
-      (if (zero? (aget active 0))
-        (fold-projected-uncached-rows projection lmdb columns row consume!
-                                      check! entity-value?)
-        (do
-          (timeout/check-every! visited (check!))
-          (let [status (.advance projection)]
-            (if (neg? status)
-              (do (check!) true)
-              (do
-                (when (pos? status)
-                  (when entity-value? (put-entity! row projection))
-                  (dotimes [i n]
-                    (let [value   (.value projection i)
-                          decoder (aget decoders i)]
-                      (aset row (aget columns i)
-                            (cond
-                              (instance? EavProjection$DoubleCell decoder)
-                              (if (b/inline-double? value)
-                                (do (set! (.-value ^EavProjection$DoubleCell
-                                                   decoder)
-                                          (b/avg->double value))
-                                    decoder)
-                                (idx/avg-buffer->v lmdb value))
-                              decoder
-                              (let [^EavStringCache cache decoder]
-                                (or (.lookup cache value)
-                                    (let [v (idx/avg-buffer->v lmdb value)]
-                                      (if (.isEnabled cache)
-                                        (.remember cache v)
-                                        (do
-                                          (aset decoders i nil)
-                                          (aset active 0 (dec (aget active 0)))
-                                          v)))))
-                              :else (idx/avg-buffer->v lmdb value)))))
-                  (consume! row))
-                (recur (inc visited))))))))))
 
 (defn- fold-projected-entity-rows
   [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
@@ -1136,8 +1125,10 @@
           (when decoder
             (aset decoders i decoder)
             (aset active 0 (inc (aget active 0))))))
-      (fold-projected-specialized-rows projection lmdb columns row consume!
-                                       check! entity-value? decoders active))))
+      (fold-projected-rows projection columns row consume! check! entity-value?
+        active
+        (fn [^long i] (idx/avg-buffer->v lmdb (.value projection i)))
+        (specialized-decoder projection lmdb decoders active)))))
 
 (defn- fold-unprojected-entity-rows
   [dbi rtx cur lmdb ^ints aids ^ints columns ^objects row consume! check!
@@ -1602,22 +1593,22 @@
       (raise "Fail to val-eq-scan-e-list: " e {:v-idx index :attr attr}))
     out))
 
+(defn- ave-id-present?
+  [lmdb rtx cur aid v vt eid]
+  (cond
+    (content-scan? vt v)
+    (content-present? lmdb aid eid v #(QueryKey/equals %1 %2))
+    (map? vt) (some #{eid} (cd/exact-entities lmdb aid vt v))
+    :else (cpp/list-avg-id? rtx cur aid v vt eid lmdb giant-av-match?)))
+
 (defn val-eq-scan-e-bound*
   [lmdb rtx cur ^Collection out tuple aid v vt bound]
-  (when (cond
-          (content-scan? vt v)
-          (content-present? lmdb aid bound v #(QueryKey/equals %1 %2))
-          (map? vt) (some #{bound} (cd/exact-entities lmdb aid vt v))
-          :else (cpp/list-avg-id? rtx cur aid v vt bound lmdb giant-av-match?))
+  (when (ave-id-present? lmdb rtx cur aid v vt bound)
     (.add out (r/conj-tuple tuple (long bound)))))
 
 (defn val-eq-filter-e*
   [lmdb rtx cur ^Collection out tuple aid v vt old-e]
-  (when (cond
-          (content-scan? vt v)
-          (content-present? lmdb aid old-e v #(QueryKey/equals %1 %2))
-          (map? vt) (some #{old-e} (cd/exact-entities lmdb aid vt v))
-          :else (cpp/list-avg-id? rtx cur aid v vt old-e lmdb giant-av-match?))
+  (when (ave-id-present? lmdb rtx cur aid v vt old-e)
     (.add out tuple)))
 
 (defn single-attrs?

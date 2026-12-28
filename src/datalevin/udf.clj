@@ -8,10 +8,16 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns datalevin.udf
-  "Runtime registry and descriptor handling for non-Clojure UDFs."
+  "Interpreted function metadata and the registry for non-Clojure UDFs."
   (:refer-clojure :exclude [resolve])
   (:require
    [datalevin.util :as u :refer [raise]]))
+
+(def ^:no-doc ^:const inter-fn-type :datalevin/inter-fn)
+
+(defn ^:no-doc inter-fn?
+  [x]
+  (= inter-fn-type (:type (meta x))))
 
 (def ^:private required-keys
   [:udf/lang :udf/kind :udf/id])

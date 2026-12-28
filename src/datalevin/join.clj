@@ -294,6 +294,25 @@
                     (.multiply (BigInteger/valueOf rows)
                                (BigInteger/valueOf row-bytes)))))))
 
+(defn- with-bounded-reservation
+  "Run with workspace and an admit! callback called once before allocating
+  output. The output reservation stays pending until retain! succeeds."
+  [{:keys [check! reserve! retain! release!]} workspace-bytes output-bytes run]
+  (let [pending   (volatile! nil)
+        admit!    (fn [rows]
+                    (vreset! pending (reserve! rows (output-bytes rows))))
+        workspace (reserve! 0 workspace-bytes)]
+    (try
+      (let [result (run admit!)]
+        (check!)
+        (retain! @pending)
+        (vreset! pending nil)
+        result)
+      (finally
+        (release! workspace)
+        (when-let [token @pending]
+          (release! token))))))
+
 (defn hash-join-bounded
   "Run the shared hash join with explicit allocation and cancellation hooks.
   No hooks are consulted by the ordinary hash-join entry point. reserve! takes
@@ -303,43 +322,26 @@
   are admitted before the join creates any output tuple, using exact key/bag
   multiplicity rather than the Cartesian upper bound for an equijoin. An
   equijoin probes each tuple once, keeping its bucket for the output pass."
-  [left right {:keys [check! reserve! retain! release!]}]
+  [left right {:keys [check!] :as hooks}]
   (check!)
-  (let [n         (long (if-let [^List xs (:tuples left)] (.size xs) 0))
-        m         (long (if-let [^List xs (:tuples right)] (.size xs) 0))
-        width     (+ (count (:attrs left)) (count (:attrs right)))
+  (let [n     (long (if-let [^List xs (:tuples left)] (.size xs) 0))
+        m     (long (if-let [^List xs (:tuples right)] (.size xs) 0))
+        width (+ (count (:attrs left)) (count (:attrs right)))
         ;; Include one bucket reference per probed tuple in the base cost.
-        base      (+ 4096 (* 128 width) (* 16 (max n m)))
-        workspace (reserve! 0 (allocation-bytes base (min n m)
-                                                (+ 512 (* 32 width))))
-        retained  (volatile! nil)
-        success?  (volatile! false)
-        admit!    (fn [rows]
-                    (vreset! retained
-                             (reserve!
-                               rows (allocation-bytes (+ 2048 (* 128 width))
-                                                      rows
-                                                      (+ 96 (* 16 width))))))]
-    (try
-      (let [equijoin? (and (some? (:tuples left))
-                           (some? (:tuples right))
-                           (seq (qu/intersect-keys (:attrs left)
-                                                   (:attrs right))))
-            result    (if equijoin?
-                        (hash-join* left right nil timeout/*deadline*
-                                    check! admit!)
-                        (let [left  (r/checked-relation left check!)
-                              right (r/checked-relation right check!)]
-                          (admit! (hash-join-row-count left right check!))
-                          (hash-join left right)))]
-        (check!)
-        (retain! @retained)
-        (vreset! success? true)
-        result)
-      (finally
-        (release! workspace)
-        (when (and @retained
-                   (not @success?)) (release! @retained))))))
+        base  (+ 4096 (* 128 width) (* 16 (max n m)))]
+    (with-bounded-reservation
+      hooks
+      (allocation-bytes base (min n m) (+ 512 (* 32 width)))
+      #(allocation-bytes (+ 2048 (* 128 width)) % (+ 96 (* 16 width)))
+      (fn [admit!]
+        (if (and (some? (:tuples left))
+                 (some? (:tuples right))
+                 (seq (qu/intersect-keys (:attrs left) (:attrs right))))
+          (hash-join* left right nil timeout/*deadline* check! admit!)
+          (let [left  (r/checked-relation left check!)
+                right (r/checked-relation right check!)]
+            (admit! (hash-join-row-count left right check!))
+            (hash-join left right)))))))
 
 (defn- projection-key-fn
   [attrs vars]
@@ -878,25 +880,16 @@
   Inputs and surviving rows remain borrowed. The output keeps every surviving
   left witness, including duplicates; right multiplicity only affects index
   workspace. Hook ownership follows hash-join-bounded."
-  [left right {:keys [check! reserve! retain! release!]}]
+  [left right {:keys [check!] :as hooks}]
   (check!)
-  (let [n         (.size ^List (:tuples left))
-        m         (.size ^List (:tuples right))
-        width     (+ (count (:attrs left)) (count (:attrs right)))
-        workspace (reserve! 0 (allocation-bytes (+ 4096 (* 128 width))
-                                                m (+ 512 (* 32 width))))
-        retained  (volatile! nil)
-        success?  (volatile! false)]
-    (try
-      (vreset! retained
-               (reserve! n (allocation-bytes (+ 2048 (* 128 width)) n 16)))
-      (let [result (subtract-rel (r/checked-relation left check!)
-                                 (r/checked-relation right check!))]
-        (check!)
-        (retain! @retained)
-        (vreset! success? true)
-        result)
-      (finally
-        (release! workspace)
-        (when (and @retained
-                   (not @success?)) (release! @retained))))))
+  (let [n     (.size ^List (:tuples left))
+        m     (.size ^List (:tuples right))
+        width (+ (count (:attrs left)) (count (:attrs right)))]
+    (with-bounded-reservation
+      hooks
+      (allocation-bytes (+ 4096 (* 128 width)) m (+ 512 (* 32 width)))
+      #(allocation-bytes (+ 2048 (* 128 width)) % 16)
+      (fn [admit!]
+        (admit! n)
+        (subtract-rel (r/checked-relation left check!)
+                      (r/checked-relation right check!))))))

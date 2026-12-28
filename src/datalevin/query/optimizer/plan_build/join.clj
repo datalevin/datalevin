@@ -347,7 +347,41 @@
            append-key-sources
            (key-sources previous) (:steps candidate))))
 
-(defrecord ^:private RatioEvidence [exact guarded])
+(defn pending-prefix
+  "Project the slots needed to price a pending extension without binding
+  physical steps. Keep each old producer and append only new variables.
+  Samples on the previous step describe the input, not the new rows."
+  [{:keys [previous choice size]}]
+  (let [{:keys [link base kind]} choice
+        {:keys [tgt attr attrs type]} link
+        cols    (:cols (peek (:steps previous)))
+        bound   (plan-bindings previous)
+        sources (key-sources previous)
+        hash?   (= kind :hash)
+        semi?   (= kind :semi)
+        append? (and tgt
+                     (not semi?)
+                     (not (contains? bound tgt)))
+        values  (when (and (not semi?)
+                           (or hash? (= type :ref) (next (:steps base))))
+                  (or (::value-columns base) (value-columns base)))]
+    (loop [cols    (if append? (conj cols tgt) cols)
+           bound   (if append? (conj bound tgt) bound)
+           sources (if append?
+                     (conj sources (when-not hash?
+                                     [:reverse tgt (or attr (get attrs tgt))]))
+                     sources)
+           more    (seq values)]
+      (if-let [[v a] (first more)]
+        (if (contains? bound v)
+          (recur cols bound sources (next more))
+          (recur (conj cols v) (conj bound v)
+                 (conj sources (when-not hash? [:value tgt a]))
+                 (next more)))
+        {:steps [{:cols cols}] :size size :cost 0
+         ::bindings bound ::key-sources sources}))))
+
+(defrecord ^:private RatioEvidence [exact guarded fallback uniform?])
 
 (defn- record-ratio!
   "Keep the observed fanout of a directional edge for each producer. A
@@ -357,20 +391,20 @@
   [^ConcurrentHashMap ratios k plan index ratio guarded]
   (let [source (get (key-sources plan) index)
         old    (.get ratios k)
-        old    (when (instance? RatioEvidence old) old)]
-    (.put ratios k
-          (->RatioEvidence (assoc (:exact old) source ratio)
-                           (assoc (:guarded old) source
-                                  (or guarded ratio))))))
+        old    (when (instance? RatioEvidence old) old)
+        exact  (assoc (:exact old) source ratio)
+        guards (assoc (:guarded old) source (or guarded ratio))
+        ;; Many prefixes can reuse one observation. Only resolve the
+        ;; producing slot when its rate can differ from the fallback.
+        high   (reduce max (vals guards))]
+    (.put ratios k (->RatioEvidence exact guards high
+                                    (every? #(= high %) (vals exact))))))
 
 (defn- reusable-link-ratio
   [entry plan index]
   (if (instance? RatioEvidence entry)
-    (let [producer                (get (key-sources plan) index)
-          {:keys [exact guarded]} entry]
-      (if (contains? exact producer)
-        (get exact producer)
-        (apply max (vals guarded))))
+    (let [producer (get (key-sources plan) index)]
+      (get (:exact entry) producer (:fallback entry)))
     entry))
 
 (defn- link-ratio-key
@@ -683,6 +717,14 @@
               (.put ratios k f)
               f)))))))
 
+(defn- point-union-size [^long input ^long size ^double rate]
+  (let [rows (estimate-round (* size rate))]
+    ;; Avoid choosing a broad hash build on a speculative reduction.
+    (cond
+      (> rows input) rows
+      (< input (long c/hash-join-min-input-size)) (min size input)
+      :else size)))
+
 (defn- reverse-range-size
   [db dimension link ^ConcurrentHashMap ratios build-cache prev-plan index fact
    size ledger]
@@ -697,15 +739,8 @@
            (not= (:attr init)
                  (or (:attr link) (get-in link [:attrs (:tgt link)])))
            (scalar-string? (db/-schema db) (:attr init)))
-      (let [input (long (:size prev-plan))
-            rate  (double (range-fraction db ratios ledger init))
-            rows  (estimate-round (* (double size) rate))]
-        ;; Keep a broad hash build from winning solely on an assumed
-        ;; reduction to one match per key.
-        (cond
-          (> rows input) rows
-          (< input (long c/hash-join-min-input-size)) (min (long size) input)
-          :else size))
+      (point-union-size (:size prev-plan) size
+                        (range-fraction db ratios ledger init))
 
       (not= :_ref (:type link)) size
 
@@ -755,24 +790,47 @@
     (max (long visits) (long (get floors (:attr link) 0)))
     visits))
 
-(defn known-visits
-  "Reuse first-hop ratios only where primary-join-size would use them.
-  Sampled inputs and external estimates (nil ratios) can override a prior."
-  ^long [^ConcurrentHashMap ratios previous source link]
+(defn- visit-rate
+  [entry previous step variable]
+  (cond
+    (not (instance? RatioEvidence entry)) entry
+    (:uniform? entry) (:fallback entry)
+    :else
+    (let [index (find-index variable (:cols step))]
+      (reusable-link-ratio entry previous index))))
+
+(defn- visits-for-key
+  [^java.util.Map ratios previous variable link k]
   (let [step (peek (:steps previous))
         rows (long (:size previous))]
     (cond
-      (or (nil? ratios) (= :ref (:type link))) 0
       (and (= :val-eq (:type link))
            (contains? (plan-bindings previous) (:tgt link))) rows
       (or (:result step) (:sample step)) 0
       :else
-      (if-some [entry (.get ratios (link-ratio-key source link))]
-        (let [index  (index-by-link (:cols step) source link)
-              rate   (reusable-link-ratio entry previous index)
+      (if-some [entry (.get ratios k)]
+        (let [rate   (visit-rate entry previous step variable)
               visits (estimate-round (* rows (double rate)))]
-          (long (guarded-visits previous link visits)))
+          (guarded-visits previous link visits))
         0))))
+
+(defn known-visits
+  "Reuse first-hop ratios only where primary-join-size would use them.
+  Sampled inputs and external estimates (nil ratios) can override a prior."
+  ^long [ratios previous source link]
+  (if (or (nil? ratios) (= :ref (:type link)))
+    0
+    (long (visits-for-key ratios previous (key-variable source link)
+                          link (link-ratio-key source link)))))
+
+(defn visit-estimator
+  "Prepare the edge key once. Read the current producer evidence at use."
+  [ratios source link]
+  (let [k        (link-ratio-key source link)
+        variable (key-variable source link)]
+    (if ratios
+      (fn [prefix] (visits-for-key ratios prefix variable link k))
+      (constantly 0))))
 
 (defn- primary-join-size
   [db sources rules link-e link ratios build-cache prev-plan index

@@ -12,7 +12,8 @@
   (:require
    [clojure.string :as str]
    [datalevin.stem :as s]
-   [datalevin.constants :as c])
+   [datalevin.constants :as c]
+   [datalevin.udf :as udf])
   (:import
    [java.util HashSet]
    [java.text Normalizer Normalizer$Form]
@@ -75,10 +76,9 @@
   [f]
   (or (identical? en-stop-words-token-filter f)
       ;; The public filter is an inter-fn and gets a new identity on thaw.
-      (let [m (meta f)]
-        (and (identical? :datalevin/inter-fn (:type m))
-             (= '(fn [t] (datalevin.analyzer/en-stop-words-token-filter t))
-                (:source m))))))
+      (and (udf/inter-fn? f)
+           (= '(fn [t] (datalevin.analyzer/en-stop-words-token-filter t))
+              (:source (meta f))))))
 
 (defn ^:no-doc prepare-analyzer-opts
   "Record the positions of built-in English filters in a fixed filter list."
