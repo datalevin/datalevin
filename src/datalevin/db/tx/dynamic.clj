@@ -12,7 +12,7 @@
   Shared normalized operations live in tx.execute; caller binding lives in
   tx.bind."
   (:require
-   [datalevin.constants :refer [tx0 txmax]]
+   [datalevin.constants :refer [tx0]]
    [datalevin.datom :as d :refer [datom datom-added]]
    [datalevin.db.tx.compile :as compile]
    [datalevin.db.tx.compile.shared :as shared]
@@ -33,7 +33,7 @@
    [datalevin.db.tx.common BatchPreparation]
    [datalevin.db.tx.plan AttrInfo BoundMap BoundOperation]
    [datalevin.db.tx.prepare IdentityResolution ResolvedIdentityAdd]
-   [java.util ArrayList Collection HashMap HashSet List SortedSet]))
+   [java.util ArrayList Collection HashMap HashSet List]))
 
 ;; Preserve report and internal-annotation keyword identities for existing
 ;; projections and transaction traces; this namespace owns their lifetimes.
@@ -595,8 +595,7 @@
         datoms        (if (txcommon/resolver-index-active? db)
                         (txcommon/ea-datoms db e a)
                         (concatv
-                          (.subSet ^SortedSet (:eavt db)
-                                   (datom e a nil tx0) (datom e a nil txmax))
+                          (txcommon/eavt-subset (:eavt db) e a nil)
                           (txcommon/ea-datoms db e a)))]
     (vld/validate-cas-value multival? e a ov nv datoms)
     [(if multival?
@@ -844,9 +843,7 @@
       (let [_          (vld/validate-attr a entity)
             stored     (txcommon/ea-datoms db e a)
             cached     (when-not (txcommon/resolver-index-active? db)
-                         (vec (.subSet ^SortedSet (:eavt db)
-                                       (datom e a nil tx0)
-                                       (datom e a nil txmax))))
+                         (vec (txcommon/eavt-subset (:eavt db) e a nil)))
             report'    (reduce #(transact-retract-datom %1 %2 context)
                                report stored)
             report'    (reduce #(transact-retract-datom %1 %2 context)
@@ -865,8 +862,7 @@
       (let [stored-e-datoms (vec (txcommon/e-datoms db e))
             cached-e-datoms
             (when-not (txcommon/resolver-index-active? db)
-              (vec (.subSet ^SortedSet (:eavt db)
-                            (datom e nil nil tx0) (datom e nil nil txmax))))
+              (vec (txcommon/eavt-subset (:eavt db) e nil nil)))
             v-datoms        (vec (txcommon/v-datoms db e))
             report'
             (reduce #(transact-retract-datom %1 %2 context)

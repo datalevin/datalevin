@@ -17,7 +17,8 @@
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
    [datalevin.query.view :as view]
-   [datalevin.storage.scan :as scan])
+   [datalevin.storage.scan :as scan]
+   [datalevin.timeout :as timeout])
   (:import
    [clojure.lang LazilyPersistentVector]
    [java.lang AutoCloseable]
@@ -61,7 +62,7 @@
   [lmdb ^LongArrayList ids ^LongObjectHashMap table branches width]
   (when ids
     (dotimes [j (.size ids)]
-      (when (zero? (bit-and j 4095)) (parallel/check!))
+      (timeout/check-every! j (parallel/check!))
       (.put table (.get ids j) (long-array width))))
   (doseq [{:keys [db/aid db/valueType offset numeric?]} branches]
     (let [visited (long-array 1)
@@ -73,7 +74,7 @@
         (fn [entry]
           (let [pos (aget visited 0)
                 e   (.getLong ^ByteBuffer (lmdb/v entry) 0)]
-            (when (zero? (bit-and pos 4095)) (parallel/check!))
+            (timeout/check-every! pos (parallel/check!))
             (aset-long visited 0 (inc pos))
             (when-let [^longs state
                        (or (.get table e)
@@ -100,7 +101,7 @@
       (fn [entry]
         (let [pos (aget visited 0)
               eid (.getLong ^ByteBuffer (lmdb/v entry) 0)]
-          (when (zero? (bit-and pos 4095)) (parallel/check!))
+          (timeout/check-every! pos (parallel/check!))
           (aset-long visited 0 (inc pos))
           (when (or (nil? seen) (.add seen eid))
             (.add ids eid)))))
@@ -125,7 +126,7 @@
           (let [^ByteBuffer value (lmdb/next-val iter)
                 aid               (.getInt value 0)
                 k                 (if (> aid (aget aids i)) (inc i) i)]
-            (when (= 4095 (bit-and seen 4095)) (parallel/check!))
+            (timeout/check-every! (inc seen) (parallel/check!))
             ;; Stop if we passed a required attribute without seeing it.
             (when (and (<= k last-i)
                        (or (= k i)
@@ -145,7 +146,7 @@
       (with-open [^AutoCloseable iter
                   (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
         (dotimes [j (.size ids)]
-          (when (zero? (bit-and j 255)) (parallel/check!))
+          (timeout/check-every! j timeout/short-mask (parallel/check!))
           (let [e (.get ids j)]
             (.value emit! e (read! iter e)))))
       (throw e))))
@@ -249,7 +250,7 @@
           (value [_ e state]
             (let [i (aget totals 2)
                   n (multiplicity state checks offsets)]
-              (when (zero? (bit-and i 4095)) (parallel/check!))
+              (timeout/check-every! i (parallel/check!))
               (aset totals 2 (inc i))
               (when (pos? n)
                 (aset totals 0 (Math/addExact (aget totals 0) n))

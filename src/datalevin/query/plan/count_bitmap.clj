@@ -17,7 +17,8 @@
    [datalevin.query.optimizer.count-bitmap :as optimizer]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.view :as view]
-   [datalevin.storage.scan :as scan])
+   [datalevin.storage.scan :as scan]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
@@ -47,7 +48,7 @@
   (let [bitmap (Roaring64Bitmap.)
         n      (long (if rows (.size rows) 0))]
     (dotimes [i n]
-      (when (zero? (bit-and i 4095)) (parallel/check!))
+      (timeout/check-every! i (parallel/check!))
       (.addLong bitmap (long (aget ^objects (.get rows i) 0))))
     bitmap))
 
@@ -61,10 +62,10 @@
         dn              (long (if dimensions (.size dimensions) 0))
         rn              (long (if roots (.size roots) 0))]
     (dotimes [i dn]
-      (when (zero? (bit-and i 4095)) (parallel/check!))
+      (timeout/check-every! i (parallel/check!))
       (.add lookup (long (aget ^objects (.get dimensions i) key-index))))
     (dotimes [i rn]
-      (when (zero? (bit-and i 4095)) (parallel/check!))
+      (timeout/check-every! i (parallel/check!))
       (let [^objects row (.get roots i)]
         (when (.contains lookup (long (aget row dimension-index)))
           (.add qualifying (long (aget row root-index))))))
@@ -77,7 +78,7 @@
            total 0]
       (if (< i n)
         (let [^objects row (.get rows i)]
-          (when (zero? (bit-and i 4095)) (parallel/check!))
+          (timeout/check-every! i (parallel/check!))
           (recur (inc i) (if (and (.contains keys (long (aget row 1)))
                                   (.contains presence (long (aget row 0))))
                           (inc total) total)))

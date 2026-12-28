@@ -443,8 +443,7 @@
                                (unchecked-inc
                                  (long (store/ha-local-last-applied-lsn m)))))
                     tracked-next-lsn
-                    (when (integer? (:ha-follower-next-lsn m))
-                      (long (:ha-follower-next-lsn m)))
+                    (store/follower-next-lsn m)
                     ;; The follower cursor is only advisory. The local applied
                     ;; floor is authoritative because it reflects the
                     ;; materialized store after snapshot installs and reopens.

@@ -61,3 +61,17 @@
    (when (and deadline
               (<= (long deadline) (System/currentTimeMillis)))
      (raise-timeout deadline))))
+
+;; Power-of-two intervals minus one. Use shorter intervals when each
+;; iteration does more work.
+(def ^:const check-mask 4095)
+(def ^:const medium-mask 1023)
+(def ^:const short-mask 255)
+
+(defmacro check-every!
+  "Check the deadline at zero and every 4096 iterations by default.
+  Supply a check form for parallel cancellation, a captured deadline or a
+  local callback. Return its value at check boundaries and nil otherwise."
+  ([i] `(check-every! ~i (assert-time-left)))
+  ([i check] `(check-every! ~i check-mask ~check))
+  ([i mask check] `(when (zero? (bit-and (long ~i) ~mask)) ~check)))

@@ -64,7 +64,7 @@
    [datalevin.parser Constant DefaultSrc FindColl FindRel FindScalar FindTuple
     Function Not Pattern Predicate RuleExpr SrcVar Variable]
    [datalevin.utl QueryKey QueryKey$KeySet]
-   [java.util AbstractList List]
+   [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- fail-program!
@@ -114,12 +114,6 @@
     runtime rows
     (value/add-charge (+ 2048 (* 128 width))
                       (value/multiply-charge rows (+ 192 (* 32 width))))))
-
-(defn- checked-list
-  [check! ^List tuples]
-  (proxy [AbstractList] []
-    (size [] (check!) (.size tuples))
-    (get [i] (check!) (.get tuples i))))
 
 (defn- boundary-variables
   "Retain future join/equality variables as well as explicit requirements.
@@ -223,8 +217,8 @@
                               (let [outer (relation/relation!
                                             (zipmap input-cols (range)) tuples)
                                     input (relation/project-distinct
-                                            (assoc outer :tuples
-                                                   (checked-list check! tuples))
+                                            (relation/checked-relation
+                                              outer check!)
                                             variables)
                                     body  ((:run! program) input)
                                     ;; A not-join local may have the same
@@ -325,19 +319,15 @@
                  [(list '= literal-output temporary)]]
                 [form])]
           (->MaterializedStep (set input-cols) output-cols
-            (fn [tuples]
+            (fn [^List tuples]
               (check!)
-              (let [^List tuples
-                    tuples
-                    token    (containers! runtime
-                                          (if temporary (*' 2 (.size tuples))
-                                            (.size tuples))
-                                          (+ (count output-cols)
-                                             (if temporary 1 0)))
-                    success? (volatile! false)]
-                (try
-                  (let [context  {:rels [(relation/relation!
-                                           attrs (checked-list check! tuples))]
+              (let [n        (.size tuples)
+                    capacity (if temporary (*' 2 n) n)
+                    width    (+ (count output-cols) (if temporary 1 0))]
+                (control/with-reservations [own! _tokens]
+                  (let [token    (own! (containers! runtime capacity width))
+                        input    (relation/checked-tuples tuples check!)
+                        context  {:rels [(relation/relation! attrs input)]
                                   :sources {} :rules {}
                                   :prepare-call (partial expression/prepare-call
                                                          runtime)}
@@ -355,19 +345,15 @@
                                 (mapv #(aget row (int (get (:attrs result) %)))
                                       output-cols)))))
                     (rt/retain! runtime token)
-                    (vreset! success? true)
-                    output)
-                  (finally (when-not @success?
-                             (control/release! token))))))))))))
+                    output))))))))))
 
 (defn- branch-input! [runtime check! boundary branch input-cols ^List tuples]
   (let [columns  (:inputs branch)
         width    (count columns)
-        renamed? (#{:rule :grouped-query} (:kind boundary))
-        token    (containers! runtime (.size tuples) width)
-        success? (volatile! false)]
-    (try
-      (let [seen   (QueryKey$KeySet.)
+        renamed? (#{:rule :grouped-query} (:kind boundary))]
+    (control/with-reservations [own! _tokens]
+      (let [token  (own! (containers! runtime (.size tuples) width))
+            seen   (QueryKey$KeySet.)
             output (FastList.)
             attrs  (zipmap input-cols (range))]
         (dotimes [i (.size tuples)]
@@ -400,10 +386,10 @@
                               x)) columns)]
                 (when (.add seen values)
                   (.add output (object-array values)))))))
-        (rt/retain! runtime token)
-        (vreset! success? true)
-        (relation/relation! (zipmap (map :variable columns) (range)) output))
-      (finally (when-not @success? (control/release! token))))))
+        (let [attrs (zipmap (map :variable columns) (range))
+              input (relation/relation! attrs output)]
+          (rt/retain! runtime token)
+          input)))))
 
 (defn- scope-factory [runtime check! boundary run-region]
   (->StepFactory (set (map :variable (:inputs boundary)))
@@ -1651,7 +1637,7 @@
         collected
         (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE
                                       :initial-capacity n})
-        context  {:rels [(assoc rel :tuples (checked-list check! tuples))]
+        context  {:rels [(relation/checked-relation rel check!)]
                   :sources {} :rules {}}
         _        (doseq [^objects tuple (result/-collect context all-vars)]
                    (check!) (.cons ^clojure.lang.IPersistentCollection collected

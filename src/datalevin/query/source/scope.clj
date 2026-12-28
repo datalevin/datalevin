@@ -13,7 +13,7 @@
    [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
   (:import
    [datalevin.utl QueryKey]
-   [java.util AbstractList List]
+   [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
@@ -176,11 +176,8 @@
         captured-owner (volatile! nil)
         check!         #(do (control/check-active! ctl)
                             (when-let [owner @captured-owner]
-                              (ensure! (not @(:closed? owner)) :planning)))
-        tokens         (volatile! [])
-        success?       (volatile! false)
-        own!           #(do (vswap! tokens conj %) %)]
-    (try
+                              (ensure! (not @(:closed? owner)) :planning)))]
+    (control/with-reservations [own! tokens]
       (check!)
       (own! (rt/charge-metadata! runtime [site-index parent-columns
                                           branch-outputs] :planning))
@@ -334,10 +331,7 @@
                                  #(when (compare-and-set! closed? false true)
                                    (doseq [token held]
                                      (control/release! token))))]
-            (vreset! success? true)
-            (assoc output :owner owner :closed? closed? :close close))))
-      (finally (when-not @success? (doseq [token @tokens]
-                                     (control/release! token)))))))
+            (assoc output :owner owner :closed? closed? :close close)))))))
 
 (defn check!
   "Reject a foreign or closed boundary before the driver uses its interfaces."
@@ -431,7 +425,7 @@
           (assoc compiled :regions refined))
         (catch Throwable e (control/release! token) (throw e))))))
 
-(defn- admit-container! [runtime tokens ^long rows ^long width]
+(defn- admit-container! [runtime own! ^long rows ^long width]
   ;; Shared projection/union helpers allocate their sized lists, key indexes,
   ;; wrappers and tuple arrays eagerly. Admit a conservative complete envelope
   ;; before invoking them. Value leaves have separate owned handoff charges.
@@ -440,9 +434,9 @@
         (value/add-charge 2048 (value/multiply-charge 128 width))
         bytes   (value/add-charge metadata (value/multiply-charge rows per-row))
         token   (control/reserve! (:control runtime) {:retained-bytes bytes})]
-    (vswap! tokens conj token)))
+    (own! token)))
 
-(defn- capture-body! [runtime tokens branch body check!]
+(defn- capture-body! [runtime own! branch body check!]
   (let [ctl     (:control runtime)
         columns (:columns branch)
         attrs   (:attrs body)
@@ -469,7 +463,7 @@
                           maximum)))
                   -1 columns)
           _ (check!)
-          _ (admit-container! runtime tokens 0 width)
+          _ (admit-container! runtime own! 0 width)
           output (FastList.)]
       (dotimes [i n]
         (check!)
@@ -487,7 +481,7 @@
                                     (aget ^objects tuple (long (get attrs v)))
                                       (get restore v)))) columns)
                   token (rt/charge-copy! runtime row)]
-              (vswap! tokens conj token)
+              (own! token)
               (doseq [[column x] (map vector columns row)]
                 (check!)
                 (ensure! (if (nil? x) (:nullable? column)
@@ -507,13 +501,9 @@
   the returned relation. Native callers keep their existing unwrapped lists."
   [active! f & relations]
   (let [views  (mapv (fn [rel]
-                       (let [^List tuples (:tuples rel)
-                             guarded      (proxy [AbstractList] []
-                                            (size [] (active!) (.size tuples))
-                                            (get [index] (active!)
-                                                 (.get tuples (int index))))]
-                         {:relation (assoc rel :tuples guarded) :guarded guarded
-                          :tuples tuples})) relations)
+                       (let [view (relation/checked-relation rel active!)]
+                         {:relation view :guarded (:tuples view)
+                          :tuples (:tuples rel)})) relations)
         result (apply f (mapv :relation views))]
     (active!)
     (if-let [original (some #(when (identical? (:tuples result) (:guarded %)) %)
@@ -533,19 +523,17 @@
   Producers must already enforce decoding/arithmetic/intermediate limits."
   [runtime boundary branch-results]
   (check! runtime boundary)
-  (let [ctl      (:control runtime)
-        active!  #(do (control/check-active! ctl)
-                   (check! runtime boundary))
-        tokens   (volatile! [])
-        success? (volatile! false)]
-    (try
+  (let [ctl     (:control runtime)
+        active! #(do (control/check-active! ctl)
+                     (check! runtime boundary))]
+    (control/with-reservations [own! tokens]
       (ensure! (vector? branch-results) :planning)
-      (admit-container! runtime tokens (count branch-results) 0)
+      (admit-container! runtime own! (count branch-results) 0)
       ;; Exported attribute names can outlive the compiler/boundary owner, even
       ;; for empty results. Keep an independent metadata lease through cleanup.
-      (vswap! tokens conj (rt/charge-copy! runtime
-                            (select-keys boundary [:columns :branches :call-args
-                                                   :public-projection])))
+      (own! (rt/charge-copy!
+              runtime (select-keys boundary [:columns :branches :call-args
+                                             :public-projection])))
       (active!)
       (doseq [result branch-results]
         (active!)
@@ -565,11 +553,11 @@
             (reduce
               (fn [acc branch]
                 (active!)
-                (let [body      (capture-body! runtime tokens branch
+                (let [body      (capture-body! runtime own! branch
                                                (get results (:region-id branch))
                                                active!)
                       rows      (.size ^List (:tuples body))
-                      _         (admit-container! runtime tokens rows
+                      _         (admit-container! runtime own! rows
                                                   (count (:projection branch)))
                       projected (checked-op active!
                                   #(if (= :attribute (:kind boundary))
@@ -584,7 +572,7 @@
                                    (long (.size ^List (:tuples projected))))]
                   (when (> rows Integer/MAX_VALUE)
                     (fail! :query-source/limit :execution))
-                  (admit-container! runtime tokens rows
+                  (admit-container! runtime own! rows
                                     (count (:attrs projected)))
                   (let [combined (checked-op active! (if (= :bag-union
                                                             (:combine boundary))
@@ -600,12 +588,12 @@
             output
             (if (= :rule (:kind boundary))
               (do
-                (admit-container! runtime tokens (.size ^List (:tuples union))
+                (admit-container! runtime own! (.size ^List (:tuples union))
                                   (count canonical-head))
                 (let [mapped (checked-op active!
                                #(rule-relation/map-rule-result
                                  % canonical-head (:call-args boundary)) union)]
-                  (admit-container! runtime tokens
+                  (admit-container! runtime own!
                                     (.size ^List (:tuples mapped))
                                     (count (:public-projection boundary)))
                   (checked-op active! #(relation/project-distinct
@@ -614,7 +602,4 @@
               union)]
         (active!)
         (retain-all! runtime @tokens)
-        (vreset! success? true)
-        output)
-      (finally (when-not @success? (doseq [token @tokens]
-                                     (control/release! token)))))))
+        output))))

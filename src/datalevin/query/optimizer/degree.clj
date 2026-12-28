@@ -56,7 +56,8 @@
                total 0]
           (if (< i n)
             (let [value (aget ^objects (.get rows i) index)]
-              (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+              (timeout/check-every! i timeout/short-mask
+                (timeout/assert-time-left))
               (recur (inc i) (+ total (long (av-size store attr value)))))
             total))))))
 

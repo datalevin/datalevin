@@ -13,6 +13,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query-util :as qu]
    [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.shape :as shape]
    [datalevin.query.explain :as qe])
@@ -197,7 +198,7 @@
   [{:keys [parsed-q rels] :as context} schema]
   (let [forms      (:qorig-where parsed-q)
         parsed     (:qwhere parsed-q)
-        input-vars (into #{} (mapcat (comp keys :attrs)) rels)
+        input-vars (qu/rels-vars rels)
         choices
         (into {}
               (keep-indexed

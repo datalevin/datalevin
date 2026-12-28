@@ -376,7 +376,7 @@
     (if (supported? client req)
       true
       (let [session  (admin-session client)
-            db-name  (or (:db-name req) (first (:args req)))
+            db-name  (cr/db-name-arg req)
             response (request client {:type     :admin-status
                                              :args     [db-name
                                                         {:runtime? false}]

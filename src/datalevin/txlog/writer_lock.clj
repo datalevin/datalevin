@@ -2,7 +2,8 @@
   "Cross-process ownership of an embedded WAL operation. The canonical native
   handle owns one channel until close. Nested operations reuse its file lock."
   (:require
-   [clojure.java.io :as io])
+   [clojure.java.io :as io]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
    [java.nio.channels FileChannel FileLock]
@@ -47,8 +48,7 @@
           (if-let [lock (.tryLock ^FileChannel (:channel writer))]
             (do (vreset! (:held writer) lock) true)
             (let [left (- deadline (System/nanoTime))]
-              (when (.isInterrupted (Thread/currentThread))
-                (throw (InterruptedException. "Interrupted waiting for WAL")))
+              (u/check-interrupted! "Interrupted waiting for WAL")
               (when-not (pos? left) (timeout! writer))
               (LockSupport/parkNanos (min left pause))
               (recur (min 1000000 (* 2 pause)))))))

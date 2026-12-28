@@ -83,7 +83,9 @@
 
 (def ^:private maximum-depth 128)
 
-(defn- check-depth! [depth phase]
+(defn check-depth!
+  "Enforce the nesting limit for the current query source phase."
+  [depth phase]
   (when (> (long depth) (long maximum-depth))
     (fail! :query-source/limit phase)))
 

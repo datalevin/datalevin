@@ -32,7 +32,7 @@
   (let [counts (QueryKey$KeyMap.)
         n      (if rows (.size rows) 0)]
     (dotimes [i n]
-      (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+      (timeout/check-every! i)
       (let [key (key-fn (.get rows i))
             n   (long (or (.get counts key) 0))]
         (.put counts key (inc n))))
@@ -43,7 +43,7 @@
   (let [counts (LongLongHashMap.)
         n      (if rows (.size rows) 0)]
     (dotimes [i n]
-      (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+      (timeout/check-every! i)
       (.addToValue counts (long (aget ^objects (.get rows i) index)) 1))
     counts))
 
@@ -303,8 +303,7 @@
            total 0]
       (if (< i n)
         (do
-          (when (zero? (bit-and i 4095))
-            (timeout/assert-time-left))
+          (timeout/check-every! i)
           (recur (inc i)
                  (Math/addExact
                    total (anchored-multiplicity
@@ -322,7 +321,7 @@
           n       (long (if rows (.size rows) 0))
           index   (long key-index)]
       (dotimes [i n]
-        (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+        (timeout/check-every! i)
         (let [^objects row (.get rows i)
               weight       (anchored-multiplicity row indexes counts matches)]
           (when (pos? weight)
@@ -364,7 +363,6 @@
             (let [^objects row (.get rows i)
                   a            (.get input (long (aget row 0)))
                   b            (.get output (long (aget row 2)))]
-              (when (zero? (bit-and i 4095))
-                (timeout/assert-time-left))
+              (timeout/check-every! i)
               (recur (inc i) (Math/addExact total (Math/multiplyExact a b))))
             total))))))

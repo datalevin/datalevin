@@ -12,13 +12,12 @@
   the load, the bigger the batch"
   (:require
    [datalevin.inline :as inl]
+   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [java.util.concurrent.atomic AtomicBoolean]
    [java.util.concurrent Executors ExecutorService LinkedBlockingQueue
-    ConcurrentLinkedQueue ConcurrentHashMap Callable TimeUnit
-    ThreadPoolExecutor ArrayBlockingQueue ThreadPoolExecutor$CallerRunsPolicy
-    Semaphore]
+    ConcurrentLinkedQueue ConcurrentHashMap Callable TimeUnit Semaphore]
    [java.util.concurrent.locks LockSupport]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -172,7 +171,7 @@
             (if (and (pos? weight)
                      (< weight limit)
                      (pos? remaining)
-                     (not (.isInterrupted (Thread/currentThread))))
+                     (not (u/interrupted?)))
               (do
                 ;; Producers retain ownership of their submissions. Brief
                 ;; parks let them refill this batch without busy-waiting or
@@ -304,22 +303,16 @@
       (enqueue-work! work-queues event-queue backlog work p cb)
       (->AsyncResult p))))
 
-(defn- async-worker-pool
+(defn new-async-executor
+  "Create an independent async executor. The caller starts and stops it."
   []
   (let [threads (.availableProcessors (Runtime/getRuntime))]
-    (ThreadPoolExecutor.
-      threads threads 0 TimeUnit/MILLISECONDS
-      (ArrayBlockingQueue. (* 4 threads))
-      (ThreadPoolExecutor$CallerRunsPolicy.))))
-
-(defn- new-async-executor
-  []
-  (->AsyncExecutor (Executors/newSingleThreadExecutor)
-                   (async-worker-pool)
-                   (LinkedBlockingQueue.)
-                   (ConcurrentHashMap.)
-                   (AtomicBoolean. false)
-                   (new-backlog-semaphore)))
+    (->AsyncExecutor (Executors/newSingleThreadExecutor)
+                     (u/bounded-executor threads)
+                     (LinkedBlockingQueue.)
+                     (ConcurrentHashMap.)
+                     (AtomicBoolean. false)
+                     (new-backlog-semaphore))))
 
 (defonce executor-atom (atom nil))
 

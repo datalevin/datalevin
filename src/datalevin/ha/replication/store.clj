@@ -22,8 +22,7 @@
    [taoensso.timbre :as log])
   (:import
    [datalevin.db DB]
-   [datalevin.interface IStore ILMDB]
-   [datalevin.storage Store]))
+   [datalevin.interface IStore ILMDB]))
 
 (defn- closed-kv-message-race?
   [t]
@@ -76,19 +75,11 @@
                  (when (instance? DB stale-dt-db)
                    (.-store ^DB stale-dt-db))]))))))
 
-(defn- store->kv-store
-  [store]
-  (cond
-    (nil? store) nil
-    (instance? Store store) (.-lmdb ^Store store)
-    (instance? ILMDB store) store
-    :else nil))
-
 (defn- live-local-kv-store
   [m current-state]
   (some
    (fn [store]
-     (let [kv-store (store->kv-store store)]
+     (let [kv-store (st/store->lmdb store nil)]
        (when-not (closed-kv-store? kv-store)
          kv-store)))
    (kv-store-candidates m (current-ha-state m current-state))))
@@ -101,7 +92,7 @@
   [m]
   (some
    (fn [store]
-     (let [kv-store (store->kv-store store)]
+     (let [kv-store (st/store->lmdb store nil)]
        (when-not (closed-kv-store? kv-store)
          kv-store)))
    [(:store m)
@@ -314,6 +305,12 @@
                 nil))
             0)))
 
+(defn follower-next-lsn
+  "Return the tracked follower cursor, or nil if it has no integer LSN."
+  [m]
+  (let [lsn (:ha-follower-next-lsn m)]
+    (when (integer? lsn) (long lsn))))
+
 (defn- local-watermarks
   [m kv-store]
   (let [state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
@@ -332,8 +329,7 @@
         (ha-clamped-follower-floor-lsn
           persisted-lsn snapshot-lsn ceiling-lsn)
         tracked-follower-next-lsn
-        (when (integer? (:ha-follower-next-lsn m))
-          (long (:ha-follower-next-lsn m)))
+        (follower-next-lsn m)
         tracked-follower-applied-lsn
         (when (and tracked-follower-next-lsn
                    (pos? (long tracked-follower-next-lsn)))

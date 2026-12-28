@@ -361,7 +361,7 @@
               visit!
               (fn [value eid]
                 (aset-long counts 0 (inc (aget counts 0)))
-                (when (zero? (bit-and (aget counts 0) 4095)) (parallel/check!))
+                (timeout/check-every! (aget counts 0) (parallel/check!))
                 (if (.containsKey active value)
                   (do (.add buffer (object-array [value eid]))
                       (aset-long counts 3 (max (aget counts 3) (.size buffer)))
@@ -481,7 +481,7 @@
       (if (< i (.size tuples))
         (let [^objects row (.get tuples i)
               value        (aget row column)]
-          (when (zero? (bit-and i 4095)) (timeout/assert-time-left deadline))
+          (timeout/check-every! i (timeout/assert-time-left deadline))
           ;; Restrict extrema to a consistent ordering, including on old data.
           (when (ordered-number? value)
             (let [key               (key-fn row)

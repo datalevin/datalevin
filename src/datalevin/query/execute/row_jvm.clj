@@ -85,7 +85,7 @@
   [^GeneratorAdapter gen locals op a b reject]
   (if (and jvm/*primitive-comparisons?*
            (primitive (first a)))
-    (let [kind (if (= :long (first a) (first b)) :long :double)]
+    (let [kind (ir/numeric-type a b)]
       (doseq [arg [a b]]
         (emit-expr gen locals arg false)
         (when (and (= kind :double)

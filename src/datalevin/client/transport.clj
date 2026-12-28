@@ -19,8 +19,7 @@
    [java.util LinkedHashMap]))
 
 (defn- check-connect! []
-  (when (.isInterrupted (Thread/currentThread))
-    (throw (InterruptedException. "Interrupted while connecting to server")))
+  (u/check-interrupted! "Interrupted while connecting to server")
   (cr/check! :connect))
 
 (defn connect-socket

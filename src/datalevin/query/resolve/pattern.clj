@@ -52,11 +52,6 @@
             pattern-el))
         pattern))
 
-(defn- check-domain-deadline!
-  [^long i]
-  (when (zero? (bit-and i 255))
-    (timeout/assert-time-left)))
-
 (defn- compute-rels-bound-values
   "Compute bound values for a variable from context relations."
   [context var]
@@ -67,7 +62,8 @@
         (let [idx ((:attrs rel) var)
               res (QueryKey$KeySet.)]
           (dotimes [i n]
-            (check-domain-deadline! i)
+            (timeout/check-every! i timeout/short-mask
+              (timeout/assert-time-left))
             (.add res (aget ^objects (.get tuples i) idx)))
           res)))))
 
@@ -107,7 +103,7 @@
   [db entity-values]
   (keep-indexed
     (fn [i e]
-      (check-domain-deadline! i)
+      (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
       (cond
         (integer? e)
         (when-not (neg? (long e))
@@ -276,7 +272,7 @@
                         (db/ref? db attr))]
     (keep-indexed
       (fn [i value]
-        (check-domain-deadline! i)
+        (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
         (cond
           (and ref-attr?
                (or (shape/lookup-ref? value) (keyword? value)))
@@ -293,7 +289,7 @@
   ;; Build once, then publish read-only to the domain-filtered scan workers.
   (let [buckets (QueryKey$KeyMap.)]
     (dotimes [i (count pairs)]
-      (check-domain-deadline! i)
+      (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
       (let [[original resolved] (nth pairs i)]
         (.put buckets resolved
               (conj (or (.get buckets resolved) []) original))))

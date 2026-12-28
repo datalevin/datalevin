@@ -13,28 +13,9 @@
    [datalevin.async :as a])
   (:import
    [datalevin.async AsyncExecutor]
-   [java.util.concurrent ArrayBlockingQueue ConcurrentHashMap Executors
-    LinkedBlockingQueue ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy
-    TimeUnit]
-   [java.util.concurrent.atomic AtomicBoolean]))
+   [java.util.concurrent LinkedBlockingQueue ThreadPoolExecutor]))
 
 (defonce ^:private transact-async-executor-atom (atom nil))
-
-(defn- new-transact-async-executor
-  []
-  (let [threads  (.availableProcessors (Runtime/getRuntime))
-        workers  (ThreadPoolExecutor.
-                   threads threads 0 TimeUnit/MILLISECONDS
-                   (ArrayBlockingQueue. (* 4 threads))
-                   (ThreadPoolExecutor$CallerRunsPolicy.))
-        executor (a/->AsyncExecutor (Executors/newSingleThreadExecutor)
-                                    workers
-                                    (LinkedBlockingQueue.)
-                                    (ConcurrentHashMap.)
-                                    (AtomicBoolean. false)
-                                    (a/new-backlog-semaphore))]
-    (a/start executor)
-    executor))
 
 (defn get-executor
   []
@@ -43,9 +24,8 @@
       (if (and executor
                (a/running? executor))
         executor
-        (let [executor (new-transact-async-executor)]
-          (reset! transact-async-executor-atom executor)
-          executor)))))
+        (reset! transact-async-executor-atom
+                (doto (a/new-async-executor) a/start))))))
 
 (defn shutdown!
   []

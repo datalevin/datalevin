@@ -201,7 +201,7 @@
   (deref [_] n)
   Collection
   (add [_ _]
-    (when (zero? (bit-and n 1023)) (timeout/assert-time-left))
+    (timeout/check-every! n timeout/medium-mask (timeout/assert-time-left))
     (set! n (Math/incrementExact n))
     true)
   (addAll [_ rows]

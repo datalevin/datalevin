@@ -48,7 +48,7 @@
         column     (int ((:attrs rel) entity))
         table      (LongObjectHashMap. (.size rows))]
     (dotimes [i (.size rows)]
-      (when (zero? (bit-and i 4095)) (timeout/assert-time-left deadline))
+      (timeout/check-every! i (timeout/assert-time-left deadline))
       (let [^objects row (.get rows i)]
         (.put table (long (aget row column)) row)))
     table))
@@ -73,7 +73,7 @@
                       true
                       (when (.containsKey ^LongObjectHashMap (tables j) key)
                         (recur (inc j)))))]
-          (when (zero? (bit-and i 4095)) (timeout/assert-time-left deadline))
+          (timeout/check-every! i (timeout/assert-time-left deadline))
           (recur (inc i) (if hit (inc hits) hits)))))))
 
 (defn- stage-loop

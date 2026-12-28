@@ -29,6 +29,7 @@
    [datalevin.relation :as r]
    [datalevin.scan :as scan :refer [visit-list*]]
    [datalevin.storage.schema :as schema]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util List Comparator Collection Map Arrays Iterator]
@@ -64,12 +65,35 @@
           (d/datom (.-e r) (attrs (.-a r)) k)))
       (kv->datom lmdb attrs v k))))
 
+(defn vpred
+  [v]
+  (cond
+    (string? v)  (fn [x] (if (string? x) (.equals ^String v x) false))
+    (integer? v) (fn [x] (if (integer? x) (= (long v) (long x)) false))
+    (keyword? v) (fn [x] (.equals ^Object v x))
+    (nil? v)     (fn [x] (nil? x))
+    :else        (fn [x] (QueryKey/equiv v x))))
+
+(defn value-filter
+  "Send a value comparison as data so remote scans need no serialized closure."
+  [v]
+  [::value= v])
+
+(defn- datom-filter
+  [pred]
+  (if (and (vector? pred)
+           (= ::value= (first pred)))
+    (let [matches? (vpred (second pred))]
+      (fn [^datalevin.datom.Datom d] (when (matches? (.-v d)) d)))
+    pred))
+
 (defn datom-pred->kv-pred
   [lmdb attrs index pred]
-  (fn [kv]
-    (let [k (b/read-buffer (lmdb/k kv) (index->ktype index))
-          v (b/read-buffer (lmdb/v kv) (index->vtype index))]
-      (pred (retrieved->datom lmdb attrs [k v])))))
+  (let [pred (datom-filter pred)]
+    (fn [kv]
+      (let [k (b/read-buffer (lmdb/k kv) (index->ktype index))
+            v (b/read-buffer (lmdb/v kv) (index->vtype index))]
+        (pred (retrieved->datom lmdb attrs [k v]))))))
 
 (defn content-scan?
   "Serialized generic keys cannot bound byte-content equality: map/set order
@@ -713,7 +737,7 @@
             slot (int column)
             stop (long end)]
         (loop [i (long start)]
-          (when (zero? (bit-and i 4095)) (parallel/check!))
+          (timeout/check-every! i (parallel/check!))
           (if (.hasNext iter)
             (when (< i stop)
               (let [pair (or kv (.next iter))
@@ -883,7 +907,7 @@
       (fn [_]
         (let [n (inc (aget seen 0))]
           (aset seen 0 n)
-          (when (zero? (bit-and n 4095)) (parallel/check!))
+          (timeout/check-every! n (parallel/check!))
           (when (= n cap) :datalevin/terminate-visit)))
       [:closed e e] :id
       [:closed (datom->indexable lmdb schema key false)
@@ -1036,7 +1060,7 @@
    entity-value?]
   (let [n (alength columns)]
     (loop [visited (long 0)]
-      (when (zero? (bit-and visited 4095)) (check!))
+      (timeout/check-every! visited (check!))
       (let [status (.advance projection)]
         (if (neg? status)
           (do (check!) true)
@@ -1058,7 +1082,7 @@
         (fold-projected-uncached-rows projection lmdb columns row consume!
                                       check! entity-value?)
         (do
-          (when (zero? (bit-and visited 4095)) (check!))
+          (timeout/check-every! visited (check!))
           (let [status (.advance projection)]
             (if (neg? status)
               (do (check!) true)
@@ -1144,7 +1168,7 @@
             (let [entry  (or borrowed (.next iterator))
                   eid    (.getLong ^ByteBuffer (lmdb/k entry) 0)
                   same?  (== entity eid)
-                  _      (when (zero? (bit-and visited 4095)) (check!))
+                  _      (timeout/check-every! visited (check!))
                   _
                   (when (and (not same?)
                              (== seen n))
@@ -1376,7 +1400,7 @@
       (with-open [^AutoCloseable iter
                   (eav-iterator dbi rtx cur aids true input entity-index)]
         (dotimes [i n]
-          (when (zero? (bit-and i 4095)) (check!))
+          (timeout/check-every! i (check!))
           (let [^objects tuple (.get input i)]
             (loop [more? (lmdb/seek-key iter (aget tuple entity-index) :id)
                    pos   0]
@@ -1702,12 +1726,3 @@
      (when-let [^ByteBuffer bf (near-list lmdb c/eav e aid :id :int)]
        (when (= ^int aid (.getInt bf 0))
          bf)))))
-
-(defn vpred
-  [v]
-  (cond
-    (string? v)  (fn [x] (if (string? x) (.equals ^String v x) false))
-    (integer? v) (fn [x] (if (integer? x) (= (long v) (long x)) false))
-    (keyword? v) (fn [x] (.equals ^Object v x))
-    (nil? v)     (fn [x] (nil? x))
-    :else        (fn [x] (QueryKey/equiv v x))))

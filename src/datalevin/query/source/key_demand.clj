@@ -21,6 +21,7 @@
    [datalevin.query.source.relational :as relational]
    [datalevin.query.source.result-window :as window]
    [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.session :as session]
    [datalevin.relation :as relation])
   (:import
    [datalevin.parser Constant FindRel Function Variable]
@@ -125,11 +126,7 @@
                                       (get-in % [:step :conditional-union
                                                  :columns])))
                            operators))
-          by-alias  (into {}
-                          (mapcat
-                            (fn [g]
-                              (map #(vector % g) (:aliases g))))
-                          groups)
+          by-alias  (session/groups-by-alias groups)
           size      (max (long limit)
                          (min 256
                               (long (:binding-rows (control/limits

@@ -14,6 +14,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query-util :as qu]
    [datalevin.query.access :as access]
    [datalevin.query.shape :as shape]
    [datalevin.rules.clause :as rule])
@@ -305,7 +306,7 @@
   (let [consumer (projection parsed-q)
         residual
         (set/union
-          (into #{} (mapcat (comp keys :attrs)) rels)
+          (qu/rels-vars rels)
           (into #{} (mapcat (partial clause-vars context))
                 (concat late-clauses optimizable-not-joins))
           (reduce-kv (fn [vars other-src nodes]

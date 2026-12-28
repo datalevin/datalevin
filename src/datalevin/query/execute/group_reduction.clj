@@ -24,6 +24,7 @@
     :refer [late-or-join-branch-selector planned-bound-vars]]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [java.util HashSet List]
@@ -323,7 +324,7 @@
             seen         (HashSet. n)
             plan         (qagg/producer-projection attrs constants vars)]
         (dotimes [i n]
-          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (timeout/check-every! i timeout/medium-mask (parallel/check!))
           (let [projected (qagg/project-producer!
                             (.get tuples i) plan (object-array (count plan)))]
             (when (.add seen (r/wrap-array projected))

@@ -183,10 +183,7 @@
               (diagnostics/batch!
                 runtime trace (:row-count batch) (:byte-count batch))
               (when-not (:exhausted? batch) (recur))))
-          (when (:diagnostics runtime)
-            (diagnostics/metrics!
-              runtime trace
-              (rt/invoke runtime :metrics #(source/-cursor-metrics cursor))))))
+          (diagnostics/cursor-metrics! runtime trace cursor)))
       (catch Throwable e
         (let [error (rt/redacted-error
                       runtime (or (:phase (ex-data e)) :execution) e)]
@@ -303,22 +300,20 @@
 
 (defn- execute-shared!
   [runtime group path demand bounds work ids input-cols output-cols tuples]
-  (let [ctl        (:control runtime)
-        dependent? (boolean (seq (get-in path [:options :requires])))
-        columns    (get-in path [:options :columns])
-        tokens     (volatile! [])
-        success?   (volatile! false)
-        own!       #(do (vswap! tokens conj %) %)
-        check!     #(control/check-active! ctl)
-        ;; Owned rows are charged one by one but reserved in chunks.
-        charge!    (rt/chunked-charger runtime own!)
-        ;; Scratch for one row at a time, held for the whole access.
-        scratch    (fn [bytes]
-                     (let [held (volatile! false)]
-                       #(when-not @held
-                          (own! (control/reserve! ctl {:retained-bytes bytes}))
-                          (vreset! held true))))]
-    (try
+  (control/with-reservations [own! tokens]
+    (let [ctl        (:control runtime)
+          dependent? (boolean (seq (get-in path [:options :requires])))
+          columns    (get-in path [:options :columns])
+          check!     #(control/check-active! ctl)
+          ;; Owned rows are charged one by one but reserved in chunks.
+          charge!    (rt/chunked-charger runtime own!)
+          ;; Scratch for one row at a time, held for the whole access.
+          scratch    (fn [bytes]
+                       (let [held (volatile! false)]
+                         #(when-not @held
+                            (own! (control/reserve! ctl
+                                                    {:retained-bytes bytes}))
+                            (vreset! held true))))]
       ;; This adapter implements complete regions only. Final windows belong
       ;; downstream, and cannot authorize a prefix of a dependent access.
       (ensure!
@@ -497,11 +492,7 @@
         ;; Shared operators may retain these tuples after cursor/session
         ;; close. Their independent reservations last through invocation.
         (retain-all! runtime @tokens)
-        (vreset! success? true)
-        result)
-      (finally
-        (when-not @success?
-          (doseq [token @tokens] (control/release! token)))))))
+        result))))
 
 (defprotocol IWitnessLookup
   (-matching-inputs! [method plan input-cols tuples qualifies?]

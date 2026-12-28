@@ -15,6 +15,7 @@
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value :refer [fail!]]))
 
 (defn prepare!
@@ -26,11 +27,7 @@
         entries  (into {}
                        (map (juxt :symbol identity))
                        (:entries compilation))
-        by-alias (into {}
-                       (mapcat
-                         (fn [group]
-                           (map #(vector % group) (:aliases group))))
-                       groups)
+        by-alias (session/groups-by-alias groups)
         elements (parser/find-elements
                    (get-in compilation [:compiled :parsed :qfind]))]
     (into {}

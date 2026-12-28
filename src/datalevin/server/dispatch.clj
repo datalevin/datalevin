@@ -449,7 +449,7 @@
             (loop []
               (when (and (not @done?)
                          (.isOpen ch)
-                         (not (.isInterrupted (Thread/currentThread))))
+                         (not (u/interrupted?)))
                 (let [^ByteBuffer read-bf (:read-bf @state)]
                   (if (p/extract-message read-bf read-message! handle-message!
                                          (:wire-opts @state))

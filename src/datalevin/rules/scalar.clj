@@ -225,7 +225,7 @@
   [^List tuples ^long n]
   (let [values (object-array (inc n))]
     (dotimes [i (.size tuples)]
-      (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+      (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
       (let [^objects tuple (.get tuples i)
             id             (long (aget tuple 0))]
         (when (<= 0 id n)
@@ -443,7 +443,7 @@
                 (aset row 3 (aget values (int i)))
                 (.add rows row))))]
       (dotimes [i (.size selected)]
-        (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+        (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
         (let [id (long (aget ^objects (.get selected i) 0))]
           (when (<= 0 id n) (.set accepted (int id)))))
       (when (completed? (@compiler plan) lookup emit)

@@ -61,7 +61,7 @@
   "Bound the retained size even for attributes with no declared type."
   [^List rows width]
   (loop [i 0]
-    (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+    (timeout/check-every! i)
     (or (= i (.size rows))
         (let [^objects row (.get rows i)]
           (and (= width (alength row))

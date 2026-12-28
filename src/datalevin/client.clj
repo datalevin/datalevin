@@ -446,7 +446,7 @@
 
 (defn- call-with-cache-invalidation
   [client req execute]
-  (let [db-name (or (:db-name req) (first (:args req)))
+  (let [db-name (cr/db-name-arg req)
         cache   (when-not (cmd/read-only? (:type req))
                   (request-read-cache client db-name))]
     (try
@@ -471,7 +471,7 @@
   (Collections/synchronizedMap (WeakHashMap.)))
 
 (defn- request-native-reader [client req]
-  (when-let [db-name (or (:db-name req) (first (:args req)))]
+  (when-let [db-name (cr/db-name-arg req)]
     (when-let [readers (.get ^AtomicReference
                              (.-readers (client-state client)))]
       (get readers db-name))))

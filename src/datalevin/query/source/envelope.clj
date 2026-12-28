@@ -428,6 +428,38 @@
 
 (defrecord ^:private CapturedResponse [control query-id state])
 
+(defn- capture-alternatives!
+  [runtime index alternatives check!]
+  (control/with-reservations [own! _tokens]
+    (let [ctl       (:control runtime)
+          bytes     (+ 1024 (* 128 (count alternatives)))
+          container (own! (control/reserve! ctl {:retained-bytes bytes}))
+          charges   (volatile! {})
+          owned     (mapv
+                      (fn [alternative]
+                        (let [data  (dissoc alternative :plan)
+                              token (own! (rt/charge-copy! runtime data))
+                              copy  (value/owned-copy data check!)]
+                          (vswap! charges assoc (:id copy) token)
+                          (assoc copy :plan (:plan alternative))))
+                      alternatives)
+          ;; Only the core planning path owns a retained request index.
+          state     (atom {:phase        :captured
+                           :index        (when (:release! index) index)
+                           :alternatives owned
+                           :container    container
+                           :charges      @charges})
+          captured  (->CapturedResponse ctl (:query-id runtime) state)]
+      (rt/own!
+        runtime
+        #(let [previous (first (swap-vals! state
+                                          (constantly {:phase :closed})))]
+           (when-let [token (:container previous)]
+             (control/release! token))
+           (doseq [token (vals (:charges previous))]
+             (control/release! token))))
+      captured)))
+
 (defn capture-indexed-response!
   "Admit and validate every candidate, including discarded vector backing.
   Capture detached envelopes while leaving :plan handles opaque and borrowed.
@@ -436,9 +468,6 @@
   (let [ctl       (:control runtime)
         check!    #(control/check-active! ctl)
         transient (volatile! [])
-        copies    (volatile! [])
-        container (volatile! nil)
-        success?  (volatile! false)
         admit!
         (fn [metadata overhead]
           (vswap! transient conj (rt/charge-metadata!
@@ -470,40 +499,9 @@
         (doseq [alternative alternatives]
           (check!)
           (alternative! index alternative consumption))
-        (vreset! container (control/reserve!
-                             ctl {:retained-bytes
-                                  (+ 1024 (* 128 (count alternatives)))}))
-        (let [owned    (mapv
-                         (fn [alternative]
-                           (let [metadata (dissoc alternative :plan)
-                                 token    (rt/charge-copy! runtime metadata)]
-                             (vswap! copies conj token)
-                             (assoc (value/owned-copy metadata check!)
-                                    :plan (:plan alternative))))
-                         alternatives)
-              ;; Only the core planning path owns a retained request index.
-              state    (atom {:phase        :captured
-                              :index        (when (:release! index) index)
-                              :alternatives owned
-                              :container    @container
-                              :charges      (zipmap (map :id owned) @copies)})
-              captured (->CapturedResponse ctl (:query-id runtime) state)]
-          (rt/own!
-            runtime
-            #(let [previous (first
-                              (swap-vals! state
-                                          (constantly {:phase :closed})))]
-               (when-let [token (:container previous)]
-                 (control/release! token))
-               (doseq [token (vals (:charges previous))]
-                 (control/release! token))))
-          (vreset! success? true)
-          captured))
+        (capture-alternatives! runtime index alternatives check!))
       (finally
-        (doseq [token @transient] (control/release! token))
-        (when-not @success?
-          (when-let [token @container] (control/release! token))
-          (doseq [token @copies] (control/release! token)))))))
+        (doseq [token @transient] (control/release! token))))))
 
 (defn capture-response!
   "Validate a raw request and capture its provider response."

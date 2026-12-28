@@ -15,7 +15,7 @@
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl ArrayUtil QueryKey QueryKey$KeySet]
-   [java.util List]
+   [java.util AbstractList List]
    [java.io Writer]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -92,6 +92,19 @@
   ([attrs tuples deadline]
    (timeout/assert-time-left deadline)
    (Relation. attrs tuples)))
+
+(defn checked-tuples
+  "Borrow a list of rows, checking for cancellation on size and access."
+  ^List [^List tuples check!]
+  (when tuples
+    (proxy [AbstractList] []
+      (size [] (check!) (.size tuples))
+      (get [i] (check!) (.get tuples (int i))))))
+
+(defn checked-relation
+  "Wrap a relation's tuples for a cancellable operation, preserving nil."
+  [rel check!]
+  (assoc rel :tuples (checked-tuples (:tuples rel) check!)))
 
 (defn ^:no-doc with-unique-key
   "Record that `rel` contains at most one tuple for each value of `vars`."

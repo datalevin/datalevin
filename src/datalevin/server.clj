@@ -488,7 +488,7 @@
                         (map? resolved)) (merge current resolved)
                    (map? resolved) resolved
                    :else current)
-        lmdb     (if (instance? Store store) (.-lmdb ^Store store) store)]
+        lmdb     (st/store->lmdb store)]
     ;; Custom order/serde functions execute below the Datalog DB wrapper.
     ;; Attach the same server-owned bindings on open and session restore, for
     ;; both KV and Datalog stores. These runtime options never enter kv-info
@@ -809,8 +809,7 @@
       (when (or (:ha-authority m) (:ha-role m) (:replica/read-only? m))
         (when-let [store (store-from-state m false)]
           (cpp/invalidate-thread-reader!
-            (kv/raw-lmdb
-              (if (instance? Store store) (.-lmdb ^Store store) store)))
+            (kv/raw-lmdb (st/store->lmdb store)))
           ;; HA replay and promotion mutate the shared store outside normal
           ;; transaction wrappers. Rebuild the view even on followers without
           ;; a live authority object so reads cannot retain pre-replay data.
@@ -968,10 +967,7 @@
   (or (some-> (if writing?
                 (writing-lmdb server db-name)
                 (db-store server skey db-name))
-              ((fn [store]
-                 (if (instance? Store store)
-                   (.-lmdb ^Store store)
-                   store))))
+              st/store->lmdb)
       (raise "LMDB store not found"
                {:type :reopen :db-name db-name :db-type "kv"})))
 
@@ -1311,11 +1307,9 @@
 
 (defn- get-kv-store
   [server db-name]
-  (let [s (get-store server db-name)]
-    (or (when s
-          (if (instance? Store s) (.-lmdb ^Store s) s))
-        (raise "LMDB store not found"
-                 {:type :reopen :db-name db-name :db-type "kv"}))))
+  (or (st/store->lmdb (get-store server db-name))
+      (raise "LMDB store not found"
+             {:type :reopen :db-name db-name :db-type "kv"})))
 
 (defprotocol IRunner
   "The connection thread owns its explicit native transaction."
@@ -1473,9 +1467,7 @@
 (defn- new-connection-context
   [^Server server skey]
   (context/create server skey (get (.-execution server) :handlers handler-deps)
-                  #'store-from-state #'db-from-state
-                  (fn [store]
-                    (if (instance? Store store) (.-lmdb ^Store store) store))))
+                  #'store-from-state #'db-from-state st/store->lmdb))
 
 (defn- prepare-connection-context
   [^Server server ^SelectionKey skey {:keys [type args db-name writing?]}]

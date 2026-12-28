@@ -105,8 +105,7 @@
         (loop [i 0]
           (if (< i n)
             (let [value (aget ^objects (.get tuples i) column)]
-              (when (zero? (bit-and i 4095))
-                (timeout/assert-time-left deadline))
+              (timeout/check-every! i (timeout/assert-time-left deadline))
               (when (and (int? value)
                          (= high-bits (bit-shift-right (long value) 32))
                          (.checkedAdd seen (unchecked-int (long value))))

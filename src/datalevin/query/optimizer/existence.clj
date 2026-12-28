@@ -145,7 +145,7 @@
             patterns (into #{} (comp (filter #(instance? Pattern %))
                                      (mapcat dp/collect-vars-distinct)
                                      (map :symbol)) parsed)
-            bound    (into #{} (mapcat (comp keys :attrs)) rels)
+            bound    (qu/rels-vars rels)
             keyed    (scoped-forms context bound forms patterns simple?)]
         (if (= forms keyed) context (replace-where context keyed)))
       context)))
@@ -177,7 +177,7 @@
                              (and (shape/binding-var? entity)
                                   (< 1 (count patterns)))) groups)]
     (if (seq candidates)
-      (let [bound      (into #{} (mapcat (comp keys :attrs)) rels)
+      (let [bound      (qu/rels-vars rels)
             ;; One occurrence per entity group. A variable owned by several
             ;; groups must stay visible even when it is absent from :find.
             group-vars (update-vals groups #(shape/collect-vars (map second %)))

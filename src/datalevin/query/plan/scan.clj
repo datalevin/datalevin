@@ -27,6 +27,7 @@
    [datalevin.query.view :as view]
    [datalevin.relation :as r]
    [datalevin.storage.scan :as storage-scan]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.storage Store]
@@ -200,7 +201,7 @@
                   lmdb c/ave
                   (fn [entry]
                     (let [n (aget visited 0)]
-                      (when (zero? (bit-and n 4095)) (parallel/check!))
+                      (timeout/check-every! n (parallel/check!))
                       (aset visited 0 (unchecked-inc n)))
                     (b/bitmap64-add
                       domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
@@ -262,8 +263,7 @@
           (let [ids   (LongHashSet. (int entries))
                 index (int entity)
                 visit (fn [^ByteBuffer row]
-                        (when (zero? (bit-and (.size ids) 4095))
-                          (parallel/check!))
+                        (timeout/check-every! (.size ids) (parallel/check!))
                         (.add ids (.getLong row 0)))]
             (loop [xs (seq values)]
               (if xs

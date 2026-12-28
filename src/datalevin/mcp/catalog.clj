@@ -10,11 +10,6 @@
 (ns ^:no-doc datalevin.mcp.catalog
   "Input schemas and descriptions for the MCP tools.")
 
-(def ^:private empty-object-schema
-  {"type"                 "object"
-   "properties"           {}
-   "additionalProperties" false})
-
 (defn- object-schema
   [properties required]
   (cond-> {"type"                 "object"
@@ -25,11 +20,18 @@
 (def ^:private json-value-schema
   {})
 
+(defn- handle-schema
+  ([handle]
+   (object-schema {handle {"type" "string"}} [handle]))
+  ([handle ref]
+   (object-schema {handle {"type" "string"} ref json-value-schema}
+                  [handle ref])))
+
 (def specs
   {"datalevin_api_info"
    {"name"        "datalevin_api_info"
     "description" "Return Datalevin JSON API and MCP server capability info."
-    "inputSchema" empty-object-schema}
+    "inputSchema" (object-schema {} [])}
 
    "datalevin_open_database"
    {"name"        "datalevin_open_database"
@@ -48,9 +50,7 @@
    "datalevin_close_database"
    {"name"        "datalevin_close_database"
     "description" "Close a previously opened Datalevin database."
-    "inputSchema" (object-schema
-                    {"database" {"type" "string"}}
-                    ["database"])}
+    "inputSchema" (handle-schema "database")}
 
    "datalevin_open_kv"
    {"name"        "datalevin_open_kv"
@@ -67,9 +67,7 @@
    "datalevin_close_kv"
    {"name"        "datalevin_close_kv"
     "description" "Close a previously opened Datalevin KV store."
-    "inputSchema" (object-schema
-                    {"kv" {"type" "string"}}
-                    ["kv"])}
+    "inputSchema" (handle-schema "kv")}
 
    "datalevin_open_search_index"
    {"name"        "datalevin_open_search_index"
@@ -84,9 +82,7 @@
    "datalevin_close_search_index"
    {"name"        "datalevin_close_search_index"
     "description" "Close a previously opened Datalevin search index."
-    "inputSchema" (object-schema
-                    {"searchIndex" {"type" "string"}}
-                    ["searchIndex"])}
+    "inputSchema" (handle-schema "searchIndex")}
 
    "datalevin_add_document"
    {"name"        "datalevin_add_document"
@@ -105,38 +101,28 @@
     "description" (clojure.core/str
                     "Remove one document from an opened Datalevin search "
                     "index. Disabled unless writes are enabled at startup.")
-    "inputSchema" (object-schema
-                    {"searchIndex" {"type" "string"}
-                     "docRef"      json-value-schema}
-                    ["searchIndex" "docRef"])}
+    "inputSchema" (handle-schema "searchIndex" "docRef")}
 
    "datalevin_clear_documents"
    {"name"        "datalevin_clear_documents"
     "description" (clojure.core/str
                     "Remove all documents from an opened Datalevin search "
                     "index. Disabled unless writes are enabled at startup.")
-    "inputSchema" (object-schema
-                    {"searchIndex" {"type" "string"}}
-                    ["searchIndex"])}
+    "inputSchema" (handle-schema "searchIndex")}
 
    "datalevin_document_indexed"
    {"name"        "datalevin_document_indexed"
     "description" (clojure.core/str
                     "Check whether a document reference is present in an "
                     "opened Datalevin search index.")
-    "inputSchema" (object-schema
-                    {"searchIndex" {"type" "string"}
-                     "docRef"      json-value-schema}
-                    ["searchIndex" "docRef"])}
+    "inputSchema" (handle-schema "searchIndex" "docRef")}
 
    "datalevin_document_count"
    {"name"        "datalevin_document_count"
     "description" (clojure.core/str
                     "Return the number of indexed documents in an opened "
                     "Datalevin search index.")
-    "inputSchema" (object-schema
-                    {"searchIndex" {"type" "string"}}
-                    ["searchIndex"])}
+    "inputSchema" (handle-schema "searchIndex")}
 
    "datalevin_search_documents"
    {"name"        "datalevin_search_documents"
@@ -160,16 +146,12 @@
    "datalevin_close_vector_index"
    {"name"        "datalevin_close_vector_index"
     "description" "Close a previously opened Datalevin vector index."
-    "inputSchema" (object-schema
-                    {"vectorIndex" {"type" "string"}}
-                    ["vectorIndex"])}
+    "inputSchema" (handle-schema "vectorIndex")}
 
    "datalevin_vector_index_info"
    {"name"        "datalevin_vector_index_info"
     "description" "Return info about an opened Datalevin vector index."
-    "inputSchema" (object-schema
-                    {"vectorIndex" {"type" "string"}}
-                    ["vectorIndex"])}
+    "inputSchema" (handle-schema "vectorIndex")}
 
    "datalevin_add_vector"
    {"name"        "datalevin_add_vector"
@@ -187,20 +169,14 @@
     "description" (clojure.core/str
                     "Remove one vector from an opened Datalevin vector "
                     "index. Disabled unless writes are enabled at startup.")
-    "inputSchema" (object-schema
-                    {"vectorIndex" {"type" "string"}
-                     "vectorRef"   json-value-schema}
-                    ["vectorIndex" "vectorRef"])}
+    "inputSchema" (handle-schema "vectorIndex" "vectorRef")}
 
    "datalevin_vector_indexed"
    {"name"        "datalevin_vector_indexed"
     "description" (clojure.core/str
                     "Check whether a vector reference is present in an "
                     "opened Datalevin vector index.")
-    "inputSchema" (object-schema
-                    {"vectorIndex" {"type" "string"}
-                     "vectorRef"   json-value-schema}
-                    ["vectorIndex" "vectorRef"])}
+    "inputSchema" (handle-schema "vectorIndex" "vectorRef")}
 
    "datalevin_vector_search"
    {"name"        "datalevin_vector_search"
@@ -311,10 +287,7 @@
    "datalevin_entity"
    {"name"        "datalevin_entity"
     "description" "Load one entity from an opened Datalevin database."
-    "inputSchema" (object-schema
-                    {"database" {"type" "string"}
-                     "eid"      json-value-schema}
-                    ["database" "eid"])}
+    "inputSchema" (handle-schema "database" "eid")}
 
    "datalevin_pull_many"
    {"name"        "datalevin_pull_many"

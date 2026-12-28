@@ -6,6 +6,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.plan-build.best-first :as best]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.plan-invariants :as invariants]
    [datalevin.query.reference :as reference]
@@ -40,6 +41,32 @@
     (let [report (d/explain {:run? true} query database)]
       (is (= expected (:result report)))
       (assoc (allowance/report) :plan (:plan report)))))
+
+(deftest best-first-join-paths
+  (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
+    (d/transact! conn
+                 (for [^long i (range 1 33)]
+                   {:db/id i :owner (inc (quot i 2)) :n i}))
+    (let [database @conn
+          facts    (mapv (juxt :e :a :v) (d/datoms database :eav))
+          query    '[:find ?a ?n :where
+                     [?a :owner ?b] [?b :owner ?c]
+                     [?c :owner ?d] [?d :n ?n]]
+          expected (reference/q query facts)]
+      (binding [pc/*plan-cache* (LRUCache. 16)]
+        (is (= expected (d/q query database)))
+        (doseq [[opts cutoff] [[{} nil]
+                               [{:max-expansions 0} :expansion-limit]
+                               [{:max-queued 0} :queue-limit]]]
+          (binding [best/*options* opts]
+            (let [report (plan query database)
+                  trace  (first (get-in report [:evidence :best-first]))]
+              (is (invariants/check-plan! query [] schema report))
+              (is (= 4 (:nodes trace)))
+              (if cutoff
+                (is (= [cutoff nil] [(:reason trace) (:cost trace)]))
+                (is (some? (:cost trace))))
+              (is (= expected (d/q query database))))))))))
 
 (deftest stop-before-sampling-the-other-root
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]

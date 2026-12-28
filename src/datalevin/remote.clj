@@ -619,6 +619,11 @@
       (execute)
       (metadata-write! cache execute #(with-db-info %1 (:db-info %2)) false))))
 
+(defn- check-store-open!
+  [^AtomicBoolean closed?]
+  (when (.get closed?)
+    (raise "Database is closed" {:type :lmdb/closed})))
+
 (deftype+ DatalogStore [^String uri
                        ^String db-name
                        ^Client client
@@ -639,8 +644,7 @@
       (raise "This client is closed" {:error :client/closed
                                       :termination-reason
                                         :client-disconnected}))
-    (when (.get closed?)
-      (raise "Database is closed" {:type :lmdb/closed})))
+    (check-store-open! closed?))
 
   IRemoteReadCache
   (prepare-remote-read-cache! [this]
@@ -832,8 +836,7 @@
     (let [request (prepared/request (into [db-name] args))]
       (prepared/prepared-read
         (fn [id]
-          (when (.get closed?) (raise "Database is closed"
-                                      {:type :lmdb/closed}))
+          (check-store-open! closed?)
           (datalog-prepared-request read-floor-tx client operation request id
                                     writing?)))))
 
@@ -1201,8 +1204,7 @@
     (let [request (prepared/request (into [db-name] args))]
       (prepared/prepared-read
         (fn [key]
-          (when (.get closed?) (raise "Database is closed"
-                                      {:type :lmdb/closed}))
+          (check-store-open! closed?)
           (cl/normal-prepared-request client operation request key writing?)))))
 
   IRemotePreparedUpdate
@@ -1212,8 +1214,7 @@
                      (vec args)])]
       (prepared/prepared-read
         (fn [key]
-          (when (.get closed?) (raise "Database is closed"
-                                      {:type :lmdb/closed}))
+          (check-store-open! closed?)
           (update-kv-request client open-db-opts writing?
                              (assoc (.-args ^datalevin.prepared.Request request)
                                     2 key)
@@ -1331,11 +1332,7 @@
     (snapshot/assert-writable! this)
     (abort-ha-transaction! tx-client :abort-transact-kv db-name))
 
-  (transact-kv [this txs] (.transact-kv this nil txs))
-  (transact-kv [this dbi-name txs]
-    (.transact-kv this dbi-name txs :data :data))
-  (transact-kv [this dbi-name txs k-type]
-    (.transact-kv this dbi-name txs k-type :data))
+  (i/def-transact-kv-defaults)
   (transact-kv [_ dbi-name txs k-type v-type]
     (let [base {:type :transact-kv :args [db-name] :writing? writing?}]
       (cl/call-with-request
@@ -1491,8 +1488,7 @@
          (.-client s) (.-db-name s) c/db-store-datalog (.-writing? s)
          (current-read-floor-tx (.-read-floor-tx s)) min-lsn f))
      (let [^KVStore s store]
-       (when (.get ^AtomicBoolean (.-closed? s))
-         (raise "Database is closed" {:type :lmdb/closed}))
+       (check-store-open! (.-closed? s))
        (cl/with-read-transaction
          (.-client s) (.-db-name s)
          (if (.-read-floor-tx s) c/db-store-datalog c/db-store-kv)

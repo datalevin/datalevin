@@ -18,6 +18,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.spill :as sp]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [clojure.lang IPersistentCollection]
@@ -46,7 +47,7 @@
   (loop [xs    (seq rows)
          n     0
          edges 0]
-    (when (zero? (bit-and n 4095)) (parallel/check!))
+    (timeout/check-every! n (parallel/check!))
     (if xs
       (let [row (first xs)]
         (when (and (or (vector? row) (instance? objects-class row))
@@ -234,7 +235,7 @@
     (when (seq xs)
       (let [col (int (get (:attrs rel) (:domain-variable summary)))]
         (dotimes [i (.size xs)]
-          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (timeout/check-every! i timeout/medium-mask (parallel/check!))
           (.add ids (long (aget ^objects (.get xs i) col))))))
     ids))
 

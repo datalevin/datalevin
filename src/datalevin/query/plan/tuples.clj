@@ -253,7 +253,8 @@
     (if (instance? List rows)
       (let [^List rows rows]
         (dotimes [i (.size rows)]
-          (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+          (timeout/check-every! i timeout/medium-mask
+            (timeout/assert-time-left))
           (.add ^Collection this (.get rows i))))
       (doseq [row rows] (.add ^Collection this row)))
     true))

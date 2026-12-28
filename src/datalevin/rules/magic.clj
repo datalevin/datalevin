@@ -13,6 +13,7 @@
    [clojure.set :as set]
    [clojure.string :as str]
    [datalevin.join :as j]
+   [datalevin.query-util :as qu]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
@@ -84,8 +85,8 @@
                                       inputs)
                 driver        (or (first required-rels)
                                   (apply min-key #(count (:tuples %)) inputs))
-                deferred      (into #{} (mapcat #(keys (:attrs %)))
-                                    (remove #(identical? driver %) inputs))]
+                deferred      (qu/rels-vars
+                                (remove #(identical? driver %) inputs))]
             (when-not (next required-rels)
               (mapv #(if (deferred %1) :f %2) args pattern))))))))
 

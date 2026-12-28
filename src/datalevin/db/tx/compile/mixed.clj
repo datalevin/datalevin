@@ -13,7 +13,7 @@
    [datalevin.db.tx.compile.shared
     :refer [apply-conversion attribute-info! ctx-attr-info
             forget-component-props! literal-tempid-key mixed-tuple-ready?
-            operand-decline ordinary-nonnegative-id?
+            nonempty-attr? operand-decline ordinary-nonnegative-id?
             ordinary-unique-attrs-present? positive-literal-id?
             value-conversion]]
    [datalevin.db.tx.plan :as plan])
@@ -45,8 +45,7 @@
         sources   (:db/attrTuples (:rschema ctx))
         enabled?  (not (:auto-entity-time? (:opts ctx)))
         safe-key? (fn [_ attr _]
-                    (if (and (keyword? attr)
-                             (pos? (count (name attr))))
+                    (if (nonempty-attr? attr)
                       true (reduced false)))
         insert?
         (fn [_ attr _]
@@ -185,8 +184,7 @@
                 (fn [offset a value]
                   (if (identical? :db/id a)
                     offset
-                    (if (and (keyword? a)
-                             (pos? (count (name a))))
+                    (if (nonempty-attr? a)
                       (let [^AttrInfo info (ctx-attr-info ctx infos a)]
                         (if (.-insert? info)
                           (do (aset attrs offset a)
@@ -235,8 +233,7 @@
   ([ctx ^HashMap infos e attr value allow-extended?]
    (when (and (instance? Long e)
               (pos? (.longValue ^Long e))
-              (keyword? attr)
-              (pos? (count (name attr)))
+              (nonempty-attr? attr)
               (some? value)
               (not (:auto-entity-time? (:opts ctx))))
      (let [^AttrInfo info (ctx-attr-info ctx infos attr)]

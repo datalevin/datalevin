@@ -23,7 +23,8 @@
    [datalevin.storage :as storage]
    [datalevin.storage.columns :as columns]
    [datalevin.query.view :as view]
-   [datalevin.storage.scan :as index-scan])
+   [datalevin.storage.scan :as index-scan]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
@@ -47,7 +48,7 @@
       lmdb aid valueType [window] nil
       (fn [entry]
         (let [pos (aget visited 0)]
-          (when (zero? (bit-and pos 4095)) (parallel/check!))
+          (timeout/check-every! pos (parallel/check!))
           (.addLong ids (.getLong ^ByteBuffer (lmdb/v entry) 0))
           (aset-long visited 0 (inc pos)))))
     ids))
@@ -191,7 +192,7 @@
         (reify LongLongProcedure
           (value [_ key n]
             (let [pos (aget seen 0)]
-              (when (zero? (bit-and pos 4095)) (parallel/check!))
+              (timeout/check-every! pos (parallel/check!))
               (.addToValue counts key n)
               (aset-long seen 0 (inc pos))))))))
   counts)
@@ -216,7 +217,7 @@
     (if found?
       (let [^ByteBuffer value (lmdb/next-val postings)
             eid               (.getLong value 0)]
-        (when (zero? (bit-and seen 4095)) (parallel/check!))
+        (timeout/check-every! seen (parallel/check!))
         (recur (lmdb/has-next-val postings) (inc seen)
                (if (.contains ids eid) (inc hits) hits)))
       hits)))
@@ -235,7 +236,7 @@
                         (lmdb/iterate-list-val-full dbi rtx post-cursor))]
             (loop [n 0]
               (when (.hasNext ^Iterator keys)
-                (when (zero? (bit-and n 4095)) (parallel/check!))
+                (timeout/check-every! n (parallel/check!))
                 (let [^ByteBuffer key (lmdb/k (.next ^Iterator keys))
                       root            (long (bits/avg->inline-value key))]
                   (when (.contains ids root)
@@ -341,7 +342,7 @@
         (let [owner   (.next keys)
               roots   (.get threads owner)
               facts   (.get messages owner)]
-          (when (zero? (bit-and (count out) 4095)) (parallel/check!))
+          (timeout/check-every! (count out) (parallel/check!))
           (recur (conj! out [owner roots facts])
                  (+ root-count roots) (+ input-tuples facts)))
         {:rows (persistent! out) :root-count root-count

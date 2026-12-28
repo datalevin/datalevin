@@ -79,7 +79,7 @@
       (let [^objects row (.get tuples (int i))
             eid          (aget row entity-idx)
             key          (aget row order-idx)]
-        (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+        (timeout/check-every! i)
         (and (= width (alength row))
              (int? eid)
              (<= 0 (long eid) c/emax)
@@ -95,7 +95,7 @@
         key    (long (aget ^objects (.get rows (int cutoff)) column))
         edge   (loop [i cutoff]
                  (let [j (+ i step)]
-                   (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+                   (timeout/check-every! i)
                    (if (and (<= 0 j (dec size))
                             (== key (long (aget ^objects (.get rows (int j))
                                                column))))

@@ -37,6 +37,7 @@
   datalevin.built-ins/defcompare clojure.core/def
   datalevin.built-ins/defextreme clojure.core/def
   datalevin.db.tx.execute/scalar-loop clojure.core/let
+  datalevin.query.source.control/with-reservations clojure.core/fn
   datalevin.test-adapter.bits/with-serialized-bf clojure.core/let
   datalevin.util/defrecord-updatable clojure.core/defrecord
   clojure.test.check.clojure-test/defspec clojure.test/deftest}

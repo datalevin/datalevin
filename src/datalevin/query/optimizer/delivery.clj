@@ -12,6 +12,7 @@
   request or cardinality estimate participates in this calculation."
   (:require
    [clojure.set :as set]
+   [datalevin.query-util :as qu]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.columns :as cols]
@@ -137,7 +138,7 @@
   can add bindings only after their inputs are available."
   [{:keys [components plan rels late-clauses] :as context}]
   (let [schedule (or components (:operators (ir/components plan)))
-        inputs   (into #{} (mapcat (comp keys :attrs)) rels)
+        inputs   (qu/rels-vars rels)
         bound    (reduce
                    (fn [bound {:keys [source component]}]
                      (let [stages (get-in plan [source component])

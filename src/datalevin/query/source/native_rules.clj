@@ -26,7 +26,7 @@
   (:import
    [datalevin.parser And Constant DefaultSrc Function Not Or Pattern Predicate
     RuleExpr Variable]
-   [java.util AbstractList HashSet List]
+   [java.util HashSet List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic ^:private *iteration* nil)
@@ -54,13 +54,6 @@
     (value/add-charge
       (+ 2048 (* 128 width))
       (value/multiply-charge rows (+ 512 (* 64 width))))))
-
-(defn- checked
-  [check! rel]
-  (let [^List tuples (:tuples rel)]
-    (assoc rel :tuples (proxy [AbstractList] []
-                         (size [] (check!) (.size tuples))
-                         (get [i] (check!) (.get tuples i))))))
 
 (defn- requirements
   [node positions]
@@ -164,7 +157,7 @@
                           :key-equalities key-equalities})
         vars           (variables node)]
     (containers! runtime (.size ^List (:tuples mapped)) (count vars))
-    (let [view   (checked check! mapped)
+    (let [view   (relation/checked-relation mapped check!)
           result (relation/project-distinct view vars)]
       (check!)
       (if (identical? (:tuples view) (:tuples result))
@@ -180,7 +173,7 @@
         graph   (atom {})]
     (letfn [(visit-node! [node inherited depth calls negatives negative?]
               (check!)
-              (when (> (long depth) 128) (fail! :query-source/limit :planning))
+              (value/check-depth! depth :planning)
               (containers! runtime 0 1)
               (let [source (source-symbol node inherited)]
                 (cond
@@ -205,8 +198,7 @@
                       (inc (long depth)) calls negatives negative?)))))
             (visit-rule! [node source depth]
               (check!)
-              (when (> (long depth) 128)
-                (fail! :query-source/limit :planning))
+              (value/check-depth! depth :planning)
               (let [name (get-in node [:name :symbol])
                     key  [source name]
                     rule (get rules name)
@@ -252,8 +244,7 @@
                    (vswap! edges conj [from to]))]
     (letfn [(visit! [node inherited local path depth]
               (check!)
-              (when (> (long depth) 128)
-                (fail! :query-source/limit :planning))
+              (value/check-depth! depth :planning)
               (containers! runtime 0 2)
               (let [source (source-symbol node inherited)]
                 (cond
@@ -320,8 +311,7 @@
   "Infer a conjunction's binding interface without executing its clauses.
   Private union variables cannot become inputs of the enclosing scope."
   [runtime clauses exports initial positions source depth pattern-inputs]
-  (when (> (long depth) 128)
-    (fail! :query-source/limit :planning))
+  (value/check-depth! depth :planning)
   (containers! runtime (+ 2 (count clauses)) (+ 2 (count exports)))
   (let [check!     #(control/check-active! (:control runtime))
         vars       (fn [args]
@@ -1003,7 +993,7 @@
                 width (count head-vars)]
             (containers! workspace (.size ^List (:tuples body)) width)
             (let [projected (rule-relation/project-rule-result
-                              (checked check! body) head-vars)
+                              (relation/checked-relation body check!) head-vars)
                   projected (rule-relation/rename-rel-attrs
                               projected (get heads id))
                   n         (+' (.size ^List (:tuples acc))

@@ -197,6 +197,17 @@
     (raise "Fail to sample-kv: " e
            {:dbi dbi-name :n n :k-type k-type :v-type v-type})))
 
+(defn- range-error!
+  [message e dbi-name k-range k-type v-type]
+  (raise (str message ": ") e
+         {:dbi dbi-name :k-range k-range :k-type k-type :v-type v-type}))
+
+(defn- check-range-output!
+  [v-type ignore-key?]
+  (assert (not (and (= v-type :ignore)
+                    ignore-key?))
+          "Cannot ignore both key and value"))
+
 (defn get-first
   [lmdb dbi-name k-range k-type v-type ignore-key?]
   (scan lmdb dbi-name
@@ -206,39 +217,29 @@
         (with-open [^AutoCloseable iter (.iterator ^Iterable items)]
           (when (.hasNext ^Iterator iter) true))
         (first-item items k-type v-type ignore-key?)))
-    (raise "Fail to get-first: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to get-first" e dbi-name k-range k-type v-type)))
 
 (defn get-first-n
   [lmdb dbi-name n k-range k-type v-type ignore-key?]
   (scan lmdb dbi-name
     (collect-range lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
                    n k-type v-type ignore-key?)
-    (raise "Fail to get-first-n: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to get-first-n" e dbi-name k-range k-type v-type)))
 
 (defn get-range
   [lmdb dbi-name k-range k-type v-type ignore-key?]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
+  (check-range-output! v-type ignore-key?)
   (scan lmdb dbi-name
     (collect-range lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
                    Long/MAX_VALUE k-type v-type ignore-key?)
-    (raise "Fail to get-range: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to get-range" e dbi-name k-range k-type v-type)))
 
 (defn write-range!
   "Encode a range within its snapshot without materializing keys or values.
   Counts at or above max-count request copy-out before any bytes are sent.
   Overflow and copy-out signals propagate after cursor/transaction cleanup."
   [lmdb dbi-name k-range k-type v-type ignore-key? max-count out]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
+  (check-range-output! v-type ignore-key?)
   (let [encode-key   (when-not ignore-key? (enc/buffer-writer k-type))
         encode-value (if (= v-type :ignore)
                        (fn [out _] (enc/write-value! out nil))
@@ -318,9 +319,7 @@
 (defn- range-seq*
   [lmdb dbi rtx cur ^IdentityHashMap cursors k-range k-type v-type ignore-key?
    opts]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
+  (check-range-output! v-type ignore-key?)
   (let [owner (Thread/currentThread)
         size  (range-batch-size opts)
         item  (if-let [decoder (::decoder opts)]
@@ -359,9 +358,7 @@
        (when cursors
          (.put cursors rows [rows #(.close ^AutoCloseable %)]))
        rows)
-     (raise "Fail in range-seq: " e
-            {:dbi    dbi-name :k-range k-range
-             :k-type k-type   :v-type  v-type})
+     (range-error! "Fail in range-seq" e dbi-name k-range k-type v-type)
      true)))
 
 (defn key-range
@@ -431,27 +428,19 @@
 
 (defn get-some
   [lmdb dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
+  (check-range-output! v-type ignore-key?)
   (scan lmdb dbi-name
     (filter-range* (l/iterate-kv dbi rtx cur k-range k-type v-type)
                    pred k-type v-type ignore-key? raw-pred? nil)
-    (raise "Fail to get-some: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to get-some" e dbi-name k-range k-type v-type)))
 
 (defn range-filter
   [lmdb dbi-name pred k-range k-type v-type ignore-key? raw-pred?]
-  (assert (not (and (= v-type :ignore)
-                    ignore-key?))
-          "Cannot ignore both key and value")
+  (check-range-output! v-type ignore-key?)
   (scan lmdb dbi-name
     (filter-range* (l/iterate-kv dbi rtx cur k-range k-type v-type)
                    pred k-type v-type ignore-key? raw-pred? (new-results lmdb))
-    (raise "Fail to range-filter: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to range-filter" e dbi-name k-range k-type v-type)))
 
 (defn- invoke-callback [f kv raw? k-type v-type]
   (if raw?
@@ -475,9 +464,7 @@
   (scan lmdb dbi-name
     (range-keep* lmdb (l/iterate-kv dbi rtx cur k-range k-type v-type)
                  pred k-type v-type raw-pred? some?)
-    (raise "Fail to range-keep: " e
-           {:dbi    dbi-name :k-range k-range
-            :k-type k-type   :v-type  v-type})))
+    (range-error! "Fail to range-keep" e dbi-name k-range k-type v-type)))
 
 (defn- range-some*
   [^Iterable items pred k-type v-type raw-pred?]
@@ -517,8 +504,8 @@
   (scan lmdb dbi-name
     (let [iterable (l/iterate-kv dbi rtx cur k-range k-type v-type)]
       (filter-count* iterable pred raw-pred? k-type v-type))
-    (raise "Fail to range-filter-count: " e
-           {:dbi dbi-name :k-range k-range :k-type k-type :v-type v-type})))
+    (range-error! "Fail to range-filter-count" e
+                  dbi-name k-range k-type v-type)))
 
 (defn- visit*
   [iterable visitor raw-pred? k-type v-type]
@@ -535,8 +522,7 @@
   (scan lmdb dbi-name
     (let [iterable (l/iterate-kv dbi rtx cur k-range k-type v-type)]
       (visit* iterable visitor raw-pred? k-type v-type))
-    (raise "Fail to visit: " e
-           {:dbi dbi-name :k-range k-range :k-type k-type :v-type v-type})))
+    (range-error! "Fail to visit" e dbi-name k-range k-type v-type)))
 
 (defn list-range
   [lmdb dbi-name k-range k-type v-range v-type]

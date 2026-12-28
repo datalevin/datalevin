@@ -310,7 +310,7 @@
 
 (defn- selectively-bound-vars
   [{:keys [parsed-q rels]}]
-  (into (into #{} (mapcat (comp keys :attrs)) rels)
+  (into (qu/rels-vars rels)
         (keep
           (fn [clause]
             (when (instance? Pattern clause)
@@ -603,7 +603,7 @@
 
 (defn rewrite-unused-vars
   [{:keys [parsed-q rels] :as context}]
-  (let [bound    (into #{} (mapcat (comp keys :attrs)) rels)
+  (let [bound    (qu/rels-vars rels)
         prepared (::prepared (meta parsed-q))
         reuse?   (and prepared
                       (= bound (:bound prepared))

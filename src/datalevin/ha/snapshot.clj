@@ -17,11 +17,11 @@
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.kv.snapshot :as snapshot]
+   [datalevin.storage :as st]
    [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.interface IStore ILMDB]
-   [datalevin.storage Store]
    [java.io File]
    [java.nio.charset StandardCharsets]
    [java.nio.file AtomicMoveNotSupportedException Paths]))
@@ -194,10 +194,7 @@
   [m]
   (let [store (:store m)]
     (if (instance? IStore store)
-      (let [lmdb (kv/raw-lmdb
-                            (if (instance? Store store)
-                              (.-lmdb ^Store store)
-                              store))
+      (let [lmdb (kv/raw-lmdb (st/store->lmdb store))
             info {:max-eid       (i/init-max-eid store)
                   :max-tx        (long
                                    (or (i/get-value lmdb c/meta :max-tx
@@ -213,14 +210,7 @@
 
 (defn open-ha-store-dbis!
   [store]
-  (when-let [kv-store (cond
-                        (instance? Store store)
-                        (.-lmdb ^Store store)
-
-                        (instance? ILMDB store)
-                        store
-
-                        :else nil)]
+  (when-let [kv-store (st/store->lmdb store nil)]
     (doseq [dbi-name (or (i/list-dbis kv-store) [])]
       (let [dbi-opts (try
                        (i/dbi-opts kv-store dbi-name)

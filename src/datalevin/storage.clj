@@ -83,7 +83,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.query.snapshot SchemaView]
-   [datalevin.interface IStore]))
+   [datalevin.interface ILMDB IStore]))
 
 (declare with-open-opts close-store-resources!
          load-datoms-with-plan! load-datoms-with-tuples! commit-datoms-kv-plan!
@@ -813,6 +813,16 @@
     (with-read-schema [schema]
       (stream/filter-by-id lmdb schema in v-idx attr :column f-idx
                            scan-list-in-chunks))))
+
+(defn ^:no-doc store->lmdb
+  "Unwrap a Datalog Store and pass through an LMDB handle. Other inputs
+  pass through unchanged unless a fallback is supplied."
+  ([store] (store->lmdb store store))
+  ([store fallback]
+   (cond
+     (instance? Store store) (.-lmdb ^Store store)
+     (instance? ILMDB store) store
+     :else fallback)))
 
 (defmacro ^:private make-store
   "Build a Store from a literal field map without allocating the map at runtime.

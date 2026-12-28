@@ -876,10 +876,7 @@
                 ;; A reduced reduction stops fetching; close abandons the rest.
                 (and reduction (reduced? @(:acc reduction))) nil
                 (not (:exhausted? batch)) (recur))))
-          (when (:diagnostics runtime)
-            (diagnostics/metrics! runtime trace
-                                  (rt/invoke runtime :metrics
-                                             #(source/-cursor-metrics cursor))))
+          (diagnostics/cursor-metrics! runtime trace cursor)
           (let [collected (if bounded ((:rows bounded)) collected)]
             (when (and internal?
                        (= :relational-window (:mode request))

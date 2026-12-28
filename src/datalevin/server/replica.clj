@@ -14,10 +14,10 @@
    [datalevin.ha.replication.store :as store]
    [datalevin.interface :as i]
    [datalevin.replica :as replica]
+   [datalevin.storage :as st]
    [taoensso.timbre :as log])
   (:import
    [datalevin.interface ILMDB IStore]
-   [datalevin.storage Store]
    [java.util.concurrent CountDownLatch ExecutorService TimeUnit]
    [java.util.concurrent.atomic AtomicBoolean]))
 
@@ -101,7 +101,7 @@
   (let [m          ((:state ctx))
         opts       (replica-runtime-opts ctx m)
         store      (:store m)
-        local-kv   (if (instance? Store store) (.-lmdb ^Store store) store)
+        local-kv   (st/store->lmdb store)
         source-wm  (replica/source-watermarks source)
         durable    (long (replica/durable-lsn source-wm))
         source-max (long (or (:last-committed-lsn source-wm) durable))

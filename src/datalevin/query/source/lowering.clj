@@ -127,12 +127,9 @@
   its type contract, restored attribute binding and no-fact guarantees. No
   type coercion, estimates, provider capabilities or outer rows narrow it."
   [runtime descriptor clause bindings available-vars captured?]
-  (let [ctl      (:control runtime)
-        check!   #(control/check-active! ctl)
-        tokens   (volatile! [])
-        success? (volatile! false)
-        keep!    #(do (vswap! tokens conj %) %)]
-    (try
+  (let [ctl    (:control runtime)
+        check! #(control/check-active! ctl)]
+    (control/with-reservations [keep! tokens]
       (keep! (rt/charge-copy! runtime [clause bindings available-vars]))
       (ensure!
         (and (value/plain-map? clause)
@@ -213,11 +210,7 @@
                      :incompatible-constant
                      :incompatible-repeated-variable)))}
               close     (retain-all! runtime @tokens)]
-          (vreset! success? true)
-          (assoc output :close close)))
-      (finally
-        (when-not @success?
-          (doseq [token @tokens] (control/release! token)))))))
+          (assoc output :close close))))))
 
 (defn lower!
   "Validate a standalone pattern and lower its known or enumerated attribute."

@@ -171,6 +171,12 @@
       (flush-preparation! context)
       (when-let [flush! (:flush! context)] (flush!)))))
 
+(defn eavt-subset
+  "Return a live view of pending datoms, including retractions. Pass nil
+  for v to select the whole attribute, or for a and v to select the entity."
+  ^SortedSet [^SortedSet eavt ^long e a v]
+  (.subSet eavt (datom e a v tx0) (datom e a v txmax)))
+
 (defn stage-batch-datom!
   "Update the resolver's existing indexes with the latest pending E/A/V state."
   ([db ^Datom datom]
@@ -191,9 +197,7 @@
      (let [^SortedSet eavt (:eavt db)
            ^SortedSet avet (:avet db)
            ^SortedSet cached
-           (.subSet eavt
-                    (d/datom (.-e datom) (.-a datom) (.-v datom) tx0)
-                    (d/datom (.-e datom) (.-a datom) (.-v datom) txmax))]
+           (eavt-subset eavt (.-e datom) (.-a datom) (.-v datom))]
        (while (not (.isEmpty cached))
          (let [old (.first cached)] (.remove eavt old) (.remove avet old)))
        ;; Keep the retraction bit: it masks an older native value until the
@@ -224,9 +228,7 @@
   (let [^SortedSet eavt (:eavt db)]
     (remove
       (fn [^Datom d]
-        (not (.isEmpty (.subSet eavt
-                                (datom (.-e d) (.-a d) (.-v d) tx0)
-                                (datom (.-e d) (.-a d) (.-v d) txmax)))))
+        (not (.isEmpty (eavt-subset eavt (.-e d) (.-a d) (.-v d)))))
       datoms)))
 
 (defn visible-stored
@@ -250,9 +252,7 @@
    (ea-first-datom db e a stored? (resolver-index-active? db)))
   ([db e a stored? resolver?]
    (if resolver?
-     (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
-                                      (datom e a nil tx0)
-                                      (datom e a nil txmax))]
+     (let [^SortedSet cached (eavt-subset (:eavt db) e a nil)]
        (if (.isEmpty cached)
          (when stored? (i/ea-first-datom (:store db) e a))
          (or (first-added-datom cached)
@@ -268,9 +268,7 @@
   [db e a v stored?]
   (let [^Datom pending
         (when (resolver-index-active? db)
-          (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
-                                           (datom e a v tx0)
-                                           (datom e a v txmax))]
+          (let [^SortedSet cached (eavt-subset (:eavt db) e a v)]
             (when-not (.isEmpty cached) (.first cached))))]
     (if pending
       (when (d/datom-added pending) pending)
@@ -294,9 +292,7 @@
        (if read-stored (read-stored e a)
            (idx/preparation-first-v (:store db) e a)))
      (if resolver?
-       (let [^SortedSet cached (.subSet ^SortedSet (:eavt db)
-                                        (datom e a nil tx0)
-                                        (datom e a nil txmax))]
+       (let [^SortedSet cached (eavt-subset (:eavt db) e a nil)]
          (if (.isEmpty cached)
            (if read-stored (read-stored e a)
                (idx/preparation-first-v (:store db) e a))
@@ -354,9 +350,7 @@
 (defn- visible-av-owner
   [db a v stored-eid]
   (when (and stored-eid
-             (.isEmpty (.subSet ^SortedSet (:eavt db)
-                                (datom stored-eid a v tx0)
-                                (datom stored-eid a v txmax))))
+             (.isEmpty (eavt-subset (:eavt db) stored-eid a v)))
     stored-eid))
 
 (defn- unique-pending-index
@@ -409,9 +403,7 @@
   (let [stored (i/slice (:store db) :eav (datom e a v0) (datom e a vmax))]
     (if (resolver-index-active? db)
       (concatv
-        (filter d/datom-added
-                (.subSet ^SortedSet (:eavt db)
-                         (datom e a nil tx0) (datom e a nil txmax)))
+        (filter d/datom-added (eavt-subset (:eavt db) e a nil))
         (unshadowed-stored db stored))
       stored)))
 
@@ -421,9 +413,7 @@
   (let [stored (i/e-datoms (:store db) e)]
     (if (resolver-index-active? db)
       (concatv
-        (filter d/datom-added
-                (.subSet ^SortedSet (:eavt db)
-                         (datom e nil nil tx0) (datom e nil nil txmax)))
+        (filter d/datom-added (eavt-subset (:eavt db) e nil nil))
         (unshadowed-stored db stored))
       stored)))
 

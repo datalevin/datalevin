@@ -339,6 +339,17 @@
    (println msg)
    (System/exit status)))
 
+(defmacro ^:private with-cli-errors
+  "Run a CLI command and exit with status 0 on success or 1 on failure."
+  [label & body]
+  `(do
+     (try
+       ~@body
+       (catch Throwable e#
+         (st/print-cause-trace e#)
+         (exit 1 (str ~label " error: " (.getMessage e#)))))
+     (exit 0)))
+
 (defn- dtlv-help [arguments summary]
   (if (seq arguments)
     (let [command (s/lower-case (first arguments))]
@@ -364,12 +375,8 @@
                          (doall (line-seq (BufferedReader. *in*)))))))
 
 (defn- dtlv-exec [arguments]
-  (try
-    (exec arguments)
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Execution error: " (.getMessage e)))))
-  (exit 0))
+  (with-cli-errors "Execution"
+    (exec arguments)))
 
 (defn copy
   "Copy a database. `src-dir` is the source data directory path. `dest-dir` is
@@ -401,12 +408,8 @@
       (println "Copy metadata:" (pr-str copy-meta)))))
 
 (defn- dtlv-copy [options arguments]
-  (try
-    (run-copy options arguments)
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Copy error: " (.getMessage e)))))
-  (exit 0))
+  (with-cli-errors "Copy"
+    (run-copy options arguments)))
 
 (defn drop
   "Drop (when `delete` is true) or clear (when `delete` is false) the list of
@@ -425,12 +428,8 @@
   (assert dir (s/join \newline ["Missing data directory path." drop-help]))
   (assert (seq arguments)
           (s/join \newline ["Missing sub-database name." drop-help]))
-  (try
-    (drop dir arguments delete)
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Drop error: " (.getMessage e)))))
-  (exit 0))
+  (with-cli-errors "Drop"
+    (drop dir arguments delete)))
 
 (defn dump
   "Dump database content. `src-dir` is the database directory path.
@@ -488,12 +487,8 @@
 
 (defn- dtlv-dump [{:keys [dir all file datalog list nippy]} arguments]
   (assert dir (s/join \newline ["Missing data directory path." dump-help]))
-  (try
-    (dump dir file arguments list datalog all nippy)
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Dump error: " (.getMessage e)))))
-  (exit 0))
+  (with-cli-errors "Dump"
+    (dump dir file arguments list datalog all nippy)))
 
 (defn load
   "Load content into the database at data directory path `dir`,
@@ -531,17 +526,13 @@
 
 (defn- dtlv-load [{:keys [dir file datalog nippy]} arguments]
   (assert dir (s/join \newline ["Missing data directory path." load-help]))
-  (try
-    (load dir file (first arguments) datalog nippy)
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Load error: " (.getMessage e)))))
-  (exit 0))
+  (with-cli-errors "Load"
+    (load dir file (first arguments) datalog nippy)))
 
 ;; TODO show reader info and free list info as well
 (defn- dtlv-stat [{:keys [dir all]} arguments]
   (assert dir (s/join \newline ["Missing data directory path." stat-help]))
-  (try
+  (with-cli-errors "Stat"
     (let [lmdb (l/open-kv dir)
           dbis (if all (if/list-dbis lmdb) arguments)]
       (if (seq dbis)
@@ -551,11 +542,7 @@
                                      :let [_ (if/open-dbi lmdb dbi)]]
                                  {dbi (if/stat lmdb dbi)}))))
         (p/pprint {"Main DB" (if/stat lmdb)}))
-      (if/close-kv lmdb))
-    (catch Throwable e
-      (st/print-cause-trace e)
-      (exit 1 (str "Stat error: " (.getMessage e)))))
-  (exit 0))
+      (if/close-kv lmdb))))
 
 (defn- prompt [ctx]
   (let [ns-name (sci/eval-string* ctx "(ns-name *ns*)")]

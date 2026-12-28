@@ -857,10 +857,7 @@
     (commit-native-writer! env write-txn writing? writer-context))
   (abort-transact-kv [_]
     (abort-native-writer! write-txn writing? writer-context))
-  (transact-kv [this txs] (.transact-kv this nil txs))
-  (transact-kv [this dbi-name txs] (.transact-kv this dbi-name txs :data :data))
-  (transact-kv [this dbi-name txs k-type]
-    (.transact-kv this dbi-name txs k-type :data))
+  (i/def-transact-kv-defaults)
   (transact-kv [this dbi-name txs k-type v-type]
     (transact-native! this dbi-name txs k-type v-type))
   (set-env-flags [_ ks on-off]

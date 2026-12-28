@@ -27,6 +27,11 @@
   resolved with it"}
   *implicit-source* nil)
 
+(defn rels-vars
+  "Return the set of variables bound by the input relations."
+  [rels]
+  (into #{} (mapcat (comp keys :attrs)) rels))
+
 (defn intersect-keys
   [attrs1 attrs2]
   (u/intersection (set (keys attrs1)) (set (keys attrs2))))

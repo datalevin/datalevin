@@ -12,7 +12,7 @@
   (:require
    [datalevin.server.connection :as connection]
    [datalevin.server.resources :as resources]
-   [datalevin.util :refer [raise]]
+   [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
    [java.nio.channels ClosedSelectorException SelectionKey Selector
@@ -89,9 +89,7 @@
       (when (.get running)
         (let [failure
               (try
-                (when (.isInterrupted (Thread/currentThread))
-                  (throw (InterruptedException.
-                           "Server event loop interrupted")))
+                (u/check-interrupted! "Server event loop interrupted")
                 (when-not (.isOpen selector) (throw (ClosedSelectorException.)))
                 (when-not (.isOpen ^ServerSocketChannel
                                    (:listener ctx))
@@ -141,9 +139,7 @@
   (let [state (volatile! {:failures 0 :next-ns (System/nanoTime)})]
     (try
       (while (.get ^AtomicBoolean (:running ctx))
-        (when (.isInterrupted (Thread/currentThread))
-          (throw (InterruptedException.
-                   "Server session maintenance interrupted")))
+        (u/check-interrupted! "Server session maintenance interrupted")
         (sweep-idle-sessions! (:server ctx) state sweep!)
         (.await ^CountDownLatch (:event-loop-stop (:execution ctx))
                 (long (max 1 (inc (quot (- (long (:next-ns @state))

@@ -154,13 +154,16 @@
               candidate))
           candidates)))
 
+(defn- hash-eligible? [base link ^long size]
+  (and base
+       (#{:_ref :val-eq} (:type link))
+       (<= (long c/hash-join-min-input-size) size)))
+
 (defn- candidates
   [demand ^Extension facts]
   (let [previous (.-previous facts)
         size     (long (:size previous))
-        hash?    (and (.-base facts)
-                      (#{:_ref :val-eq} (:type (.-link facts)))
-                      (<= (long c/hash-join-min-input-size) size))
+        hash?    (hash-eligible? (.-base facts) (.-link facts) size)
         semi?    (and (.-leaf facts)
                       (< size (long (nth (.-estimates facts) 1))))]
     ;; All extensions preserve the prefix. Compare only live target
@@ -239,6 +242,23 @@
                      (estimate-link-cost size visits)
                      (posting-filter-cost access visits))
       (add-plan-cost (:cost previous) (posting-filter-cost access size)))))
+
+(defn extension-bound
+  "Price the cheapest possible next step without reading more evidence.
+  An indexed semijoin pays the probe cost. A scan semijoin or hash join
+  pays for both inputs, even with no output. Include posting membership
+  when it can replace the final lookup."
+  ^long [previous link base ^long visits]
+  (let [input (long (:size previous))
+        index (long (join/indexed-join-cost previous link base visits))
+        probe (if (membership? previous link base)
+                (min index (long (membership-cost previous base visits)))
+                index)]
+    (if (hash-eligible? base link input)
+      (min probe
+           (add-plan-cost (:cost previous) (or (:cost base) 0)
+                          (estimate-hash-join-cost input (or (:size base) 0))))
+      probe)))
 
 (defn- scan-key
   "A leaf can test membership in the independent target scan when the

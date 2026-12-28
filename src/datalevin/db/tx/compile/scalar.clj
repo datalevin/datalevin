@@ -14,9 +14,9 @@
    [datalevin.db.tx.compile.shared
     :refer [apply-conversion attribute-info! classify-ordinary-form
             literal-scalar-alias? literal-scalar-info mixed-tuple-ready?
-            operand-decline ordinary-analysis-enabled? ordinary-unique-types
-            positive-literal-id? scalar-value-info validation-decline
-            value-conversion]]
+            nonempty-attr? operand-decline ordinary-analysis-enabled?
+            ordinary-unique-types positive-literal-id? scalar-value-info
+            validation-decline value-conversion]]
    [datalevin.db.tx.plan :as plan]
    [datalevin.prepare
     :refer [canonical-scalar-value? inert-scalar-value?]]
@@ -121,8 +121,7 @@
                                (if (or
                                      (identical? attr :db/id)
                                      (and
-                                       (keyword? attr)
-                                       (pos? (count (name attr)))
+                                       (nonempty-attr? attr)
                                        (not (plan/reverse-ref-attr? attr))
                                        (append!
                                          candidates seen e attr value true)))
@@ -254,8 +253,7 @@
   [store-schema tuple-source-attrs ^HashMap infos attr value]
   (or (literal-scalar-info store-schema tuple-source-attrs attr value true
                            infos)
-      (when (and (keyword? attr)
-                 (pos? (count (name attr))))
+      (when (nonempty-attr? attr)
         (let [^AttrInfo info (attribute-info!
                                infos store-schema tuple-source-attrs attr)]
           (when (and (.-independent-tuple? info)
@@ -291,8 +289,7 @@
   [schema sources infos attr value aliases? binding]
   (when binding
     (let [^AttrInfo info (when (and (not aliases?)
-                                    (keyword? attr)
-                                    (pos? (count (name attr))))
+                                    (nonempty-attr? attr))
                            (attribute-info! infos schema sources attr))]
       (cond
         (or (nil? info)

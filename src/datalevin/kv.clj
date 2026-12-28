@@ -532,13 +532,7 @@
   (stat [_ dbi-name] (i/stat db dbi-name))
   (sync [_] (i/sync db))
   (sync [_ force] (i/sync db force))
-  (transact-kv [this txs] (.transact-kv this nil txs))
-  (transact-kv
-    [this dbi-name txs]
-    (.transact-kv this dbi-name txs :data :data))
-  (transact-kv
-    [this dbi-name txs k-type]
-    (.transact-kv this dbi-name txs k-type :data))
+  (i/def-transact-kv-defaults)
   (transact-kv [this dbi-name txs k-type v-type]
     (transact! this db dbi-name txs k-type v-type))
   (val-compressor [_] (i/val-compressor db))

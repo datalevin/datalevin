@@ -18,8 +18,7 @@
    [datalevin.vector VectorIndex]
    [java.util.concurrent.locks Lock ReentrantReadWriteLock]))
 
-(defn source-kv [source]
-  (if (instance? Store source) (.-lmdb ^Store source) source))
+(def source-kv st/store->lmdb)
 
 (defn- vector-indices
   ([source] (vector-indices source true))

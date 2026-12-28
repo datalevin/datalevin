@@ -284,7 +284,7 @@
   (let [db     (when (and (instance? Store store)
                           (:get-db deps))
                  ((:get-db deps) server db-name false))
-        source (or db (if (instance? Store store) (.-lmdb ^Store store) store))]
+        source (or db (st/store->lmdb store))]
     (d/with-read-transaction [view source]
       (binding [connection/*read-view* (when db view)
                 connection/*read-db*   db-name]

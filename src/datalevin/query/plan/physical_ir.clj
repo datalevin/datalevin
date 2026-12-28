@@ -26,6 +26,11 @@
 (def ^:private arithmetic '#{+ - *})
 (def ^:private comparisons '#{< <= > >=})
 
+(defn numeric-type
+  "Common primitive type for two numeric IR operands."
+  [left right]
+  (if (= :long (first left) (first right)) :long :double))
+
 (defn- expression
   "Return a typed operand or nil for any unsupported subtree."
   [env x]
@@ -56,8 +61,7 @@
           right    (expression env b)]
       (when (and (primitive (first left))
                  (primitive (first right)))
-        [(if (= :long (first left) (first right)) :long :double)
-         op left right]))))
+        [(numeric-type left right) op left right]))))
 
 (defn- substring [env [op v start end :as form]]
   (when (and (= 'subs op)
@@ -414,8 +418,7 @@
                          (map? y)
                          (every? #(literal? type (get y %)) [true false]))
                     (and (arithmetic op)
-                         (= type (if (= :long (first a) (first b))
-                                   :long :double))))
+                         (= type (numeric-type a b))))
               (when-let [left (reads types a)]
                 (when-let [right (reads types b)]
                   (into left right))))))))))

@@ -30,7 +30,7 @@
    [datalevin.query.source.scope-selection :as scopes]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.union-selection :as unions]
-   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
+   [datalevin.query.source.value :as value :refer [ensure! unsupported!]]
    [datalevin.util :as u])
   (:import
    [java.util IdentityHashMap]))
@@ -43,15 +43,11 @@
   [runtime syntax]
   ;; Parser nodes and their :source metadata can both retain caller-owned
   ;; constants. Own them before the first descriptor/acquisition callback.
-  (let [tokens   (volatile! [])
-        success? (volatile! false)
-        check!   #(control/check-active! (:control runtime))
-        own!     #(do (vswap! tokens conj %) %)]
-    (try
+  (let [check! #(control/check-active! (:control runtime))]
+    (control/with-reservations [own! tokens]
       (letfn [(copy [x depth]
                 (check!)
-                (when (> (long depth) 128)
-                  (fail! :query-source/limit :planning))
+                (value/check-depth! depth :planning)
                 (cond
                   (parser/-traversable? x)
                   (do
@@ -77,11 +73,7 @@
                       (value/owned-copy x check!))))]
         (let [owned (copy syntax 0)]
           (retain-all! runtime @tokens)
-          (vreset! success? true)
-          owned))
-      (finally
-        (when-not @success?
-          (doseq [token @tokens] (control/release! token)))))))
+          owned)))))
 
 (defn- close-after-error!
   [runtime close error]
@@ -208,13 +200,6 @@
       (assoc-in [:seed-rows (:region-id (first (:regions compiled)))] rows)
       (seq negated)
       (update :seed-rows #(merge negated %)))))
-
-(defn- groups-by-alias
-  [groups]
-  (into {}
-        (mapcat
-          (fn [group] (map #(vector % group) (:aliases group))))
-        groups))
 
 (defn- region-requests!
   [runtime entries compiled prepared live interfaces prepared-groups]
@@ -432,7 +417,7 @@
                              :planning)
 
             ;; Build and validate all requests while acquisition is still pure.
-            prepared-groups (groups-by-alias (:groups prepared))
+            prepared-groups (session/groups-by-alias (:groups prepared))
             regions
             (region-requests!
               runtime entries compiled prepared live interfaces
@@ -441,7 +426,7 @@
             ;; inspecting real keys. Continue on the same authorized snapshots.
             groups         (or (:acquired-groups compilation)
                                (session/acquire! runtime prepared))
-            by-alias       (groups-by-alias groups)
+            by-alias       (session/groups-by-alias groups)
             estimate-work  (estimation/prepare!
                              runtime regions by-alias (:planning prepared))
             ids            (delay (binding/id-space! runtime))

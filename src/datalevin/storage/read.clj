@@ -160,8 +160,8 @@
       (fn [kv]
         (when deadline (aset seen 0 (inc (aget seen 0))))
         (if (and deadline
-                 (zero? (bit-and (aget seen 0) 4095))
-                 (zero? (long (timeout/time-left deadline))))
+                 (timeout/check-every! (aget seen 0)
+                   (zero? (long (timeout/time-left deadline)))))
           :datalevin/terminate-visit
           (let [^Retrieved r (b/read-buffer (lmdb/v kv) :avg)]
             (when ((scans/vpred (retrieved->v lmdb r)) v)

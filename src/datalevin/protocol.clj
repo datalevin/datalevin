@@ -483,7 +483,7 @@
        (loop []
          (when (.hasRemaining bf)
            (cr/check! :send)
-           (when (.isInterrupted (Thread/currentThread))
+           (when (u/interrupted?)
              (.close ch)
              (throw (InterruptedException.
                       "Interrupted while sending a socket message")))
@@ -682,9 +682,7 @@
                     s))))]
     (loop []
       (cr/check! :receive)
-      (when (.isInterrupted (Thread/currentThread))
-        (throw (InterruptedException.
-                 "Interrupted while receiving a socket message")))
+      (u/check-interrupted! "Interrupted while receiving a socket message")
       (let [remaining-ns (- deadline-ns (System/nanoTime))]
         (when-not (pos? remaining-ns)
           (raise "Socket channel receive timed out."

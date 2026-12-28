@@ -23,9 +23,9 @@
    [datalevin.server.handlers.common
     :refer [db-state skey-state sys-conn visible-stat with-client-permissions!
             with-permission! write-complete!]]
+   [datalevin.storage :as st]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [datalevin.storage Store]
    [java.nio.channels SelectionKey]))
 
 (defn authentication
@@ -397,8 +397,7 @@
       identity
       (try
         (let [store ((:get-store deps) server db-name)
-              raw   (when store
-                      (if (instance? Store store) (.-lmdb ^Store store) store))]
+              raw   (st/store->lmdb store)]
           (kv/with-metadata-reader raw
             #(assoc identity :open? (boolean store)
                     :stat (when raw (visible-stat raw nil))

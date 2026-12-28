@@ -13,6 +13,7 @@
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.query.source.value :refer [fail!]]
+   [datalevin.timeout :as timeout]
    [datalevin.util :refer [saturating-add]]
    [taoensso.nippy :as nippy]
    [taoensso.nippy.impl :as impl]
@@ -164,7 +165,7 @@
         (when-not nonzero?
           (fail! :query-source/invalid :native-value))
         (do
-          (when (zero? (bit-and i 1023)) (check!))
+          (timeout/check-every! i timeout/medium-mask (check!))
           (let [b (.get buffer)]
             (recur (inc i) (or nonzero? (not (zero? b))))))))
     {:type   :ratio
@@ -261,7 +262,8 @@
                          :charge charge
                          :height (inc height)}
                   metadata? (assoc :metadata? true))
-                (let [_     (when (zero? (bit-and i 1023)) ((:check! context)))
+                (let [_     (timeout/check-every! i timeout/medium-mask
+                              ((:check! context)))
 
                       child (value! buffer
                                     (cond

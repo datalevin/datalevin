@@ -179,7 +179,8 @@
     (loop [i 0]
       (if (< i n)
         (do
-          (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+          (timeout/check-every! i timeout/medium-mask
+            (timeout/assert-time-left))
           (and (instance? Long (aget ^objects (.get tuples i) idx))
                (recur (inc i))))
         true))))

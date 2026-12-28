@@ -21,7 +21,7 @@
   (:require
    [datalevin.tx-group.phase :as phase]
    [datalevin.tx-group.batch.charge :as charge]
-   [datalevin.util :refer [with-lock]])
+   [datalevin.util :as u :refer [with-lock]])
   (:import
    [datalevin.utl PendingBudget PendingBudget$Usage]
    [java.util.concurrent ConcurrentLinkedQueue TimeUnit]
@@ -723,7 +723,7 @@
     (when (and (pos? cutoff)
                (> (System/nanoTime) cutoff))
       (throw (cancellation-error (expired-error "ordered preparation" cutoff))))
-    (when (.isInterrupted (Thread/currentThread))
+    (when (u/interrupted?)
       (throw (cancellation-error (interrupted-error))))
     nil))
 
@@ -1634,7 +1634,7 @@
                        (.get ^AtomicBoolean (.serving collector))
                        (< (.get ^AtomicInteger (.queued collector))
                           (.batch-limit collector))
-                       (not (.isInterrupted (Thread/currentThread))))
+                       (not (u/interrupted?)))
               (LockSupport/parkNanos (min remaining 50000))
               (recur))))))))
 
@@ -1709,7 +1709,7 @@
         ;; this thread published or led while interrupted, the WAL channel's
         ;; interruptible I/O would close the channel and fence the whole
         ;; environment instead.
-        (when (.isInterrupted (Thread/currentThread))
+        (when (u/interrupted?)
           (throw (interrupted-error)))
         (let [election (publish-and-elect! collector descriptor true)]
           (cond

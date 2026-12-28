@@ -755,6 +755,25 @@
     (max (long visits) (long (get floors (:attr link) 0)))
     visits))
 
+(defn known-visits
+  "Reuse first-hop ratios only where primary-join-size would use them.
+  Sampled inputs and external estimates (nil ratios) can override a prior."
+  ^long [^ConcurrentHashMap ratios previous source link]
+  (let [step (peek (:steps previous))
+        rows (long (:size previous))]
+    (cond
+      (or (nil? ratios) (= :ref (:type link))) 0
+      (and (= :val-eq (:type link))
+           (contains? (plan-bindings previous) (:tgt link))) rows
+      (or (:result step) (:sample step)) 0
+      :else
+      (if-some [entry (.get ratios (link-ratio-key source link))]
+        (let [index  (index-by-link (:cols step) source link)
+              rate   (reusable-link-ratio entry previous index)
+              visits (estimate-round (* rows (double rate)))]
+          (long (guarded-visits previous link visits)))
+        0))))
+
 (defn- primary-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
    new-base-plan ledger]

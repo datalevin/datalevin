@@ -420,7 +420,7 @@
         bound        (count (:attrs rel))
         rows         (FastList. (.size tuples))]
     (dotimes [i (.size tuples)]
-      (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+      (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
       (let [^objects tuple (.get tuples i)
             value          (call tuple)]
         (when (some? value)
@@ -690,7 +690,7 @@
       (if (= i n)
         out
         (let [^objects row (.get tuples i)]
-          (when (zero? (bit-and i 4095)) (parallel/check!))
+          (timeout/check-every! i (parallel/check!))
           (System/arraycopy row 0 scratch 0 width)
           (case (.applyAsInt program scratch)
             0 (recur (inc i))

@@ -104,8 +104,7 @@
    (let [view  (if (instance? clojure.lang.IDeref source) @source source)
          db?   (instance? DB view)
          store (when db? (.-store ^DB view))
-         lmdb  (if (instance? Store store) (.-lmdb ^Store store)
-                   (or store view))
+         lmdb  (if store (s/store->lmdb store) view)
          raw   (kv/raw-lmdb lmdb)
          run   #(f (if db? (pinned-db view lmdb) view))]
      (cond

@@ -294,7 +294,7 @@
   [{:keys [parsed-q rels late-clauses] :as context}]
   (let [clauses    (:qorig-where parsed-q)
         late       (set late-clauses)
-        bound-vars (into #{} (mapcat (comp keys :attrs)) rels)]
+        bound-vars (qu/rels-vars rels)]
     (into
       []
       (keep-indexed

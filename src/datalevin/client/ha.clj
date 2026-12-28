@@ -176,7 +176,7 @@
 
 (defn request-db-name
   [req]
-  (let [db-name (or (:db-name req) (first (:args req)))]
+  (let [db-name (cr/db-name-arg req)]
     (when (string? db-name)
       db-name)))
 
@@ -226,7 +226,7 @@
                  :reason         :transport-failure
                  :indeterminate? true
                  :retryable?     false
-                 :db-name        (or (:db-name req) (first (:args req)))
+                 :db-name        (cr/db-name-arg req)
                  :type           (:type req)
                  :endpoint       endpoint}]
       (throw (ex-info message

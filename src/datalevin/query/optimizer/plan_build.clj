@@ -32,6 +32,7 @@
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.memo.cost :as search]
    [datalevin.query.optimizer.plan-cost :as cost]
+   [datalevin.query.optimizer.plan-build.best-first :as best]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.plan-build.join :as join]
@@ -456,6 +457,23 @@
             (.add tables layer)
             (recur (inc depth) (or pruned? cut?))))))))
 
+(defn- next-join-bound
+  "Minimum mandatory work over the frontier. Every legal continuation
+  starts with one of these links. An empty frontier cannot finish."
+  [visit-edges targets ratios key prefix]
+  (let [price-edge
+        (fn [bound ^SearchEdge edge]
+          (let [base   (targets [(.-target edge)])
+                source (.-source edge)]
+            (reduce
+              (fn [^long best link]
+                (let [visits (join/known-visits ratios prefix source link)]
+                  (min best
+                       (enumeration/extension-bound prefix link base visits))))
+              bound (.-links edge))))
+        bound (visit-edges price-edge Long/MAX_VALUE key nil)]
+    (- (long bound) (long (:cost prefix)))))
+
 (defn- dp-table-key
   [table node-ids entities]
   (if node-ids
@@ -769,8 +787,23 @@
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
                  n-1           (dec n)
-                 pn            (min (long c/plan-search-max) (* n n-1))]
-             (loop [budget? true]
+                 pn            (min (long c/plan-search-max) (* n n-1))
+                 best?
+                 (and best/*options*
+                      (<= 4 n)
+                      node-ids
+                      (nil? entity-order)
+                      (empty? groups)
+                      (nil? checks)
+                      (nil? consumer)
+                      (nil? pricing/*profile*)
+                      (nil? memo/*select-plan*)
+                      (every? (fn [edge]
+                                (every? #(#{:ref :_ref :val-eq} (:type %))
+                                        (:links edge)))
+                              pairs))]
+             (loop [budget? true
+                    astar?  best?]
                (let [ratios      (ConcurrentHashMap.)
                      build-cache (IdentityHashMap.)
                      next-layer  (fn [previous]
@@ -779,17 +812,30 @@
                                                       targets groups
                                                       predecessors previous
                                                       ratios build-cache)]
-                                     (finish-layer db layer node-ids pn
-                                                   budget?)))
-                     tables      (plan-tables n initial-plans next-layer)]
+                                     (if astar?
+                                       (first (finish-layer db layer node-ids
+                                                            Long/MAX_VALUE
+                                                            false))
+                                       (finish-layer db layer node-ids pn
+                                                     budget?))))
+                     tables
+                     (if astar?
+                       (best/plan-tables
+                         n initial-plans next-layer
+                         (partial next-join-bound visit-edges targets
+                                  (when-not (evidence/estimator db) ratios)))
+                       (plan-tables n initial-plans next-layer))]
                  (cond
+                   ;; A cutoff before a complete plan needs ordinary search.
+                   (and astar?
+                        (nil? tables)) (recur true false)
                    ;; Directed links and prerequisites can leave a cheap prefix
                    ;; without a legal completion. Retry with fresh search
                    ;; evidence.
-                   (nil? tables) (recur false)
-                   (empty? (.getLast ^FastList tables)) {:plan [nil]}
+                   (nil? tables) (recur false false)
+                   (empty? (.get ^List tables n-1)) {:plan [nil]}
                    :else
-                   (let [finals    (vals (.getLast ^FastList tables))
+                   (let [finals    (vals (.get ^List tables n-1))
                          ordinary  (trace-steps tables n-1 node-ids)
                          free?     (and (empty? groups)
                                         (nil? entity-order))
@@ -1317,6 +1363,9 @@
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses
                                   group-key check-key (posting-limit)]
+                  k              (if best/*options*
+                                   (conj k best/*options*)
+                                   k)
                   cache          pc/*plan-cache*
                   cacheable?     (and runtime-key
                                       (not (allowance/constrained?))

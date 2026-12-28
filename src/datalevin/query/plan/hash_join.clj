@@ -159,7 +159,7 @@
         limit  (long c/hash-join-max-probe-keys)]
     (loop [n 0]
       (if (< n (.size input))
-        (let [_ (when (zero? (bit-and n 4095)) (timeout/assert-time-left))
+        (let [_ (timeout/check-every! n)
               v (aget ^objects (.get input n) index)]
           ;; Do not truncate floating point, arbitrary precision or nil keys.
           ;; The full hash join retains their normal comparison semantics.

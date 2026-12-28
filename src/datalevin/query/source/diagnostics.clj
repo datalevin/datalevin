@@ -11,6 +11,7 @@
   "Invocation-owned explanations. Retain only allowlisted structural data;
   diagnostic storage belongs to the invocation, including across rule rounds."
   (:require
+   [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [fail!]]))
@@ -145,13 +146,13 @@
                    (update :rows add-count rows)
                    (update :charged-bytes add-count bytes)))))))
 
-(defn metrics!
-  "Validate and copy the known cursor counters, retaining unknown values as
-  nil."
-  [runtime cursor-id metrics]
+(defn cursor-metrics!
+  "Collect and validate counters before closing a traced cursor."
+  [runtime cursor-id cursor]
   (when-let [diagnostics (:diagnostics runtime)]
-    (active! runtime)
-    (let [token (rt/charge-metadata! runtime metrics :metrics)]
+    (let [metrics (rt/invoke runtime :metrics #(source/-cursor-metrics cursor))
+          _       (active! runtime)
+          token   (rt/charge-metadata! runtime metrics :metrics)]
       (try
         (when-not (and (value/plain-map? metrics)
                        (every? #(contains? metrics %) metric-keys)

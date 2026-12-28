@@ -21,6 +21,8 @@
 (def ^:const cutoff 1024)
 (def ^:const history-limit 1024)
 (def ^:const resamples 4096)
+(def ^:private ^:const batch-mask 31)
+(def ^:private ^:const sample-mask 63)
 
 (defn updated-mean
   "Add observed totals before the prior, exactly as for a paid batch.
@@ -93,7 +95,7 @@
           (loop [k     0
                  p     p0
                  total 0.0]
-            (when (zero? (bit-and k 63)) (timeout/assert-time-left))
+            (timeout/check-every! k sample-mask (timeout/assert-time-left))
             (if (< k t)
               (let [[_ gain] (values-at price incumbent k)]
                 (recur (inc k)
@@ -171,7 +173,7 @@
         size    (long size)
         sums    (double-array size)]
     (dotimes [i size]
-      (when (zero? (bit-and i 31)) (timeout/assert-time-left))
+      (timeout/check-every! i batch-mask (timeout/assert-time-left))
       (aset sums i
             (double
               (loop [j 0
@@ -189,7 +191,7 @@
            mean 0.0
            m2   0.0
            keep 0.0]
-      (when (zero? (bit-and i 63)) (timeout/assert-time-left))
+      (timeout/check-every! i sample-mask (timeout/assert-time-left))
       (if (< i size)
         (let [[cost gain] (values-at price incumbent (aget sums i))
               delta       (- (double gain) mean)
@@ -265,7 +267,7 @@
       (loop [d 1
              p p0]
         (when (< d end)
-          (when (zero? (bit-and d 31)) (timeout/assert-time-left))
+          (timeout/check-every! d batch-mask (timeout/assert-time-left))
           (let [lo (* step (dec d))
                 p  (* p (/ (double (+ b (dec d))) d)
                       (/ (+ mu (dec d)) (+ 1.0 mu b d)))]

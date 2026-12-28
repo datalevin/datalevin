@@ -24,33 +24,32 @@
   (or (jc/argument-map x)
       (raise "Request args must be a JSON object." {:code :invalid-request})))
 
+(defn- invalid-field!
+  ([field expected] (invalid-field! field expected nil))
+  ([field expected cause]
+   (throw (ex-info (str field " must be " expected ".")
+                   {:code :invalid-request :field field}
+                   cause))))
+
 (defn require-string
   [x field]
   (if (string? x)
     x
-    (raise (str field " must be a string.")
-           {:code  :invalid-request
-            :field field})))
+    (invalid-field! field "a string")))
 
 (defn require-vector
   [x field]
   (if (vector? x)
     x
-    (raise (str field " must be a JSON array.")
-           {:code  :invalid-request
-            :field field})))
+    (invalid-field! field "a JSON array")))
 
 (defn require-nonnegative-long
   [x field]
   (when-not (integer? x)
-    (raise (str field " must be an integer.")
-           {:code  :invalid-request
-            :field field}))
+    (invalid-field! field "an integer"))
   (let [n (long x)]
     (when (neg? n)
-      (raise (str field " must be non-negative.")
-             {:code  :invalid-request
-              :field field}))
+      (invalid-field! field "non-negative"))
     n))
 
 (defn require-uuid
@@ -63,15 +62,10 @@
     (try
       (UUID/fromString x)
       (catch IllegalArgumentException e
-        (throw (ex-info (str field " must be a valid UUID.")
-                        {:code  :invalid-request
-                         :field field}
-                        e))))
+        (invalid-field! field "a valid UUID" e)))
 
     :else
-    (raise (str field " must be a UUID string.")
-           {:code  :invalid-request
-            :field field})))
+    (invalid-field! field "a UUID string")))
 
 (defn page-limit
   [args]
@@ -99,9 +93,7 @@
   (let [k (normalize-index x)]
     (if (keyword? k)
       k
-      (raise (str field " must be a keyword.")
-             {:code  :invalid-request
-              :field field}))))
+      (invalid-field! field "a keyword"))))
 
 (defn paged-results
   [coll args]
@@ -117,6 +109,4 @@
   (try
     (edn/read-string (require-string x field))
     (catch Exception _
-      (raise (str field " must be a valid EDN string.")
-             {:code  :invalid-request
-              :field field}))))
+      (invalid-field! field "a valid EDN string"))))

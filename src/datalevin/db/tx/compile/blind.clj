@@ -14,7 +14,7 @@
     :refer [prepare-scalar-entity-read scalar-entity-read-min-attrs]]
    [datalevin.db.tx.compile.shared
     :refer [apply-conversion attribute-info! literal-many-values?
-            literal-tempid-key operand-decline value-conversion]]
+            literal-tempid-key nonempty-attr? operand-decline value-conversion]]
    [datalevin.db.tx.plan :as plan])
   (:import
    [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate]
@@ -290,8 +290,7 @@
                              (if (identical? attr :db/id)
                                true
                                (if-let [^AttrInfo info
-                                        (when (and (keyword? attr)
-                                                   (pos? (count (name attr))))
+                                        (when (nonempty-attr? attr)
                                           (blind-attr-info!
                                             infos (:schema ctx) sources
                                             allow-identity? attr))]

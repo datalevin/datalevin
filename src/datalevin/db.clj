@@ -327,10 +327,17 @@
     (prepared (.-lmdb ^Store store) in eid-idx)
     (eav-scan-v-list store in eid-idx attrs-v)))
 
+(defn- validate-search-attr
+  ([^IStore store attr]
+   (vld/validate-indexed-attr (schema store) attr))
+  ([store e attr]
+   (when (nil? e)
+     (validate-search-attr store attr))))
+
 (defn- search-pattern
   [db ^IStore store pattern]
   (let [[e a v _] pattern]
-    (when (nil? e) (vld/validate-indexed-attr (schema store) a))
+    (validate-search-attr store e a)
     (overlay/with-tx-cache-search
       db pattern
       (wrap-cache
@@ -341,7 +348,7 @@
            (slice store :eav (datom e a c/v0) (datom e a c/vmax)) ; e a _
            (slice-filter
              store :eav
-             (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
+             (scans/value-filter v)
              (datom e nil nil) (datom e nil nil))  ; e _ v
            (e-datoms store e) ; e _ _
            (av-datoms store a v) ; _ a v
@@ -356,7 +363,7 @@
                  true))) ; _ a _
            (slice-filter
              store :eav
-             (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
+             (scans/value-filter v)
              (datom e0 nil nil)
              (datom emax nil nil)) ; _ _ v
            (slice store :eav (datom e0 nil nil)
@@ -365,7 +372,7 @@
 (defn- search-tuples
   [^IStore store pattern]
   (let [[e a v _] pattern]
-    (when (nil? e) (vld/validate-indexed-attr (schema store) a))
+    (validate-search-attr store e a)
     (wrap-cache
       store [:search-tuples e a v]
       (if (content-search? store a v)
@@ -389,7 +396,7 @@
   (if (overlay/tx-cache-active? db)
     (first (-search db pattern))
     (let [[e a v _] pattern]
-      (when (nil? e) (vld/validate-indexed-attr (schema store) a))
+      (validate-search-attr store e a)
       (wrap-cache
         store [:first e a v]
         (case-tree
@@ -397,16 +404,14 @@
           [(first (fetch store (datom e a v))) ; e a v
            (ea-first-datom store e a) ; e a _
            (head-filter store :eav
-                        (fn [^Datom d]
-                          (when ((s/vpred v) (.-v d)) d))
+                        (scans/value-filter v)
                         (datom e nil nil)
                         (datom e nil nil))  ; e _ v
            (e-first-datom store e) ; e _ _
            (av-first-datom store a v) ; _ a v
            (head store :ave (datom e0 a nil) (datom emax a nil)) ; _ a _
            (head-filter store :eav
-                        (fn [^Datom d]
-                          (when ((s/vpred v) (.-v d)) d))
+                        (scans/value-filter v)
                         (datom e0 nil nil)
                         (datom emax nil nil)) ; _ _ v
            (head store :eav (datom e0 nil nil)
@@ -419,7 +424,7 @@
       (bounded-count cap (-search db pattern))
       (count (-search db pattern)))
     (let [[e a v] pattern]
-      (when (nil? e) (vld/validate-indexed-attr (schema store) a))
+      (validate-search-attr store e a)
       (wrap-cache
         store [:count e a v cap]
         (if (content-search? store a v)
@@ -431,7 +436,7 @@
              (size-filter store :eav (when (remote-store? store) :e)
                           (datom e a c/v0) (datom e a c/vmax)) ; e a _
              (size-filter store :eav
-                          (fn [^Datom d] ((s/vpred v) (.-v d)))
+                          (scans/value-filter v)
                           (datom e nil nil) (datom e nil nil))  ; e _ v
              (e-size store e) ; e _ _
              (av-size store a v) ; _ a v
@@ -481,7 +486,7 @@
 
 (defn- attr-value-datoms
   [db ^IStore store attr v]
-  (vld/validate-indexed-attr (schema store) attr)
+  (validate-search-attr store attr)
   (overlay/with-tx-cache-search db [nil attr v]
     (wrap-cache store [:av-datoms attr v] (av-datoms store attr v))))
 
@@ -546,13 +551,13 @@
 
 (defn- attr-cardinality
   [^IStore store attr]
-  (vld/validate-indexed-attr (schema store) attr)
+  (validate-search-attr store attr)
   (wrap-cache store [:cardinality attr]
               (cardinality store attr)))
 
 (defn- attr-range
   [db ^IStore store attr start end]
-  (vld/validate-indexed-attr (schema store) attr)
+  (validate-search-attr store attr)
   (if (overlay/tx-cache-active? db)
     (let [low  (resolve-datom db nil attr start e0 v0)
           high (resolve-datom db nil attr end emax vmax)]
@@ -566,7 +571,7 @@
 
 (defn- attr-range-size
   [^IStore store attr start end]
-  (vld/validate-indexed-attr (schema store) attr)
+  (validate-search-attr store attr)
   (wrap-cache
     store [:index-range-size attr start end]
     (av-range-size store attr start end)))
@@ -774,8 +779,20 @@
 (defn search-datoms [db e a v]
   (with-read-view db #(-search db [e a v])))
 
-(defn count-datoms [db e a v]
-  (with-read-view db #(-count db [e a v] nil)))
+(defn count-datoms [^DB db e a v]
+  (with-read-view db
+    (fn []
+      (if (and (nil? e)
+               (nil? a)
+               (some? v)
+               (not (pending-tx-cache? db)))
+        ;; The planner's value-only count probes reference attributes.
+        ;; Keep its cache entry separate from this exact EAV scan.
+        (let [store (.-store db)]
+          (wrap-cache store [:count nil nil v :exact]
+            (size-filter store :eav (scans/value-filter v)
+                         (datom e0 nil nil) (datom emax nil nil))))
+        (-count db [e a v] nil)))))
 
 (defn datoms
   ([db index]
@@ -903,7 +920,7 @@
   can finish while its caller still owns the writer and may abort."
   [^DB db]
   (let [store  (.-store db)
-        handle (if (instance? Store store) (.-lmdb ^Store store) store)]
+        handle (s/store->lmdb store)]
     (when-not (and (instance? datalevin.lmdb.IWriting handle)
                    (l/writing? handle))
       (swap! dbs assoc (db-name store) db)))

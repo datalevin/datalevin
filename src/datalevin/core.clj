@@ -911,7 +911,7 @@ Only usable for debug output.
   matching the passed e, a, v components. When any of the components is `nil`,
   it is considered a wildcard. This function chooses the most efficient index to
   look up the datoms. The order of the returned datoms depends on the index
-  chosen.
+  chosen. Supplying only a value scans all datoms.
 
    Usage:
 
@@ -944,8 +944,8 @@ Only usable for debug output.
 (def ^{:arglists '([db e a v])
        :doc      "Count datoms in Datalog db that match the passed e, a, v
   components. When any of the components is `nil`, it is considered a wildcard.
-  This function is more efficient than calling `count` on `search-datoms`
-  results.
+  Supplying only a value scans all datoms, including non-reference values.
+  Specify the attribute when possible to use its index.
 
    Usage:
 

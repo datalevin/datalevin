@@ -40,15 +40,16 @@
 ;; for when we need to use datalevin specific print method
 (def ^:dynamic *datalevin-print* false)
 
-(defonce worker-thread-pool-atom (atom nil))
+(defn bounded-executor
+  "Create a fixed pool with four queue slots per worker. When the queue
+  fills, the submitting thread runs the task."
+  ^ThreadPoolExecutor [^long threads]
+  (ThreadPoolExecutor.
+    threads threads 0 TimeUnit/MILLISECONDS
+    (ArrayBlockingQueue. (* 4 threads))
+    (ThreadPoolExecutor$CallerRunsPolicy.)))
 
-(defn- ioPool
-  []
-  (let [threads (* 4 (.availableProcessors (Runtime/getRuntime)))]
-    (ThreadPoolExecutor.
-      threads threads 0 TimeUnit/MILLISECONDS
-      (ArrayBlockingQueue. (* 4 threads))       ; bounded queue
-      (ThreadPoolExecutor$CallerRunsPolicy.)))) ; backpressure
+(defonce worker-thread-pool-atom (atom nil))
 
 (defn get-worker-thread-pool
   "access the thread pool for parallel query processing"
@@ -56,7 +57,8 @@
   (locking worker-thread-pool-atom
     (let [pool @worker-thread-pool-atom]
       (if (or (nil? pool) (.isShutdown ^ExecutorService pool))
-        (reset! worker-thread-pool-atom (ioPool))
+        (let [threads (* 4 (.availableProcessors (Runtime/getRuntime)))]
+          (reset! worker-thread-pool-atom (bounded-executor threads)))
         pool))))
 
 (defn shutdown-worker-thread-pool
@@ -211,6 +213,17 @@
   (let [msgs (map message-fragment (butlast fragments))
         data (last fragments)]
     `(throw (ex-info (str ~@msgs) ~data))))
+
+(defn interrupted?
+  "Read the current thread's interrupt flag without clearing it."
+  []
+  (.isInterrupted (Thread/currentThread)))
+
+(defn check-interrupted!
+  "Throw InterruptedException with the given message and leave the flag set."
+  [^String message]
+  (when (interrupted?)
+    (throw (InterruptedException. message))))
 
 (defn cause-chain
   "Return `e` followed by its causes, outermost first."

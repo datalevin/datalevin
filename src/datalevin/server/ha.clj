@@ -361,8 +361,7 @@
          (when (integer? (:ha-follower-source-last-applied-lsn m))
            (long (:ha-follower-source-last-applied-lsn m)))
          next-lsn
-         (when (integer? (:ha-follower-next-lsn m))
-           (long (:ha-follower-next-lsn m)))
+         (store/follower-next-lsn m)
          source-caught-up?
          (and (true? (:ha-follower-source-last-applied-lsn-known? m))
               source-last-applied-lsn

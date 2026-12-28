@@ -279,6 +279,18 @@ values;")
       (throw (ex-info "Unknown KV read method" {:operation op})))
     (sort-by count (:arglists sig))))
 
+(defmacro def-transact-kv-defaults
+  "Forward the shorter ILMDB transaction arities to the backend's full
+  method. A nil DBI lets each transaction item supply its own DBI."
+  []
+  '(do
+     (transact-kv [this txs]
+       (.transact-kv this nil txs :data :data))
+     (transact-kv [this dbi-name txs]
+       (.transact-kv this dbi-name txs :data :data))
+     (transact-kv [this dbi-name txs k-type]
+       (.transact-kv this dbi-name txs k-type :data))))
+
 (defmacro def-kv-read-defaults
   "Implement the shorter ILMDB read arities for both native and remote
   stores. Each vector supplies the trailing defaults in protocol order.

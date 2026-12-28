@@ -186,7 +186,7 @@
   (when (or (.get ^AtomicBoolean (.-stopped control))
             (.deref ^clojure.lang.Atom (.-closed control)))
     (inactive! control))
-  (when (.isInterrupted (Thread/currentThread))
+  (when (u/interrupted?)
     (cancel! control {:error :query-source/cancelled :phase :execution})
     (inactive! control))
   (let [deadline (.-deadline control)]
@@ -257,6 +257,23 @@
                      (update :reservations disj token))))
         (.notifyAll ^Object state))))
   nil)
+
+(defmacro with-reservations
+  "Bind a function that records and returns each reservation and a volatile
+  holding the tokens in order. On normal return the body takes ownership,
+  even for nil or false results. On failure release every recorded token
+  and rethrow the original error."
+  [[own! tokens] & body]
+  `(let [~tokens (volatile! [])
+         ~own!   (fn [token#]
+                   (vswap! ~tokens conj token#)
+                   token#)]
+     (try
+       ~@body
+       (catch Throwable error#
+         (doseq [token# @~tokens]
+           (u/close-suppressing! error# #(release! token#)))
+         (throw error#)))))
 
 (defn accept!
   "Validate query ownership and transfer a live batch reservation exactly once."

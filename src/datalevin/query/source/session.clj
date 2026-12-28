@@ -172,11 +172,8 @@
 
 (defn- prepare-entries!
   [runtime entries options ^IdentityHashMap captured]
-  (let [ctl        (:control runtime)
-        tokens     (volatile! [])
-        retained?  (volatile! false)
-        own-token! (fn [token] (vswap! tokens conj token) token)]
-    (try
+  (let [ctl (:control runtime)]
+    (control/with-reservations [own-token! tokens]
       (control/check-active! ctl)
       (ensure! (vector? entries) :inputs)
       (own-token! (control/reserve!
@@ -287,10 +284,7 @@
             held        @tokens]
         (rt/own! runtime #(do (reset! (:state prepared) :closed)
                              (doseq [token held] (control/release! token))))
-        (vreset! retained? true)
-        prepared)
-      (finally (when-not @retained? (doseq [token @tokens]
-                                      (control/release! token)))))))
+        prepared))))
 
 (defn prepare!
   "Admit raw descriptors once per identity and prepare all groups before

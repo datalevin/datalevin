@@ -15,8 +15,8 @@
    [datalevin.db.tx.compile.shared
     :refer [application-add-metadata? classify-ordinary-form ctx-attr-info
             literal-long-id? literal-many-values? literal-scalar-info
-            operand-decline ordinary-unique-types ordinary-value-flags
-            positive-literal-id? prepared-write-metadata?
+            nonempty-attr? operand-decline ordinary-unique-types
+            ordinary-value-flags positive-literal-id? prepared-write-metadata?
             tuple-components-ready? value-conversion]]
    [datalevin.db.tx.compile.upsert
     :refer [active-upserts begin-upsert-form! decline-late-upserts!
@@ -151,8 +151,7 @@
                (fn [_ attr value]
                  (if (identical? attr :db/id)
                    true
-                   (if (and (keyword? attr)
-                            (pos? (count (name attr))))
+                   (if (nonempty-attr? attr)
                      (let [reverse? (plan/reverse-ref-attr? attr)
                            straight
                            (if reverse?

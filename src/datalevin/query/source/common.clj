@@ -13,7 +13,8 @@
    [clojure.set :as set]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :refer [fail!]]))
+   [datalevin.query.source.value :refer [fail!]]
+   [datalevin.timeout :as timeout]))
 
 (defn retain-all!
   "Attach a snapshot of reservations to one idempotent runtime cleanup."
@@ -65,7 +66,7 @@
   (loop [i 0
          j 0
          n 0]
-    (when (zero? (bit-and n 255)) (check!))
+    (timeout/check-every! n timeout/short-mask (check!))
     (cond
       (= i (.length a)) (if (= j (.length b)) 0 -1)
       (= j (.length b)) 1

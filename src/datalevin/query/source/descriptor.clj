@@ -26,25 +26,17 @@
   All aliases and subsequent phases reuse this captured object. No negotiation,
   session acquisition or execution occurs here."
   [runtime provider]
-  (let [ctl      (:control runtime)
-        check!   #(control/check-active! ctl)
-        tokens   (volatile! [])
-        success? (volatile! false)]
-    (try
+  (let [ctl    (:control runtime)
+        check! #(control/check-active! ctl)]
+    (control/with-reservations [own! tokens]
       (check!)
       (when-not (inl/implements-protocol? source/IQuerySource provider)
         (fail! :query-source/unsupported :inputs))
       (let [info (rt/invoke
                    runtime :descriptor #(source/-source-info provider))]
-        (vswap! tokens conj
-                (rt/charge-metadata! runtime info :descriptor 1024))
+        (own! (rt/charge-metadata! runtime info :descriptor 1024))
         (schema/admitted-source-info! info check!)
-        (vswap! tokens conj (rt/charge-copy! runtime info))
+        (own! (rt/charge-copy! runtime info))
         (let [captured (value/owned-copy info check!)]
           (retain-all! runtime @tokens)
-          (vreset! success? true)
-          captured))
-      (finally
-        (when-not @success?
-          (doseq [token @tokens]
-            (control/release! token)))))))
+          captured)))))

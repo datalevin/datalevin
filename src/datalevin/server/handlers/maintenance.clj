@@ -291,8 +291,7 @@
                          (:db/id catalog)
          "Don't have permission to alter the database" (constantly true)))
      (fn [source]
-       (let [kv-store (if (instance? Store source) (.-lmdb ^Store source)
-                        source)]
+       (let [kv-store (st/store->lmdb source)]
          (write-result!
            deps skey
            (with-direct-db-transaction-slot

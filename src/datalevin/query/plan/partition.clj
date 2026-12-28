@@ -138,7 +138,7 @@
   order before any later step can observe the merged relation."
   [^QueryKey$RowSet seen ^Collection out ^List rows]
   (dotimes [i (.size rows)]
-    (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+    (timeout/check-every! i timeout/medium-mask (timeout/assert-time-left))
     (let [row ^objects (.get rows i)]
       (when (.add seen row) (.add out row)))))
 

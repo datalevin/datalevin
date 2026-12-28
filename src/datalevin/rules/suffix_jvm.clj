@@ -54,7 +54,7 @@
        (if (= i# n#)
          a#
          (do
-           (when (zero? (bit-and i# 4095)) (timeout/assert-time-left))
+           (timeout/check-every! i#)
            (let [v# (aget ^"[Ljava.lang.Object;" (.get ~rows i#) ~pos)]
              (when (instance? ~t v#)
                (aset a# i# (~coerce v#))
@@ -378,7 +378,7 @@
 
             (= :boolean type)
             (let [kind (when jvm/*primitive-comparisons?*
-                         (if (= :long (first a) (first b)) :long :double))]
+                         (ir/numeric-type a b))]
               (when-not kind (bind op (built-ins/query-fns op)))
               [[op (arg a) (arg b)] slot kind])
 

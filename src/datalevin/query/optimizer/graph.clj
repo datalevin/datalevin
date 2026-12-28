@@ -692,7 +692,7 @@
   (when-let [base (::template (meta parsed-q))]
     (when (and (= parsed-q (:parsed-q base))
                (every? (partial optimizable? sources
-                                (into #{} (mapcat (comp keys :attrs)) rels))
+                                (qu/rels-vars rels))
                        (:qwhere parsed-q)))
       (merge context (dissoc base :parsed-q)))))
 

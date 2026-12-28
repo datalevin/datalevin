@@ -142,7 +142,7 @@
 (defn interrupted?
   "Recognize cancellation even when an interruptible wait cleared the flag."
   [^Throwable error]
-  (or (.isInterrupted (Thread/currentThread))
+  (or (u/interrupted?)
       (loop [^Throwable cause error]
         (when cause
           (if (instance? InterruptedException cause)
@@ -159,8 +159,7 @@
 (defn- check-budget!
   [^Budget b phase]
   (when b
-    (when (.isInterrupted (Thread/currentThread))
-      (throw (InterruptedException. "Request interrupted")))
+    (u/check-interrupted! "Request interrupted")
     (when-let [^AtomicBoolean closed (.-closed b)]
       (when (.get closed)
         (throw (ex-info "This client is closed"
@@ -196,12 +195,16 @@
   (let [ns-left (max 1 (- (deadline) (System/nanoTime)))]
     (.wait ^Object monitor (quot ns-left 1000000) (int (rem ns-left 1000000)))))
 
+(defn db-name-arg
+  "Read the explicit database name or the first positional argument as sent."
+  [req]
+  (or (:db-name req) (first (:args req))))
+
 (defn- same-command?
   [request message]
   (and request
        (= (:type request) (:type message))
-       (= (or (:db-name request) (nth (:args request) 0 nil))
-          (or (:db-name message) (nth (:args message) 0 nil)))))
+       (= (db-name-arg request) (db-name-arg message))))
 
 (defn register-request!
   "Capture metadata created inside the public boundary before its first send."
@@ -216,10 +219,8 @@
 (defn- original?
   [^Budget b message]
   (when-let [request (.get ^AtomicReference (.-request b))]
-    (and (= (:type request) (:type message))
-         (= (:client-op-id request) (:client-op-id message))
-         (= (or (:db-name request) (nth (:args request) 0 nil))
-            (or (:db-name message) (nth (:args message) 0 nil))))))
+    (and (= (:client-op-id request) (:client-op-id message))
+         (same-command? request message))))
 
 (defn- mutation? [{:keys [type]}]
   ;; Snapshot controls cannot be replayed on another connection, but losing
@@ -296,7 +297,7 @@
                    {:error   :ha/write-indeterminate :indeterminate? true
                     :outcome :unknown                :retryable?     false
                     :type    (:type req)
-                    :db-name (or (:db-name req) (first (:args req)))
+                    :db-name (db-name-arg req)
                     :termination-reason
                     (cond (closed?)            :client-disconnected
                           (expired?)           :deadline-exceeded

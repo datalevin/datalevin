@@ -155,7 +155,7 @@
 
 (defn context-bound-vars
   [context]
-  (into #{} (mapcat #(keys (:attrs %))) (:rels context)))
+  (qu/rels-vars (:rels context)))
 
 (defn values-for-var
   [context v]

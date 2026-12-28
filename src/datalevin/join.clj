@@ -17,7 +17,7 @@
    [datalevin.util :as u :refer [ concatv raise]])
   (:import
    [java.math BigInteger]
-   [java.util AbstractList BitSet Collection Map Set List Map$Entry]
+   [java.util BitSet Collection Map Set List Map$Entry]
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
@@ -208,11 +208,7 @@
             probe-attrs (:attrs (if left-small? right left))
             build       (tuple-key-fn build-attrs common)
             lookup      (second (tuple-key-fns probe-attrs common))
-            input       (if check!
-                          (proxy [AbstractList] []
-                            (size [] (.size small))
-                            (get [i] (check!) (.get small i)))
-                          small)
+            input       (if check! (r/checked-tuples small check!) small)
             longs       (when (== 1 (count common))
                           (hash-long-tuples build input))
             index       (when-not longs (hash-tuples build input))
@@ -260,14 +256,6 @@
 (defn hash-join-into
   [left right sink]
   (hash-join* left right sink nil nil nil))
-
-(defn- checked-relation [rel check!]
-  (let [^List tuples (:tuples rel)]
-    (assoc rel :tuples
-           (when tuples
-             (proxy [AbstractList] []
-               (size [] (check!) (.size tuples))
-               (get [i] (check!) (.get tuples i)))))))
 
 (defn hash-join-row-count
   "Count exact output multiplicity using the join's key and bucket semantics.
@@ -340,8 +328,8 @@
             result    (if equijoin?
                         (hash-join* left right nil timeout/*deadline*
                                     check! admit!)
-                        (let [left  (checked-relation left check!)
-                              right (checked-relation right check!)]
+                        (let [left  (r/checked-relation left check!)
+                              right (r/checked-relation right check!)]
                           (admit! (hash-join-row-count left right check!))
                           (hash-join left right)))]
         (check!)
@@ -902,8 +890,8 @@
     (try
       (vreset! retained
                (reserve! n (allocation-bytes (+ 2048 (* 128 width)) n 16)))
-      (let [result (subtract-rel (checked-relation left check!)
-                                 (checked-relation right check!))]
+      (let [result (subtract-rel (r/checked-relation left check!)
+                                 (r/checked-relation right check!))]
         (check!)
         (retain! @retained)
         (vreset! success? true)

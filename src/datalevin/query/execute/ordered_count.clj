@@ -58,7 +58,8 @@
               value (when (and (.isInstance ^Class tuple-class tuple)
                                (< end (alength tuple)))
                       (aget tuple column))]
-          (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+          (timeout/check-every! i timeout/medium-mask
+            (timeout/assert-time-left))
           (when (and (instance? Long value)
                      (or (nil? group)
                          (<= (long group) (long value))))

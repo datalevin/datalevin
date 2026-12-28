@@ -716,10 +716,7 @@
                     (some-> (:reservation b) control/release!)))
                 (when-not (or (:exhausted? b) (done?))
                   (recur))))
-            (when (:diagnostics runtime)
-              (diagnostics/metrics!
-                runtime trace
-                (rt/invoke runtime :metrics #(source/-cursor-metrics cursor))))
+            (diagnostics/cursor-metrics! runtime trace cursor)
             (catch Throwable e
               (vreset! primary e)
               (throw e))

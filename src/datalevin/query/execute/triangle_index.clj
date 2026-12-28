@@ -20,7 +20,8 @@
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as cursor]
    [datalevin.query.view :as view]
-   [datalevin.storage.scan :as scan])
+   [datalevin.storage.scan :as scan]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.binding.cpp CppLMDB]
    [datalevin.db DB]
@@ -82,7 +83,7 @@
         (let [n (aget seen 0)
               a (.getLong ^ByteBuffer (l/v entry) 0)
               b (.getLong ^ByteBuffer (l/k entry) 5)]
-          (when (zero? (bit-and n 1023)) (parallel/check!))
+          (timeout/check-every! n timeout/medium-mask (parallel/check!))
           (aset-long seen 0 (inc n))
           (visit a b))))
     (aget seen 0)))
@@ -101,7 +102,7 @@
       (let [^ByteBuffer row (l/next-val iter)
             aid             (long aid)
             attr            (if reverse? aid (long (.getInt row 0)))]
-        (when (== 4095 (bit-and n 4095)) (parallel/check!))
+        (timeout/check-every! (inc n) (parallel/check!))
         (when (== attr aid)
           (.add ids (.getLong row (if reverse? 0 5))))
         (when (<= attr aid)
@@ -120,7 +121,7 @@
         (if (< i nx)
           (let [x   (.get xs i)
                 hit (>= (.binarySearch ys x) 0)]
-            (when (== 4095 (bit-and i 4095)) (parallel/check!))
+            (timeout/check-every! (inc i) (parallel/check!))
             (when (and hit
                        emit)
               (emit x))
@@ -134,7 +135,9 @@
                  (< j ny))
           (let [x (.get xs i)
                 y (.get ys j)]
-            (when (== 4095 (bit-and (+ i j) 4095)) (parallel/check!))
+            ;; A match advances both cursors. Count it once so equal
+            ;; postings cannot skip every check.
+            (timeout/check-every! (inc (- (+ i j) n)) (parallel/check!))
             (cond (< x y) (recur (inc i) j n)
                   (> x y) (recur i (inc j) n)
                   :else   (do (when emit (emit x))

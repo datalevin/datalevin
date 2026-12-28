@@ -19,7 +19,8 @@
             scalar-update-entity-reads]]
    [datalevin.db.tx.compile.shared
     :refer [apply-conversion ctx-attr-info literal-tempid-key operand-decline
-            positive-literal-id? snapshot-request value-conversion]]
+            nonempty-attr? positive-literal-id? snapshot-request
+            value-conversion]]
    [datalevin.db.tx.plan :as plan]
    [datalevin.prepare
     :refer [canonical-scalar-value? inert-scalar-value?]]
@@ -34,8 +35,7 @@
 (defn prepared-write-attribute
   "Bind reusable addition metadata without consulting parameter values."
   [ctx infos attr strategy]
-  (when (and (keyword? attr)
-             (pos? (count (name attr))))
+  (when (nonempty-attr? attr)
     (let [^AttrInfo info (ctx-attr-info ctx infos attr)]
       (when (case strategy
               :scalar (and (.-literal-scalar-with-refs? info)

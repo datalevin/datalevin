@@ -24,7 +24,7 @@
   (let [result (volatile! #{})]
     (letfn [(visit [x depth]
               (check!)
-              (when (> (long depth) 128) (fail! :query-source/limit :planning))
+              (value/check-depth! depth :planning)
               (cond
                 (instance? Constant x) nil
                 (instance? Variable x)
@@ -171,8 +171,7 @@
            rules-by-name compiler-context] :as ctx}
    node inherited seen depth]
   (check!)
-  (when (> (long depth) 128)
-    (fail! :query-source/limit :planning))
+  (value/check-depth! depth :planning)
   (reserve-node! 256)
   (let [source (source-symbol node inherited)]
     (cond
@@ -207,8 +206,7 @@
   ;; native programs retain their existing core rule node for
   ;; the native evaluator's separate controlled-emission gate.
   (check!)
-  (when (> (long depth) 128)
-    (fail! :query-source/limit :planning))
+  (value/check-depth! depth :planning)
   (reserve-node! 256)
   (let [source (source-symbol node inherited)]
     (cond
@@ -477,8 +475,7 @@
   [{:keys [check! reserve-node! regions node-vars] :as ctx}
    clauses path inherited input-vars live bindings literals stack depth]
   (check!)
-  (when (> (long depth) 128)
-    (fail! :query-source/limit :planning))
+  (value/check-depth! depth :planning)
   (reserve-node! (+ 1024 (* 256 (count clauses))))
   (let [id        (region! ctx path input-vars live bindings literals inherited)
         variables (mapv node-vars clauses)
@@ -708,7 +705,7 @@
 
 (defn- source-request!
   [runtime region entry context available-inputs maximum
-   {:keys [clauses variables predicates needed inputs tokens]}]
+   {:keys [clauses variables predicates needed inputs own!]}]
   (let [ctl        (:control runtime)
         check!     #(control/check-active! ctl)
         alias      (:symbol entry)
@@ -750,7 +747,7 @@
                    :max-alternatives maximum
                    :demand {:quality :exact :ordering [] :offset 0 :limit nil}}
           token   (rt/charge-copy! runtime output)]
-      (vswap! tokens conj token)
+      (own! token)
       (merge (select-keys context [:spi-version :features :query-id
                                    :authorization :consistency :control
                                    :limits])
@@ -798,8 +795,7 @@
     (if (empty? patterns)
       []
       (let [scratch (control/reserve!
-                      ctl {:retained-bytes (+ 1024 (* 512 (count patterns)))})
-            tokens  (volatile! [])]
+                      ctl {:retained-bytes (+ 1024 (* 512 (count patterns)))})]
         (try
           (let [clauses (reduce (fn [groups {:keys [source-symbol clause]}]
                                   (update groups source-symbol (fnil conj [])
@@ -824,18 +820,18 @@
                                             (vals variables)))]
                         (mapv (juxt identity contract/variables)
                               (predicate-clauses region visible))))
-                    index     {:clauses clauses :variables variables
-                               :predicates predicates :inputs inputs
-                               :needed (request-exports region variables check!)
-                               :tokens tokens}
-                    requests  (mapv #(source-request! runtime region %
-                                                      (context-for %)
-                                                      available-inputs maximum
-                                                      index)
-                                    sources)]
-                (retain-all! runtime @tokens)
-                requests)))
-          (catch Throwable e (run! control/release! @tokens) (throw e))
+                    needed    (request-exports region variables check!)]
+                (control/with-reservations [own! tokens]
+                  (let [index    {:clauses clauses :variables variables
+                                  :predicates predicates :inputs inputs
+                                  :needed needed :own! own!}
+                        requests (mapv #(source-request! runtime region %
+                                                         (context-for %)
+                                                         available-inputs
+                                                         maximum index)
+                                       sources)]
+                    (retain-all! runtime @tokens)
+                    requests)))))
           (finally (control/release! scratch)))))))
 
 (defn request!

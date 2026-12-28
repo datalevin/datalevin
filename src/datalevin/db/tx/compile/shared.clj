@@ -33,6 +33,12 @@
 (def ^:private ordinary-tuple-types
   (conj (disj plan/ordinary-scalar-types nil :db.type/bytes) :db.type/ref))
 
+(defn nonempty-attr?
+  "Check that an attribute is a keyword with a nonempty name."
+  [attr]
+  (and (keyword? attr)
+       (pos? (count (name attr)))))
+
 (defn- tuple-types-ready?
   [types bytes?]
   (and (seq types)
@@ -311,8 +317,7 @@
 
 (defn ordinary-value-flags
   [ctx infos attr value map-field?]
-  (when (and (keyword? attr)
-             (pos? (count (name attr)))
+  (when (and (nonempty-attr? attr)
              (inert-scalar-value? value))
     (let [^AttrInfo info (ctx-attr-info ctx infos attr)]
       (when (and (some? (.-ordinary-add-flags info))
@@ -397,8 +402,7 @@
   ;; Structural analysis proved the ID; inspect only inert values before any
   ;; hashing or correction. Attribute and value eligibility stays
   ;; compiler-owned.
-  (when (and (keyword? attr)
-             (pos? (count (name attr)))
+  (when (and (nonempty-attr? attr)
              (not (plan/reverse-ref-attr? attr))
              (inert-scalar-value? value))
     (when-let [^AttrInfo info (scalar-attribute-info

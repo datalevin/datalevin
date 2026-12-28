@@ -46,8 +46,7 @@
   (let [projected-vars (:datalevin.rules/distinct-projection-vars context)
         rels           (:rels context)
         available      (when projected-vars
-                         (into (set (keys (:attrs new-rel)))
-                               (mapcat #(keys (:attrs %))) rels))]
+                         (qu/rels-vars (cons new-rel rels)))]
     (if (and projected-vars
              (every? available projected-vars))
       (assoc context :rels
@@ -105,7 +104,7 @@
 
 (defn bound-vars
   [context]
-  (into #{} (mapcat #(keys (:attrs %))) (:rels context)))
+  (qu/rels-vars (:rels context)))
 
 (defn check-bound
   [bound vars form]

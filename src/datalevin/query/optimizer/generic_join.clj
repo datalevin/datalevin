@@ -12,7 +12,8 @@
   (:require
    [datalevin.query.optimizer.triangle :as triangle]
    [datalevin.query.parallel :as parallel]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.shape :as shape]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl GenericJoin$Probe]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
@@ -198,7 +199,7 @@
         (let [k (.next it)
               ^LongHashSet left  (.get xs k)
               ^LongHashSet right (.get ys k)]
-          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (timeout/check-every! i timeout/medium-mask (parallel/check!))
           (recur (if right (+ cost (* (.size left) (.size right))) cost)
                  (inc i)))
         cost))))

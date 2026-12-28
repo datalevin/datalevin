@@ -13,7 +13,8 @@
    [datalevin.client.request :as request]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.snapshot :as snapshot]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [java.util ArrayList]
    [java.util.concurrent Callable ForkJoinPool ForkJoinWorkerThread Future]))
@@ -50,7 +51,7 @@
 (defn check!
   "Cooperatively stop sibling work after failure, cancellation, or timeout."
   []
-  (when (or (.isInterrupted (Thread/currentThread))
+  (when (or (u/interrupted?)
             (and *failure*
                  @*failure*))
     (throw (InterruptedException. "Parallel query interrupted")))

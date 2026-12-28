@@ -17,7 +17,7 @@
    [datalevin.native-value :as nv]
    [datalevin.protocol :as p]
    [datalevin.server.connection :as connection]
-   [datalevin.storage]
+   [datalevin.storage :as st]
    [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
@@ -25,8 +25,7 @@
    [java.nio.file Files OpenOption]
    [java.security MessageDigest]
    [java.util UUID]
-   [datalevin.storage Store]
-   [datalevin.interface ILMDB IStore]))
+   [datalevin.interface IStore]))
 
 (defn cleanup-copy-tmp-dir*
   [tf]
@@ -147,13 +146,6 @@
                 (connection/write-message! skey [out-chunk])
                 (recur (+ written-bytes n) (inc chunk-count))))))))))
 
-(defn copy-source-kv-store
-  [store]
-  (cond
-    (instance? Store store) (.-lmdb ^Store store)
-    (instance? ILMDB store) store
-    :else nil))
-
 (defn- copy-response-watermark-lsn
   [kv-store]
   (when kv-store
@@ -166,7 +158,7 @@
   [db-name store base-meta]
   (let [store-opts        (when (instance? IStore store)
                             (i/opts store))
-        kv-store          (copy-source-kv-store store)
+        kv-store          (st/store->lmdb store nil)
         kv-opts           (when kv-store
                             (try
                               (i/env-opts kv-store)
@@ -219,7 +211,7 @@
 
 (defn sync-copy-response-store!
   [store]
-  (when-let [kv-store (copy-source-kv-store store)]
+  (when-let [kv-store (st/store->lmdb store nil)]
     (i/sync kv-store 1))
   store)
 

@@ -12,6 +12,7 @@
   (:require
    [datalevin.query.optimizer.shared-neighbor :as neighbor]
    [datalevin.query.parallel :as parallel]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [org.eclipse.collections.api.tuple.primitive LongLongPair]
@@ -32,7 +33,7 @@
         seen      (LongHashSet.)
         partition (when partition-col (get (first rows) partition-col))]
     (loop [remaining (seq rows) n 0]
-      (when (zero? (bit-and n 4095)) (parallel/check!))
+      (timeout/check-every! n (parallel/check!))
       (if-let [row (first remaining)]
         (when (and (vector? row)
                    (= width (count row))
@@ -62,7 +63,7 @@
         direct      (LongHashSet.)]
     (loop [remaining (seq rows) n 0]
       (when-let [row (first remaining)]
-        (when (zero? (bit-and n 4095)) (parallel/check!))
+        (timeout/check-every! n (parallel/check!))
         (let [person (.get positions (long (row node-col)))
               friend (long (row edge-col))
               other  (.getIfAbsent positions friend -1)
@@ -85,7 +86,7 @@
           (let [a (long (aget members i))]
             (loop [j (inc i)]
               (when (< j n)
-                (when (zero? (bit-and j 4095)) (parallel/check!))
+                (timeout/check-every! j (parallel/check!))
                 (let [b (long (aget members j))]
                   (.addToValue counts (pair-key (min a b) (max a b)) 1)
                   (recur (inc j)))))))))

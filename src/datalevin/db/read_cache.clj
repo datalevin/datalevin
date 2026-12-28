@@ -29,7 +29,8 @@
    [datalevin.query.snapshot :as snapshot]
    [datalevin.remote-cache :as remote-cache]
    [datalevin.storage :as s]
-   [datalevin.udf :as udf])
+   [datalevin.udf :as udf]
+   [datalevin.util :as u])
   (:import
    [datalevin.datom Datom]
    [datalevin.storage Store]
@@ -304,8 +305,7 @@
   RPC."
   [store]
   ;; Cache hits may run without a request budget. Do not clear the interrupt.
-  (when (.isInterrupted (Thread/currentThread))
-    (throw (InterruptedException. "Request interrupted")))
+  (u/check-interrupted! "Request interrupted")
   (cr/check! :request)
   (when (inl/implements-protocol? i/IRemoteReadLifecycle store)
     (i/check-remote-read-open! store)))
