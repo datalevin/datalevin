@@ -55,9 +55,9 @@
             #_{:clj-kondo/ignore [:unused-referred-var]}
             estimate-clause-size]]
    [datalevin.rules.relation
-    :refer [empty-rel-for-rule extract-delta-bound-values map-rule-result
-            project-rule-result project-rule-result-distinct rename-rel-attrs
-            unique-seeds]]
+    :refer [empty-rel-for-rule map-rule-result project-rule-result
+            project-rule-result-distinct rename-rel-attrs unique-seeds
+            with-delta-bounds]]
    [datalevin.rules.round :as round]
    [datalevin.rules.scalar :as scalar]
    [datalevin.timeout :as timeout]
@@ -283,11 +283,7 @@
       (fn [rel branch]
         (let [[[_ & args] & clauses] branch
               ordered-clauses        (reorder-clauses clauses context)
-              delta-bounds           (extract-delta-bound-values
-                                       context ordered-clauses)
-              branch-context         (cond-> context
-                                       delta-bounds
-                                       (assoc :delta-bound-values delta-bounds))
+              branch-context         (with-delta-bounds context ordered-clauses)
               projected-rel
               (fusion/evaluate branch-context ordered-clauses args
                                resolve-fn eval-rule-branch nil)]
@@ -370,11 +366,7 @@
                                            (:iteration-totals context))
                                    context)
                 ordered-clauses  (order-body context)
-                delta-bounds     (extract-delta-bound-values
-                                   context ordered-clauses)
-                branch-context   (cond-> context
-                                   delta-bounds
-                                   (assoc :delta-bound-values delta-bounds))
+                branch-context   (with-delta-bounds context ordered-clauses)
                 args             (rest (first branch))
                 body-res-context (reduce resolve-fn branch-context
                                          ordered-clauses)

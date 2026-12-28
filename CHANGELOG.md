@@ -7,9 +7,11 @@
   consistent snapshot, used across read calls.
 - [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
   optimizer framework that considers the cost of evidence acquisition.
-- [Test] invariant based query testing infrastructure.
+- [Test] invariants and property based test suites to generalize regression
+  tests for query bug fixes.
 - [Test] reproducible failures and replay.
 - [Test] systematic fault injection and resource leak detection.
+- [Test] TLA+ validation of WAL group commit, crash recovery and publication.
 
 ### Fixed
 - [CLI] broken dtlv binary.
@@ -43,9 +45,7 @@
 - [Datalog] avoid slow down when transacting values containing
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
 - [Datalog] port applicable fixes from Datascript up to 1.8.1.
-- [Datalog] invariants and property based test suites to generalize regression
-  tests for query bug fixes.
-- [Datalog] faster EAV projected scan.
+- [Datalog] faster EAV projected scan for scattered attributes.
 - [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)

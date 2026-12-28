@@ -333,6 +333,14 @@
               res   (reduce #(add-delta-domains context probes %1 %2) {} calls)]
           (when (seq res) res))))))
 
+(defn with-delta-bounds
+  "Use the ordered branch's probe domains when available. Otherwise preserve
+  any bounds inherited from the enclosing context."
+  [context clauses]
+  (if-let [bounds (extract-delta-bound-values context clauses)]
+    (assoc context :delta-bound-values bounds)
+    context))
+
 (defn unique-seeds
   [rel idx]
   (let [^List tuples (:tuples rel)

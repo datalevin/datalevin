@@ -88,28 +88,6 @@
     (require-positive-int! clock-skew-budget-ms where))
   clock-skew-budget-ms)
 
-(defn- authority-clock-skew-result
-  [now-ms authority-now-ms clock-skew-budget-ms]
-  (when (some? clock-skew-budget-ms)
-    (let [authority-now-ms
-          (do
-            (require-integer! authority-now-ms
-                              :authority-now-ms)
-            (long authority-now-ms))
-          clock-skew-budget-ms
-          (long (validate-clock-skew-budget!
-                  clock-skew-budget-ms
-                  :clock-skew-budget-ms))
-          clock-skew-ms
-          (Math/abs (long (- (long now-ms) authority-now-ms)))]
-      (when (> clock-skew-ms clock-skew-budget-ms)
-        {:ok?                  false
-         :reason               :clock-skew-exceeded
-         :now-ms               (long now-ms)
-         :authority-now-ms     authority-now-ms
-         :clock-skew-ms        clock-skew-ms
-         :clock-skew-budget-ms clock-skew-budget-ms}))))
-
 (defn stamp-lease-command
   [cmd clock-skew-budget-ms now-ms]
   ;; For JRaft-backed authorities this timestamp must be fixed by the leader
@@ -117,13 +95,15 @@
   ;; FSM apply would make different peers derive different lease records based
   ;; on their local clocks. The tradeoff is intentionally conservative: the
   ;; effective lease duration is shortened by Raft commit latency.
-  (cond-> cmd
-    (contains? #{:try-acquire-lease :renew-lease} (:op cmd))
-    (assoc :authority-now-ms (long (now-ms))
+  (case (:op cmd)
+    (:try-acquire-lease :renew-lease)
+    (assoc cmd :authority-now-ms (long (now-ms))
            :clock-skew-budget-ms
            (some-> clock-skew-budget-ms
                    (validate-clock-skew-budget! :clock-skew-budget-ms)
-                   long))))
+                   long))
+    :release-lease (assoc cmd :authority-now-ms (long (now-ms)))
+    cmd))
 
 (defn- require-authority-now-ms
   [authority-now-ms]
@@ -131,6 +111,8 @@
   (long authority-now-ms))
 
 (defn lease-entry
+  "Normalize the retained term and LSN against the current lease so both
+  survive a release, including for entries written without those fields."
   [state db-identity]
   (let [entry   (get-in state [:leases db-identity])
         entry   (if (map? entry) entry {})
@@ -148,262 +130,157 @@
      :term term
      :leader-last-applied-lsn leader-last-applied-lsn}))
 
-(defn- lease-entry-record
-  [lease version term leader-last-applied-lsn]
-  {:lease lease
-   :version (long version)
-   :term (long (max 0 (long (or term 0))))
-   :leader-last-applied-lsn
-   (long (max 0 (long (or leader-last-applied-lsn 0))))})
+(defn- lease-rejector
+  [state {:keys [lease version]} authority-now-ms]
+  (fn reject
+    ([reason] (reject reason nil))
+    ([reason details]
+     {:state  state
+      :result (merge {:ok?              false
+                      :reason           reason
+                      :authority-now-ms authority-now-ms
+                      :lease            lease
+                      :version          version}
+                     details)})))
+
+(defn- clock-skew-rejection
+  [reject now-ms authority-now-ms clock-skew-budget-ms]
+  (when (some? clock-skew-budget-ms)
+    (let [budget (long (validate-clock-skew-budget!
+                         clock-skew-budget-ms :clock-skew-budget-ms))
+          skew   (Math/abs (- (long now-ms) (long authority-now-ms)))]
+      (when (> skew budget)
+        (reject :clock-skew-exceeded
+                {:now-ms               (long now-ms)
+                 :clock-skew-ms        skew
+                 :clock-skew-budget-ms budget})))))
+
+(defn- db-identity-mismatch?
+  [lease db-identity]
+  (and lease
+       (not= db-identity (:db-identity lease))))
+
+(defn- ownership-error
+  [lease {:keys [leader-node-id term]}]
+  (cond
+    (not= leader-node-id (:leader-node-id lease)) :owner-mismatch
+    (not= term (:term lease))                     :term-mismatch))
+
+(defn- grant-lease
+  [state req entry authority-now-ms term lsn]
+  (let [lease   (lease/new-lease-record
+                  (assoc req :term term
+                         :now-ms authority-now-ms
+                         :leader-last-applied-lsn lsn))
+        version (inc (long (:version entry)))
+        updated {:lease                   lease
+                 :version                 version
+                 :term                    (max (long (:term entry)) (long term))
+                 :leader-last-applied-lsn lsn}]
+    {:state  (assoc-in state [:leases (:db-identity req)] updated)
+     :result {:ok?              true
+              :lease            lease
+              :version          version
+              :term             term
+              :authority-now-ms authority-now-ms}}))
 
 (defn apply-try-acquire-transition
-  [state {:keys [db-identity leader-node-id leader-endpoint
-                 lease-renew-ms lease-timeout-ms
-                 leader-last-applied-lsn now-ms
-                 observed-version observed-lease]
-          :as   req}
-   authority-now-ms
-   clock-skew-budget-ms]
+  [state {:keys [db-identity now-ms observed-version observed-lease
+                 leader-last-applied-lsn]
+          :as req}
+   authority-now-ms clock-skew-budget-ms]
   (validate-acquire-request! req)
   (let [authority-now-ms (require-authority-now-ms authority-now-ms)
-        skew-result      (authority-clock-skew-result
-                           now-ms authority-now-ms clock-skew-budget-ms)
-        effective-now-ms authority-now-ms
-        {lease                         :lease
-         version                       :version
-         entry-term                    :term
-         entry-leader-last-applied-lsn :leader-last-applied-lsn}
-        (lease-entry state db-identity)
-        observed-version (long (or observed-version 0))
-        current-version  (long version)]
-    (cond
-      skew-result
-      {:state  state
-       :result (assoc skew-result
-                      :authority-now-ms authority-now-ms
-                      :lease lease
-                      :version current-version)}
-
-      (not= observed-version current-version)
-      {:state  state
-       :result {:ok?              false
-                :reason           :cas-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
-
-      (and (some? observed-lease)
-           (not= observed-lease lease))
-      {:state  state
-       :result {:ok?              false
-                :reason           :observed-lease-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
-
-      (and lease
-           (not= db-identity (:db-identity lease)))
-      {:state  state
-       :result {:ok?              false
-                :reason           :db-identity-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
-
-      (and lease
-           (not (lease/lease-expired? lease effective-now-ms)))
-      {:state  state
-       :result {:ok?              false
-                :reason           :lease-not-expired
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
-
-      (< (long (or leader-last-applied-lsn 0))
-         (long entry-leader-last-applied-lsn))
-      {:state  state
-       :result {:ok?              false
-                :reason           :leader-last-applied-lsn-regressed
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version
-                :leader-last-applied-lsn
-                (long (or leader-last-applied-lsn 0))
-                :authority-leader-last-applied-lsn
-                (long entry-leader-last-applied-lsn)}}
-
-      :else
-      (let [observed    (or observed-lease lease)
-            new-term    (u/long-inc
-                          (long (max (long (lease/observed-term observed))
-                                     (long entry-term))))
-            new-lsn     (long (or leader-last-applied-lsn 0))
-            new-lease   (lease/new-lease-record
-                          {:db-identity             db-identity
-                           :leader-node-id          leader-node-id
-                           :leader-endpoint         leader-endpoint
-                           :term                    new-term
-                           :lease-renew-ms          lease-renew-ms
-                           :lease-timeout-ms        lease-timeout-ms
-                           :now-ms                  effective-now-ms
-                           :leader-last-applied-lsn new-lsn})
-            new-version (inc current-version)]
-        {:state  (assoc-in state [:leases db-identity]
-                           (lease-entry-record new-lease
-                                               new-version
-                                               new-term
-                                               new-lsn))
-         :result {:ok?              true
-                  :lease            new-lease
-                  :version          new-version
-                  :term             new-term
-                  :authority-now-ms authority-now-ms}}))))
-
-(defn- monotonic-leader-last-applied-lsn
-  [entry leader-last-applied-lsn]
-  (long (max 0
-             (long (or (:leader-last-applied-lsn entry) 0))
-             (long (or leader-last-applied-lsn 0)))))
-
-(defn apply-renew-transition
-  [state {:keys [db-identity leader-node-id leader-endpoint
-                 term lease-renew-ms lease-timeout-ms
-                 leader-last-applied-lsn now-ms]
-          :as   req}
-   authority-now-ms
-   clock-skew-budget-ms]
-  (validate-renew-request! req)
-  (let [authority-now-ms (require-authority-now-ms authority-now-ms)
-        skew-result      (authority-clock-skew-result
-                           now-ms authority-now-ms clock-skew-budget-ms)
-        effective-now-ms authority-now-ms
         {:keys [lease version] :as entry}
         (lease-entry state db-identity)
-        current-version  (long version)]
-    (cond
-      skew-result
-      {:state  state
-       :result (assoc skew-result
-                      :authority-now-ms authority-now-ms
-                      :lease lease
-                      :version current-version)}
+        reject (lease-rejector state entry authority-now-ms)]
+    (or
+      (clock-skew-rejection reject now-ms authority-now-ms clock-skew-budget-ms)
+      (cond
+        (not= (long (or observed-version 0)) (long version))
+        (reject :cas-mismatch)
 
-      (nil? lease)
-      {:state  state
-       :result {:ok?              false
-                :reason           :missing-lease
-                :authority-now-ms authority-now-ms
-                :version          current-version}}
+        (and (some? observed-lease)
+             (not= observed-lease lease))
+        (reject :observed-lease-mismatch)
 
-      (not= db-identity (:db-identity lease))
-      {:state  state
-       :result {:ok?              false
-                :reason           :db-identity-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
+        (db-identity-mismatch? lease db-identity)
+        (reject :db-identity-mismatch)
 
-      (lease/lease-expired? lease effective-now-ms)
-      {:state  state
-       :result {:ok?              false
-                :reason           :lease-expired
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
+        (not (lease/lease-expired? lease authority-now-ms))
+        (reject :lease-not-expired)
 
-      (not= leader-node-id (:leader-node-id lease))
-      {:state  state
-       :result {:ok?              false
-                :reason           :owner-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
+        :else
+        (let [lsn   (long (or leader-last-applied-lsn 0))
+              floor (long (:leader-last-applied-lsn entry))]
+          (if (< lsn floor)
+            (reject :leader-last-applied-lsn-regressed
+                    {:leader-last-applied-lsn           lsn
+                     :authority-leader-last-applied-lsn floor})
+            (grant-lease state req entry authority-now-ms
+                         (u/long-inc (long (:term entry))) lsn)))))))
 
-      (not= term (:term lease))
-      {:state  state
-       :result {:ok?              false
-                :reason           :term-mismatch
-                :authority-now-ms authority-now-ms
-                :lease            lease
-                :version          current-version}}
+(defn apply-renew-transition
+  [state {:keys [db-identity now-ms term leader-last-applied-lsn] :as req}
+   authority-now-ms clock-skew-budget-ms]
+  (validate-renew-request! req)
+  (let [authority-now-ms (require-authority-now-ms authority-now-ms)
+        {:keys [lease] :as entry}
+        (lease-entry state db-identity)
+        reject   (lease-rejector state entry authority-now-ms)
+        mismatch (ownership-error lease req)]
+    (or
+      (clock-skew-rejection reject now-ms authority-now-ms clock-skew-budget-ms)
+      (cond
+        (nil? lease) (reject :missing-lease)
 
-      :else
-      (let [leader-last-applied-lsn
-            (monotonic-leader-last-applied-lsn
-              entry
-              leader-last-applied-lsn)
-            new-lease   (lease/new-lease-record
-                          {:db-identity             db-identity
-                           :leader-node-id          leader-node-id
-                           :leader-endpoint         leader-endpoint
-                           :term                    term
-                           :lease-renew-ms          lease-renew-ms
-                           :lease-timeout-ms        lease-timeout-ms
-                           :now-ms                  effective-now-ms
-                           :leader-last-applied-lsn leader-last-applied-lsn})
-            new-version (inc current-version)]
-        {:state  (assoc-in state [:leases db-identity]
-                           (lease-entry-record new-lease
-                                               new-version
-                                               (max (long (:term entry))
-                                                    (long term))
-                                               leader-last-applied-lsn))
-         :result {:ok?              true
-                  :lease            new-lease
-                  :version          new-version
-                  :term             term
-                  :authority-now-ms authority-now-ms}}))))
+        (db-identity-mismatch? lease db-identity)
+        (reject :db-identity-mismatch)
+
+        (lease/lease-expired? lease authority-now-ms)
+        (reject :lease-expired)
+
+        mismatch (reject mismatch)
+
+        :else
+        (grant-lease state req entry authority-now-ms term
+                     (max (long (:leader-last-applied-lsn entry))
+                          (long (or leader-last-applied-lsn 0))))))))
 
 (defn apply-release-transition
-  [state {:keys [db-identity leader-node-id term] :as req}]
-  (validate-release-request! req)
-  (let [{:keys [lease version] :as entry} (lease-entry state db-identity)
-        current-version                   (long version)]
-    (cond
-      (nil? lease)
-      {:state state
-       :result {:ok? true
-                :released? false
-                :reason :missing-lease
-                :version current-version}}
+  ([state req] (apply-release-transition state req nil))
+  ([state {:keys [db-identity] :as req} authority-now-ms]
+   (validate-release-request! req)
+   ;; Older replicated releases have no timestamp. Never sample a peer's clock.
+   (let [authority-now-ms (some-> authority-now-ms require-authority-now-ms)
+         {:keys [lease version] :as entry}
+         (lease-entry state db-identity)
+         reject   (lease-rejector state entry authority-now-ms)
+         mismatch (ownership-error lease req)]
+     (cond
+       (nil? lease)
+       {:state  state
+        :result {:ok?              true
+                 :released?        false
+                 :reason           :missing-lease
+                 :authority-now-ms authority-now-ms
+                 :lease            nil
+                 :version          version}}
 
-      (not= db-identity (:db-identity lease))
-      {:state state
-       :result {:ok? false
-                :reason :db-identity-mismatch
-                :lease lease
-                :version current-version}}
+       (db-identity-mismatch? lease db-identity)
+       (reject :db-identity-mismatch)
 
-      (not= leader-node-id (:leader-node-id lease))
-      {:state state
-       :result {:ok? false
-                :reason :owner-mismatch
-                :lease lease
-                :version current-version}}
+       mismatch (reject mismatch)
 
-      (not= term (:term lease))
-      {:state state
-       :result {:ok? false
-                :reason :term-mismatch
-                :lease lease
-                :version current-version}}
-
-      :else
-      (let [new-version   (inc current-version)
-            retained-term (long (max (long (:term entry))
-                                     (long (lease/observed-term lease))
-                                     (long term)))
-            retained-lsn  (max (long (:leader-last-applied-lsn entry))
-                               (long (or (:leader-last-applied-lsn lease) 0)))]
-        {:state (assoc-in state [:leases db-identity]
-                          (lease-entry-record nil
-                                              new-version
-                                              retained-term
-                                              retained-lsn))
-         :result {:ok? true
-                  :released? true
-                  :lease nil
-                  :version new-version}}))))
+       :else
+       (let [version (inc (long version))
+             updated (assoc entry :lease nil :version version)]
+         {:state  (assoc-in state [:leases db-identity] updated)
+          :result {:ok?              true
+                   :released?        true
+                   :authority-now-ms authority-now-ms
+                   :lease            nil
+                   :version          version}})))))
 
 (defn- apply-init-membership-hash-transition
   [state membership-hash]
@@ -511,7 +388,7 @@
         state (:req cmd) authority-now-ms clock-skew-budget-ms))
     :release-lease
     (attach-state-snapshot-to-result
-      (apply-release-transition state (:req cmd)))
+      (apply-release-transition state (:req cmd) authority-now-ms))
     :init-membership-hash
     (apply-init-membership-hash-transition state (:membership-hash cmd))
     :update-membership-hash

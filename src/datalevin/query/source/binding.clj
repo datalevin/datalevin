@@ -14,7 +14,8 @@
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [fail!]])
+   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl QueryKey QueryKey$KeyMap]
    [java.io Closeable]
@@ -101,6 +102,22 @@
   (swap! state update :tokens conj token)
   token)
 
+(defmacro ^:private with-phase
+  [state ctl expected phase & body]
+  `(let [state# ~state]
+     (locking state#
+       (control/check-active! ~ctl)
+       (value/ensure! (= ~expected (:phase @state#)) ~phase)
+       ~@body)))
+
+(defmacro ^:private with-key-update
+  "Close on a failed update. Phase and index checks must precede the update."
+  [keys & body]
+  `(try
+     ~@body
+     (catch Throwable e#
+       (u/close-on-failure e# #(close-keys! ~keys)))))
+
 (defn add!
   "Associate one outer witness with its ordered required values. Preserve every
    witness, including duplicates; QueryKey equality determines key identity."
@@ -108,11 +125,8 @@
   (let [runtime (.-runtime keys)
         ctl     (:control runtime)
         state   (.-state keys)]
-    (locking state
-      (control/check-active! ctl)
-      (when-not (= :collecting (:phase @state))
-        (fail! :query-source/invalid :open))
-      (try
+    (with-phase state ctl :collecting :open
+      (with-key-update keys
         (let [requires (:requires @state)]
           (when-not (and (vector? values)
                          (= (count values) (count requires)))
@@ -154,8 +168,7 @@
                   (control/check-active! ctl)))
               (finally
                 (when-not @retained? (control/release! key-token))))))
-        nil
-        (catch Throwable e (.close keys) (throw e))))))
+        nil))))
 
 (defn- constraints!
   [constraints]
@@ -201,11 +214,8 @@
   (let [runtime (.-runtime keys)
         ctl     (:control runtime)
         state   (.-state keys)]
-    (locking state
-      (control/check-active! ctl)
-      (when-not (= :collecting (:phase @state))
-        (fail! :query-source/invalid :open))
-      (try
+    (with-phase state ctl :collecting :open
+      (with-key-update keys
         (let [metadata (rt/charge-metadata! runtime constraints :open)]
           (try (constraints! constraints)
                (finally (control/release! metadata))))
@@ -276,23 +286,24 @@
                     (when (seq batch) (finish! batch pending bytes))))))
             (swap! state assoc :phase :sealed)
             (count (:batches @state))
-            (finally (control/release! scratch))))
-        (catch Throwable e (.close keys) (throw e))))))
+            (finally (control/release! scratch))))))))
+
+(defn- sealed-batch!
+  [{:keys [batches]} index phase]
+  (value/ensure! (and (integer? index)
+                      (not (value/at-most? index -1))
+                      (value/at-most? index (dec (count batches))))
+                 phase)
+  (nth batches index))
 
 (defn batch-inputs
   "Borrow one admitted nonempty input vector until the collector closes. The
    cursor adapter must keep the collector alive through cursor close."
   [^Keys keys index]
-  (let [state (.-state keys)]
-    (locking state
-      (control/check-active! (:control (.-runtime keys)))
-      (when-not (and (= :sealed (:phase @state))
-                     (integer? index)
-                     (not (value/at-most? index -1))
-                     (value/at-most?
-                       index (dec (count (:batches @state)))))
-        (fail! :query-source/invalid :open))
-      (:bindings (nth (:batches @state) index)))))
+  (let [ctl   (:control (.-runtime keys))
+        state (.-state keys)]
+    (with-phase state ctl :sealed :open
+      (:bindings (sealed-batch! @state index :open)))))
 
 (defn consume!
   "Associate an already admitted cursor batch and synchronously fan each row
@@ -303,18 +314,11 @@
   [^Keys keys index columns rows binding-ids exhausted? emit!]
   (let [ctl   (:control (.-runtime keys))
         state (.-state keys)]
-    (locking state
-      (control/check-active! ctl)
-      (when-not (and (= :sealed (:phase @state))
-                     (integer? index)
-                     (not (value/at-most? index -1))
-                     (value/at-most?
-                       index (dec (count (:batches @state)))))
-        (fail! :query-source/invalid :batch))
-      (try
-        (let [batch    (nth (:batches @state) index)
-              requires (:requires @state)
-              check!   #(control/check-active! ctl)]
+    (with-phase state ctl :sealed :batch
+      (let [batch    (sealed-batch! @state index :batch)
+            requires (:requires @state)
+            check!   #(control/check-active! ctl)]
+        (with-key-update keys
           (when-not (and (#{:pending :reading} (:phase batch))
                          (vector? columns)
                          (vector? rows)
@@ -327,8 +331,7 @@
           (value/dependent-batch-charge-bytes
             columns rows binding-ids (fn [_] (check!)))
           ;; Validate the whole batch before delivering its first row.
-          ;; Membership
-          ;; is per open, so an ID from a different batch/access cannot match.
+          ;; Membership is per open. IDs from other batches cannot match.
           (doseq [[row id] (map vector rows binding-ids)]
             (check!)
             (let [entry (get (:entries batch) id)]
@@ -350,9 +353,8 @@
             (when-not (= :sealed (:phase @state))
               (fail! :query-source/invalid :batch)))
           (swap! state assoc-in [:batches index :phase]
-                 (if exhausted? :complete :reading)))
-        nil
-        (catch Throwable e (.close keys) (throw e))))))
+                 (if exhausted? :complete :reading))
+          nil)))))
 
 (defn complete?
   "True only after every admitted input batch was successfully exhausted."

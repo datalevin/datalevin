@@ -489,25 +489,53 @@
   [^Path from ^Path to]
   (atomic-move-or-fallback! from to {:replace-existing? true :fallback? false}))
 
+(defn- file-step! [site]
+  (when-let [observe *acquisition-observer*] (observe :before site nil)))
+
+(defn- with-file-resource
+  "File replacement owns both resources even on success. Preserve the
+  original I/O failure if closing a channel or deleting a temp file fails."
+  [site acquire! close! f]
+  (file-step! site)
+  (let [observe  *acquisition-observer*
+        resource (acquire!)
+        release! (fn []
+                   (close! resource)
+                   (when observe (observe :released site resource)))
+        result   (try
+                   (when observe (observe :acquired site resource))
+                   (f resource)
+                   (catch Throwable t (close-on-failure t release!)))]
+    (release!)
+    result))
+
 (defn durably-replace-file!
   "Force the new file before atomic replacement and sync the containing
   directory."
   ([target data] (durably-replace-file! target data atomic-replace-path!))
   ([target ^bytes data move!]
-   (let [^Path target
-         (.toPath (.getAbsoluteFile ^File (io/file target)))
-         tmp (Files/createTempFile (.getParent target) "datalevin-" ".tmp"
-                                   (make-array FileAttribute 0))]
-     (try
-       (with-open [^FileChannel ch (FileChannel/open tmp
-                                    (into-array OpenOption
-                                                [StandardOpenOption/WRITE]))]
-         (let [buffer (ByteBuffer/wrap data)]
-           (while (.hasRemaining buffer) (.write ch buffer)))
-         (.force ch true))
-       (move! tmp target)
-       (force-parent-directory! (str target))
-       (finally (Files/deleteIfExists tmp))))))
+   (let [^Path target (.toPath (.getAbsoluteFile ^File (io/file target)))]
+     (with-file-resource
+       :file/temp
+       #(Files/createTempFile (.getParent target) "datalevin-" ".tmp"
+                              (make-array FileAttribute 0))
+       #(Files/deleteIfExists ^Path %)
+       (fn [^Path tmp]
+         (with-file-resource
+           :file/channel
+           #(FileChannel/open tmp (into-array OpenOption
+                                              [StandardOpenOption/WRITE]))
+           #(.close ^FileChannel %)
+           (fn [^FileChannel ch]
+             (file-step! :file/write)
+             (let [buffer (ByteBuffer/wrap data)]
+               (while (.hasRemaining buffer) (.write ch buffer)))
+             (file-step! :file/force)
+             (.force ch true)))
+         (file-step! :file/move)
+         (move! tmp target)
+         (file-step! :file/sync)
+         (force-parent-directory! (str target)))))))
 
 (defn graal? [] (System/getProperty "org.graalvm.nativeimage.kind"))
 

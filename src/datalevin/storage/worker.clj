@@ -93,62 +93,49 @@
   [store job]
   (transact-kv (store-lmdb store) [(si/job-tx job)]))
 
+(defn- vector-mutation
+  "Prepare the vector before taking the writer lock. Only mutate the index
+  once the worker has rechecked its claim."
+  [index {:job/keys [op ref type] :as job} vector-for]
+  (case op
+    :add
+    (let [vec-data (vector-for job)]
+      (fn []
+        (remove-vec index ref)
+        (add-vec index ref vec-data)))
+
+    :delete
+    (fn [] (remove-vec index ref))
+
+    (raise (str "Unsupported " (name type) " secondary index op")
+           {:op op :job job})))
+
+(defn- embedding-job-vector
+  [store job]
+  (let [domain     (:job/domain job)
+        provider   (or (embedding-provider store domain)
+                       (raise "Embedding provider is not initialized"
+                              {:domain domain :job job}))
+        dimensions (:dimensions (embedding-domain-config store domain))
+        item       (embedding-job-item job)
+        vectors    (emb/embedding provider [item] nil)]
+    (ensure-embedding-vector! domain dimensions (first vectors))))
+
 (defn- embedding-job-application
   [store job]
   (let [domain (:job/domain job)
-        ref    (:job/ref job)
         index  (or (embedding-index-by-domain store domain)
                    (raise "Embedding index is not initialized"
-                            {:domain domain
-                             :job job}))]
-    (case (:job/op job)
-      :add
-      (let [provider   (or (embedding-provider store domain)
-                           (raise "Embedding provider is not initialized"
-                                    {:domain domain
-                                     :job job}))
-            dimensions (get-in (embedding-domain-config store domain)
-                               [:dimensions])
-            vec-data   (ensure-embedding-vector!
-                        domain
-                        dimensions
-                        (first (emb/embedding provider
-                                              [(embedding-job-item job)]
-                                              nil)))]
-        (fn []
-          (remove-vec index ref)
-          (add-vec index ref vec-data)))
-
-      :delete
-      (fn []
-        (remove-vec index ref))
-
-      (raise "Unsupported embedding secondary index op"
-               {:op (:job/op job)
-                :job job}))))
+                          {:domain domain :job job}))]
+    (vector-mutation index job #(embedding-job-vector store %))))
 
 (defn- vector-job-application
   [store job]
   (let [domain (:job/domain job)
-        ref    (:job/ref job)
         index  (or ((vector-index-lookup store) domain)
                    (raise "Vector index is not initialized"
-                            {:domain domain
-                             :job job}))]
-    (case (:job/op job)
-      :add
-      (let [vec-data (:job/value job)]
-        (fn []
-          (remove-vec index ref)
-          (add-vec index ref vec-data)))
-
-      :delete
-      (fn []
-        (remove-vec index ref))
-
-      (raise "Unsupported vector secondary index op"
-               {:op (:job/op job)
-                :job job}))))
+                          {:domain domain :job job}))]
+    (vector-mutation index job :job/value)))
 
 (defn- fulltext-job-application
   [store job]

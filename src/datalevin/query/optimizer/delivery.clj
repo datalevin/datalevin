@@ -142,7 +142,7 @@
         bound    (reduce
                    (fn [bound {:keys [source component]}]
                      (let [stages (get-in plan [source component])
-                           step   (peek (:steps (last stages)))]
+                           step   (last (:steps (last stages)))]
                        (into bound (map cols/column-var) (:cols step))))
                    inputs schedule)]
     (rows

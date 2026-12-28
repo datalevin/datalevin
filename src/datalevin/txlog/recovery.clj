@@ -143,16 +143,28 @@
      :old-current-lsn old-current-lsn
      :old-previous-lsn old-previous-lsn}))
 
-(defn- replica-entry-lsn
-  [replica-state replica-id]
-  (let [old         (get replica-state replica-id)
-        old-lsn-raw (if (map? old)
-                      (or (:applied-lsn old)
-                          (:ack-lsn old)
-                          (:lsn old)
-                          (:floor-lsn old))
-                      old)]
-    (parse-optional-floor-lsn old-lsn-raw [:replica replica-id :lsn])))
+(def ^:private replica-fields
+  {:kind         :replica
+   :id-key       :replica-id
+   :lsn-key      :lsn
+   :entry-lsn    #(or (:applied-lsn %) (:ack-lsn %) (:lsn %) (:floor-lsn %))
+   :time-key     :updated-ms
+   :entry-time   #(or (:updated-ms %) (:heartbeat-ms %))
+   :inactive-key :stale?})
+
+(def ^:private backup-pin-fields
+  {:kind         :backup-pin
+   :id-key       :pin-id
+   :lsn-key      :floor-lsn
+   :entry-lsn    #(or (:floor-lsn %) (:lsn %))
+   :time-key     :expires-ms
+   :entry-time   :expires-ms
+   :inactive-key :expired?})
+
+(defn- entry-floor-lsn
+  [{:keys [kind lsn-key entry-lsn]} id entry]
+  (parse-optional-floor-lsn (if (map? entry) (entry-lsn entry) entry)
+                            [kind id lsn-key]))
 
 (defn replica-floor-update-plan
   [replica-id applied-lsn now-ms entries entries-k]
@@ -160,7 +172,8 @@
         lsn        (parse-floor-lsn applied-lsn [:replica replica-id :lsn])
         now-ms     (long now-ms)
         m0         (parse-floor-provider-map entries entries-k)
-        old-lsn    (replica-entry-lsn m0 replica-id)]
+        old-lsn
+        (entry-floor-lsn replica-fields replica-id (get m0 replica-id))]
     (when (and (some? old-lsn)
                (< (long lsn) (long old-lsn)))
       (raise "Replica floor LSN cannot move backward"
@@ -287,109 +300,66 @@
       {:floor-lsn no-floor-lsn
        :source :none})))
 
+(defn- with-legacy-floor
+  [report active legacy-floor-raw legacy-floor-k]
+  (let [computed (min-floor-lsn (map :floor-lsn active))
+        legacy   (parse-floor-lsn legacy-floor-raw legacy-floor-k)]
+    (assoc report
+           :computed-floor-lsn computed
+           :legacy-floor-lsn legacy
+           :floor-lsn (min (long computed) (long legacy)))))
+
 (defn vector-floor-state
   [meta-by-domain configured-domains legacy-floor-raw legacy-floor-k]
-  (let [meta-by-domain (or meta-by-domain {})
-        domains        (into (set (keys meta-by-domain))
-                             (or configured-domains #{}))
-        domain-floors  (into {}
-                             (map (fn [domain]
-                                    [domain
-                                     (vector-domain-floor-state
-                                      domain (get meta-by-domain domain {}))]))
-                             domains)
-        computed-floor (min-floor-lsn (map (comp :floor-lsn val)
-                                           domain-floors))
-        legacy-floor   (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn      (min (long computed-floor) (long legacy-floor))]
-    {:floor-lsn floor-lsn
-     :computed-floor-lsn computed-floor
-     :legacy-floor-lsn legacy-floor
-     :domain-count (count domains)
-     :domains domain-floors}))
+  (let [domains (into (set (keys meta-by-domain)) configured-domains)
+        floors  (into {}
+                      (map (fn [domain]
+                             [domain (vector-domain-floor-state
+                                       domain (get meta-by-domain domain))]))
+                      domains)]
+    (with-legacy-floor {:domain-count (count domains) :domains floors}
+                       (vals floors) legacy-floor-raw legacy-floor-k)))
+
+(defn- leased-floors
+  "Keep inactive entries in the report, but exclude them from the floor.
+  Entries without timestamps remain active."
+  [entries {:keys [kind id-key time-key entry-time inactive-key] :as fields}
+   inactive?]
+  (let [parsed
+        (keep (fn [[id entry]]
+                (when-some [lsn (entry-floor-lsn fields id entry)]
+                  (let [timestamp (when (map? entry)
+                                    (parse-non-negative-long
+                                      (entry-time entry) [kind id time-key]))]
+                    {id-key       id
+                     :floor-lsn   lsn
+                     time-key     timestamp
+                     inactive-key (and (some? timestamp)
+                                       (inactive? timestamp))})))
+              (when (map? entries) entries))]
+    [parsed (filterv (complement inactive-key) parsed)]))
 
 (defn replica-floor-state
   [entries ttl-ms now-ms legacy-floor-raw legacy-floor-k]
-  (let [ttl-ms       (long ttl-ms)
-        entries      (if (map? entries) entries {})
-        parsed       (->> entries
-                          (keep
-                           (fn [[replica-id state]]
-                             (let [lsn-raw (if (map? state)
-                                             (or (:applied-lsn state)
-                                                 (:ack-lsn state)
-                                                 (:lsn state)
-                                                 (:floor-lsn state))
-                                             state)]
-                               (when (some? lsn-raw)
-                                 (let [lsn        (parse-floor-lsn
-                                                   lsn-raw
-                                                   [:replica replica-id :lsn])
-                                       updated-ms (when (map? state)
-                                                    (parse-non-negative-long
-                                                     (or (:updated-ms state)
-                                                         (:heartbeat-ms state))
-                                                     [:replica replica-id
-                                                      :updated-ms]))
-                                       stale?     (and (some? updated-ms)
-                                                       (pos? ttl-ms)
-                                                       (> (- (long now-ms)
-                                                             (long updated-ms))
-                                                          ttl-ms))]
-                                   {:replica-id replica-id
-                                    :floor-lsn lsn
-                                    :updated-ms updated-ms
-                                    :stale? stale?}))))))
-        active       (->> parsed (remove :stale?) vec)
-        computed-floor
-        (min-floor-lsn (map :floor-lsn active))
-        legacy-floor (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn    (min (long computed-floor) (long legacy-floor))]
-    {:floor-lsn floor-lsn
-     :computed-floor-lsn computed-floor
-     :legacy-floor-lsn legacy-floor
-     :ttl-ms ttl-ms
-     :active-count (count active)
-     :stale-count (- (count parsed) (count active))
-     :replicas parsed}))
+  (let [ttl-ms (long ttl-ms)
+        [replicas active]
+        (leased-floors entries replica-fields
+                       #(and (pos? ttl-ms)
+                             (> (- (long now-ms) (long %)) ttl-ms)))]
+    (with-legacy-floor {:ttl-ms       ttl-ms
+                        :active-count (count active)
+                        :stale-count  (- (count replicas) (count active))
+                        :replicas     replicas}
+                       active legacy-floor-raw legacy-floor-k)))
 
 (defn backup-pin-floor-state
   [entries now-ms legacy-floor-raw legacy-floor-k]
-  (let [entries        (if (map? entries) entries {})
-        parsed         (->> entries
-                            (keep
-                             (fn [[pin-id state]]
-                               (let [lsn-raw (if (map? state)
-                                               (or (:floor-lsn state)
-                                                   (:lsn state))
-                                               state)]
-                                 (when (some? lsn-raw)
-                                   (let [floor-lsn  (parse-floor-lsn
-                                                     lsn-raw
-                                                     [:backup-pin pin-id
-                                                      :floor-lsn])
-                                         expires-ms (when (map? state)
-                                                      (parse-non-negative-long
-                                                       (:expires-ms state)
-                                                       [:backup-pin pin-id
-                                                        :expires-ms]))
-                                         expired?   (and (some? expires-ms)
-                                                         (< (long expires-ms)
-                                                            (long now-ms)))]
-                                     {:pin-id pin-id
-                                      :floor-lsn floor-lsn
-                                      :expires-ms expires-ms
-                                      :expired? expired?}))))))
-        active         (->> parsed (remove :expired?) vec)
-        computed-floor (min-floor-lsn (map :floor-lsn active))
-        legacy-floor   (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn      (min (long computed-floor) (long legacy-floor))]
-    {:floor-lsn floor-lsn
-     :computed-floor-lsn computed-floor
-     :legacy-floor-lsn legacy-floor
-     :active-count (count active)
-     :expired-count (- (count parsed) (count active))
-     :pins parsed}))
+  (let [[pins active] (leased-floors entries backup-pin-fields
+                                     #(< (long %) (long now-ms)))]
+    (with-legacy-floor {:active-count  (count active)
+                        :expired-count (- (count pins) (count active))
+                        :pins          pins}
+                       active legacy-floor-raw legacy-floor-k)))
 
 (defn annotate-gc-segments
   [segments active-segment-id newest-segment-id retention-ms

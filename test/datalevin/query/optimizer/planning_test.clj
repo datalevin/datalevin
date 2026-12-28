@@ -54,14 +54,13 @@
           expected (reference/q query facts)
           baseline (binding [build/*remaining-work* nil]
                      (plan query database))]
-      (doseq [policy [:bound :beam :layer]]
-        (binding [pc/*plan-cache* (LRUCache. 16)
-                  build/*remaining-work* policy]
-          (let [report (plan query database)]
-            (is (invariants/check-plan! query [] schema report))
-            (is (= (:clause-schedule baseline) (:clause-schedule report)))
-            (is (empty? (select-keys (decisions report) [:beam :subset])))
-            (is (= expected (d/q query database)))))))))
+      (binding [pc/*plan-cache* (LRUCache. 16)
+                build/*remaining-work* :beam]
+        (let [report (plan query database)]
+          (is (invariants/check-plan! query [] schema report))
+          (is (= (:clause-schedule baseline) (:clause-schedule report)))
+          (is (nil? (:beam (decisions report))))
+          (is (= expected (d/q query database))))))))
 
 (deftest stop-before-sampling-the-other-root
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]

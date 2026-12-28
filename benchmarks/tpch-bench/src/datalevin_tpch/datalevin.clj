@@ -5,6 +5,7 @@
    [datalevin.core :as d]
    [datalevin.query :as query]
    [datalevin.query.cache :as cache]
+   [datalevin.query.explain :as qe]
    [datalevin.query.plan :as plan]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u]
@@ -222,9 +223,9 @@
          (let [explanation (volatile! {})
                ;; Explain's :result can precede ORDER BY/LIMIT. Retain the
                ;; actual return value while collecting the same phase timings.
-               result      (binding [plan/*explain*              explanation
-                                     plan/*intermediate-counts?* false
-                                     plan/*start-time*           t0]
+               result      (binding [qe/*explain*              explanation
+                                     qe/*intermediate-counts?* false
+                                     plan/*start-time*         t0]
                              (d/q query db))
                res         @explanation
                rows        (result-rows result)

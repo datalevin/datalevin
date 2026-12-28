@@ -44,29 +44,6 @@
 (defn planning-cost ^double [^long patterns]
   (* (double *planning-per-pattern*) patterns))
 
-(def ^:dynamic *planning-per-target*
-  "Provisional cost of estimating one unmet target for one prefix.
-  JOB measured about 570 ns at 241 ns per work unit."
-  2.5)
-
-(defn estimate-price
-  ^double [^long targets ^long prefixes]
-  (* (double *planning-per-target*) targets prefixes))
-
-(defn estimate?
-  "Buy the detailed suffix comparison only if its projected savings
-  exceed the cost of pricing all participating prefixes."
-  [operation ^double savings ^long targets ^long prefixes]
-  (let [price (estimate-price targets prefixes)
-        buy?  (and (pos? targets)
-                   (> savings price))]
-    (when (:decisions allowance/*account*)
-      (allowance/record-choice!
-        operation (if buy? :estimate :skip)
-        {:kind :skip :cost (max 0.0 savings)}
-        {:kind :estimate :cost price}))
-    buy?))
-
 (defn explore?
   "Even a free replacement can save at most the incumbent's remaining
   work. Compare it with acquiring evidence and planning the next alternative.

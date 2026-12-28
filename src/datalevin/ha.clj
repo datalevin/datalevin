@@ -486,7 +486,8 @@
    :ha-authority-read-ok?
    :ha-authority-read-error])
 
-(def ^:private ha-clock-skew-clear-keys
+(def ha-clock-skew-state-keys
+  "Clock checks published independently of lease versions and cleared on stop."
   [:ha-clock-skew-paused?
    :ha-clock-skew-refresh-future
    :ha-clock-skew-refresh-pending?
@@ -560,7 +561,7 @@
     [store/ha-local-watermark-snapshot-key]
     ha-runtime-config-clear-keys
     ha-authority-observation-clear-keys
-    ha-clock-skew-clear-keys
+    ha-clock-skew-state-keys
     ha-leader-state-clear-keys
     ha-follower-state-keys
     ha-promotion-state-clear-keys

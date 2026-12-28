@@ -171,75 +171,43 @@
                    (get expected-state running-key))
        (same-ha-runtime-context? current-state expected-state)))
 
-(defn merge-ha-follower-local-side-effect-patch
-  [current-state expected-state patch]
+(defn- merge-if-current
+  "Ignore results from a replaced loop or HA runtime."
+  [running-key current expected patch]
   (if (and patch
-           (same-ha-runtime-state?
-            current-state
-            expected-state
-            :ha-follower-loop-running?))
-    (apply-state-patch current-state patch)
-    current-state))
+           (same-ha-runtime-state? current expected running-key))
+    (apply-state-patch current patch)
+    current))
+
+(defn merge-ha-follower-local-side-effect-patch
+  [current expected patch]
+  (merge-if-current :ha-follower-loop-running? current expected patch))
 
 (defn merge-ha-follower-side-effect-patch
-  [current-state expected-state local-patch patch]
-  (let [merged-state
-        ;; `local-patch` never carries `:ha-role`, but merge it first so the
-        ;; follower side-effect guard reads from the actual post-local-patch
-        ;; state rather than the original input binding.
-        (merge-ha-follower-local-side-effect-patch
-         current-state
-         expected-state
-         local-patch)]
-    (if (and patch
-             (= :follower (:ha-role merged-state))
-             (= :follower (:ha-role expected-state))
-             (same-ha-runtime-state?
-              merged-state
-              expected-state
-              :ha-follower-loop-running?))
-      (apply-state-patch merged-state patch)
-      merged-state)))
+  [current expected local-patch patch]
+  ;; Publish local store changes even if the node has since changed roles.
+  (let [merged (merge-ha-follower-local-side-effect-patch
+                 current expected local-patch)]
+    (if (and (= :follower (:ha-role merged))
+             (= :follower (:ha-role expected)))
+      (merge-if-current :ha-follower-loop-running? merged expected patch)
+      merged)))
 
 (defn merge-ha-renew-state-patch
-  [current-state expected-state patch]
-  (if (and patch
-           (same-ha-runtime-state?
-            current-state
-            expected-state
-            :ha-renew-loop-running?))
-    ;; A shared renewal can finish before another publication, yet its periodic
-    ;; caller may merge later. Never roll back newer lease proof or leadership.
-    ;; Clock checks are independent and must still be allowed to pause writes.
-    (apply-state-patch
-      current-state
-      (if (older-authority-version?
-            (get patch :ha-authority-version
-                 (:ha-authority-version expected-state))
-            (:ha-authority-version current-state))
-        (select-keys patch [:ha-clock-skew-paused? :ha-clock-skew-refresh-future
-                            :ha-clock-skew-refresh-pending?
-                            :ha-clock-skew-last-check-ms
-                            :ha-clock-skew-last-observed-ms
-                            :ha-clock-skew-last-result])
-        patch))
-    current-state))
+  [current expected patch]
+  ;; A late renewal must preserve newer lease proof and leadership.
+  ;; Independent clock checks must still be able to pause writes.
+  (let [version (get patch :ha-authority-version
+                     (:ha-authority-version expected))]
+    (merge-if-current
+      :ha-renew-loop-running? current expected
+      (if (older-authority-version? version (:ha-authority-version current))
+        (select-keys patch dha/ha-clock-skew-state-keys)
+        patch))))
 
 (defn merge-ha-renew-promotion-state-patch
-  [current-state expected-state patch]
-  (if (and patch
-           ;; Promotion fallback must not let a stale renew loop publish a
-           ;; leader transition after the renew loop has been restarted.
-           (same-ha-runtime-state?
-            current-state
-            expected-state
-            :ha-renew-loop-running?))
-    (apply-state-patch current-state patch)
-    current-state))
-
-(defn consensus-ha-opts
-  [store]
-  (dha/consensus-ha-opts store))
+  [current expected patch]
+  (merge-if-current :ha-renew-loop-running? current expected patch))
 
 (def ha-runtime-option-keys
   (into [:ha-mode

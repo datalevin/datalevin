@@ -622,10 +622,8 @@
     :txlog-pin-backup-floor!
     :txlog-unpin-backup-floor!})
 
-(def consensus-ha-opts sha/consensus-ha-opts)
-
 (def ^:dynamic *consensus-ha-opts-fn*
-  consensus-ha-opts)
+  dha/consensus-ha-opts)
 
 (def ^:dynamic *ha-renew-step-fn*
   dha/ha-renew-step)

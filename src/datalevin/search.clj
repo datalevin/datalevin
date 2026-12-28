@@ -877,45 +877,54 @@
         (open-dbi lmdb dbi {:key-size key-size})))))
 
 (defn- init-terms
-  ([lmdb terms-dbi]
-   (init-terms lmdb terms-dbi (sp/new-spillable-map) (TermDictionary.)))
-  ([lmdb terms-dbi ^SpillableMap terms ^TermDictionary dictionary]
-   (let [max-id (volatile! 0)
-         load   (fn [kv]
-                  (let [term (b/read-buffer (l/k kv) :string)
-                        id   (b/read-buffer (l/v kv) :int)]
-                    (when (< ^int @max-id ^int id) (vreset! max-id id))
-                    (.put terms id term)
-                    (.put dictionary term id)))]
-     (visit lmdb terms-dbi load [:all-back])
-     [@max-id terms dictionary])))
+  [lmdb terms-dbi ^SpillableMap terms ^TermDictionary dictionary]
+  (let [max-id (volatile! 0)
+        load   (fn [kv]
+                 (let [term (b/read-buffer (l/k kv) :string)
+                       id   (b/read-buffer (l/v kv) :int)]
+                   (when (< ^int @max-id ^int id) (vreset! max-id id))
+                   (.put terms id term)
+                   (.put dictionary term id)))]
+    (visit lmdb terms-dbi load [:all-back])
+    @max-id))
 
 (defn- init-docs
-  ([lmdb docs-dbi]
-   (init-docs lmdb docs-dbi (IntShortHashMap.) (sp/new-spillable-map)))
-  ([lmdb docs-dbi ^IntShortHashMap norms ^SpillableMap docs]
-   (let [max-id (volatile! 0)
-         load   (fn [kv]
-                  (let [ref  (b/read-buffer (l/k kv) :data)
-                        vb   (l/v kv)
-                        id   (b/read-buffer vb :int)
-                        norm (b/read-buffer vb :short)]
-                    (when (< ^int @max-id ^int id) (vreset! max-id id))
-                    (.put docs id ref)
-                    (.put norms id norm)))]
-     (visit lmdb docs-dbi load [:all-back])
-     [@max-id norms docs])))
+  [lmdb docs-dbi ^IntShortHashMap norms ^SpillableMap docs]
+  (let [max-id (volatile! 0)
+        load   (fn [kv]
+                 (let [ref  (b/read-buffer (l/k kv) :data)
+                       vb   (l/v kv)
+                       id   (b/read-buffer vb :int)
+                       norm (b/read-buffer vb :short)]
+                   (when (< ^int @max-id ^int id) (vreset! max-id id))
+                   (.put docs id ref)
+                   (.put norms id norm)))]
+    (visit lmdb docs-dbi load [:all-back])
+    @max-id))
 
 (defn- load-engine
   [lmdb analyzer query-analyzer terms-dbi docs-dbi positions-dbi rawtext-dbi
    index-position? include-text? sync? search-opts]
-  (let [[max-doc norms docs]        (init-docs lmdb docs-dbi)
-        [max-term terms dictionary] (init-terms lmdb terms-dbi)]
-    (->SearchEngine lmdb analyzer query-analyzer
-                    terms-dbi docs-dbi positions-dbi rawtext-dbi
-                    terms dictionary docs norms (LRUCache. 10000)
-                    (AtomicInteger. max-doc) (AtomicInteger. max-term)
-                    index-position? include-text? sync? search-opts)))
+  ;; Both maps may own temporary stores before the engine is published.
+  (u/with-acquired
+    (fn [own!]
+      (let [clear!     (fn [^SpillableMap m] (.empty m))
+            docs       (own! :index/docs sp/new-spillable-map clear!)
+            norms      (IntShortHashMap.)
+            max-doc    (own! :index/read-docs
+                             #(init-docs lmdb docs-dbi norms docs) nil)
+            terms      (own! :index/terms sp/new-spillable-map clear!)
+            dictionary (TermDictionary.)
+            max-term   (own! :index/read-terms
+                             #(init-terms lmdb terms-dbi terms dictionary) nil)]
+        (own! :index/build
+              #(->SearchEngine lmdb analyzer query-analyzer
+                               terms-dbi docs-dbi positions-dbi rawtext-dbi
+                               terms dictionary docs norms (LRUCache. 10000)
+                               (AtomicInteger. (int max-doc))
+                               (AtomicInteger. (int max-term))
+                               index-position? include-text? sync? search-opts)
+              nil)))))
 
 (defn- search*
   [^SearchEngine engine query opts]
@@ -1023,10 +1032,10 @@
     (.clear ^TermDictionary (.-dictionary engine))
     (.clear ^IntShortHashMap (.-norms engine))
     (invalidate-cache! engine)
-    (let [[max-doc]  (init-docs committed-db (.-docs-dbi engine)
-                               (.-norms engine) (.-docs engine))
-          [max-term] (init-terms committed-db (.-terms-dbi engine)
-                                (.-terms engine) (.-dictionary engine))]
+    (let [max-doc  (init-docs committed-db (.-docs-dbi engine)
+                             (.-norms engine) (.-docs engine))
+          max-term (init-terms committed-db (.-terms-dbi engine)
+                              (.-terms engine) (.-dictionary engine))]
       (.set ^AtomicInteger (.-max-doc engine) (int max-doc))
       (.set ^AtomicInteger (.-max-term engine) (int max-term)))))
 

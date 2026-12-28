@@ -144,18 +144,23 @@
                                   (aget tuple out-idx))))))
     adjacency))
 
+(defn- cached!
+  "Build a missing entry once under the cache lock. A cached nil is a hit."
+  [cache k build]
+  (if-let [entry (find @cache k)]
+    (val entry)
+    (locking cache
+      (if-let [entry (find @cache k)]
+        (val entry)
+        (let [value (build)]
+          (swap! cache assoc k value)
+          value)))))
+
 (defn- cached-eav-adjacency
   [context ^DB db {:keys [attr bound-side]}]
   (if-let [cache (:linear-eav-cache context)]
-    (let [k [db attr bound-side]]
-      (if (contains? @cache k)
-        (get @cache k)
-        (locking cache
-          (if (contains? @cache k)
-            (get @cache k)
-            (let [adjacency (build-eav-adjacency db attr bound-side)]
-              (swap! cache assoc k adjacency)
-              adjacency)))))
+    (cached! cache [db attr bound-side]
+             #(build-eav-adjacency db attr bound-side))
     (build-eav-adjacency db attr bound-side)))
 
 (defn- cached-eav-adjacencies
@@ -250,16 +255,9 @@
   (when (and (:single-recursive-branch? context)
              (= 1 (count (:eav-plans plan)))
              (= (:current-rule context) (:call-rule plan)))
-    (let [cache (:linear-eav-keyed-seen-cache context)
-          k     [(:current-rule context) branch]]
-      (if (contains? @cache k)
-        (get @cache k)
-        (locking cache
-          (if (contains? @cache k)
-            (get @cache k)
-            (let [state (build-keyed-eav-seen plan eav-index)]
-              (swap! cache assoc k state)
-              state)))))))
+    (cached! (:linear-eav-keyed-seen-cache context)
+             [(:current-rule context) branch]
+             #(build-keyed-eav-seen plan eav-index))))
 
 (defn- add-fast-output-with-probe!
   [^FastList acc ^HashSet seen-set seen-lookup ^objects scratch

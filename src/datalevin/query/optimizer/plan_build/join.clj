@@ -626,39 +626,10 @@
                      0 rows)]
           (sampled-link-ratio (.size rows) hits 0.0 1.0))))))
 
-(defn- reference-filter-size
-  [db source link ^ConcurrentHashMap ratios build-cache base prev-plan
-   ledger side]
-  (let [steps (:steps base)
-        size  (estimate-scan-v-size (:size prev-plan) steps)
-        rows  (::filtered-keys base)]
-    (if (and rows
-             (or (source-posting-prefix? prev-plan source)
-                 (and (:result (first steps))
-                      (scalar-prefix? prev-plan source)))
-             (not-any? (plan-bindings prev-plan)
-                       (map first (::value-columns base))))
-      (let [attr     (:attr link)
-            k        [::reference-filter attr (:tgt link)]
-            fraction
-            (if-some [cached (.get ratios k)]
-              (acq/reused-fraction ledger attr :coverage cached)
-              (let [f (covered-reference-fraction
-                        db ratios build-cache attr (first steps) rows ledger
-                        side)]
-                (.put ratios k f)
-                f))]
-        ;; The fraction prices the initial restriction. Scalar lookups later
-        ;; in the target still contribute their own measured yield.
-        (if (pos? (long size))
-          (max 1 (estimate-round (* (double size) (double fraction))))
-          size))
-      size)))
-
 (defn- range-fraction
   [db ^ConcurrentHashMap ratios ledger init]
   (let [attr (:attr init)
-        k    [::range-fraction attr (:range init)]]
+        k    [::range-fraction attr (:val init) (:range init)]]
     (if-some [cached (.get ratios k)]
       (acq/reused-fraction ledger attr :range-fraction cached)
       (let [total (evidence/normalization-rows db ledger attr :range-fraction)
@@ -667,6 +638,52 @@
                     1.0)]
         (.put ratios k f)
         f))))
+
+(defn- projected-numeric-filter?
+  "A single scalar restriction followed by an unfiltered projection.
+  Other predicates can be correlated with the initial restriction."
+  [db init projection]
+  (and projection
+       (or (number? (:val init)) (seq (:range init)))
+       (:mcount init)
+       (not (:know-e? init))
+       (not (:pred init))
+       (not-any? (comp :pred second) (:attrs-v projection))
+       (let [props (get (db/-schema db) (:attr init))]
+         (and (#{:db.type/long :db.type/double} (:db/valueType props))
+              (not= :db.cardinality/many (:db/cardinality props))))))
+
+(defn- reference-filter-size
+  [db source link ^ConcurrentHashMap ratios build-cache base prev-plan
+   ledger side]
+  (let [steps (:steps base)
+        init  (first steps)
+        size  (estimate-scan-v-size (:size prev-plan) steps)
+        rows  (::filtered-keys base)
+        fraction
+        (when (and (pos? (long size))
+                   (or rows (projected-numeric-filter? db init (second steps)))
+                   (not-any? (plan-bindings prev-plan)
+                             (map first (::value-columns base))))
+          ;; Never replace unavailable producer-specific coverage with a
+          ;; global fraction for a different population.
+          (cond
+            (not rows) (range-fraction db ratios ledger init)
+            (or (source-posting-prefix? prev-plan source)
+                (and (:result init)
+                     (scalar-prefix? prev-plan source)))
+            (let [attr (:attr link)
+                  k    [::reference-filter attr (:tgt link)]]
+              (if-some [cached (.get ratios k)]
+                (acq/reused-fraction ledger attr :coverage cached)
+                (let [f (covered-reference-fraction
+                          db ratios build-cache attr init rows ledger side)]
+                  (.put ratios k f)
+                  f)))))]
+    ;; The projection yield and the initial restriction are separate.
+    (if fraction
+      (max 1 (estimate-round (* (double size) (double fraction))))
+      size)))
 
 (defn- scalar-string? [schema attr]
   (let [props (get schema attr)]

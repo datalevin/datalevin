@@ -27,7 +27,7 @@
     AbstractSet HashMap]
    [java.io DataInput DataOutput]
    [java.nio ByteBuffer]
-   [java.lang.ref Cleaner Cleaner$Cleanable]
+   [java.lang.ref Cleaner Cleaner$Cleanable Reference]
    [java.lang.management ManagementFactory]
    [javax.management NotificationEmitter NotificationListener Notification]
    [com.sun.management GarbageCollectionNotificationInfo]
@@ -122,6 +122,24 @@
                       referent
                       (spill-cleanup-action disk spill-dir))))
 
+(defn- open-spill!
+  [owner cleanable disk spill-dir root prefix key-size]
+  (u/with-acquired
+    (fn [own!]
+      (let [dir (str root prefix (UUID/randomUUID))
+            _   (own! :spill/directory #(u/file dir)
+                      #(when (u/file-exists %) (u/delete-files %)))
+            db  (own! :spill/store
+                      #(l/open-kv dir {:temp? true :spill? true})
+                      i/close-kv)]
+        (own! :spill/dbi #(i/open-dbi db c/tmp-dbi {:key-size key-size}) nil)
+        (own! :spill/cleaner
+              #(register-spill-cleanup! owner cleanable disk spill-dir) nil)
+        ;; Only a fully initialized store can accept the next write.
+        (vreset! spill-dir dir)
+        (vreset! disk db)
+        (Reference/reachabilityFence owner)))))
+
 (defn- clean-spill!
   [cleanable disk spill-dir]
   (if-let [^Cleaner$Cleanable c @cleanable]
@@ -186,12 +204,8 @@
 
   (spill [this]
     (when-not @disk
-      (let [dir (str spill-root "dtlv-spill-vec-" (UUID/randomUUID))
-            db  (l/open-kv dir {:temp? true :spill? true})]
-        (vreset! spill-dir dir)
-        (vreset! disk db)
-        (register-spill-cleanup! this cleanable disk spill-dir)
-        (i/open-dbi db c/tmp-dbi {:key-size Long/BYTES})))
+      (open-spill! this cleanable disk spill-dir spill-root
+                   "dtlv-spill-vec-" Long/BYTES))
     this)
 
   ISpillVectorAppend
@@ -479,22 +493,21 @@
   (reduce [_ rf] (reduce-spill-seq v rf no-reduce-init i true))
   (reduce [_ rf init] (reduce-spill-seq v rf init i true)))
 
+(defn- new-spillable
+  "Give each collection its own spill resources, codec bindings and counter."
+  [ctor memory {:keys [spill-threshold spill-root]
+                :or   {spill-threshold c/default-spill-threshold
+                       spill-root      c/default-spill-root}}]
+  (when (empty? @listeners) (memory-updater))
+  (ctor spill-threshold spill-root (volatile! nil) memory
+        (volatile! nil) (volatile! nil) (nv/spill-bindings) (volatile! 0) nil))
+
 (defn new-spillable-vector
   ([] (new-spillable-vector nil nil))
   ([vs] (new-spillable-vector vs nil))
-  ([vs {:keys [spill-threshold spill-root]
-        :or   {spill-threshold c/default-spill-threshold
-               spill-root      c/default-spill-root}}]
-   (when (empty? @listeners) (memory-updater))
-   (let [^SpillableVector svec (SpillableVector. spill-threshold
-                                                 spill-root
-                                                 (volatile! nil)
-                                                 (FastList. (count vs))
-                                                 (volatile! nil)
-                                                 (volatile! nil)
-                                                 (nv/spill-bindings)
-                                                 (volatile! 0)
-                                                 nil)]
+  ([vs opts]
+   (let [memory                (FastList. (count vs))
+         ^SpillableVector svec (new-spillable ->SpillableVector memory opts)]
      (when vs
        (let [write-scope (SpillWriteScope. (.-native-bindings svec) nil nil)]
          (doseq [v vs] (.appendItem svec v write-scope))))
@@ -598,12 +611,8 @@
 
   (spill [this]
     (when-not @disk
-      (let [dir (str spill-root "dtlv-spill-map-" (UUID/randomUUID))
-            db  (l/open-kv dir {:temp? true :spill? true})]
-        (vreset! spill-dir dir)
-        (vreset! disk db)
-        (register-spill-cleanup! this cleanable disk spill-dir)
-        (i/open-dbi db c/tmp-dbi {:key-size Integer/BYTES})))
+      (open-spill! this cleanable disk spill-dir spill-root
+                   "dtlv-spill-map-" Integer/BYTES))
     this)
 
   IPersistentMap
@@ -746,22 +755,20 @@
 
   (toString [this] (str (into {} this))))
 
+(defn- empty-spillable-map
+  ^SpillableMap [opts initial-capacity]
+  (let [memory (if (some? initial-capacity)
+                 (QueryKey$KeyMap.
+                   (int (min (long Integer/MAX_VALUE)
+                             (max 0 (long initial-capacity)))))
+                 (QueryKey$KeyMap.))]
+    (new-spillable ->SpillableMap memory opts)))
+
 (defn new-spillable-map
   ([] (new-spillable-map nil nil))
   ([m] (new-spillable-map m nil))
-  ([m {:keys [spill-threshold spill-root]
-       :or   {spill-threshold c/default-spill-threshold
-              spill-root      c/default-spill-root}}]
-   (when (empty? @listeners) (memory-updater))
-   (let [smap (SpillableMap. spill-threshold
-                             spill-root
-                             (volatile! nil)
-                             (QueryKey$KeyMap.)
-                             (volatile! nil)
-                             (volatile! nil)
-                             (nv/spill-bindings)
-                             (volatile! 0)
-                             nil)]
+  ([m opts]
+   (let [smap (empty-spillable-map opts nil)]
      (doseq [[k v] m] (.put smap k v))
      smap)))
 
@@ -862,24 +869,8 @@
 (defn new-spillable-set
   ([] (new-spillable-set nil nil))
   ([s] (new-spillable-set s nil))
-  ([s {:keys [spill-threshold spill-root initial-capacity]
-       :or   {spill-threshold c/default-spill-threshold
-              spill-root      c/default-spill-root}}]
-   (when (empty? @listeners) (memory-updater))
-   (let [impl (SpillableMap. spill-threshold
-                             spill-root
-                             (volatile! nil)
-                             (if (some? initial-capacity)
-                               (QueryKey$KeyMap.
-                                 (int
-                                   (min (long Integer/MAX_VALUE)
-                                        (max 0 (long initial-capacity)))))
-                               (QueryKey$KeyMap.))
-                             (volatile! nil)
-                             (volatile! nil)
-                             (nv/spill-bindings)
-                             (volatile! 0)
-                             nil)]
+  ([s opts]
+   (let [impl (empty-spillable-map opts (:initial-capacity opts))]
      (doseq [e s] (.put impl e c/slash))
      (SpillableSet. impl nil))))
 
