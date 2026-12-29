@@ -19,6 +19,12 @@
   Callers must isolate the plan cache."
   nil)
 
+(def ^:dynamic *join-search*
+  "Offline replay only, with *select-plan* and an isolated plan cache.
+  :final-offers includes priced extensions before the final prefix merge.
+  :all-orders preserves ordered prefixes in small components."
+  nil)
+
 (defn prefer
   "Offer a proven rewrite and its original implementation for replay.
   Only the selected implementation runs. A nil rival declines the rewrite."

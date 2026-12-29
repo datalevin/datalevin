@@ -53,9 +53,11 @@
               (plans (record-choice! decisions path key (count plans))))
             winner))]
     (binding [mc/*select-plan* select
+              mc/*join-search* (:join-search opts)
               pc/*plan-cache*  (LRUCache. 16)]
       (let [report (apply q/explain
-                          (assoc (dissoc opts :decision-key) :run? true)
+                          (assoc (dissoc opts :decision-key :join-search)
+                                 :run? true)
                           query database args)]
         (when (some nil? @decisions)
           (throw (ex-info "Plan replay missed a decision" {:path path})))
@@ -66,9 +68,14 @@
   and retained join orders, cheapest siblings first. Supply :max-plans to
   bound the number of executions or :decision-key to vary one decision
   while keeping other winners. The last report has :plans-truncated? true
-  only if the limit prevents visiting another known decision path."
-  [{:keys [max-plans] :as opts} query database args visit!]
-  {:pre [(or (nil? max-plans) (pos-int? max-plans))]}
+  only if the limit prevents visiting another known decision path.
+  :join-search defaults to retained orders. :final-offers also replays
+  priced final extensions of retained prefixes. :all-orders disables
+  subset and width pruning for at most eight nodes. Both keep the normal
+  edge implementations, eligibility rules and evidence policy."
+  [{:keys [max-plans join-search] :as opts} query database args visit!]
+  {:pre [(or (nil? max-plans) (pos-int? max-plans))
+         (or (nil? join-search) (#{:final-offers :all-orders} join-search))]}
   (db/with-read-view database
     (fn []
       (binding [q/*cache?*                  false

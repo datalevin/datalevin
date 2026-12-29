@@ -537,42 +537,41 @@
     (update context :rels collapse-rels new-rel)))
 
 (defn- not-join-prefix-plan
-  "Find a conservative decorrelation boundary for a not-join. The reusable
-  prefix must consist of connected indexed patterns, start from a strict
-  subset of the correlation variables, produce another correlation variable,
-  and leave a residual clause to evaluate after the outer keys are rejoined."
+  "Share a connected traversal across outer keys. Carry the outer inputs
+  needed by scalar comparisons until the traversal produces another join
+  variable. Rejoin the full keys before any remaining predicates."
   [vars clauses]
   (when (and (< 1 (count vars))
              (shape/eav-pattern? (first clauses)))
-    (let [var-set     (set vars)
-          first-vars  (shape/collect-vars (first clauses))
-          anchor-vars (into [] (filter first-vars) vars)
-          anchor-set  (set anchor-vars)]
-      (when (and (seq anchor-vars)
-                 (< (count anchor-vars) (count vars)))
-        (let [[prefix residual known]
-              (loop [known   anchor-set
-                     pending clauses
-                     prefix  []]
-                (if-let [clause (first pending)]
-                  (let [pattern-vars (shape/collect-vars clause)]
-                    (if (and (shape/eav-pattern? clause)
-                             (seq (set/intersection known pattern-vars)))
-                      (recur (into known pattern-vars)
-                             (next pending)
-                             (conj prefix clause))
-                      [prefix pending known]))
-                  [prefix nil known]))
-              produced (set/difference (set/intersection var-set known)
-                                       anchor-set)]
-          (when (and (< 1 (count prefix))
-                     (seq residual)
-                     (seq produced))
-            (mc/prefer :not-join-prefix
-                       {:anchor-vars anchor-vars
-                        :prefix     prefix
-                        :residual   residual}
-                       nil)))))))
+    (let [outer   (set vars)
+          initial (into #{} (filter outer) (first clauses))]
+      (when (and (seq initial)
+                 (< (count initial) (count vars)))
+        (loop [anchors initial
+               known   initial
+               prefix  []
+               pending clauses]
+          (let [clause (first pending)
+                terms  (when (shape/eav-pattern? clause)
+                         (into #{} (filter shape/binding-var?) clause))]
+            (cond
+              (some known terms)
+              (recur anchors (into known terms)
+                     (conj prefix clause) (next pending))
+
+              ;; A comparison on a produced key must see the outer binding.
+              (some known (set/difference outer anchors))
+              {:anchor-vars (filterv anchors vars)
+               :prefix      prefix
+               :residual    pending}
+
+              (shape/scalar-comparison-predicate? clause)
+              (let [needed  (set/difference (shape/collect-vars clause) known)
+                    anchors (into anchors needed)]
+                (when (and (set/subset? needed outer)
+                           (< (count anchors) (count vars)))
+                  (recur anchors (into known needed)
+                         (conj prefix clause) (next pending)))))))))))
 
 (defn- resolve-not-join-negation
   [context outer-rel vars clauses]
@@ -585,7 +584,7 @@
 
 (defn- resolve-not-join-prefix
   [context outer-rel vars clauses]
-  (when-let [{:keys [anchor-vars prefix residual]}
+  (when-let [{:keys [anchor-vars prefix residual] :as plan}
              (when (and qu/*implicit-source*
                         (nil? (:delta-bound-values context))
                         (db/-searchable? qu/*implicit-source*))
@@ -596,14 +595,16 @@
           anchor-size (.size ^List (:tuples anchor-keys))]
       (when (and (pos? anchor-size)
                  (<= (* (long anchor-size) not-join-prefix-min-reuse)
-                     (long outer-size)))
+                     (long outer-size))
+                 (mc/prefer :not-join-prefix plan nil))
         (let [prefix-context (reduce resolve-clause
                                      (assoc context :rels [anchor-keys])
                                      prefix)
               prefix-rel     (reduce j/hash-join (:rels prefix-context))
               lookup-attrs   (into (or qu/*lookup-attrs* #{})
-                                   (mapcat #(dynamic-lookup-attrs
-                                              qu/*implicit-source* %))
+                                   (comp (filter shape/eav-pattern?)
+                                         (mapcat #(dynamic-lookup-attrs
+                                                    qu/*implicit-source* %)))
                                    prefix)
               joined-rel     (binding [qu/*lookup-attrs* lookup-attrs]
                                (j/hash-join outer-keys prefix-rel))

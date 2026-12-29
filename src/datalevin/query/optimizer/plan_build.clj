@@ -266,78 +266,87 @@
              (double (cost/estimate-scan-v-cost saved 1 0 0))))))
 
 (defn- plans
-  [db sources rules node-ids visit-edges base-plans groups predecessors
-   prev-plans ratios build-cache]
-  (let [width (+ (count base-plans) (count groups))
-        extend
-        (fn [plans prev-key prev-key-set prev-plan]
-          ;; Every outgoing edge checks the same prefix bindings.
-          (let [useful?   (:prefix-opportunity prev-plan)
-                prev-plan (if (::join/bindings prev-plan)
-                            prev-plan
-                            (assoc prev-plan ::join/bindings
-                                   (join/plan-bindings prev-plan)))]
-            (visit-edges
-              (fn [plans ^SearchEdge edge]
-                (let [link-e (.-source edge)
-                      new-e  (.-target edge)]
-                  (if (every?
-                        (fn [required-e]
-                          (if node-ids
-                            (.contains ^DPKey prev-key
-                                       (int (node-ids required-e)))
-                            (prev-key-set required-e)))
-                        (get predecessors new-e))
-                    (let [plan-key  (if node-ids
-                                      (.append ^DPKey prev-key
-                                               (int (.-target-id edge)))
-                                      (conj prev-key new-e))
-                          cur-plan  (plans plan-key)
-                          ;; Prefix cost alone cannot rule out a smaller
-                          ;; intermediate when more joins remain.
-                          eligible? (or (nil? cur-plan)
-                                        useful?
-                                        (<= (long (:cost prev-plan))
-                                            (long (:cost cur-plan)))
-                                        (memo/earlier-check?
-                                          prev-plan cur-plan)
-                                        (and (< (count (:output cur-plan))
-                                                width)
-                                             (within-rival-budget?
-                                               cur-plan prev-plan true)))]
-                      (if eligible?
-                        (let [output (if node-ids
-                                       (conj (:out (peek (:steps prev-plan)))
-                                             new-e)
-                                       plan-key)
-                              choice (if-let [group (get groups new-e)]
-                                       (enumeration/attribute-group
-                                         prev-plan output group)
-                                       (or (::priced-choice edge)
-                                           (binary-plan
-                                             db sources rules base-plans ratios
-                                             build-cache
-                                             prev-plan edge output)))]
-                          (if choice
-                            (let [entry (offer-extension
-                                          cur-plan prev-plan link-e
-                                          output choice)]
-                              (if (identical? entry cur-plan)
-                                plans
-                                (assoc! plans plan-key entry)))
-                            plans))
-                        plans))
-                    plans)))
-              plans prev-key prev-key-set)))]
-    (persistent!
-      (reduce
-        (fn [plans [key prefix]]
-          (let [members (when-not node-ids (set key))
-                plans   (extend plans key members prefix)]
-            (if-let [rival (::memo/rival prefix)]
-              (extend plans key members (assoc rival ::secondary? true))
-              plans)))
-        (transient {}) prev-plans))))
+  ([db sources rules node-ids visit-edges base-plans groups predecessors
+    prev-plans ratios build-cache]
+   (plans db sources rules node-ids visit-edges base-plans groups predecessors
+          prev-plans ratios build-cache nil))
+  ([db sources rules node-ids visit-edges base-plans groups predecessors
+    prev-plans ratios build-cache offers]
+   (let [width (+ (count base-plans) (count groups))
+         extend
+         (fn [plans prev-key prev-key-set prev-plan]
+           ;; Every outgoing edge checks the same prefix bindings.
+           (let [useful?   (:prefix-opportunity prev-plan)
+                 prev-plan (if (::join/bindings prev-plan)
+                             prev-plan
+                             (assoc prev-plan ::join/bindings
+                                    (join/plan-bindings prev-plan)))]
+             (visit-edges
+               (fn [plans ^SearchEdge edge]
+                 (let [link-e (.-source edge)
+                       new-e  (.-target edge)]
+                   (if (every?
+                         (fn [required-e]
+                           (if node-ids
+                             (.contains ^DPKey prev-key
+                                        (int (node-ids required-e)))
+                             (prev-key-set required-e)))
+                         (get predecessors new-e))
+                     (let [plan-key  (if node-ids
+                                       (.append ^DPKey prev-key
+                                                (int (.-target-id edge)))
+                                       (conj prev-key new-e))
+                           cur-plan  (plans plan-key)
+                           ;; Prefix cost alone cannot rule out a smaller
+                           ;; intermediate when more joins remain.
+                           eligible? (or (nil? cur-plan)
+                                         useful?
+                                         (<= (long (:cost prev-plan))
+                                             (long (:cost cur-plan)))
+                                         (memo/earlier-check?
+                                           prev-plan cur-plan)
+                                         (and (< (count (:output cur-plan))
+                                                 width)
+                                              (within-rival-budget?
+                                                cur-plan prev-plan true)))]
+                       (if eligible?
+                         (let [output (if node-ids
+                                        (conj (:out (peek (:steps prev-plan)))
+                                              new-e)
+                                        plan-key)
+                               choice (if-let [group (get groups new-e)]
+                                        (enumeration/attribute-group
+                                          prev-plan output group)
+                                        (or (::priced-choice edge)
+                                            (binary-plan
+                                              db sources rules base-plans ratios
+                                              build-cache
+                                              prev-plan edge output)))]
+                           (if choice
+                             (let [_ (when (and offers
+                                                (= width (count output)))
+                                       (vswap! (:pending offers) conj
+                                               (pending prev-plan link-e
+                                                        output choice)))
+                                   entry (offer-extension
+                                           cur-plan prev-plan link-e
+                                           output choice)]
+                               (if (identical? entry cur-plan)
+                                 plans
+                                 (assoc! plans plan-key entry)))
+                             plans))
+                         plans))
+                     plans)))
+               plans prev-key prev-key-set)))]
+     (persistent!
+       (reduce
+         (fn [plans [key prefix]]
+           (let [members (when-not node-ids (set key))
+                 plans   (extend plans key members prefix)]
+             (if-let [rival (::memo/rival prefix)]
+               (extend plans key members (assoc rival ::secondary? true))
+               plans)))
+         (transient {}) prev-plans)))))
 
 (def ^:private connected-pairs qog/connected-pairs)
 
@@ -518,19 +527,27 @@
                           (fn [ss]
                             (update-in ss [(dec (count ss)) :out] set))))))))
 
-(defn- bind-prefixes [db entry shrink?]
-  (let [best  (build-extension db entry shrink?)
-        other (::memo/rival entry)
-        rival (when (and other
-                         (or (nil? best)
-                             (memo/prefix-opportunity other)
-                             (memo/earlier-check? other entry)
-                             (within-rival-budget? entry other false)))
-                (build-extension db other shrink?))]
-    (cond
-      (nil? best) rival
-      rival (assoc best ::memo/rival rival)
-      :else best)))
+(defn- bind-prefixes
+  ([db entry shrink?] (bind-prefixes db entry shrink? nil))
+  ([db entry shrink? offers]
+   (let [best  (build-extension db entry shrink?)
+         other (::memo/rival entry)
+         try?  (and other
+                    (or (nil? best)
+                        (memo/prefix-opportunity other)
+                        (memo/earlier-check? other entry)
+                        (within-rival-budget? entry other false)))
+         rival (when try? (build-extension db other shrink?))]
+     ;; Record attempted lowerings by identity. Rebinding can create
+     ;; different predicate objects for the very same choice.
+     (when (and offers (seq @(:pending offers)))
+       (let [^IdentityHashMap bound (:bound offers)]
+         (.put bound (:choice entry) true)
+         (when try? (.put bound (:choice other) true))))
+     (cond
+       (nil? best) rival
+       rival (assoc best ::memo/rival rival)
+       :else best))))
 
 (defn- finish-layer
   "Apply the order and width budgets before building steps. For a surviving
@@ -538,13 +555,15 @@
   ([db layer node-ids order-limit budget?]
    (finish-layer db layer node-ids order-limit budget? nil))
   ([db layer node-ids order-limit budget? score]
+   (finish-layer db layer node-ids order-limit budget? score nil))
+  ([db layer node-ids order-limit budget? score offers]
    (let [shrink? (< (long order-limit) (count layer))
          reduced (if shrink? (shrink-space layer node-ids) layer)
          kept    (if budget? (limit-wide-layer reduced score) reduced)
          plans   (persistent!
                    (reduce-kv
                      (fn [plans key entry]
-                       (if-let [plan (bind-prefixes db entry shrink?)]
+                       (if-let [plan (bind-prefixes db entry shrink? offers)]
                          (assoc! plans key plan)
                          plans))
                      (transient (empty kept)) kept))]
@@ -591,6 +610,20 @@
               prev  (or (::parent plan)
                         (table (dp-table-key table node-ids in)))]
           (recur (dec i) prev (cons stage plans)))))))
+
+(defn- replay-finishes
+  "Bind recorded offers only during replay. Earlier prefix tables and
+  the incumbent stay intact, including backpointers for smaller rivals."
+  [db finals offers]
+  (let [kept (mapcat memo/prefixes finals)]
+    (if offers
+      (let [^IdentityHashMap bound (:bound offers)]
+        (concat kept
+                (->> @(:pending offers)
+                     (mapcat memo/prefixes)
+                     (remove #(.containsKey bound (:choice %)))
+                     (keep #(build-extension db % false)))))
+      kept)))
 
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]
@@ -877,7 +910,11 @@
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
                  n-1           (dec n)
-                 pn            (min (long c/plan-search-max) (* n n-1))
+                 replay        (when mc/*select-plan* mc/*join-search*)
+                 unmerged?     (= replay :all-orders)
+                 pn            (if unmerged?
+                                 Long/MAX_VALUE
+                                 (min (long c/plan-search-max) (* n n-1)))
                  rank?
                  (and (= :beam *remaining-work*)
                       (< 6 n)
@@ -891,8 +928,15 @@
                                 (every? #(#{:ref :_ref :val-eq} (:type %))
                                         (:links edge)))
                               pairs))]
-             (loop [budget? true]
-               (let [ratios      (ConcurrentHashMap.)
+             (when (and unmerged?
+                        (> n 8))
+               (throw (ex-info "Join replay exceeds eight nodes"
+                               {:component component :nodes n})))
+             (loop [budget? (not unmerged?)]
+               (let [offers      (when (= replay :final-offers)
+                                   {:pending (volatile! [])
+                                    :bound   (IdentityHashMap.)})
+                     ratios      (ConcurrentHashMap.)
                      build-cache (IdentityHashMap.)
                      score       (when (and budget?
                                             rank?)
@@ -901,10 +945,11 @@
                      (fn [previous]
                        (let [layer (plans db sources rules node-ids visit-edges
                                           targets groups predecessors previous
-                                          ratios build-cache)
+                                          ratios build-cache offers)
                              rank  (when score
                                      (layer-ranker score targets previous))]
-                         (finish-layer db layer node-ids pn budget? rank)))
+                         (finish-layer db layer node-ids pn budget? rank
+                                       offers)))
                      tables      (plan-tables n initial-plans next-layer)]
                  (cond
                    ;; Directed links and prerequisites can leave a cheap prefix
@@ -934,8 +979,7 @@
                          (if mc/*select-plan*
                            (mc/*select-plan*
                              [:join-order component] incumbent
-                             (->> finals
-                                  (mapcat memo/prefixes)
+                             (->> (replay-finishes db finals offers)
                                   (sort-by :cost)
                                   (map trace)
                                   (remove #(= incumbent %))
