@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.lookup :as lookup]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve.context :refer [limit-context]]
@@ -36,8 +37,6 @@
    [datalevin.utl QueryKey QueryKey$KeyMap]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *enabled?* true)
-(def ^:dynamic *cost-pair-anchors?* true)
 (def ^:private ^:const ^long batch-size 256)
 
 (defn- native-read?
@@ -87,7 +86,7 @@
   distinct input key. Leave equality between pattern positions, lookup
   refs and unsupported value domains to the resolver."
   [context outer vars clauses]
-  (when (and *enabled?*
+  (when (and (o/enabled? :witness?)
              (= 1 (count clauses))
              (= 1 (count vars)))
     (let [clause   (first clauses)
@@ -398,10 +397,8 @@
 (defn- execute
   [database outer vars shape compile-predicate context]
   (let [outer-keys   (r/project-distinct outer vars)
-        shape        (if *cost-pair-anchors?*
-                       (existence/choose-pair-anchor
-                         database outer-keys vars shape)
-                       shape)
+        shape        (existence/choose-pair-anchor
+                       database outer-keys vars shape)
         anchor-var   (nth (:anchor shape) 2)
         participants (parallel-plan/participants
                        (.size ^List (:tuples outer-keys))
@@ -455,7 +452,7 @@
   [context outer vars clauses compile-predicate]
   (let [database qu/*implicit-source*]
     (or (resolve-single-pattern context outer vars clauses)
-        (when (and *enabled?*
+        (when (and (o/enabled? :witness?)
                    (native-read? context database))
           (when-let [shape (shape database vars clauses)]
             (execute database outer vars shape compile-predicate context))))))
@@ -496,7 +493,7 @@
   threshold with the group's extremum. Return matched correlation keys."
   [context outer vars clauses resolve-clause filter-by-pred]
   (let [database qu/*implicit-source*]
-    (when (and *enabled?*
+    (when (and (o/enabled? :witness?)
                (<= min-keys-per-group (.size ^List (:tuples outer)))
                (nil? (:prepare-call context))
                (nil? (:datalevin.rules/distinct-projection-vars context))

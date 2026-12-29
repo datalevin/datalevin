@@ -17,6 +17,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.grouped-reference :as optimizer]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.scan :as scan]
@@ -109,8 +110,7 @@
 (defn- bounded-scan-range
   "Constrain a reference scan to the endpoints of its exact key domain."
   [{:keys [lmdb reference root-keys]} ^Roaring64Bitmap ids]
-  (when (and optimizer/*range-pruning?*
-             (not (.isEmpty ids)))
+  (when-not (.isEmpty ids)
     (let [window [[:closed (.first ids)] [:closed (.last ids)]]
           bounds (index-scan/ave-key-range (:db/aid reference)
                                            :db.type/ref window)
@@ -375,7 +375,8 @@
       (let [ids              (window-ids (merge plan scan) snapshot)
             [choice samples] (choose-access plan ids)
             ordered?         (and (= :scan (:access choice))
-                                  optimizer/*ordered-owner-lookup?*)
+                                  (= :ordered (mc/prefer :owner-lookup
+                                                         :ordered :point)))
             physical         (index/references source plan choice ordered?)]
         (when-let [bound (pipeline/prepare-index physical schema)]
           (reduce-index (merge plan bound) snapshot ids choice samples))))))

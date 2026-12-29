@@ -37,7 +37,6 @@
    [datalevin.storage Store]
    [java.util List]))
 
-(def ^:dynamic *enabled?* true)
 (def ^:dynamic *min-rows* 65536)
 (def ^:dynamic *build-sources*
   "Restrict direct inputs for differential tests. Tuples remain available."
@@ -73,35 +72,34 @@
 (defn input
   "Prove at most one output per fact, independent of clause order."
   [{:keys [qwhere qfind]} schema]
-  (when *enabled?*
-    (let [fields (mapv #(scan/scan-field schema %)
-                       (filter #(instance? Pattern %) qwhere))
-          nodes  (group-by :entity fields)
-          vars   (mapv :variable fields)
-          roots  (remove (set vars) (keys nodes))
-          root   (first roots)
-          facts  (nodes root)
-          attrs  (mapv :attr facts)]
-      (when (and (<= 2 (count fields) 32)
-                 (< 1 (count nodes))
-                 (every? some? fields)
-                 (= 1 (count roots))
-                 (apply distinct? vars)
-                 (apply distinct? attrs)
-                 (or (resolve/server-safe-resolver?)
-                     (not-any? #(some? (resolve/resolve-sym %))
-                               (cons root vars))))
-        (when-let [join (path nodes root schema)]
-          (let [names (mapv :variable facts)
-                kinds {:db.type/long :long :db.type/double :double
-                       :db.type/string :string}]
-            {:attrs attrs :entity root :join join
-             :pattern-vars (set vars)
-             :vars (conj (into [root] names) (:payload join))
-             :types (zipmap names
-                            (map #(kinds (:db/valueType (schema %))) attrs))
-             :clauses (remove #(instance? Pattern %) qwhere)
-             :output (mapv :symbol (dp/find-elements qfind))}))))))
+  (let [fields (mapv #(scan/scan-field schema %)
+                     (filter #(instance? Pattern %) qwhere))
+        nodes  (group-by :entity fields)
+        vars   (mapv :variable fields)
+        roots  (remove (set vars) (keys nodes))
+        root   (first roots)
+        facts  (nodes root)
+        attrs  (mapv :attr facts)]
+    (when (and (<= 2 (count fields) 32)
+               (< 1 (count nodes))
+               (every? some? fields)
+               (= 1 (count roots))
+               (apply distinct? vars)
+               (apply distinct? attrs)
+               (or (resolve/server-safe-resolver?)
+                   (not-any? #(some? (resolve/resolve-sym %))
+                             (cons root vars))))
+      (when-let [join (path nodes root schema)]
+        (let [names (mapv :variable facts)
+              kinds {:db.type/long :long :db.type/double :double
+                     :db.type/string :string}]
+          {:attrs attrs :entity root :join join
+           :pattern-vars (set vars)
+           :vars (conj (into [root] names) (:payload join))
+           :types (zipmap names
+                          (map #(kinds (:db/valueType (schema %))) attrs))
+           :clauses (remove #(instance? Pattern %) qwhere)
+           :output (mapv :symbol (dp/find-elements qfind))})))))
 
 (defn- expansion
   [schema clauses shared facts build]
@@ -277,8 +275,7 @@
   (let [[group agg] elements
         store       ^Store (:store database)
         pool        (.-column-pool store)]
-    (when (and *enabled?*
-               (next (:qwhere parsed))
+    (when (and (next (:qwhere parsed))
                (= 2 (count elements))
                (instance? Variable group)
                (= 'count (get-in agg [:fn :symbol]))

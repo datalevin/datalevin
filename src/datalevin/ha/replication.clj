@@ -381,29 +381,32 @@
       (long-min2 (long tracked-next-lsn) local-next-lsn)
       local-next-lsn)))
 
-(defn- assoc-ha-follower-gap-bootstrap-failure
-  [bootstrap-state now-ms source-order source-order-dynamic?
-   source-order-authority-version details]
-  (let [backoff-ms (next-ha-follower-sync-backoff-ms bootstrap-state)]
-    (assoc bootstrap-state
-           :ha-follower-source-order source-order
-           :ha-follower-source-order-dynamic? source-order-dynamic?
-           :ha-follower-source-order-authority-version
-           source-order-authority-version
+(defn- assoc-sync-failure
+  [state now-ms details]
+  (let [backoff-ms (next-ha-follower-sync-backoff-ms state)]
+    (assoc state
            :ha-follower-last-error :sync-failed
            :ha-follower-last-error-details details
            :ha-follower-last-error-ms now-ms
-           :ha-follower-degraded? true
-           :ha-follower-degraded-reason :wal-gap
-           :ha-follower-degraded-details details
-           :ha-follower-degraded-since-ms
-           (or (:ha-follower-degraded-since-ms bootstrap-state)
-               now-ms)
-           :ha-follower-last-batch-size 0
-           :ha-follower-last-batch-records nil
            :ha-follower-sync-backoff-ms backoff-ms
            :ha-follower-next-sync-not-before-ms
            (+ (long now-ms) (long backoff-ms)))))
+
+(defn- assoc-ha-follower-gap-bootstrap-failure
+  [bootstrap-state now-ms source-order source-order-dynamic?
+   source-order-authority-version details]
+  (assoc (assoc-sync-failure bootstrap-state now-ms details)
+         :ha-follower-source-order source-order
+         :ha-follower-source-order-dynamic? source-order-dynamic?
+         :ha-follower-source-order-authority-version
+         source-order-authority-version
+         :ha-follower-degraded? true
+         :ha-follower-degraded-reason :wal-gap
+         :ha-follower-degraded-details details
+         :ha-follower-degraded-since-ms
+         (or (:ha-follower-degraded-since-ms bootstrap-state) now-ms)
+         :ha-follower-last-batch-size 0
+         :ha-follower-last-batch-records nil))
 
 (defn- remote-leader-lease
   [m]
@@ -414,113 +417,82 @@
                  (not= owner (:ha-node-id m)))
         lease))))
 
+(defn- local-next-lsn
+  "The materialized store determines the replay floor after a reopen or
+  snapshot install. The tracked follower cursor is only advisory."
+  ^long [state]
+  (max 1 (unchecked-inc (long (store/ha-local-last-applied-lsn state)))))
+
+(defn- recover-follower-gap
+  [db-name state lease endpoint now-ms e]
+  (let [data      (ex-data e)
+        fallback  (local-next-lsn state)
+        order     (vec (or (:source-order data)
+                           (ha-gap-fallback-source-endpoints
+                             db-name state lease fallback)))
+        next-lsn  (source/ha-gap-bootstrap-next-lsn fallback data)
+        bootstrap (bootstrap-ha-follower-from-snapshot
+                    db-name state lease order next-lsn now-ms)]
+    (if (:ok? bootstrap)
+      (:state bootstrap)
+      (let [details
+            {:message (str "Follower txlog gap unresolved and "
+                           "snapshot bootstrap failed")
+             :data {:error :ha/follower-snapshot-bootstrap-failed
+                    :gap-error {:message (ex-message e) :data data}
+                    :snapshot-errors (:errors bootstrap)}
+             :leader-endpoint endpoint
+             :source-order order}]
+        (assoc-ha-follower-gap-bootstrap-failure
+          (:state bootstrap) now-ms order
+          (true? (get data :source-order-dynamic? true))
+          (:ha-authority-version state) details)))))
+
+(defn- follower-sync-error
+  [db-name state lease endpoint now-ms e]
+  (let [state (or (:state (ex-data e)) state)]
+    (cond
+      (ha-follower-stale-state-error? e) state
+
+      (source/ha-follower-gap-error? e)
+      (recover-follower-gap db-name state lease endpoint now-ms e)
+
+      :else
+      (assoc-sync-failure
+        state now-ms
+        {:message         (ex-message e)
+         :data            (ex-data e)
+         :leader-endpoint endpoint
+         :source-order    (source/ha-follower-source-endpoints state lease)}))))
+
+(defn- sync-from-leader
+  [db-name state lease now-ms]
+  (let [endpoint (source/ha-leader-endpoint state lease)]
+    (if (s/blank? endpoint)
+      (assoc state
+             :ha-follower-last-error :missing-leader-endpoint
+             :ha-follower-last-error-details {:lease lease}
+             :ha-follower-last-error-ms now-ms)
+      (try
+        (let [opened   (store/reopen-ha-local-store-if-needed state)
+              next-lsn (next-ha-follower-sync-lsn
+                         (local-next-lsn opened)
+                         (store/follower-next-lsn opened))]
+          (:state
+            (sync-ha-follower-batch db-name opened lease next-lsn now-ms)))
+        (catch Exception e
+          (follower-sync-error db-name state lease endpoint now-ms e))))))
+
 (defn sync-ha-follower-state
   "Sync from the remote leader. With nil now-ms, sample time once a source
   exists."
   [db-name m now-ms]
   (if-let [lease (remote-leader-lease m)]
-    (let [now-ms (or now-ms (hu/ha-now-ms))]
-      (cond
-        (lease/lease-expired? lease now-ms)
+    (let [now-ms (or now-ms (hu/ha-now-ms))
+          retry  (:ha-follower-next-sync-not-before-ms m)]
+      (if (or (lease/lease-expired? lease now-ms)
+              (and (integer? retry)
+                   (< (long now-ms) (long retry))))
         m
-
-        (and (integer? (:ha-follower-next-sync-not-before-ms m))
-             (< (long now-ms)
-                (long (:ha-follower-next-sync-not-before-ms m))))
-        m
-
-        :else
-        (let [leader-endpoint (source/ha-leader-endpoint m lease)]
-          (if (or (nil? leader-endpoint) (s/blank? leader-endpoint))
-            (assoc m
-                   :ha-follower-last-error :missing-leader-endpoint
-                   :ha-follower-last-error-details {:lease lease}
-                   :ha-follower-last-error-ms now-ms)
-            (try
-              (let [m (store/reopen-ha-local-store-if-needed m)
-                    local-next-lsn
-                    (long (max 1
-                               (unchecked-inc
-                                 (long (store/ha-local-last-applied-lsn m)))))
-                    tracked-next-lsn
-                    (store/follower-next-lsn m)
-                    ;; The follower cursor is only advisory. The local applied
-                    ;; floor is authoritative because it reflects the
-                    ;; materialized store after snapshot installs and reopens.
-                    next-lsn
-                    (next-ha-follower-sync-lsn
-                      local-next-lsn tracked-next-lsn)]
-                (:state (sync-ha-follower-batch
-                          db-name m lease next-lsn now-ms)))
-              (catch Exception e
-                (let [error-state (or (:state (ex-data e)) m)
-                      fallback-next-lsn
-                      (long (max 1
-                                 (unchecked-inc
-                                   (long
-                                     (store/ha-local-last-applied-lsn
-                                       error-state)))))]
-                  (cond
-                    (ha-follower-stale-state-error? e)
-                    error-state
-
-                    (source/ha-follower-gap-error? e)
-                    (let [source-order
-                          (vec (or (:source-order (ex-data e))
-                                   (ha-gap-fallback-source-endpoints
-                                     db-name error-state lease
-                                     fallback-next-lsn)))
-                          source-order-dynamic?
-                          (if (contains? (ex-data e) :source-order-dynamic?)
-                            (true? (:source-order-dynamic? (ex-data e)))
-                            true)
-                          bootstrap-next-lsn
-                          (source/ha-gap-bootstrap-next-lsn
-                            fallback-next-lsn
-                            (ex-data e))
-                          bootstrap
-                          (bootstrap-ha-follower-from-snapshot
-                            db-name error-state lease source-order
-                            bootstrap-next-lsn
-                            now-ms)]
-                      (if (:ok? bootstrap)
-                        (:state bootstrap)
-                        (let [bootstrap-state (:state bootstrap)
-                              details
-                              {:message
-                               (clojure.core/str
-                                 "Follower txlog gap unresolved and "
-                                 "snapshot bootstrap failed")
-                               :data
-                               {:error
-                                :ha/follower-snapshot-bootstrap-failed
-                                :gap-error       {:message (ex-message e)
-                                                  :data    (ex-data e)}
-                                :snapshot-errors (:errors bootstrap)}
-                               :leader-endpoint leader-endpoint
-                               :source-order    source-order}]
-                          (assoc-ha-follower-gap-bootstrap-failure
-                            bootstrap-state now-ms source-order
-                            source-order-dynamic?
-                            (:ha-authority-version error-state)
-                            details))))
-
-                    :else
-                    (let [details    {:message         (ex-message e)
-                                      :data            (ex-data e)
-                                      :leader-endpoint leader-endpoint
-                                      :source-order
-                                      (source/ha-follower-source-endpoints
-                                        error-state
-                                                                    lease)}
-                          backoff-ms (next-ha-follower-sync-backoff-ms
-                                       error-state)]
-                      (assoc error-state
-                             :ha-follower-last-error :sync-failed
-                             :ha-follower-last-error-details details
-                             :ha-follower-last-error-ms now-ms
-                             :ha-follower-sync-backoff-ms backoff-ms
-                             :ha-follower-next-sync-not-before-ms
-                             (+ (long now-ms)
-                                (long backoff-ms))))))))))))
+        (sync-from-leader db-name m lease now-ms)))
     m))

@@ -4,7 +4,7 @@
    [datalevin.db :as db]
    [datalevin.query :as q]
    [datalevin.query.optimizer.allowance :as allowance]
-   [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan-cache :as pc]
@@ -42,17 +42,19 @@
       (vswap! decisions assoc slot choice)
       (:index choice))))
 
-(defn- run-path [opts query database args path]
+(defn- run-path [{:keys [decision-key] :as opts} query database args path]
   (let [decisions (volatile! (vec (repeat (count path) nil)))
         select
         (fn [key winner rivals]
-          (if-let [others (seq rivals)]
+          (if-let [others (when (or (nil? decision-key) (= decision-key key))
+                            (seq rivals))]
             (let [plans (into [winner] others)]
               (plans (record-choice! decisions path key (count plans))))
             winner))]
-    (binding [memo/*select-plan* select
-              pc/*plan-cache*    (LRUCache. 16)]
-      (let [report (apply q/explain (assoc opts :run? true)
+    (binding [mc/*select-plan* select
+              pc/*plan-cache*  (LRUCache. 16)]
+      (let [report (apply q/explain
+                          (assoc (dissoc opts :decision-key) :run? true)
                           query database args)]
         (when (some nil? @decisions)
           (throw (ex-info "Plan replay missed a decision" {:path path})))
@@ -61,7 +63,8 @@
 (defn visit-plans!
   "Visit the winner first, then all combinations of executable memo choices
   and retained join orders, cheapest siblings first. Supply :max-plans to
-  bound the number of executions. The visitor receives each explain report."
+  bound the number of executions or :decision-key to vary one decision
+  while keeping other winners. The visitor receives each explain report."
   [{:keys [max-plans] :as opts} query database args visit!]
   {:pre [(or (nil? max-plans) (pos-int? max-plans))]}
   (db/with-read-view database
@@ -76,6 +79,30 @@
             (when (or (nil? max-plans) (< run (long max-plans)))
               (when-let [path (next-path (:decisions report))]
                 (recur path (inc run))))))))))
+
+(defn replay
+  "Return reports for one decision, winner first. An ineligible rewrite
+  produces just the ordinary report."
+  [key query database & args]
+  (let [reports (volatile! [])]
+    (visit-plans! {:decision-key key} query database args
+                  #(vswap! reports conj %))
+    @reports))
+
+(defn ordinary
+  "Run the conventional memo alternative wherever one is legal. Use the
+  normal result processor, including ordering and pagination, for DB and
+  collection inputs alike."
+  [query & inputs]
+  (let [select (fn [_ winner rivals]
+                 (if (= :conventional (:kind winner))
+                   winner
+                   (or (some #(when (= :conventional (:kind %)) %) rivals)
+                       winner)))]
+    (binding [mc/*select-plan* select
+              pc/*plan-cache*  (LRUCache. 16)
+              q/*cache?*       false]
+      (apply q/q query inputs))))
 
 (defn- check-prices! [report expected]
   (doseq [[op winner] expected]
@@ -136,7 +163,7 @@
   (db/with-read-view database
     (fn []
       (binding [q/*cache?*                  false
-                memo/*select-plan*          nil
+                mc/*select-plan*            nil
                 pricing/*profile*           nil
                 allowance/*account*         nil
                 u/*reservoir-sampling-seed* 404]
@@ -150,7 +177,7 @@
   (binding [pc/*plan-cache*             (LRUCache. 16)
             cost/*planning-per-pattern* 1.0e12
             allowance/*account*         nil
-            memo/*select-plan*          nil
+            mc/*select-plan*            nil
             pricing/*profile*           nil]
     (let [run #(cached-run query %1 args %2)]
       (visit! (check-prices! (run database :before)

@@ -251,8 +251,6 @@
                  plan))
     context))
 
-(def ^:dynamic *reference-membership?* true)
-
 (defn- reference-membership-step
   [database snapshot stage previous]
   (let [store      (:store database)
@@ -332,8 +330,7 @@
 
 (defn- plan-reference-membership
   [{:keys [plan sources] :as context}]
-  (if (and *reference-membership?*
-           (seq plan))
+  (if (seq plan)
     (assoc context :plan
            (reduce-kv
              (fn [out src components]

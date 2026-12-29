@@ -17,7 +17,7 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [fail!]]))
 
-(defn- finite-nonnegative?
+(defn finite-nonnegative?
   [n]
   (and (number? n)
        (Double/isFinite (double n))

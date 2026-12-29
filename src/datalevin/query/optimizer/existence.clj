@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.optimizer.allowance :as allowance]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -271,6 +272,8 @@
                (#{:db.type/long :db.type/ref} (:db/valueType props)))
         (let [switch? (switch-anchor? database outer anchor other)]
           (allowance/record! :witness-anchor (if switch? :switched :retained))
-          (if switch? (assoc shape :anchor other) shape))
+          (if switch?
+            (mc/prefer :pair-anchor (assoc shape :anchor other) shape)
+            shape))
         shape))
     shape))

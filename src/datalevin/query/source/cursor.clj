@@ -285,9 +285,8 @@
                          (alength ^objects tuple)
                          (when (vector? tuple) (count tuple)))]
             (ensure! (= width n) :execution)
-            (let [scratch (control/reserve!
-                            ctl {:retained-bytes
-                                 (+ 512 (* 64 (+ width (count required))))})]
+            (let [bytes   (value/indexed-row-charge (+ width (count required)))
+                  scratch (control/reserve! ctl {:retained-bytes bytes})]
               (try
                 (let [outer (mapv
                               #(if array?
@@ -419,7 +418,6 @@
                     ;; borrowed. Other input, such as a reused tuple,
                     ;; charges every value it holds.
                     borrowed?  (instance? List tuples)
-                    row-bytes  (+ 128 (* 16 width))
                     reserved   (volatile! 0)
                     ^Iterator iterator (clojure.lang.RT/iter tuples)]
                 (own! (control/reserve! ctl {:retained-bytes 2048}))
@@ -438,8 +436,8 @@
                     ;; the rows held: 16 rows, then up to 1024.
                     (when (= size (long @reserved))
                       (let [n (min 1024 (max 16 size))]
-                        (own! (control/reserve!
-                                ctl {:retained-bytes (* n row-bytes)}))
+                        (own! (rt/reserve-container!
+                                runtime n (value/rows-charge n width)))
                         (vreset! reserved (+ size n))))
                     (let [values (if array? (vec tuple) tuple)
                           held   (if borrowed?

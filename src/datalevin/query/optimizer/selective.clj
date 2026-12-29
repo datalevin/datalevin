@@ -17,10 +17,10 @@
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.domains :as domains]
-   [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.bound-patterns
@@ -660,7 +660,7 @@
              (empty? late-clauses)
              (empty? access-plans)
              (= 1 (count plan))
-             (nil? memo/*select-plan*)
+             (nil? mc/*select-plan*)
              (nil? pricing/*profile*))
     (let [[src components] (first plan)
           db               (get sources src)

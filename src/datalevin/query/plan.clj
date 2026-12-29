@@ -19,6 +19,7 @@
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.count :as count-optimizer]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.tuple-pipeline :as tuple-opt]
    [datalevin.query.plan.columns :as cols]
@@ -51,8 +52,6 @@
 (def ^:dynamic *sip-domains* nil)
 
 (def ^:dynamic *access-batch-observer* nil)
-
-(def ^:dynamic ^:no-doc *terminal-eav-composition?* true)
 
 (defrecord Context [parsed-q rels sources rules opt-clauses late-clauses
                     optimizable-or-joins graph plan intermediates run?
@@ -956,8 +955,8 @@
        (when (zero? n)
          (raise "Cannot execute an empty query plan" {}))
        (when (or (nil? segment)
-                 (and tuples/*enabled?*
-                      tuple-opt/*enabled?*
+                 (and (o/enabled? :tuples?)
+                      (o/enabled? :tuple-pipeline?)
                       (= :project-distinct (:op sink-ir))
                       (not (and qe/*explain* qe/*intermediate-counts?*))
                       (inl/implements-protocol? ITerminalDistinctSink sink)))
@@ -999,8 +998,7 @@
                  (if-some [{:keys [relation] :as composition}
                            (when (and terminal-symbols
                                       (inl/implements-protocol?
-                                        ITerminalDistinctSink sink)
-                                      *terminal-eav-composition?*)
+                                        ITerminalDistinctSink sink))
                              (terminal/eav-composition
                                db raw src terminal-symbols -type))]
                    (do

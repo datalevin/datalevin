@@ -12,6 +12,7 @@
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.diagnostics :as diagnostics]
+   [datalevin.query.source.estimation :as estimation]
    [datalevin.query.source.expression :as expression]
    [datalevin.query.source.extrema :as extrema]
    [datalevin.query.source.permissions :as permissions]
@@ -752,7 +753,7 @@
                         (count collected)
                         (if aggregated?
                           (+ 4096 (* 128 width))
-                          (+ 256 (* 32 width)))))})]
+                          (value/add-charge 64 (value/row-charge width)))))})]
      (try
        (let [query (if aggregated? (result-query parsed columns) parsed)
              vars  (if aggregated? (mapv :variable columns)
@@ -762,6 +763,17 @@
          (shape-result! runtime query vars collected internal? hold!
                         shaped!))
        (finally (control/release! scratch))))))
+
+(defn- relational-open
+  [group request response]
+  (let [{:keys [symbol descriptor]} (get-in request [:sources 0])]
+    (merge (:context group)
+           {:source-symbol symbol
+            :region-id 0
+            :scope-id (get-in descriptor [:scope :id])
+            :definition-fingerprint (:definition-fingerprint descriptor)
+            :plan (:plan response)
+            :columns (:columns response)})))
 
 (defn- consume!
   "Consume an exact relational cursor, enforce batch/result quotas, and use
@@ -780,15 +792,8 @@
                         having (parser/find-elements (:qfind parsed))
                         {:check! check! :prepare-call
                            (partial expression/prepare-call runtime)}))
-        descriptor  (get-in request [:sources 0 :descriptor])
-        open        (merge (:context group)
-                           {:source-symbol (get-in request [:sources 0 :symbol])
-                            :region-id 0
-                            :scope-id (get-in descriptor [:scope :id])
-                            :alternative-id "relational"
-                            :definition-fingerprint (:definition-fingerprint
-                                                      descriptor)
-                            :plan (:plan response) :columns columns})
+        open        (assoc (relational-open group request response)
+                           :alternative-id "relational")
         alternative {:id "relational" :scope-id (:scope-id open)
                      :properties {:replay :identical :ordering []
                                   :blocking-state :none}}
@@ -840,7 +845,9 @@
                         (when (seq kept)
                           (keep! (rt/charge-copy! runtime kept))
                           (keep! (control/reserve!
-                                   ctl {:retained-bytes (* 128 (count kept))}))
+                                   ctl {:retained-bytes
+                                        (value/multiply-charge
+                                          (count kept) (value/row-charge 0))}))
                           (doseq [row kept]
                             (.cons ^clojure.lang.IPersistentCollection collected
                                    (value/owned-copy row check!)))))
@@ -862,7 +869,7 @@
                         bounded ((:add! bounded) row)
                         :else
                         (do (rt/retain-copy! runtime row)
-                            (rt/retain-bytes! runtime 128)
+                            (rt/retain-bytes! runtime (value/row-charge 0))
                             (.cons ^clojure.lang.IPersistentCollection collected
                                    (value/owned-copy row check!)))))))
                 (diagnostics/batch! runtime trace (:row-count batch)
@@ -1009,6 +1016,70 @@
                                      (:clause-ids stage)))
          false)))
 
+(defn- valid-sample-row? [request row]
+  (and (vector? row)
+       (= 4 (count row))
+       (integer? (first row))
+       (every? estimation/finite-nonnegative? (take 3 row))
+       (valid-stage? (peek row) request)
+       (= (zero? (compare (first row) 0))
+          (= :joined (:kind (peek row))))))
+
+(defn- valid-sample? [request hint]
+  (and (vector? hint)
+       (<= 1 (count hint) 65)
+       (every? #(valid-sample-row? request %) hint)
+       (= (set (range (count hint))) (set (map first hint)))))
+
+(def ^:private estimate-fields
+  #{:rows :row-bytes :request-ns :fetch-rows :source-cost :startup-cost
+    :join-rows})
+
+(defn- valid-estimate? [hint]
+  (and (value/plain-map? hint)
+       (every? #(contains? hint %) [:rows :row-bytes :request-ns :fetch-rows])
+       (reduce-kv (fn [_ k v]
+                    (if (and (estimate-fields k)
+                             (estimation/finite-nonnegative? v))
+                      true
+                      (reduced false)))
+                  true hint)
+       (= (contains? hint :source-cost) (contains? hint :join-rows))
+       (not (pos? (compare (get hint :startup-cost 0)
+                           (get hint :source-cost 0))))
+       (pos? (compare (:fetch-rows hint) 0))
+       (pos? (compare (:request-ns hint) 0))))
+
+(defn- reserve-estimate-scratch!
+  "Skip an optional estimate only if its scratch space does not fit."
+  [ctl]
+  (try
+    (control/reserve! ctl {:retained-bytes 1048576})
+    (catch clojure.lang.ExceptionInfo e
+      (control/check-active! ctl)
+      (when-not (= :query-source/limit (:error (ex-data e)))
+        (throw e)))))
+
+(defn- request-estimate!
+  [runtime group {:keys [request response]} sample? budget]
+  (let [session (:session group)
+        open    (relational-open group request response)
+        hint
+        (rt/invoke runtime :planning
+          #(if sample?
+             (source/-sample-relational session (assoc open :budget-ms budget))
+             (source/-estimate-relational
+               session
+               (cond-> open
+                 (inl/implements-protocol? source/IRelationalFanoutSession
+                                           session)
+                 (assoc :receiver-work? true)))))]
+    (control/check-active! (:control runtime))
+    (when hint
+      (ensure! (if sample? (valid-sample? request hint) (valid-estimate? hint))
+               :planning)
+      (value/owned-copy hint))))
+
 (defn estimator
   "Build an optional estimator for one placement decision. Only time spent on
   estimates consumes the planning allowance, including calls made after the
@@ -1022,12 +1093,11 @@
       ([] {:estimate-max-requests @requests
            :estimate-budget-ms (max 0 (quot (long @nanos) 1000000))})
       ([group plan] (estimate group plan false))
-      ([group {:keys [request response]} sample?]
-       (let [session    (:session group)
-             descriptor (get-in request [:sources 0 :descriptor])
-             needed     (if sample? 3 1)
-             budget     (quot (long @nanos) 1000000)]
-         (when (and response
+      ([group plan sample?]
+       (let [session (:session group)
+             needed  (if sample? 3 1)
+             budget  (quot (long @nanos) 1000000)]
+         (when (and (:response plan)
                     (>= (long @requests) needed)
                     (pos? budget)
                     (if sample?
@@ -1038,88 +1108,10 @@
            (let [start (System/nanoTime)]
              (vreset! requests (- (long @requests) needed))
              (try
-               ;; Skip an optional probe if its scratch space does not fit.
-               ;; Once the provider runs, its failures belong to the query.
-               (when-let [scratch (try (control/reserve!
-                                         ctl {:retained-bytes 1048576})
-                                       (catch clojure.lang.ExceptionInfo e
-                                         (control/check-active! ctl)
-                                         (when-not (= :query-source/limit
-                                                      (:error (ex-data e)))
-                                           (throw e))))]
+               (when-let [scratch (reserve-estimate-scratch! ctl)]
                  (try
-                   (let [open (merge (:context group)
-                                {:source-symbol (get-in request
-                                                        [:sources 0 :symbol])
-                                 :region-id 0
-                                 :scope-id (get-in descriptor [:scope :id])
-                                 :definition-fingerprint
-                                   (:definition-fingerprint descriptor)
-                                 :columns (:columns response)
-                                 :plan (:plan response)})
-                         hint (rt/invoke runtime :planning
-                                #(if sample? (source/-sample-relational
-                                               session
-                                               (assoc open :budget-ms budget))
-                                   (source/-estimate-relational session
-                                     (cond-> open
-                                       (inl/implements-protocol?
-                                         source/IRelationalFanoutSession
-                                         session)
-                                       (assoc :receiver-work? true)))))
-                         finite?
-                         #(and (number? %) (Double/isFinite (double %))
-                               (not (neg? (compare % 0))))]
-                     (control/check-active! ctl)
-                     (when hint
-                       (if sample?
-                         (ensure! (and (vector? hint)
-                                       (<= 1 (count hint) 65)
-                                       (every? (fn [row]
-                                                 (and (vector? row)
-                                                      (= 4 (count row))
-                                                      (integer? (first row))
-                                                      (every? finite?
-                                                              (take 3 row))
-                                                      (valid-stage?
-                                                        (peek row) request)
-                                                      (=
-                                                        (zero?
-                                                          (compare (first row)
-                                                                   0))
-                                                        (= :joined
-                                                           (:kind
-                                                             (peek row))))))
-                                               hint)
-                                       (= (set (range (count hint)))
-                                          (set (map first hint))))
-                                  :planning)
-                         (ensure! (and (value/plain-map? hint)
-                                       (every? #(contains? hint %)
-                                               [:rows :row-bytes :request-ns
-                                                :fetch-rows])
-                                       (reduce-kv (fn [_ k v]
-                                                    (if
-                                                      (and
-                                                        (#{:rows :row-bytes
-                                                           :request-ns
-                                                           :fetch-rows
-                                                           :source-cost
-                                                           :startup-cost
-                                                           :join-rows} k)
-                                                        (finite? v))
-                                                      true (reduced false)))
-                                                  true hint)
-                                       (= (contains? hint :source-cost)
-                                          (contains? hint :join-rows))
-                                       (not
-                                         (pos?
-                                           (compare (get hint :startup-cost 0)
-                                                    (get hint :source-cost 0))))
-                                       (pos? (compare (:fetch-rows hint) 0))
-                                       (pos? (compare (:request-ns hint) 0)))
-                                  :planning))
-                       (value/owned-copy hint)))
+                   (request-estimate! runtime group plan sample? budget)
                    (finally (control/release! scratch))))
-               (finally (vreset! nanos (- (long @nanos)
-                                          (- (System/nanoTime) start))))))))))))
+               (finally
+                 (let [elapsed (- (System/nanoTime) start)]
+                   (vreset! nanos (- (long @nanos) elapsed))))))))))))

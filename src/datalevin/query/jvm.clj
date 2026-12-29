@@ -16,10 +16,6 @@
    [java.lang.invoke MethodHandles MethodHandles$Lookup$ClassOption]
    [java.util List]))
 
-(def ^:dynamic *primitive-comparisons?*
-  "Emit numeric comparisons on guarded primitives in query loops."
-  true)
-
 (def object-type (Type/getType Object))
 (def array-type (Type/getType (class (object-array 0))))
 (def fn-type (Type/getType IFn))

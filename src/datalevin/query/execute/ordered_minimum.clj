@@ -26,7 +26,6 @@
    [java.nio ByteBuffer]
    [java.util ArrayList List]))
 
-(def ^:dynamic *enabled?* true)
 (def ^:dynamic *work-limit* 4096)
 (def ^:private prefix-size 32)
 (def ^:private page-size 8)
@@ -183,8 +182,7 @@
   "Inspect the referenced schema and run all witnesses on the same snapshot.
   Plan-only callers receive the eligible attributes without reading postings."
   [parsed inputs run? planned!]
-  (when (and *enabled?*
-             (= 1 (count inputs)))
+  (when (= 1 (count inputs))
     (when-let [shape (planner/shape parsed)]
       (when-let [kv (native-reader (first inputs))]
         (let [attributes   (distinct (map :attr (:patterns shape)))

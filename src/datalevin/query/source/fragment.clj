@@ -45,7 +45,8 @@
   [runtime stage row]
   (vswap! stage conj
           (rt/charge-copy! runtime row)
-          (control/reserve! (:control runtime) {:retained-bytes 192}))
+          (control/reserve! (:control runtime)
+                            {:retained-bytes (value/row-charge 0)}))
   row)
 
 (defn- release-stage! [stage]
@@ -806,7 +807,7 @@
                              :else      (get (:host group) %))
                       vars)]
         (rt/retain-copy! runtime row)
-        (rt/retain-bytes! runtime 192)
+        (rt/retain-bytes! runtime (value/row-charge 0))
         (.cons ^clojure.lang.IPersistentCollection out
                (value/owned-copy row))))
     out))

@@ -23,6 +23,8 @@
    [datalevin.query.optimizer.bound-domain :as domain
     :refer [bound-value-expansion contiguous-entity-presence-clauses
             singleton-domain-candidate-clause? singleton-domain-plan]]
+   [datalevin.query.optimizer.memo.choice :as mc]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -95,21 +97,6 @@
   context, pending clauses, and ready clause indices, and returns one of those
   indices. Normal resolution retains dependency-ordered source order."
   nil)
-
-(def ^:dynamic *not-join-prefix-specialization?*
-  "Whether a correlated not-join may evaluate a reusable indexed prefix on
-  distinct anchor keys before joining the remaining correlation keys back in."
-  true)
-
-(def ^:dynamic *bound-value-presence-fusion?*
-  "Whether a bound-value entity expansion may apply contiguous wildcard EAV
-  filters to its compact lookup relation before joining the outer payload."
-  true)
-
-(def ^:dynamic *singleton-domain-scan?*
-  "Whether two indexed patterns sharing a free value may use the small value
-  domain owned by a singleton entity to constrain the other pattern's scan."
-  true)
 
 (def ^:private ^:const ^long not-join-prefix-min-reuse 16)
 
@@ -555,8 +542,7 @@
   subset of the correlation variables, produce another correlation variable,
   and leave a residual clause to evaluate after the outer keys are rejoined."
   [vars clauses]
-  (when (and *not-join-prefix-specialization?*
-             (< 1 (count vars))
+  (when (and (< 1 (count vars))
              (shape/eav-pattern? (first clauses)))
     (let [var-set     (set vars)
           first-vars  (shape/collect-vars (first clauses))
@@ -582,9 +568,11 @@
           (when (and (< 1 (count prefix))
                      (seq residual)
                      (seq produced))
-            {:anchor-vars anchor-vars
-             :prefix     prefix
-             :residual   residual}))))))
+            (mc/prefer :not-join-prefix
+                       {:anchor-vars anchor-vars
+                        :prefix     prefix
+                        :residual   residual}
+                       nil)))))))
 
 (defn- resolve-not-join-negation
   [context outer-rel vars clauses]
@@ -685,7 +673,7 @@
      context pending selected-idx
      (singleton-domain-candidate-values context pending)))
   ([context pending ^long selected-idx candidate-values]
-   (when (and *singleton-domain-scan?*
+   (when (and (o/enabled? :singleton-domain-scan?)
               (not-any? r/rel-empty (:rels context))
               (singleton-domain-candidate-clause?
                 context candidate-values (nth pending selected-idx)))
@@ -697,15 +685,15 @@
   filters as one compact producer. Returns the new context and consumed clause
   indices, or nil when the selected clause is not an eligible expansion."
   [context pending ^long producer-idx]
-  (when (and *bound-value-presence-fusion?*
-             (not-any? r/rel-empty (:rels context)))
+  (when (not-any? r/rel-empty (:rels context))
     (let [context   (assoc context :rels-bound-cache (volatile! {}))
           expansion (bound-value-expansion context
                                            (nth pending producer-idx))
           presence  (when expansion
                       (contiguous-entity-presence-clauses
                         context expansion pending producer-idx))]
-      (when (seq presence)
+      (when (and (seq presence)
+                 (mc/prefer :presence-prefix presence nil))
         (let [{:keys [source pattern]}
               expansion
               pattern      (resolve-pattern-lookup-refs source pattern)
@@ -739,7 +727,7 @@
        context
        (let [pending (mapv :clause todo)
              plan-candidates?
-             (and *singleton-domain-scan?*
+             (and (o/enabled? :singleton-domain-scan?)
                   (not candidates-ready?)
                   (< 1 (count pending))
                   (singleton-domain-planning-input? context))

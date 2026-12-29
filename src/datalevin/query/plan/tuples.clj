@@ -13,6 +13,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.pipe :as pipe]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.tuple-pipeline :as opt]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.index-ir :as index]
@@ -28,8 +29,6 @@
    [datalevin.utl QueryKey$KeySet QueryKey$RowSet]
    [java.util Collection List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(def ^:dynamic *enabled?* true)
 
 (defn projection [attrs symbols]
   {:op :project-distinct :outputs (mapv attrs symbols)})
@@ -91,7 +90,7 @@
 
 (defn- optimize
   [ops params width sink {:keys [database bind-sink!]}]
-  (when (and opt/*enabled?*
+  (when (and (o/enabled? :tuple-pipeline?)
              (instance? DB database)
              (or (= :project-distinct (:op sink))
                  (some #(= :project-distinct (:op %)) ops)))
@@ -125,7 +124,8 @@
       (let [rewrite (optimize ops params width sink options)
             plan    (if rewrite (first rewrite) original)
             ops     (if rewrite (second rewrite) ops)
-            fuse?   (and fuse? opt/*enabled?*)]
+            fuse?   (and fuse?
+                         (o/enabled? :tuple-pipeline?))]
         (loop [i      0
                out    schedule
                fused  []
@@ -169,7 +169,7 @@
   ([steps step-type sink bind trace]
    (prepare steps step-type sink {:bind bind :trace trace}))
   ([steps step-type sink options]
-   (if-not *enabled?*
+   (if-not (o/enabled? :tuples?)
      steps
      (let [n (count steps)]
        (loop [i   0
@@ -285,7 +285,8 @@
       (filter-rows attrs comparison values source sink))
     :project-distinct
     (let [slots (:outputs inst)]
-      (if (and sink opt/*enabled?*)
+      (if (and sink
+               (o/enabled? :tuple-pipeline?))
         (pipe/drain-to source (row-sink nil slots sink))
         (distinct-rows (zipmap slots slots) slots source sink)))))
 

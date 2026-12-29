@@ -11,13 +11,9 @@
   "Compare producers of one native query result. The final result processor
   supplies ordering and the window for complete inputs."
   (:require
-   [datalevin.query.aggregate :as agg]
    [datalevin.query.execute.column-scan :as column]
    [datalevin.query.execute.counts :as counts]
-   [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
-   [datalevin.query.execute.shared-neighbor :as shared]
-   [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.cyclic :as cyclic]
@@ -27,6 +23,7 @@
    [datalevin.query.optimizer.grouped-reference :as reference]
    [datalevin.query.optimizer.live-projection :as projection]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.properties :as props]
    [datalevin.query.optimizer.requirements :as req]
@@ -199,7 +196,7 @@
                                   (req/contributions factors needs)))
         evidence {:context context :choices choices :incumbent incumbent
                   :group-estimate
-                  (when (and agg/*unique-group-aggregation?*
+                  (when (and (o/enabled? :unique-group-aggregation?)
                              (:reduction demand)
                              (seq (:group-by demand)))
                     (memo/group-estimate (:parsed-q context) (:plan context)))
@@ -212,17 +209,14 @@
                      demand evidence family))))
 
 (defn- graph-choices [context early?]
-  (when triangle/*enabled?*
-    (let [ctx     (assoc context ::cyclic/push-domains?
-                         triangle/*push-domains?*)
-          choices (if early?
-                    (when-let [choice (cyclic/indexed-plan ctx)] [choice])
-                    (cyclic/plans ctx))]
-      (if agg/*unique-group-aggregation?*
-        choices
-        (filter #(#{:triangle-join :generic-join}
-                   (get-in % [:summary :operator]))
-                choices)))))
+  (let [choices (if early?
+                  (when-let [choice (cyclic/indexed-plan context)] [choice])
+                  (cyclic/plans context))]
+    (if (o/enabled? :unique-group-aggregation?)
+      choices
+      (filter #(#{:triangle-join :generic-join}
+                 (get-in % [:summary :operator]))
+              choices))))
 
 (defn standalone-rule
   "After expansion a lone rule has no join partner, scan or alternate
@@ -242,8 +236,8 @@
   "Consider independent products before a selective lookup replaces the
   original patterns with a relation and hides the witness structure."
   [context demand]
-  (when (and agg/*unique-group-aggregation?*
-             factored/*enabled?*
+  (when (and (o/enabled? :unique-group-aggregation?)
+             (o/enabled? :factored-count?)
              (seq (:aggregates demand))
              (some #(contains? (get-in % [:pattern 2]) :value)
                    (get-in context [:parsed-q :qwhere])))
@@ -267,10 +261,10 @@
 
 (defn plan [context demand specialize?]
   (let [reduce? (and specialize?
-                     agg/*unique-group-aggregation?*
+                     (o/enabled? :unique-group-aggregation?)
                      (seq (:aggregates demand)))
         product (when (and reduce?
-                           factored/*enabled?*)
+                           (o/enabled? :factored-count?))
                   (factored-plan/plan context))
         choices (when specialize?
                   (concat
@@ -279,9 +273,7 @@
                     (remove nil?
                             [(when reduce? (reference/plan context))
                              product
-                             (when (and reduce?
-                                        shared/*enabled?*)
-                               (neighbor/plan context))
+                             (when reduce? (neighbor/plan context))
                              (when (nil? (:result-set context))
                                (column/plan context))])
                     (graph-choices context false)))]

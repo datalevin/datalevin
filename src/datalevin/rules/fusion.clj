@@ -3,6 +3,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.query.group :as group]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.resolve.binding :as binding]
    [datalevin.query.resolve.context :as context]
    [datalevin.query.shape :as shape]
@@ -131,10 +132,6 @@
   "Optional diagnostic for each batch executed by a compiled suffix."
   nil)
 
-(def ^:dynamic *compile-singletons?*
-  "Pass singleton inputs to grouped scalar loops as batch arguments."
-  true)
-
 (def ^:private ^:const min-loop-bindings 1048576)
 
 ;; A retained relation amortizes validation and avoids a per-round product.
@@ -247,7 +244,7 @@
         (when (every? #(some (:attrs %) vars) rels)
           (or (when (and sink
                          choose
-                         *compile-singletons?*
+                         (o/enabled? :compile-singletons?)
                          (next rels))
                 (singleton-inputs rels (:rule-loop joined) suffix))
               [(second (context/rel-prod-by-attrs joined vars)) nil]))
@@ -296,7 +293,7 @@
                          start (reduce resolve-fn start (subvec prefix 1))
                          (and slot
                               sink
-                              *compile-singletons?*
+                              (o/enabled? :compile-singletons?)
                               (<= 3 n 32))
                          (invariant/resolve-prefix slot ctx prefix outputs
                                                    resolve-fn)

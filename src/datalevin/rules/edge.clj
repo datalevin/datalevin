@@ -1,16 +1,13 @@
 (ns ^:no-doc datalevin.rules.edge
   "Plan a reference scan with unique rule lookups and a grouped consumer."
   (:require
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.shape :as shape]
    [datalevin.rules.clause :as clause]
    [datalevin.timeout :as timeout])
   (:import
    [java.util List]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
-
-(def ^:dynamic *compile-joins?*
-  "Enable compiled probes within bounded aggregate stages."
-  true)
 
 (def ^:dynamic *observe-join*
   "Optional diagnostic receiving the compiled loop and input size."
@@ -26,7 +23,7 @@
   shared variables other than its source. Extra equalities need a full join."
   [ctx prefix suffix outputs]
   (let [[[e _ v :as edge] & calls] prefix]
-    (when (and *compile-joins?*
+    (when (and (o/enabled? :compile-joins?)
                (:rule-loop ctx)
                (shape/variable-eav-pattern? edge)
                (<= 1 (count calls) 8)

@@ -254,7 +254,6 @@
       (assoc-in choice [:summary :path-filters] checks)
 
       (and db?
-           (::push-domains? context)
            (= live (set (keys incidence))))
       (when-let [[v attr] (planner/selector database checks live)]
         (when (planner/domain-fits? database attr (apply min (vals sizes)))
@@ -333,6 +332,4 @@
              (or (> (count where) 3)
                  (empty? late-clauses)))
         (when-let [choice (candidate context true where)]
-          (planner/plans (sources '$) choice
-                         (when (::push-domains? context)
-                           (output parsed-q 3))))))))
+          (planner/plans (sources '$) choice (output parsed-q 3)))))))

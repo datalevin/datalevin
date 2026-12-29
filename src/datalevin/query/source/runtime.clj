@@ -147,6 +147,47 @@
   (retain! runtime (control/reserve! (:control runtime)
                                      {:retained-bytes bytes})))
 
+(defn reserve-container!
+  "Reserve a sized container before allocation. Return a token for the
+  caller to release. Reject counts beyond Java list capacity and exact
+  byte estimates beyond the ledger's range as quota failures."
+  [runtime ^long rows bytes]
+  (let [ctl (:control runtime)]
+    (when (or (> rows Integer/MAX_VALUE)
+              (not (value/at-most? bytes Long/MAX_VALUE)))
+      (control/check-active! ctl)
+      (value/fail! :query-source/limit :reserve
+                   {:category  :retained-bytes
+                    :maximum   (:retained-bytes (control/limits ctl))
+                    :attempted (value/add-charge
+                                 (:retained-bytes (control/usage ctl)) bytes)}))
+    (control/reserve! ctl {:retained-bytes bytes})))
+
+(defn retain-rows!
+  "Reserve a batch of row containers and return its early release function."
+  [runtime ^long rows ^long width]
+  (when (or (neg? rows) (neg? width))
+    (value/fail! :query-source/invalid :reserve))
+  (retain! runtime
+           (reserve-container! runtime rows (value/rows-charge rows width))))
+
+(defn retain-indexed-rows!
+  "Reserve a relation with an index over its rows until release or cleanup."
+  [runtime ^long rows ^long width]
+  (when (or (neg? rows) (neg? width))
+    (value/fail! :query-source/invalid :reserve))
+  (let [bytes (value/relation-charge rows width
+                                     (value/indexed-row-charge width))]
+    (retain! runtime (reserve-container! runtime rows bytes))))
+
+(defn retain-plan!
+  "Reserve a distributed plan and its clauses until release or cleanup."
+  [runtime ^long clauses]
+  (when (neg? clauses)
+    (value/fail! :query-source/invalid :reserve))
+  (let [bytes (value/add-charge 8192 (value/multiply-charge 2048 clauses))]
+    (retain! runtime (reserve-container! runtime 0 bytes))))
+
 (defn same-query?
   "Child runtimes share the query ID and the same control object."
   [runtime owner]

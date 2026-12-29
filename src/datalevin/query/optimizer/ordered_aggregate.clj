@@ -26,7 +26,6 @@
    [datalevin.parser Aggregate Constant Variable]
    [java.nio ByteBuffer]))
 
-(def ^:dynamic *enabled?* true)
 (def ^:dynamic *sample-size* 256)
 
 (defn- total-having?
@@ -62,8 +61,7 @@
   validate ascending keys and partition bounds on every qualifying row. The
   caller proves that the row program is total before planning this scan."
   [parsed fields ^DB database schema estimated-input]
-  (when (and *enabled?*
-             (seq (:qhaving parsed))
+  (when (and (seq (:qhaving parsed))
              (total-having? parsed)
              (= 1 (count (:qin parsed)))
              (< 1 (parallel/participants

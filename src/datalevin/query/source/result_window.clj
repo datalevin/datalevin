@@ -86,7 +86,8 @@
                    (let [token    (rt/charge-copy! runtime row)
                          overhead (try (control/reserve!
                                          ctl
-                                         {:retained-bytes (+ 512 (* 64 width))})
+                                         {:retained-bytes
+                                          (value/indexed-row-charge width)})
                                        (catch Throwable e
                                          (control/release! token) (throw e)))]
                      (try

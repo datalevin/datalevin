@@ -95,25 +95,10 @@
   [schema columns]
   (reduce #(update %1 (:variable %2) merge-column %2) schema columns))
 
-(defn- reserve!
-  [runtime ^long rows bytes]
-  (let [ctl       (:control runtime)
-        maximum   (long (:retained-bytes (control/limits ctl)))
-        attempted (value/add-charge
-                    (long (:retained-bytes (control/usage ctl))) bytes)]
-    (control/check-active! ctl)
-    (when (or (> rows Integer/MAX_VALUE)
-              (not (value/at-most? attempted maximum)))
-      (fail! :query-source/limit :reserve
-             {:category :retained-bytes :maximum maximum :attempted attempted}))
-    (control/reserve! ctl {:retained-bytes bytes})))
-
 (defn- containers!
   [runtime ^long rows ^long width]
-  (reserve!
-    runtime rows
-    (value/add-charge (+ 2048 (* 128 width))
-                      (value/multiply-charge rows (+ 192 (* 32 width))))))
+  (rt/reserve-container!
+    runtime rows (value/relation-charge rows width (value/row-charge width))))
 
 (defn- boundary-variables
   "Retain future join/equality variables as well as explicit requirements.
@@ -134,7 +119,7 @@
   [runtime check! left right]
   (join/hash-join-bounded left right
                           {:check!   check!
-                           :reserve! #(reserve! runtime %1 %2)
+                           :reserve! #(rt/reserve-container! runtime %1 %2)
                            :retain!  #(rt/retain! runtime %)
                            :release! control/release!}))
 
@@ -208,12 +193,8 @@
                     (let [result
                           (rt/with-workspace runtime [(:runtime program)]
                             (fn [workspace]
-                              (rt/retain! workspace
-                                (reserve! workspace (.size tuples)
-                                  (value/add-charge
-                                    (+ 2048 (* 128 (count variables)))
-                                    (value/multiply-charge (.size tuples)
-                                      (+ 512 (* 64 (count variables)))))))
+                              (rt/retain-indexed-rows!
+                                workspace (.size tuples) (count variables))
                               (let [outer (relation/relation!
                                             (zipmap input-cols (range)) tuples)
                                     input (relation/project-distinct
@@ -235,7 +216,8 @@
                                          :execution)
                                 (join/subtract-rel-bounded outer bad
                                   {:check! check!
-                                   :reserve! #(reserve! workspace %1 %2)
+                                   :reserve!
+                                   #(rt/reserve-container! workspace %1 %2)
                                    ;; Transfer the output lease after the child
                                    ;; workspace releases its temporary
                                    ;; resources.
@@ -537,75 +519,80 @@
                 operations)]
       (with-meta schema {:constant-constraints constraints}))))
 
+(defn- rule-branch-schema
+  "Map a rule's head variables to caller variables, merging repeated arguments."
+  [body arguments]
+  (reduce
+    (fn [schema [v [tag actual]]]
+      (if (= :var tag)
+        (let [col (or (body v) (column v :data true))]
+          (update schema actual merge-column (assoc col :variable actual)))
+        schema))
+    {} arguments))
+
+(defn- site-branch-schema
+  [compiled schemas site branch]
+  (let [id     (child-id branch)
+        region (get-in compiled [:regions id])
+        body   (get schemas id)]
+    (when (:live? region)
+      (if (= :rule (:kind site))
+        (rule-branch-schema body (:arguments branch))
+        (add-columns body
+                     (map (fn [[v _]] (column v :keyword false))
+                          (get-in region [:patterns 0 :restore])))))))
+
+(defn- export-column
+  "Keep a concrete type only when all live branches agree."
+  [schema branches v]
+  (let [cols (mapv #(or (get % v) (get schema v) (column v :data true))
+                   branches)
+        type (if (and (seq cols)
+                      (apply = (map :type cols)))
+               (:type (first cols))
+               :data)]
+    (column v type (boolean (some :nullable? cols)))))
+
+(defn- add-site-columns
+  [compiled schemas check! schema site]
+  (if (= :grouped-query (:kind site))
+    (let [child (get schemas (first (:branches site)))]
+      (add-columns schema (grouped/columns site child)))
+    (let [branches (into [] (keep #(site-branch-schema compiled schemas site %))
+                         (:branches site))
+          outputs  (mapv #(export-column schema branches %)
+                         (canonical check! (:exports site)))]
+      (add-columns schema outputs))))
+
 (defn- schemas [compiled native-specs root-columns check!]
   (reduce
     (fn [schemas r]
       (let [id       (:region-id r)
-            initial  (if (= id (:root-region compiled))
+            inputs   (if (= id (:root-region compiled))
                        (by-variable root-columns)
-                         (into {} (map #(vector % (column % :data true)))
-                               (:input-vars r)))
-            fact-columns
+                       (into {} (map #(vector % (column % :data true)))
+                             (:input-vars r)))
+            facts
             (concat (mapcat :columns (:patterns r))
-                    (mapcat #(get-in native-specs
-                                     [(:path %) :columns])
+                    (mapcat #(get-in native-specs [(:path %) :columns])
                             (:core-clauses r)))
-            produced (set (map :variable fact-columns))
-            initial  (add-columns initial fact-columns)
-            ;; A known constraint does not change the type of a body producer.
-            ;; Its compatibility is checked at the captured scope boundary.
-            initial  (reduce-kv (fn [schema v x]
-                                  (if (contains? produced v) schema
-                                      (assoc schema v
-                                             (column v (value/inferred-type x)
-                                                     (nil? x)))))
-                                initial (:bindings r))
+            produced (set (map :variable facts))
+            ;; Check constraints at the scope boundary. They cannot change a
+            ;; body producer's type.
             initial
-            (reduce
-              (fn [schema site]
-                (if (= :grouped-query (:kind site))
-                  (add-columns schema
-                               (grouped/columns
-                                 site (get schemas (first (:branches site)))))
-                  (let [branches
-                        (mapv (fn [branch]
-                                (let [body (get schemas (child-id branch))]
-                                  (if (= :rule (:kind site))
-                                    (reduce (fn [m [v [tag actual]]]
-                                              (if (= :var tag)
-                                                (update m actual merge-column
-                                                        (assoc
-                                                          (or (body v)
-                                                              (column v :data
-                                                                      true))
-                                                          :variable actual)) m))
-                                            {} (:arguments branch))
-                                    (add-columns body
-                                      (map
-                                        (fn [[v _]] (column v :keyword false))
-                                        (get-in compiled
-                                                [:regions (child-id branch)
-                                                 :patterns 0 :restore]))))))
-                              (filter #(get-in compiled
-                                               [:regions (child-id %) :live?])
-                                      (:branches site)))
-                        outputs
-                        (mapv (fn [v]
-                                (let [cs (mapv #(or (get % v) (get schema v)
-                                                    (column v :data true))
-                                               branches)]
-                                  (column v
-                                          (if
-                                            (and (seq cs)
-                                                 (apply = (map :type cs)))
-                                            (:type (first cs)) :data)
-                                          (boolean (some :nullable? cs)))))
-                              (canonical check! (:exports site)))]
-                    (add-columns schema outputs)))) initial
-              (filter #(and (= id (:parent-region %))
-                            (not= :negation (:kind %))) (:sites compiled)))
-            final    (core-schema r native-specs initial produced check!)]
-        (assoc schemas id final))) {} (reverse (:regions compiled))))
+            (reduce-kv
+              (fn [schema v x]
+                (if (contains? produced v)
+                  schema
+                  (assoc schema v (column v (value/inferred-type x) (nil? x)))))
+              (add-columns inputs facts) (:bindings r))
+            sites    (filter #(and (= id (:parent-region %))
+                                   (not= :negation (:kind %)))
+                             (:sites compiled))
+            schema   (reduce #(add-site-columns compiled schemas check! %1 %2)
+                             initial sites)]
+        (assoc schemas id (core-schema r native-specs schema produced check!))))
+    {} (reverse (:regions compiled))))
 
 (defn- branch-output [id schema]
   {:region-id id :columns (vec (vals schema))
@@ -1384,7 +1371,7 @@
                            value)]
                  (+ (count (:requires o)) (count (:columns o)))))
         n    (reduce + (count operators) (map size operators))]
-    (rt/retain! runtime (reserve! runtime 0 (+ 2048 (* 512 (long n)))))))
+    (rt/retain-bytes! runtime (+ 2048 (* 512 (long n))))))
 
 (defn- instantiate-operator [cols live index {:keys [kind value]}]
   (let [step
@@ -1630,9 +1617,10 @@
         ;; Measured over 590k rows, their peak, garbage included, stays under
         ;; this per row for every shape but one group per row; values are
         ;; charged as rows are owned.
-        token    (reserve! runtime n
+        token    (rt/reserve-container! runtime n
                    (value/add-charge (+ 8192 (* 512 width))
-                     (value/multiply-charge n (+ 512 (* 64 width)))))
+                     (value/multiply-charge
+                       n (value/indexed-row-charge width))))
         _        (rt/retain! runtime token)
         collected
         (spill/new-spillable-set nil {:spill-threshold Long/MAX_VALUE
@@ -1732,7 +1720,7 @@
         body    (planning/capture! runtime [] parsed [] {} (set fetched) nil)
         program (compile! runtime body columns [])]
     (fn [rows]
-      (rt/retain! runtime (containers! runtime (count rows) (count fetched)))
+      (rt/retain-rows! runtime (count rows) (count fetched))
       (let [tuples (FastList. (count rows))]
         (doseq [row rows]
           (control/check-active! (:control runtime))

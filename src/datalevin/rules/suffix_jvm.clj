@@ -367,16 +367,11 @@
         (let [[type op a b] expr]
           (cond
             (= :lookup op)
-            (if jvm/*primitive-comparisons?*
-              (let [arm #(bind (Object.) (get b %))]
-                [['get (arg a) (arm true) (arm false)] slot :select])
-              (do
-                (bind 'get (built-ins/query-fns 'get))
-                [['get (bind (Object.) b) (arg a)] slot nil]))
+            (let [arm #(bind (Object.) (get b %))]
+              [['get (arg a) (arm true) (arm false)] slot :select])
 
             (= :boolean type)
-            (let [kind (when jvm/*primitive-comparisons?*
-                         (ir/numeric-type a b))]
+            (let [kind (ir/numeric-type a b)]
               (when-not kind (bind op (built-ins/query-fns op)))
               [[op (arg a) (arg b)] slot kind])
 

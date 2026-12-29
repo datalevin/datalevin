@@ -18,6 +18,7 @@
     :refer [assoc]]
    [datalevin.parser :as dp]
    [datalevin.query.access :refer [finite-limit?]]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -25,8 +26,6 @@
     :refer [adaptive-limit-query?]])
   (:import
    [datalevin.parser BindTuple FindRel Variable]))
-
-(def ^:dynamic *aggregate-enrichment?* true)
 
 (defn- dependency-patterns
   [{:keys [parsed-q sources]}]
@@ -105,8 +104,7 @@
   (let [find     (:qfind parsed-q)
         limit    (:qlimit parsed-q)
         elements (:elements find)
-        groups   (when (and *aggregate-enrichment?*
-                            (instance? FindRel find)
+        groups   (when (and (instance? FindRel find)
                             (seq (:qorder parsed-q))
                             (some? limit)
                             (pos? (long limit))
@@ -206,10 +204,13 @@
                  :proof         {:schema-functional-dependencies true
                                  :presence-before-aggregation    true
                                  :projection-only                true}}]
-            (assoc context :parsed-q inner
-                   :aggregate-enrichment {:outer-query outer
-                                          :source-vars source-vars
-                                          :summary     summary}))
+            (mc/prefer
+              :aggregate-enrichment
+              (assoc context :parsed-q inner
+                     :aggregate-enrichment {:outer-query outer
+                                            :source-vars source-vars
+                                            :summary     summary})
+              context))
           context))
       context)))
 

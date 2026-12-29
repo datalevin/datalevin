@@ -15,6 +15,7 @@
    [datalevin.join :as j]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.composition :as composition]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout])
   (:import
@@ -124,7 +125,9 @@
   [db steps ^List source terminal-symbols step-type]
   (when-let [{:keys [input-attrs estimated-pairs scan-mode target-count]
               :as   shape}
-             (composition/plan db steps source terminal-symbols step-type)]
+             (when-let [plan (composition/plan db steps source
+                                               terminal-symbols step-type)]
+               (mc/prefer :terminal-eav plan nil))]
     (let [{:keys [relation target-tuples distinct-keys]}
           (composition-target db source shape)
           composed (j/dense-binary-composition

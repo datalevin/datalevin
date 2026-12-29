@@ -30,8 +30,6 @@
    [datalevin.storage Store]
    [java.util List]))
 
-(def ^:dynamic *enabled?* true)
-
 (def ^:private ^:const min-sample-rows 16)
 (def ^:private ^:const min-cost-saving 0.15)
 
@@ -334,8 +332,7 @@
   "Use a late semijoin for a private terminal witness chain of a scalar extrema
   query, with earlier and scan alternatives when counted samples support them."
   [database plans required parsed-q]
-  (when (and *enabled?*
-             (<= 3 (count plans)))
+  (when (<= 3 (count plans))
     (let [tail      (peek plans)
           remaining (pop plans)
           branch    (peek remaining)

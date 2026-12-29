@@ -10,13 +10,14 @@
 (ns ^:no-doc datalevin.query.optimizer.plan-build
   "Enumerate connected join plans and manage cached plans for query sources."
   (:require
+   [datalevin.query.optimizer.memo.choice :as mc]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.view :as view]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
-   [datalevin.query.aggregate :as agg]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
@@ -784,7 +785,7 @@
                                     (nil? consumer)
                                     (nil? checks)
                                     (nil? pricing/*profile*)
-                                    (nil? memo/*select-plan*))
+                                    (nil? mc/*select-plan*))
                            (pair-driver db nodes component))
              opening     (when driver
                            (start-pair db nodes incoming-link-counts
@@ -930,8 +931,8 @@
                                            build-cache ordinary))
                                        ordinary)
                          incumbent
-                         (if memo/*select-plan*
-                           (memo/*select-plan*
+                         (if mc/*select-plan*
+                           (mc/*select-plan*
                              [:join-order component] incumbent
                              (->> finals
                                   (mapcat memo/prefixes)
@@ -1412,7 +1413,7 @@
                              (evidence/detailed? db))
                     (population/witnesses (req/result parsed-q consumer)))
                   group
-                  (when (and agg/*unique-group-aggregation?*
+                  (when (and (o/enabled? :unique-group-aggregation?)
                              (nil? (:datalevin.query.execute/result-policy
                                      context))
                              (< 1 (count nodes))

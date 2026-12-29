@@ -21,8 +21,6 @@
     LongLongHashMap LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive IntHashSet LongHashSet]))
 
-(def ^:dynamic *enabled?* true)
-
 (defn- pair-key ^long [^long a ^long b]
   (bit-or (bit-shift-left a 32) b))
 

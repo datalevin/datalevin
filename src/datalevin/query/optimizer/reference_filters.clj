@@ -109,12 +109,57 @@
   [entities added]
   (into entities (remove (set entities)) added))
 
+(defn- early-filter-step
+  [step previous added posting]
+  (-> step
+      (dissoc :eav-provenance :posting-filter)
+      (cond-> posting (assoc :posting-filter posting))
+      (assoc :in (:out previous)
+             :out (add-entities (:out previous) added))
+      (merge (select-keys previous
+                          [:cols :strata :seen-or-joins :eav-provenance]))))
+
+(defn- carry-entities
+  [steps added]
+  (mapv (fn [step]
+          (-> step
+              (update :in add-entities added)
+              (update :out add-entities added)))
+        steps))
+
+(defn- append-relocated-tail
+  "Scale incremental costs after the early filter. At its old position,
+  keep only the payload, skipping the stage if the whole filter moved."
+  [trace position index payload added ratio head]
+  (let [position (long position)
+        index    (long index)
+        ratio    (double ratio)]
+    (loop [i        position
+           old-cost (long (:cost (nth trace (dec position))))
+           new-cost (long (:cost (peek head)))
+           result   head]
+      (if (= i (count trace))
+        result
+        (let [stage (nth trace i)
+              price (long (:cost stage))]
+          (if (and (= i index)
+                   (nil? payload))
+            (recur (inc i) price new-cost result)
+            (let [work (estimate-round (* ratio (- price old-cost)))
+                  cost (+ new-cost work)
+                  size (estimate-round (* ratio (long (:size stage))))
+                  next-stage
+                  (cond-> (assoc stage :cost cost :size size)
+                    (= i index) (assoc :steps [payload])
+                    (and (< i index)
+                         (seq added)) (update :steps carry-entities added))]
+              (recur (inc i) price cost (conj result next-stage)))))))))
+
 (defn- relocate
   [trace index position step ratio payload]
   (let [index        (long index)
         position     (long position)
         ratio        (double ratio)
-        previous     (peek (:steps (nth trace (dec position))))
         prefix       (nth trace (dec position))
         old-filter   (nth trace index)
         old-before   (nth trace (dec index))
@@ -125,63 +170,28 @@
         posting?     (and access
                           (< (long build-cost) lookup-cost))
         filter-cost  (if posting? (long build-cost) lookup-cost)
-        crossed-cost (- (long (:cost old-before)) (long (:cost prefix)))
+        prefix-cost  (long (:cost prefix))
+        crossed-cost (- (long (:cost old-before)) prefix-cost)
         ;; Charge the whole fused lookup to its late payload. A split must
         ;; pay for the extra check from savings in the crossed stages.
-        old-work     (if payload crossed-cost (- (long (:cost old-filter))
-                                                 (long (:cost prefix))))
-        new-work     (+ filter-cost (* ratio crossed-cost))
-        added        (set/difference (set (:out step)) (set (:in step)))
-        early
-        (-> step
-            (dissoc :eav-provenance :posting-filter)
-            (cond-> posting?
-              (assoc :posting-filter
-                     (bound-posting-filter access size lookup-cost)))
-            (assoc :in (:out previous)
-                   :out (add-entities (:out previous) added))
-            (merge (select-keys
-                     previous [:cols :strata :seen-or-joins :eav-provenance])))]
+        old-work     (if payload crossed-cost
+                         (- (long (:cost old-filter)) prefix-cost))
+        new-work     (+ filter-cost (* ratio crossed-cost))]
     (when (< new-work
              (* old-work (- 1.0 (double c/deferred-eav-min-cost-improvement))))
-      (let [initial-cost (+ (long (:cost prefix)) filter-cost)
-            early-plan   (assoc (if payload
-                                    (update prefix :steps conj early)
-                                    (assoc old-filter :steps [early]))
-                                :cost initial-cost :size
-                                (estimate-round (* size ratio)))
-            head         (subvec trace 0 position)]
-        (loop [i        position
-               old-cost (long (:cost prefix))
-               new-cost initial-cost
-               result   (conj (if payload (pop head) head) early-plan)]
-          (if (< i (count trace))
-            (let [stage (nth trace i)
-                  price (long (:cost stage))]
-              (if (and (= i index)
-                       (nil? payload))
-                (recur (inc i) price new-cost result)
-                (let [cost   (+ new-cost
-                                (estimate-round (* ratio (- price old-cost))))
-                      stage' (cond-> (assoc stage :cost cost
-                                           :size
-                                            (estimate-round
-                                              (* ratio (long (:size stage)))))
-                               (= i index) (assoc :steps [payload])
-                               (and (< i index)
-                                    (seq added))
-                               (update :steps #(mapv (fn [s] (-> s
-                                                                 (update
-                                                                   :in
-                                                                   add-entities
-                                                                   added)
-                                                                 (update
-                                                                   :out
-                                                                   add-entities
-                                                                   added)))
-                                                     %)))]
-                  (recur (inc i) price cost (conj result stage')))))
-            result))))))
+      (let [added   (set/difference (set (:out step)) (set (:in step)))
+            posting (when posting?
+                      (bound-posting-filter access size lookup-cost))
+            early   (early-filter-step step (peek (:steps prefix))
+                                       added posting)
+            stage   (if payload
+                      (update prefix :steps conj early)
+                      (assoc old-filter :steps [early]))
+            plan    (assoc stage :cost (+ prefix-cost filter-cost)
+                                :size (estimate-round (* size ratio)))
+            head    (subvec trace 0 (if payload (dec position) position))]
+        (append-relocated-tail trace position index payload added ratio
+                               (conj head plan))))))
 
 (defn- sample-filter-ratio
   ^double [step ^List sample ^List output]

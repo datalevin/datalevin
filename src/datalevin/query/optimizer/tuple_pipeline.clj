@@ -14,8 +14,6 @@
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.parallel :as workers]))
 
-(def ^:dynamic *enabled?* true)
-
 (defn- stage-work
   "Price the physical stages left after fusion. A filter pays one probe
   per input. A merge can fetch several fields in one pass."

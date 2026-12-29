@@ -18,6 +18,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan.physical-ir :as ir]
    [datalevin.storage.columns :as columns])
@@ -28,11 +29,6 @@
    [datalevin.parser Aggregate FindRel Pattern Predicate PlainSymbol Variable]
    [datalevin.storage Store]
    [java.util Date]))
-
-(def ^:dynamic *enabled?* true)
-(def ^:dynamic *range-pruning?* true)
-(def ^:dynamic *ordered-owner-lookup?* true)
-(def ^:dynamic *columnar?* true)
 
 (defn- scalar-indexed? [props type?]
   (and (integer? (:db/aid props))
@@ -156,11 +152,11 @@
   [{:keys [database ref-attr root-keys reference-rows]} ^long n bounds sample]
   (let [full    {:window [[:closed c/v0] [:closed c/vmax]]
                  :root-keys root-keys :reference-rows reference-rows}
-        bounded (when (and *range-pruning?*
-                           (pos? n)
+        bounded (when (and (pos? n)
                            (evidence/admit-positions?
                              database :group-bounds ref-attr 2))
-                  (bounds))
+                  (when-let [window (bounds)]
+                    (mc/prefer :reference-range window nil)))
         floor   (scan-costs full bounded n 0.0 0.0)
         scope   (or bounded full)
         draws   (min 128 (long (:reference-rows scope)))
@@ -270,8 +266,7 @@
         attrs      [date-attr ref-attr owner-attr]
         population (long population)
         fraction   (double fraction)]
-    (when (and *columnar?*
-               (instance? Store store)
+    (when (and (instance? Store store)
                (>= population 65536)
                (>= fraction 0.02)
                (distinct? date-attr ref-attr owner-attr))
@@ -341,8 +336,7 @@
   [{:keys [parsed-q sources graph plan rules rels late-clauses access-plans]}]
   (let [database (get sources '$)
         plans    (first (get plan '$))]
-    (when (and *enabled?*
-               (instance? DB database)
+    (when (and (instance? DB database)
                (= 1 (count sources))
                (= 1 (count (:qin parsed-q)))
                (= 1 (count (get plan '$)))

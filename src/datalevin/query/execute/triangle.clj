@@ -28,10 +28,6 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
-(def ^:dynamic *enabled?* true)
-
-(def ^:dynamic *push-domains?* true)
-
 (def ^:private objects-class (class (object-array 0)))
 
 (defn- add-edge!
@@ -133,8 +129,6 @@
                        (resolve/-call-fn context rel f args))]
     (apply every-pred (map compile-pred checks))))
 
-(def ^:dynamic *compile-paths?* true)
-
 (def ^:private compile-path
   (delay (requiring-resolve 'datalevin.query.compare-jvm/path-predicate)))
 
@@ -143,8 +137,7 @@
     (let [cols  (zipmap order (range))
           vars  (shape/collect-vars checks)
           depth (long (apply max (map cols vars)))
-          pred  (when (and *compile-paths?*
-                           (not (u/graal?))
+          pred  (when (and (not (u/graal?))
                            (nil? (:prepare-call context))
                            (or (resolve/server-safe-resolver?)
                                (not-any? resolve/resolve-sym vars)))

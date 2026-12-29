@@ -17,6 +17,7 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.parser :as dp]
    [datalevin.query-optimizer :as qo]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.access :as qaccess]
@@ -62,11 +63,11 @@
    [datalevin.query.optimizer.offline-count :as offline-count]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.root :as root]
    [datalevin.query.optimizer.join-columns :as join-columns]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.terminal-probe :as probe]
-   [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
@@ -115,8 +116,6 @@
 (def ^:dynamic ^:private *access-execution* nil)
 
 (def ^:dynamic ^:private *result-processor* nil)
-
-(def ^:dynamic ^:no-doc *terminal-result-collection?* true)
 
 (definterface IProjectedDistinctSink
   (^Object finishResult []))
@@ -210,8 +209,7 @@
 (defn- terminal-collection-symbols
   [{:keys [parsed-q rels late-clauses result-set]
     :as context}]
-  (when (and *terminal-result-collection?*
-             (nil? result-set)
+  (when (and (nil? result-set)
              (empty? rels)
              (empty? late-clauses)
              (nil? (:post-top-k-enrichment context)))
@@ -355,7 +353,7 @@
    recurrence and the original set of matching positions."
   [{:keys [late-clauses] :as context} db steps]
   (when (and (seq (:rules context))
-             rules/*compile-recursive-loops?*
+             (o/enabled? :compile-recursive-loops?)
              (shape/list-clause? (first late-clauses))
              (shape/list-clause? (second late-clauses))
              (empty? (:rels context))
@@ -380,8 +378,7 @@
   [{:keys [parsed-q late-clauses] :as context} rel]
   (let [{:keys [qfind qwith qhaving qreturn-map]} parsed-q
         clause (nth late-clauses 2 nil)]
-    (when (and *terminal-result-collection?*
-               (r/rel-not-empty rel)
+    (when (and (r/rel-not-empty rel)
                (= 3 (count late-clauses))
                (shape/function-clause? clause)
                (= 2 (count clause))
@@ -406,10 +403,12 @@
                    (some #{out} find)
                    (apply distinct? syms)
                    (r/unique-on? rel find))
-          {:call    (qresolve/-call-fn context rel f args)
-           :indexes (int-array (map cols syms))
-           :symbols syms
-           :with?   (some? qwith)})))))
+          (mc/prefer :recursive-terminal
+                     {:call    (qresolve/-call-fn context rel f args)
+                      :indexes (int-array (map cols syms))
+                      :symbols syms
+                      :with?   (some? qwith)}
+                     nil))))))
 
 (defn- bind-recursive-result
   "Wait for the checked loop to succeed before invoking user code.
@@ -613,8 +612,9 @@
       :empty context
       :posting (posting/execute context plan)
       :merged-datoms
-      (binding [qu/*implicit-source*              (get (:sources context) '$)
-                qresolve/*singleton-domain-scan?* false]
+      (binding [qu/*implicit-source* (get (:sources context) '$)
+                o/*options*
+                (assoc o/*options* :singleton-domain-scan? false)]
         (reduce qresolve/resolve-clause context (:late-clauses context)))
       :conventional (execute-materialized-plan context)
       ;; An access fragment can delegate its residual to a native plan.
@@ -650,7 +650,7 @@
     (qresolve/resolve-clause context clause)))
 
 (defn- resolve-recursive-pair [context pending]
-  (when (and rules/*compile-recursive-loops?*
+  (when (and (o/enabled? :compile-recursive-loops?)
              (< 1 (count pending))
              (shape/list-clause? (first pending))
              (nil? (:keyed-group-reduction context)))
@@ -758,7 +758,7 @@
     (if (empty? pending)
       (assoc context :late-clauses executed)
       (let [plan-candidates?
-            (and qresolve/*singleton-domain-scan?*
+            (and (o/enabled? :singleton-domain-scan?)
                  (not candidates-ready?)
                  (< 1 (count pending))
                  (qresolve/singleton-domain-planning-input? context))
@@ -1416,7 +1416,7 @@
                             (nil? (:result-set context))
                             (= 1 (count (:rels context))))
                    (let [rel (first (:rels context))]
-                     (or (when qagg/*unique-group-aggregation?*
+                     (or (when (o/enabled? :unique-group-aggregation?)
                            (ordered-count/aggregate parsed-q context rel))
                          (qagg/aggregate-relation
                            aggregate-elements context rel all-vars
@@ -1994,7 +1994,8 @@
   [parsed-q inputs]
   ;; A result-producing root can bypass the binary steps entirely.
   (binding [*specialize?*             false
-            live-projection/*enabled?* false
+            o/*options*
+            (assoc o/*options* :live-projection? false)
             allowance/*account*        (allowance/account)
             placement/*budget*         (placement/query-budget)
             probe/*budget*             (probe/query-budget inputs)

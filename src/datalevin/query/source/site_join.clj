@@ -296,7 +296,7 @@
   (relational/rows! runtime (assoc plan :group group :retain-row? accept)))
 
 (defn- tuple-relation [runtime cols rows]
-  (rt/retain-bytes! runtime (+ 256 (* (count rows) (+ 64 (* 8 (count cols))))))
+  (rt/retain-rows! runtime (count rows) (count cols))
   (let [tuples (FastList. (count rows))]
     (doseq [r rows]
       (control/check-active! (:control runtime))
@@ -528,8 +528,7 @@
                         {:mode :ordinary :reason :driver-transfer
                          :driver-keys-at-least @counter}
                         (let [release
-                              (rt/retain-bytes!
-                                runtime (+ 256 (* 128 (count rows))))
+                              (rt/retain-rows! runtime (count rows) 1)
                               _      (when row-releases
                                        (vswap! row-releases conj release))
                               pos    (.indexOf ^java.util.List (:exports driver)
@@ -646,7 +645,7 @@
                (site-join-sources? groups input))
       (when-let [{:keys [type parts] :as shape} (layout compiled groups
                                                         native-extrema)]
-        (rt/retain-bytes! runtime (+ 8192 (* 2048 (count (:qwhere parsed)))))
+        (rt/retain-plan! runtime (count (:qwhere parsed)))
         (when-let [[plain bound] (negotiate-plans! runtime shape)]
           (let [sessions  (session/acquire! runtime prepared)
                 ordering  (when (:native? shape)

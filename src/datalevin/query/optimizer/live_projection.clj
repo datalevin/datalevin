@@ -16,6 +16,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.estimates :as est]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.posting-sample :as sample]
    [datalevin.query.optimizer.sampling :as sampling]
    [datalevin.query.explain :as qe]
@@ -29,8 +30,6 @@
    [datalevin.parser BindScalar Constant DefaultSrc Pattern PlainSymbol
     Predicate SrcVar Variable]
    [java.util List]))
-
-(def ^:dynamic *enabled?* true)
 
 (defn- extremum?
   [x]
@@ -308,7 +307,7 @@
 (defn plan
   [{:keys [parsed-q] :as context}]
   (or
-    (when (and *enabled?*
+    (when (and (o/enabled? :live-projection?)
                (eligible-query? parsed-q))
       (let [stages   (get-in context [:plan '$ 0])
             steps    (vec (mapcat :steps stages))

@@ -2,6 +2,7 @@
   "Validation and synchronous evaluation of bounded aggregate components."
   (:require
    [datalevin.db :as db]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
@@ -16,18 +17,6 @@
   (:import
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(def ^:dynamic *compile-suffixes?*
-  "Compile eligible grouped scalar bindings across rounds on the JVM."
-  true)
-
-(def ^:dynamic *compile-updates?*
-  "Emit group updates inside compiled rule loops."
-  true)
-
-(def ^:dynamic *fuse-reductions?*
-  "Run compatible adjacent aggregate stages in one loop."
-  true)
 
 (def ^:dynamic *observe-round*
   "Optional diagnostic receiving the round, output list and relations
@@ -258,13 +247,12 @@
 
 (defn- stage-loop
   [limit prior facts ops names]
-  (let [ops (when *compile-updates?* ops)]
-    {:suffix (fusion/loop-planner limit ops facts names)
-     :facts  facts
-     :prior  prior
-     :join   (volatile! nil)
-     :ops    ops
-     :limit  limit}))
+  {:suffix (fusion/loop-planner limit ops facts names)
+   :facts  facts
+   :prior  prior
+   :join   (volatile! nil)
+   :ops    ops
+   :limit  limit})
 
 (defn- plan-stages
   "Earlier aggregate stages can supply invariant inputs to later ones.
@@ -277,7 +265,7 @@
       (if-let [plan (clause/aggregate-plan (rules (:name stage)))]
         (let [facts (volatile! nil)
               right (second todo)
-              joint (when (and *fuse-reductions?*
+              joint (when (and (o/enabled? :fuse-reductions?)
                                (clause/aggregate-plan (:initial right)))
                       (paired/combine-reductions rules same stage right))
               names [(:name stage)]
@@ -372,7 +360,7 @@
                       (empty? inputs))
           stages (if fuse? (paired/plan stages name same aliases) stages)
           stages (if (and fuse?
-                          *compile-suffixes?*
+                          (o/enabled? :compile-suffixes?)
                           (> limit 1)
                           (not (u/graal?)))
                    (plan-stages rules limit stages same)

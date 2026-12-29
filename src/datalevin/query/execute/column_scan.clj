@@ -24,8 +24,6 @@
     Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.storage Store]))
 
-(def ^:dynamic *enabled?* true)
-
 (def ^:private value-types
   #{:db.type/long :db.type/double :db.type/float :db.type/string
     :db.type/keyword :db.type/symbol :db.type/boolean :db.type/instant
@@ -123,8 +121,7 @@
   (let [{:keys [qfind qin qwith qorder qoffset qlimit qhaving qreturn-map]}
         parsed-q
         database (get sources '$)]
-    (when (and *enabled?*
-               (or (instance? FindColl qfind) (instance? FindRel qfind))
+    (when (and (or (instance? FindColl qfind) (instance? FindRel qfind))
                (db/local-db? database)
                (seq (:entries @(.-column-pool ^Store (:store database))))
                (= 1 (count sources) (count qin))

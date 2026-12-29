@@ -21,6 +21,7 @@
    [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
    [datalevin.query.optimizer.requirements :as req]
@@ -47,9 +48,6 @@
    [java.util.function Consumer ToIntBiFunction ToIntFunction]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *enabled?*
-  "Enable the native scan/expression/aggregate alternative."
-  true)
 (def ^:dynamic *min-input*
   "Minimum estimated qualifying entities before a full EAV walk is considered."
   4096)
@@ -58,25 +56,9 @@
   Entity-ID offsets and gaps do not add work to a native EAV walk."
   0.5)
 
-(def ^:dynamic *compile-rows?*
-  "Specialize filters and arithmetic for large fused hash aggregations."
-  true)
-
-(def ^:dynamic *compile-columns?*
-  "Specialize the scan loop when a complete projection is available."
-  true)
-
 (def ^:dynamic *compile-min-input*
   "Minimum estimated qualifying rows to amortize JVM class generation."
   65536)
-
-(def ^:dynamic *direct-updates?*
-  "Pass computed doubles directly to the grouped reducer when eligible."
-  true)
-
-(def ^:dynamic *primitive-inputs?*
-  "Decode projected non-key doubles into worker-local primitive cells."
-  true)
 
 (def ^:dynamic *columnar-min-input*
   "Avoid building retained column groups for small inputs."
@@ -182,8 +164,7 @@
 (defn- double-inputs
   [{:keys [scan-columns program-columns program-types aggregate-columns
            aggregate-operations materialization]}]
-  (when (and *primitive-inputs?*
-             *direct-updates?*
+  (when (and (o/enabled? :direct-updates?)
              (#{:full :selective} (:mode materialization)))
     (let [pairs    (map vector aggregate-columns aggregate-operations)
           group    (for [[col op] pairs :when (= op GroupedAggregate/KEY)] col)
@@ -197,7 +178,7 @@
   [{:keys [summary program-columns program-clauses program-types columns]
     :as plan}
    context]
-  (when (and *compile-rows?*
+  (when (and (o/enabled? :compile-rows?)
              (or (:join plan) (:column-only? plan)
                  (pos? (long (:expressions summary))))
              (<= (long *compile-min-input*) (long (:estimated-input summary)))
@@ -214,7 +195,7 @@
       (when (or (resolve/server-safe-resolver?)
                 (not-any? #(some? (resolve/resolve-sym %))
                           (shape/collect-vars (mapv last forms))))
-        (let [direct (when *direct-updates?*
+        (let [direct (when (o/enabled? :direct-updates?)
                        (assoc plan :double-inputs (double-inputs plan)))]
           (ir/row-plan program-columns program-types forms direct))))))
 
@@ -331,8 +312,8 @@
   use dense lookups too. SF1 range trials favored the index below 15%,
   and up to 20% when a scan also needs an EAV suffix."
   [^Store store fields ^long population ^double estimate]
-  (when (and *compile-rows?*
-             *direct-updates?*
+  (when (and (o/enabled? :compile-rows?)
+             (o/enabled? :direct-updates?)
              (not (u/graal?))
              (<= (long *compile-min-input*) population)
              (<= (long *columnar-min-input*) population)
@@ -522,10 +503,9 @@
   "Use a unique lookup path or expand a proven-distinct pair of entities."
   [{:keys [parsed-q rels prepare-call] :as context} database ^Store store
    elements]
-  (when (and *compile-columns?*
-             *compile-rows?*
-             *direct-updates?*
-             join/*enabled?*
+  (when (and (o/enabled? :compile-columns?)
+             (o/enabled? :compile-rows?)
+             (o/enabled? :direct-updates?)
              (nil? prepare-call)
              (empty? rels)
              (= 1 (count (:qin parsed-q)))
@@ -560,7 +540,7 @@
   [{:keys [parsed-q sources rules access-plans] :as context}]
   (let [find-spec (:qfind parsed-q)
         scalar    (instance? FindScalar find-spec)]
-    (when (and *enabled?*
+    (when (and (o/enabled? :fused-aggregate?)
                (or scalar (instance? FindRel find-spec))
                (empty? rules)
                (empty? access-plans)
@@ -758,7 +738,7 @@
 (defn- block-plan
   "Only a complete, leased projection can replace the row program."
   [context {:keys [row-plan] :as plan} {:keys [sources parts]}]
-  (when (and *compile-columns?*
+  (when (and (o/enabled? :compile-columns?)
              sources
              (every? (fn [^EavColumns part] (= (.size part) (.count part)))
                      (vals parts)))

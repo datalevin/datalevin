@@ -37,8 +37,6 @@
    [datalevin.storage Store]
    [java.util ArrayList]))
 
-(def ^:dynamic *enabled?* true)
-
 (def ^:dynamic *max-entries*
   "Bound the sum of worker-local group or distinct entries across a query."
   2097152)
@@ -124,8 +122,7 @@
         database (get sources '$)
         elements (dp/find-elements qfind)
         agg      (last elements)]
-    (when (and *enabled?*
-               (instance? Aggregate agg)
+    (when (and (instance? Aggregate agg)
                (instance? PlainSymbol (:fn agg))
                (#{'count 'count-distinct} (get-in agg [:fn :symbol]))
                (= 1 (count (:args agg)))

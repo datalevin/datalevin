@@ -45,16 +45,6 @@
   (vec (distinct (keep #(when (instance? Variable %) (:symbol %))
                        (:args node)))))
 
-(defn- containers!
-  [runtime ^long rows ^long width]
-  (when (> rows Integer/MAX_VALUE)
-    (fail! :query-source/limit :reserve))
-  (rt/retain-bytes!
-    runtime
-    (value/add-charge
-      (+ 2048 (* 128 width))
-      (value/multiply-charge rows (+ 512 (* 64 width))))))
-
 (defn- requirements
   [node positions]
   (mapv
@@ -124,7 +114,7 @@
   retains rule-call set semantics after ignored head positions disappear."
   [runtime check! node rel input-positions]
   (check!)
-  (containers! runtime 0 (count (:args node)))
+  (rt/retain-indexed-rows! runtime 0 (count (:args node)))
   (let [required       (mapv #(vector % (nth (:args node) %)) input-positions)
         positions      (reduce
                          (fn [positions [i arg]]
@@ -156,7 +146,8 @@
                           :key-values     key-values
                           :key-equalities key-equalities})
         vars           (variables node)]
-    (containers! runtime (.size ^List (:tuples mapped)) (count vars))
+    (rt/retain-indexed-rows!
+      runtime (.size ^List (:tuples mapped)) (count vars))
     (let [view   (relation/checked-relation mapped check!)
           result (relation/project-distinct view vars)]
       (check!)
@@ -166,7 +157,7 @@
 
 (defn- graph!
   [runtime entries rules root source]
-  (containers! runtime (+ (count entries) (count rules)) 2)
+  (rt/retain-indexed-rows! runtime (+ (count entries) (count rules)) 2)
   (let [check!  #(control/check-active! (:control runtime))
         entries (into {} (map (juxt :symbol identity)) entries)
         rules   (into {} (map #(vector (get-in % [:name :symbol]) %)) rules)
@@ -174,7 +165,7 @@
     (letfn [(visit-node! [node inherited depth calls negatives negative?]
               (check!)
               (value/check-depth! depth :planning)
-              (containers! runtime 0 1)
+              (rt/retain-indexed-rows! runtime 0 1)
               (let [source (source-symbol node inherited)]
                 (cond
                   (instance? Not node)
@@ -207,7 +198,8 @@
                               (= (count head) (count (:args node))))
                          :planning)
                 (when-not (contains? @graph key)
-                  (containers! runtime (count (:branches rule)) (count head))
+                  (rt/retain-indexed-rows!
+                    runtime (count (:branches rule)) (count head))
                   (doseq [branch (:branches rule)
                           :let [vars (head-vars branch)]]
                     (when (not= (count vars) (count (set vars)))
@@ -240,18 +232,18 @@
         observed (volatile! #{})
         edges    (volatile! [])
         edge!    (fn [from to]
-                   (containers! runtime 1 2)
+                   (rt/retain-indexed-rows! runtime 1 2)
                    (vswap! edges conj [from to]))]
     (letfn [(visit! [node inherited local path depth]
               (check!)
               (value/check-depth! depth :planning)
-              (containers! runtime 0 2)
+              (rt/retain-indexed-rows! runtime 0 2)
               (let [source (source-symbol node inherited)]
                 (cond
                   (instance? Function node)
                   (doseq [arg   (:args node)
                           :when (instance? Variable arg)]
-                    (containers! runtime 1 1)
+                    (rt/retain-indexed-rows! runtime 1 1)
                     (vswap! observed conj (local (:symbol arg))))
                   (instance? RuleExpr node)
                   (doseq [[i arg] (map-indexed vector (:args node))
@@ -312,7 +304,7 @@
   Private union variables cannot become inputs of the enclosing scope."
   [runtime clauses exports initial positions source depth pattern-inputs]
   (value/check-depth! depth :planning)
-  (containers! runtime (+ 2 (count clauses)) (+ 2 (count exports)))
+  (rt/retain-indexed-rows! runtime (+ 2 (count clauses)) (+ 2 (count exports)))
   (let [check!     #(control/check-active! (:control runtime))
         vars       (fn [args]
                      (into #{}
@@ -323,7 +315,7 @@
         (mapv
           (fn [node]
             (check!)
-            (containers!
+            (rt/retain-indexed-rows!
               runtime 0 (count (or (:args node) (:pattern node) (:vars node))))
             (let [source (source-symbol node source)]
               (cond
@@ -388,7 +380,7 @@
   "Forward missing head bindings through calls and public union interfaces.
   Positive local producers can satisfy a callee input without a caller seed."
   [runtime ids graph initial pattern-inputs]
-  (containers!
+  (rt/retain-indexed-rows!
     runtime (reduce + 0 (map #(count (:head-vars %)) (vals graph))) 2)
   (loop [positions initial]
     (control/check-active! (:control runtime))
@@ -429,7 +421,7 @@
                       (control/check-active! (:control runtime))
                       (when (>= (long @n) (long max-adornments))
                         (fail! :query-source/limit :planning))
-                      (containers! runtime 1 (count positions))
+                      (rt/retain-indexed-rows! runtime 1 (count positions))
                       (vswap! n (fn [n] (inc (long n))))
                       positions)]
                 [id (reduce
@@ -443,7 +435,7 @@
   "Solve caller >= callee (+ 1 for a negative dependency). A finite graph
   needs at most N rounds; further growth proves a cycle through negation."
   [runtime ids graph]
-  (containers! runtime (* 2 (count ids)) 2)
+  (rt/retain-indexed-rows! runtime (* 2 (count ids)) 2)
   (let [check! #(control/check-active! (:control runtime))]
     (loop [levels (zipmap ids (repeat 0))
            round  0]
@@ -513,12 +505,12 @@
              :nullable? (or (:nullable? a) (:nullable? b))}))
         seed!
         (fn [target v column]
-          (containers! runtime 1 2)
+          (rt/retain-indexed-rows! runtime 1 2)
           (vswap! target update v union-column
                   (select-keys column [:type :nullable?])))
         edge!
         (fn [from to direct?]
-          (containers! runtime 1 2)
+          (rt/retain-indexed-rows! runtime 1 2)
           (vswap! edges conj [from to])
           (if direct?
             (vswap! constraint-edges conj [from to])
@@ -538,7 +530,7 @@
                 (doseq [[i arg] (map-indexed vector (:args node))
                         :when   (and (some? (:selected-input-positions spec))
                                      (instance? Variable arg))]
-                  (containers! runtime 1 2)
+                  (rt/retain-indexed-rows! runtime 1 2)
                   (let [edge [[(conj (:rule-reference spec)
                                      (:selected-input-positions spec)) :head i]
                               (local (:symbol arg))]]
@@ -549,7 +541,7 @@
                   (cond
                     (instance? Variable arg)
                     (do
-                      (containers! runtime 1 2)
+                      (rt/retain-indexed-rows! runtime 1 2)
                       (vswap! constraint-edges
                               conj [(local output) (local (:symbol arg))]))
                     (instance? Constant arg)
@@ -755,7 +747,8 @@
                        (fail! :query-source/limit :reserve))
                      (hold!
                        (control/reserve!
-                         ctl {:retained-bytes (+ 512 (* 64 width))}))
+                         ctl {:retained-bytes
+                              (value/indexed-row-charge width)}))
                      (let [row   (vec scratch)
                            _     (hold! (rt/charge-copy! runtime row))
                            owned (object-array (value/owned-copy row check!))]
@@ -970,7 +963,7 @@
                          (and
                            (instance? RuleExpr node)
                            (some? (:selected-input-positions rule-spec)))]
-                     (do (containers! runtime 1 2)
+                     (do (rt/retain-indexed-rows! runtime 1 2)
                          (conj (:rule-reference rule-spec)
                                (:selected-input-positions
                                  rule-spec)))))]))
@@ -991,14 +984,15 @@
                         (assoc seeds :attrs (zipmap inputs (range))))
                 body  ((:run! program) input)
                 width (count head-vars)]
-            (containers! workspace (.size ^List (:tuples body)) width)
+            (rt/retain-indexed-rows!
+              workspace (.size ^List (:tuples body)) width)
             (let [projected (rule-relation/project-rule-result
                               (relation/checked-relation body check!) head-vars)
                   projected (rule-relation/rename-rel-attrs
                               projected (get heads id))
                   n         (+' (.size ^List (:tuples acc))
                                 (.size ^List (:tuples projected)))]
-              (containers! workspace n width)
+              (rt/retain-indexed-rows! workspace n width)
               (relation/sum-rel acc projected))))
         (get empty-tables id) (get programs id)))))
 

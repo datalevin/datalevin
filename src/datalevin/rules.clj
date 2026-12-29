@@ -18,6 +18,7 @@
    [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
@@ -401,28 +402,6 @@
 
 (def ^:dynamic *keep-temporal-intermediates* false)
 
-(def ^:dynamic *magic-rewrite?* true)
-
-(def ^:dynamic *bound-transitive-eav?* true)
-
-(def ^:dynamic *bound-transitive-full-scan?* true)
-
-(def ^:dynamic *bound-transitive-saturation?* true)
-
-(def ^:dynamic *full-transitive-eav?* true)
-
-(def ^:dynamic *bound-linear-eav?* true)
-
-(def ^:dynamic *full-linear-eav?* true)
-
-(def ^:dynamic *bound-synchronized-eav?* true)
-
-(def ^:dynamic *full-synchronized-eav?* true)
-
-(def ^:dynamic *compile-recursive-loops?*
-  "Compile eligible scalar recurrences to a JVM loop."
-  true)
-
 (defn- searchable-db [context]
   (let [database (get-in context [:sources '$])]
     (when (db/-searchable? database) database)))
@@ -450,18 +429,16 @@
 
 (defn- specialized-eav-plan
   [context rule-name bound?]
-  (when-let [database (searchable-db context)]
-    (case (count (get-in context [:rules rule-name]))
-      1 (when (if bound? *bound-linear-eav?* *full-linear-eav?*)
-          (linear-ref-plan context rule-name database bound?))
-      2 (or (when (if bound? *bound-transitive-eav?* *full-transitive-eav?*)
-              (transitive-ref-plan context rule-name database))
-            (when (if bound? *bound-synchronized-eav?* *full-synchronized-eav?*)
+  (when (o/enabled? :specialize-eav?)
+    (when-let [database (searchable-db context)]
+      (case (count (get-in context [:rules rule-name]))
+        1 (linear-ref-plan context rule-name database bound?)
+        2 (or (transitive-ref-plan context rule-name database)
               (when-let [{:keys [base links] :as plan}
                          (synchronized-eav-rule-plan context rule-name)]
                 (ref-plan database :synchronized plan
-                          (into [(:attr base)] (map :attr) links)))))
-      nil)))
+                          (into [(:attr base)] (map :attr) links))))
+        nil))))
 
 (defn- bind-eav-plan
   "Keep the caller's singleton value for output and resolve its traversal ID."
@@ -475,7 +452,7 @@
 
 (defn- dense-transitive-frontier?
   [^long pending ^long observations ^long observed-edges ^long scan-count]
-  (and *bound-transitive-full-scan?*
+  (and (o/enabled? :bound-transitive-full-scan?)
        (>= observations bound-transitive-full-scan-min-observations)
        (>= pending bound-transitive-full-scan-min-pending)
        (pos? observed-edges)
@@ -493,10 +470,10 @@
         traversal-node (long traversal-value)
         queue          (LongArrayList.)
         seen           (LongHashSet.)
-        full-scan?     (and *bound-transitive-full-scan?*
+        full-scan?     (and (o/enabled? :bound-transitive-full-scan?)
                             (db/local-db? db))
         output-domain-size
-        (when (and *bound-transitive-saturation?*
+        (when (and (o/enabled? :bound-transitive-saturation?)
                    (not pending-tx?)
                    (= bound-side :e))
           ;; In the forward EAV direction every possible answer is a distinct
@@ -791,64 +768,50 @@
                                         resolve-clause-fn)))))))
     {} external-heads))
 
-(defn- build-stratum-seeds
-  [context args entry-renamed-branches entry-renamed-head stratum-set
-   stratum-recursive?]
-  (let [required     (required-seeds entry-renamed-branches
-                                     entry-renamed-head context)
-        ;; Use the same binding classification as magic rewriting. Wildcards
-        ;; must never seed an entity lookup with the literal symbol _.
-        pattern      (binding-pattern args (context-bound-vars context))
-        bound        (set (bound-indices pattern))
+(defn- stratum-seed-indices
+  [context args branches head stratum recursive?]
+  (let [required (required-seeds branches head context)
+        ;; Match magic rewriting so a wildcard never seeds a literal _.
+        pattern  (binding-pattern args (context-bound-vars context))
+        bound    (set (bound-indices pattern))
         ;; Seeding changing recursive arguments can lose intermediate rows.
-        seedable     (if stratum-recursive?
-                       (set/intersection
-                         bound
-                         (stable-head-idxs entry-renamed-branches stratum-set))
-                       bound)
-        seed-indices (sort (set/union required seedable))
-        ;; warm start: only when a single outer relation already covers
-        ;; all head vars
-        warm-start
-        (when (and stratum-recursive?
-                   (every? shape/free-var? args))
-          (when-let [rel (some #(when (every? (set entry-renamed-head)
-                                              (keys (:attrs %)))
-                                  %)
-                               (:rels context))]
-            (project-rule-result rel entry-renamed-head)))
-        seed-rels
-        (reduce
-          (fn [rels idx]
-            (let [hv  (nth entry-renamed-head idx)
-                  arg (nth args idx)]
-              (if (shape/free-var? arg)
-                ;; Bind to Outer Context Var
-                ;; Filter and extract index in single pass to avoid
-                ;; repeated (:attrs rel) lookups
-                (let [outer-with-idx (into []
-                                           (keep (fn [rel]
-                                                   (when-let [idx ((:attrs rel)
-                                                                   arg)]
-                                                     [rel idx])))
-                                           (:rels context))]
-                  (if (seq outer-with-idx)
-                    (into
-                      rels
-                      (map (fn [[rel idx]]
-                             ;; View: Rename attr
-                             (r/relation! {hv 0}
-                                          (unique-seeds rel idx))))
-                      outer-with-idx)
-                    rels))
-                ;; Bind to Constant
-                (conj rels
-                      (r/relation! {hv 0}
-                                   (doto (FastList.)
-                                     (.add (object-array [arg]))))))))
-          [] seed-indices)]
-    {:seed-rels  seed-rels
-     :warm-start warm-start}))
+        seedable (if recursive?
+                   (set/intersection bound (stable-head-idxs branches stratum))
+                   bound)]
+    (sort (set/union required seedable))))
+
+(defn- stratum-warm-start
+  [rels args head]
+  (when (every? shape/free-var? args)
+    (let [head-vars (set head)]
+      (when-let [rel (some #(when (every? head-vars (keys (:attrs %))) %)
+                           rels)]
+        (project-rule-result rel head)))))
+
+(defn- add-argument-seeds
+  "Bind one head variable to a constant or to each matching outer column."
+  [seeds rels head-var arg]
+  (if (shape/free-var? arg)
+    (reduce
+      (fn [seeds rel]
+        (if-let [idx ((:attrs rel) arg)]
+          (conj seeds (r/relation! {head-var 0} (unique-seeds rel idx)))
+          seeds))
+      seeds rels)
+    (conj seeds (r/relation! {head-var 0}
+                             (r/single-tuples (object-array [arg]))))))
+
+(defn- build-stratum-seeds
+  [context args branches head stratum recursive?]
+  (let [indices (stratum-seed-indices context args branches head stratum
+                                      recursive?)
+        rels    (:rels context)
+        start   (when recursive? (stratum-warm-start rels args head))
+        seeds   (reduce (fn [seeds idx]
+                          (add-argument-seeds seeds rels (nth head idx)
+                                              (nth args idx)))
+                        [] indices)]
+    {:seed-rels seeds :warm-start start}))
 
 (defn- partition-stratum-branches
   [renamed-rules-map stratum stratum-set full-renamed-rules]
@@ -1239,7 +1202,7 @@
                               resolve-clause-fn)
 
           :else
-          (or (when *compile-recursive-loops?*
+          (or (when (o/enabled? :compile-recursive-loops?)
                 (scalar/evaluate context branches args))
               (specialized-rule-result context rule-name args)))]
     (if-not (identical? specialized no-specialized-rule-result)
@@ -1283,7 +1246,7 @@
                                     base-pattern)
                               base-pattern)
               magic-pattern
-              (when (and *magic-rewrite?*
+              (when (and (o/enabled? :magic-rewrite?)
                          recursive?
                          (some #{:b} candidate))
                 (seed-pattern context args candidate required-idxs))
@@ -1303,17 +1266,17 @@
                                          :rules-deps (dependency-graph rules)
                                          :magic-seeds {magic-goal seed-rel}))]
             (try
-              (binding [*magic-rewrite?* false]
+              (o/with-options {:magic-rewrite? false}
                 (solve-stratified* magic-context goal args resolve-clause-fn))
               (catch clojure.lang.ExceptionInfo e
                 (if (= ::magic-explosion (:type (ex-data e)))
                   ;; Magic caused explosion, retry without magic
-                  (binding [*magic-rewrite?* false]
+                  (o/with-options {:magic-rewrite? false}
                     (solve-stratified* context rule-name args
                                        resolve-clause-fn))
                   ;; Re-throw other exceptions
                   (throw e)))))
-          (binding [*magic-rewrite?* false]
+          (o/with-options {:magic-rewrite? false}
             (solve-stratified* context rule-name args
                                resolve-clause-fn)))))))
 

@@ -22,11 +22,11 @@
    [datalevin.query.source.result-window :as window]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
-   [datalevin.relation :as relation])
+   [datalevin.relation :as relation]
+   [datalevin.util :as u])
   (:import
    [datalevin.parser Constant FindRel Function Variable]
-   [java.util List]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [java.util List]))
 
 (defn- unordered-window?
   [parsed]
@@ -311,135 +311,114 @@
                              (:producers demand))}
         @(:stats demand)))))
 
+(def ^:private ^:const max-probe-windows 8)
+(def ^:private ^:const min-probe-requests 8)
+(def ^:private ^:const max-probe-requests 2048)
+(def ^:private ^:const request-budget-divisor 8)
+(def ^:private max-doubling-size (quot Long/MAX_VALUE 2))
+
+(defn- probe-request-budget
+  "Give probes a bounded share of the request limit before falling back.
+  The control still enforces the hard limit on every request."
+  ^long [ctl]
+  (let [limit (long (:external-requests (control/limits ctl)))]
+    (min max-probe-requests
+         (max min-probe-requests (quot limit request-budget-divisor)))))
+
+(defn- qualify-batch!
+  [{:keys [runtime columns input-attrs result-vars stats qualify! check!
+           collector]} batch]
+  (rt/with-workspace runtime
+    (fn [workspace]
+      (let [n            (count batch)
+            _            (rt/retain-rows! workspace n (count columns))
+            input        (u/map-fl object-array batch)
+            _            (swap! stats update :qualified-keys + n)
+            result       (qualify! (relation/relation! input-attrs input))
+            attrs        (:attrs result)
+            ^List tuples (:tuples result)
+            {:keys [add! full?]} collector]
+        (loop [i 0]
+          (when (and (< i (.size tuples))
+                     (not (full?)))
+            (check!)
+            (let [^objects tuple (.get tuples i)]
+              (add! (mapv #(aget tuple (int (get attrs %))) result-vars)))
+            (recur (inc i))))))))
+
+(defn- read-window!
+  [{:keys [runtime columns stats collector] :as probe} producer ^long size]
+  (rt/with-workspace runtime
+    (fn [workspace]
+      (let [initial-size (:size probe)
+            plan         (if (= size initial-size)
+                           (:initial producer)
+                           (window-plan! workspace producer columns size))]
+        (if plan
+          (let [rows  (relational/rows! workspace plan)
+                full? (:full? collector)]
+            (swap! stats update :windows inc)
+            (doseq [batch (partition-all initial-size rows)
+                    :while (not (full?))]
+              (qualify-batch! probe batch))
+            (if (< (count rows) size) :exhausted :more))
+          :declined)))))
+
+(defn- widen
+  "Double the window only for producers that may have more keys. Count all
+  windows and requests across producers against the same probe budget."
+  [{:keys [runtime stats check! collector] :as probe}]
+  (let [ctl      (:control runtime)
+        full?    (:full? collector)
+        initial  (long (:external-requests (control/usage ctl)))
+        budget   (probe-request-budget ctl)
+        spent?   #(or (>= (long (:windows @stats)) max-probe-windows)
+                      (>= (- (long (:external-requests (control/usage ctl)))
+                             initial)
+                          budget))
+        fallback (fn [reason]
+                   (swap! stats assoc :fallback-reason reason)
+                   :fallback)]
+    (loop [size    (long (:size probe))
+           pending (seq (:producers probe))
+           more    []]
+      (check!)
+      (cond
+        (full?) :complete
+        (nil? pending)
+        (cond
+          (> size (long max-doubling-size)) :fallback
+          (empty? more) :complete
+          :else (recur (* 2 size) (seq more) []))
+
+        (spent?) (fallback :probe-budget)
+        :else
+        (let [producer (first pending)]
+          (case (read-window! probe producer size)
+            :declined  (fallback :window-declined)
+            :more      (recur size (next pending) (conj more producer))
+            :exhausted (recur size (next pending) more)))))))
+
 (defn run!
   "Read exact key windows, fully qualify each binding batch, and retain only
   final distinct rows. All work shares pinned sessions, permits and one ledger."
   [runtime demand qualify! fallback!]
-  (let [ctl              (:control runtime)
-        check!           #(control/check-active! ctl)
-        columns          (:columns demand)
-        input-attrs      (zipmap (map :variable columns) (range))
-        vars             (:result-vars demand)
-        collector        (window/collector!
-                           runtime (count vars)
-                           {:limit (:limit demand) :offset 0 :order []})
-        sufficient?      (:full? collector)
-        initial-requests (long (:external-requests (control/usage ctl)))
-        request-budget   (min 2048
-                              (max 8
-                                   (quot
-                                     (long
-                                       (:external-requests
-                                         (control/limits ctl)))
-                                     8)))
-        spent?
-        #(or (>= (long (:windows @(:stats demand))) 8)
-             (>= (- (long (:external-requests (control/usage ctl)))
-                    initial-requests)
-                 request-budget))
-        outcome
-        (loop [size    (long (:size demand))
-               pending (:producers demand)]
-          (check!)
-          (if (empty? pending)
-            :complete
-            (let [round
-                  (reduce
-                    (fn [remaining producer]
-                      (check!)
-                      (cond
-                        (sufficient?) (reduced :complete)
-                        (spent?)
-                        (do
-                          (swap! (:stats demand)
-                                 assoc :fallback-reason :probe-budget)
-                          (reduced :fallback))
-                        :else
-                        (let [status
-                              (rt/with-workspace runtime
-                                (fn [workspace]
-                                  (if-let [plan (if (= size (:size demand))
-                                                  (:initial producer)
-                                                  (window-plan!
-                                                    workspace producer columns
-                                                    size))]
-                                    (let [rows (relational/rows!
-                                                 workspace plan)]
-                                      (swap! (:stats demand)
-                                             update :windows inc)
-                                      (loop [batches (seq
-                                                       (partition-all
-                                                         (:size demand) rows))]
-                                        (when (and batches
-                                                   (not (sufficient?)))
-                                          (rt/with-workspace runtime
-                                            (fn [batch-runtime]
-                                              (let [batch (first batches)
-                                                    width (count columns)
-                                                    _
-                                                    (rt/retain-bytes!
-                                                      batch-runtime
-                                                      (+ 1024
-                                                         (* (+ 256
-                                                               (* 16 width))
-                                                            (count batch))))
-
-                                                    input (FastList.)]
-                                                (doseq [row batch]
-                                                  (.add input
-                                                        (object-array row)))
-                                                (swap! (:stats demand)
-                                                       update :qualified-keys
-                                                       + (count batch))
-                                                (let [result
-                                                      (qualify!
-                                                        (relation/relation!
-                                                          input-attrs input))
-                                                      attrs
-                                                      (:attrs result)
-                                                      ^List tuples
-                                                      (:tuples result)]
-                                                  (loop [i 0]
-                                                    (when (and
-                                                            (< i (.size tuples))
-                                                            (not (sufficient?)))
-                                                      (check!)
-                                                      (let [^objects tuple
-                                                            (.get tuples i)]
-                                                        ((:add! collector)
-                                                         (mapv
-                                                           #(aget tuple
-                                                                  (int
-                                                                    (get attrs
-                                                                         %)))
-                                                           vars)))
-                                                      (recur (inc i))))))))
-                                          (recur (next batches))))
-                                      (if (< (count rows) size)
-                                        :exhausted
-                                        :more))
-                                    :declined)))]
-                          (cond
-                            (= status :declined)
-                            (do (swap! (:stats demand) assoc :fallback-reason
-                                       :window-declined)
-                                (reduced :fallback))
-                            (= status :more)
-                            (conj remaining producer)
-                            :else
-                            remaining))))
-                    [] pending)]
-              (cond
-                (keyword? round)                 round
-                (sufficient?)                    :complete
-                (> size (quot Long/MAX_VALUE 2)) :fallback
-                :else                            (recur (* 2 size) round)))))]
-    (if (= outcome :fallback)
+  (let [ctl       (:control runtime)
+        vars      (:result-vars demand)
+        collector (window/collector!
+                    runtime (count vars)
+                    {:limit (:limit demand) :offset 0 :order []})
+        probe     (assoc demand
+                         :runtime runtime
+                         :check! #(control/check-active! ctl)
+                         :collector collector
+                         :qualify! qualify!
+                         :input-attrs (zipmap (map :variable (:columns demand))
+                                              (range)))]
+    (if (= :fallback (widen probe))
       (do (swap! (:stats demand) assoc :fallback? true)
           (fallback!))
-      (let [rows   ((:rows collector))
-            _      (rt/retain-bytes! runtime (+ 1024 (* 256 (count rows))))
-            tuples (FastList.)]
-        (doseq [row rows]
-          (.add tuples (object-array row)))
-        (relation/relation! (zipmap vars (range)) tuples)))))
+      (let [rows ((:rows collector))]
+        (rt/retain-rows! runtime (count rows) (count vars))
+        (relation/relation! (zipmap vars (range))
+                            (u/map-fl object-array rows))))))

@@ -28,8 +28,6 @@
 
 (defn collection? [x] (or (owned? x) (u/seqable? x) (u/array? x)))
 
-(defn- row-bytes ^long [^long width] (+ 1024 192 (* 32 width)))
-
 (defn check!
   "An owned source is usable only within its capturing invocation."
   [runtime source]
@@ -50,7 +48,7 @@
     (let [check!  #(control/check-active! (:control runtime))
           read!   (inputs/item-reader input)
           closed? (atom false)
-          _       (rt/retain-bytes! runtime 1024)
+          _       (rt/retain-rows! runtime 0 0)
           rows    (FastList.)]
       (rt/own! runtime #(do (reset! closed? true) (.clear rows)))
       (loop []
@@ -58,13 +56,13 @@
         (when-let [[input-row] (read!)]
           (when (= (.size rows) Integer/MAX_VALUE)
             (fail! :query-source/limit :inputs))
-          (rt/retain-bytes! runtime (row-bytes 0))
+          (rt/retain-rows! runtime 1 0)
           (let [read-value! (inputs/item-reader input-row)
                 row
                 (loop [row []]
                   (check!)
                   (if-let [[x] (read-value!)]
-                    (do (rt/retain-bytes! runtime (row-bytes 1))
+                    (do (rt/retain-rows! runtime 1 1)
                         (rt/retain-copy! runtime x)
                         (value/execution-value! x check!)
                         (recur (conj row (value/owned-copy x check!)))) row))]
@@ -115,7 +113,7 @@
   ([runtime terms rows check!] (match! runtime terms rows check! nil))
   ([runtime terms rows check! {:keys [positions key-values key-equalities]}]
    (check!)
-   (let [_         (rt/retain-bytes! runtime (row-bytes (count terms)))
+   (let [_         (rt/retain-rows! runtime 1 (count terms))
          _
          (when-not (every?
                      #(or (instance? Constant %) (instance? Variable %)
@@ -149,7 +147,7 @@
                              :else                  '_))
                      (range)
                      terms)
-         bytes     (row-bytes (count variables))
+         width     (count variables)
          rel       (pattern/lookup-pattern-coll-controlled
                      rows raw
                      {:check!         check!
@@ -159,7 +157,7 @@
                       :key-values     key-values
                       :key-equalities key-equalities
                       :invalid!       #(fail! :query-source/invalid :inputs)
-                      :admit-row!     #(rt/retain-bytes! runtime bytes)})]
+                      :admit-row!     #(rt/retain-rows! runtime 1 width)})]
      (check!) rel)))
 
 (defn spec!

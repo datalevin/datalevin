@@ -82,8 +82,7 @@
 
 (defn- emit-filter
   [^GeneratorAdapter gen locals op a b reject]
-  (if (and jvm/*primitive-comparisons?*
-           (primitive (first a)))
+  (if (primitive (first a))
     (let [kind (ir/numeric-type a b)]
       (doseq [arg [a b]]
         (emit-expr gen locals arg false)

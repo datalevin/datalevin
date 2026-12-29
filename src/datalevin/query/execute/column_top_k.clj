@@ -11,6 +11,7 @@
   "Rank primitive keys in complete projections and decode the final page."
   (:require
    [datalevin.db :as db]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.view :as view]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.direct :as direct]
@@ -29,8 +30,6 @@
    [datalevin.parser BindScalar SrcVar]
    [datalevin.storage Store]
    [java.util.function Predicate]))
-
-(def ^:dynamic *enabled?* true)
 
 ;; At most 8 MiB of heap entries (two longs, a reference and an int),
 ;; including all worker heaps and the merge.
@@ -185,7 +184,7 @@
         limit    (long (or qlimit -1))
         offset   (long (or qoffset 0))
         maximum  (long ir/max-window)]
-    (when (and *enabled?*
+    (when (and (o/enabled? :column-top-k?)
                (= 1 (count inputs) (count qin))
                (instance? BindScalar source)
                (instance? SrcVar (:variable source))

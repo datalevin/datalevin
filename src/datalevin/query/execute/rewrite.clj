@@ -15,6 +15,7 @@
    [datalevin.inline :refer [update]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.requirements :as req]
@@ -284,8 +285,6 @@
           context))
       context)))
 
-(def ^:dynamic *share-independent-relations?* true)
-
 (defn- shared-relation-call
   [context idx clause]
   (when (and (vector? clause) (= 2 (count clause))
@@ -322,14 +321,16 @@
   "Evaluate repeated independent native selections once per query. Use the
   resulting relation as a source so consumers retain ordinary join ordering."
   [{:keys [parsed-q] :as context}]
-  (if (and *share-independent-relations?* (:run? context))
+  (if (:run? context)
     (let [forms (:qorig-where parsed-q)
           calls (keep-indexed (partial shared-relation-call context) forms)
           groups (filter #(<= 2 (count %)) (vals (group-by :call calls)))]
       (reduce
         (fn [ctx group]
           (let [{:keys [call columns]} (first group)]
-            (if (simple-native-relation? (second call) (count columns))
+            (if (and (simple-native-relation? (second call) (count columns))
+                     (= :share (mc/prefer :independent-relation
+                                          :share :separate)))
               (let [source (gensym "$shared")
                     ;; The selection already returns the exact tuple layout.
                     ;; Keep its rows in order without binding each cell to a

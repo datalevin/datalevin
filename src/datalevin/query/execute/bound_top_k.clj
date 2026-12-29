@@ -29,8 +29,6 @@
    [java.util Collection List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *enabled?* true)
-
 (defn- shape
   [{:keys [qin qorder qlimit qoffset qfind qwhere] :as parsed} n]
   (let [limit  (long (or qlimit -1))
@@ -162,7 +160,7 @@
 (defn attempt
   "Cost prefix enrichment and run it in one native read snapshot."
   [parsed inputs run? finish! planned!]
-  (when (and *enabled?* (= 2 (count inputs)))
+  (when (= 2 (count inputs))
     (let [[db rows] inputs]
       (when (and (instance? DB db) (instance? Collection rows))
         (let [n (.size ^Collection rows)]

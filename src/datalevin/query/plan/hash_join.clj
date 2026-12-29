@@ -420,8 +420,6 @@
                  (tgt-steps merge-index) bm join-attr))
         tgt-steps))))
 
-(def ^:dynamic *stream-sip?* true)
-
 (defn- with-column-sip
   "A merge puts the target in entity order. Preserve narrow AVE ranges
   and small probes. Consume selected offsets under the projection lease."
@@ -463,8 +461,7 @@
      target attr bitmap cardinality
      (fn [lmdb snapshot parts slots scan]
        (let [domains {:sip bitmap}]
-         (if (and *stream-sip?*
-                  (instance? Collection sink)
+         (if (and (instance? Collection sink)
                   (join-scan target scan parts slots domains input sink))
            ::joined
            (let [cols (cols/cols->attrs (:cols (peek steps)))
@@ -500,7 +497,6 @@
         ;; Only wait first when we can probe a resident projection.
         wait?   (and src
                      target
-                     *stream-sip?*
                      (instance? Collection sink)
                      (< (long c/sip-range-threshold) (long cardinality))
                      (let [store ^Store (:store target)]

@@ -15,6 +15,7 @@
    [clojure.set :as set]
    [datalevin.query-util :as qu]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan :as qplan]
@@ -371,18 +372,13 @@
                        (delivery-satisfies? actual demand))))
         (assoc best :plan bound)))))
 
-(def ^:dynamic *select-plan*
-  "Test hook receiving a decision key, winner and executable alternatives.
-  Return one of those choices. Callers must isolate the plan cache."
-  nil)
-
 (defn- select-implementation
   [key selected prior rival plans demand family]
   ;; Reuse the already bound winner. Rejected lowerings must never become
   ;; executable just because a test requested another plan.
   (let [winner (if (identical? selected prior) prior rival)
         others (cond-> plans prior (conj prior))]
-    (*select-plan*
+    (mc/*select-plan*
       key selected
       (keep (fn [offer]
               (when-not (identical? offer winner)
@@ -406,7 +402,7 @@
             best     (if keep?
                        prior
                        (when rival (implement rival demand family)))
-            selected (if (and *select-plan*
+            selected (if (and mc/*select-plan*
                               best
                               (or (next plans) (and prior rival)))
                        (select-implementation key best prior rival plans

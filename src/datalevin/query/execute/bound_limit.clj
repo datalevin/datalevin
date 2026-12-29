@@ -28,8 +28,6 @@
    [java.nio ByteBuffer]
    [java.util ArrayList HashSet List]))
 
-(def ^:dynamic *enabled?* true)
-
 (defn- value-range [aid lo hi]
   (storage-scan/ave-key-range aid :db.type/ref [lo hi]))
 
@@ -120,7 +118,7 @@
   "Plan and execute on one native read snapshot. Budget exhaustion returns
   diagnostics so the caller can run the general plan from the start."
   [parsed inputs run? planned!]
-  (when (and *enabled?* (:qlimit parsed))
+  (when (:qlimit parsed)
     (when-let [{:keys [db steps] :as shape} (planner/shape parsed inputs)]
       (when (db/native-tuples? db)
         (let [kv (.-lmdb ^Store (.-store ^DB db))]

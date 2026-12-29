@@ -142,7 +142,7 @@
   (when (every? #(inl/implements-protocol? source/IRelationalQuerySource
                              (get-in % [:entries 0 :source]))
                 (cons fact leaves))
-    (rt/retain-bytes! runtime (+ 8192 (* 2048 (long clause-count))))
+    (rt/retain-plan! runtime clause-count)
     (let [by-alias   (session/groups-by-alias groups)
           plan       #(local-plan! runtime by-alias shape %)
           leaf-plans (reduce (fn [plans leaf]
@@ -159,9 +159,7 @@
   (let [alias  (get-in plan [:request :sources 0 :symbol])
         vars   (mapv :variable (get-in plan [:request :columns]))
         rows   (relational/rows! runtime (assoc plan :group (groups alias)))
-        _
-        (rt/retain-bytes!
-          runtime (+ 256 (* (count rows) (+ 48 (* 8 (count vars))))))
+        _      (rt/retain-rows! runtime (count rows) (count vars))
         tuples (FastList. (count rows))]
     (doseq [row rows]
       (control/check-active! (:control runtime))
@@ -221,15 +219,10 @@
                                     []
                                     (keep
                                       (fn [[rel key id]]
-                                        (rt/retain-bytes!
+                                        (rt/retain-rows!
                                           runtime
-                                          (+
-                                            128
-                                            (*
-                                              64
-                                              (min
-                                                (inc cap)
-                                                (count (:tuples rel))))))
+                                          (min (inc cap) (count (:tuples rel)))
+                                          1)
                                         (when-let [ks
                                                    (domain
                                                      runtime

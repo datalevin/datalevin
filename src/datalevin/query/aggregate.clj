@@ -13,6 +13,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]
    [datalevin.query.group :as group]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
@@ -25,11 +26,6 @@
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:dynamic *keyed-group-reduction?*
-  "Whether a terminal high-fanout fragment may feed an exact keyed aggregate
-  reducer instead of materializing its payload join and final grouping input."
-  true)
-
 (def ^:dynamic *keyed-group-reduction-min-input*
   "Minimum terminal-fragment cardinality before keyed reduction is selected."
   4096)
@@ -37,11 +33,6 @@
 (def ^:dynamic *keyed-group-reduction-min-ratio*
   "Minimum fragment rows per outer row before keyed reduction is selected."
   4.0)
-
-(def ^:dynamic *keyed-group-virtual-producers?*
-  "Whether terminal nested unions may expose constant payload columns to the
-  keyed reducer without first materializing those columns as relations."
-  true)
 
 (defprotocol IKeyedReductionSink
   (-accept-keyed! [sink group-key identity-key value])
@@ -385,8 +376,6 @@
                [element (compile-aggregate element context)]))
         (dp/collect dp/aggregate? find-elements)))
 
-(def ^:dynamic ^:no-doc *unique-group-aggregation?* true)
-
 (def ^:private ^:const ^long min-witness-check-rows 32768)
 
 (def ^:private ^:const ^long min-primitive-count-rows 32768)
@@ -451,7 +440,7 @@
   relations when the plan could not prove a key. Evaluate find expressions
   over the completed groups."
   [find-elements context rel symbols keep-group?]
-  (when *unique-group-aggregation?*
+  (when (o/enabled? :unique-group-aggregation?)
     (let [attrs        (:attrs rel)
           ^List tuples (:tuples rel)
           known-distinct?

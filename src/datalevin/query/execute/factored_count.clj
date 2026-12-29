@@ -29,8 +29,6 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
-(def ^:dynamic *enabled?* true)
-
 (def ^:dynamic *filter-access*
   "Force :probe or :scan for comparisons on filtered aggregates."
   nil)

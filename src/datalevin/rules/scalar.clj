@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
@@ -169,14 +170,9 @@
                                    (distinct))
                           steps)}))))))
 
-(def ^:dynamic *fuse?* true)
-(def ^:dynamic *bulk-read?* true)
-(def ^:dynamic *batch-read?* true)
 (def ^:dynamic *batch-observer*
   "Optional callback receiving the first entity ID and probe count."
   nil)
-(def ^:dynamic *project-input?* true)
-
 (defn- fuse-step
   "Use the left step's position and reads. Rename all remaining right
    locals so that even identical rule-local names stay independent."
@@ -245,7 +241,7 @@
       (pack-values (db/-search-tuples source [nil attr nil]) n))))
 
 (defn- reader [source attrs]
-  (if-let [^objects values (when (and *bulk-read?*
+  (if-let [^objects values (when (and (o/enabled? :bulk-scalar-reads?)
                                       (= 1 (count attrs)))
                              (dense-input source (first attrs)))]
     (fn [^long slot ^long id]
@@ -264,8 +260,7 @@
 
 (defn- batch-source
   [^DB source {:keys [attrs second]}]
-  (when (and *bulk-read?*
-             *batch-read?*
+  (when (and (o/enabled? :bulk-scalar-reads?)
              (= 1 (count attrs))
              (> (.-max-eid source) projection-limit)
              (every? (fn [[_ lag]] (<= (long lag) batch-size))
@@ -379,7 +374,7 @@
   "Two adjacent calls joined on position can advance together only if
    every branch has identical guards and missing-value conditions."
   [context a b]
-  (when (and *fuse?*
+  (when (and (o/enabled? :fuse-scalars?)
              (seq (:rules context))
              (shape/list-clause? a)
              (shape/list-clause? b)
@@ -407,8 +402,7 @@
 (defn input-plan
   "Prove that the complete scan supplies every read of this recursive pair."
   [context source attr [position value]]
-  (when (and *project-input?*
-             *bulk-read?*
+  (when (and (o/enabled? :bulk-scalar-reads?)
              (identical? source qu/*implicit-source*)
              (supported? source [attr])
              (not (db/pending-tx-cache? source)))

@@ -14,6 +14,7 @@
    [datalevin.db :as db]
    [datalevin.parser :as dp]
    [datalevin.query-util :as qu]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.shape :as shape]
    [datalevin.query.explain :as qe])
@@ -21,8 +22,6 @@
    [datalevin.db DB]
    [datalevin.parser Function Predicate]
    [java.util Date UUID]))
-
-(def ^:dynamic *enabled?* true)
 
 (defn- branch-label
   [branch pattern outputs]
@@ -248,7 +247,7 @@
   [{:keys [parsed-q sources rels access-plans] :as context}]
   (let [database (sources '$)
         union    (::union (meta parsed-q))]
-    (if-not (and *enabled?*
+    (if-not (and (o/enabled? :or-branches?)
                  (some seq? (:qorig-where parsed-q))
                  (instance? DB database)
                  (not (db/pending-tx-cache? database)))

@@ -38,20 +38,12 @@
            (fail! :query-source/invalid :syntax)
            (throw e)))))
 
-(defn- containers!
-  [runtime ^long rows ^long width]
-  (rt/retain-bytes!
-    runtime
-    (value/add-charge
-      512
-      (value/multiply-charge rows (+ 192 (* 32 width))))))
-
 (defn- layout!
   [runtime binding ^long depth]
   (control/check-active! (:control runtime))
   (when (> depth 128)
     (fail! :query-source/limit :inputs))
-  (containers! runtime 1 1)
+  (rt/retain-rows! runtime 1 1)
   (cond
     (instance? BindIgnore binding) {:kind :ignore :columns [] :single? true}
     (instance? BindScalar binding)
@@ -81,7 +73,7 @@
 
 (defn- owned-singleton!
   [runtime columns values]
-  (containers! runtime 1 (count columns))
+  (rt/retain-rows! runtime 1 (count columns))
   (relation/relation! (zipmap columns (range))
                       (doto (FastList.) (.add (object-array values)))))
 
@@ -127,7 +119,7 @@
           (singleton! runtime check! [] []) children)))
     :collection
     (let [read! (inputs/item-reader input)
-          _     (containers! runtime 0 (count columns))
+          _     (rt/retain-rows! runtime 0 (count columns))
           rows  (FastList.)
           attrs (zipmap columns (range))]
       (if (or (= :scalar (:kind child)) (:flat? child))
@@ -172,7 +164,7 @@
                     n            (.size tuples)]
                 (when (> (+ (long (.size rows)) (long n)) Integer/MAX_VALUE)
                   (fail! :query-source/limit :inputs))
-                (containers! runtime n (count columns))
+                (rt/retain-rows! runtime n (count columns))
                 (dotimes [i n]
                   (check!)
                   (.add rows (.get tuples i))))
@@ -296,7 +288,7 @@
           ;; Dropped window parameters do not change row multiplicity.
           attrs   (:attrs rel)
           rows    (FastList.)]
-      (containers! runtime (.size ^List (:tuples rel)) (count columns))
+      (rt/retain-rows! runtime (.size ^List (:tuples rel)) (count columns))
       (doseq [^objects row (:tuples rel)]
         (check!)
         (.add rows
@@ -316,7 +308,8 @@
     (if (= (count kept) (count columns))
       input
       (let [rows (count (:tuples relation))]
-        (containers! runtime (if (seq kept) rows (min 1 rows)) (count kept))
+        (rt/retain-rows!
+          runtime (if (seq kept) rows (min 1 rows)) (count kept))
         (assoc input
                :columns kept
                :bindings (select-keys bindings shared)

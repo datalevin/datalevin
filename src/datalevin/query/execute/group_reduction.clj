@@ -15,6 +15,7 @@
     :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.runtime :as runtime]
    [datalevin.query.parallel :as parallel]
@@ -124,7 +125,7 @@
   non-correlation outputs are precisely the aggregate identity."
   [{:keys [parsed-q late-clauses] :as context}]
   (let [candidate (last late-clauses)
-        sum-spec  (when qagg/*keyed-group-reduction?*
+        sum-spec  (when (o/enabled? :keyed-group-reduction?)
                     (direct-sum-spec parsed-q))
         vars-form (simple-or-join-vars candidate)]
     (if (and sum-spec
@@ -254,7 +255,7 @@
   [context vars branches {:keys [value-var] :as plan}]
   (when-let [{:keys [idx prefix inner-vars constant-branches
                      residual-branches]}
-             (and qagg/*keyed-group-virtual-producers?*
+             (and (o/enabled? :keyed-group-virtual-producers?)
                   (terminal-virtual-stream-spec branches value-var))]
     (let [vars           (vec vars)
           var-set        (set vars)

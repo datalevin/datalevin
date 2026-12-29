@@ -19,6 +19,7 @@
    [datalevin.index :as index]
    [datalevin.inline :refer [assoc]]
    [datalevin.query.optimizer.lookup :as lookup]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.shape :as shape]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve.context :refer [rel-with-attr]]
@@ -122,10 +123,6 @@
 
 (def ^:const ^long merged-eav-lookup-threshold
   lookup/merged-eav-lookup-threshold)
-
-(def ^:dynamic *range-first-domain-filter?*
-  "Apply the bound value filter during a scan driven by an indexed range."
-  true)
 
 (def multi-lookup-cheaper? lookup/multi-lookup-cheaper?)
 
@@ -550,8 +547,7 @@
         use-bounded-both? (and entity-values
                                value-values)
         range-first       (:range-first-bound-pattern context)
-        range-domain?     (and *range-first-domain-filter?*
-                               use-bounded-both?
+        range-domain?     (and use-bounded-both?
                                (identical? db (:source range-first))
                                (= pattern (:pattern range-first))
                                (<= merged-eav-lookup-threshold
@@ -575,9 +571,13 @@
 
       use-bounded-both?
       (r/relation! {e 0, v 1}
-                   ((if (or unindexed? range-domain?)
-                      lookup-pattern-domain-filtered-entity
-                      lookup-pattern-bounded-both)
+                   ((cond
+                      unindexed? lookup-pattern-domain-filtered-entity
+                      range-domain?
+                      (mc/prefer :range-domain
+                                 lookup-pattern-domain-filtered-entity
+                                 lookup-pattern-bounded-both)
+                      :else lookup-pattern-bounded-both)
                     db pattern entity-values value-values))
 
       (and entity-values

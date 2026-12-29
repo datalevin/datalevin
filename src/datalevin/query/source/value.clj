@@ -266,6 +266,28 @@
   (and (nonnegative-long? x)
        (pos? (long x))))
 
+(defn row-charge
+  "Container and column slots for one row, excluding its values."
+  [^long width]
+  (add-charge 192 (multiply-charge 32 width)))
+
+(defn rows-charge
+  "One reservation and its row containers. Owned values are charged
+  separately, so a borrowed value does not pay for another copy."
+  [^long rows ^long width]
+  (add-charge 1024 (multiply-charge rows (row-charge width))))
+
+(defn indexed-row-charge
+  "A row, its key of the same width, and an index entry."
+  [^long width]
+  (add-charge 128 (multiply-charge 2 (row-charge width))))
+
+(defn relation-charge
+  "A sized relation includes its attribute map even when it has no rows."
+  [^long rows ^long width per-row]
+  (add-charges 2048 (multiply-charge 128 width)
+               (multiply-charge rows per-row)))
+
 (defn at-most?
   "Compare against a long bound, preserving exact charges and deadlines beyond
   it."

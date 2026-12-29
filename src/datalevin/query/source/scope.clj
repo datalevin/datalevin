@@ -429,12 +429,9 @@
   ;; Shared projection/union helpers allocate their sized lists, key indexes,
   ;; wrappers and tuple arrays eagerly. Admit a conservative complete envelope
   ;; before invoking them. Value leaves have separate owned handoff charges.
-  (let [per-row (value/add-charge 384 (value/multiply-charge 32 width))
-        metadata
-        (value/add-charge 2048 (value/multiply-charge 128 width))
-        bytes   (value/add-charge metadata (value/multiply-charge rows per-row))
-        token   (control/reserve! (:control runtime) {:retained-bytes bytes})]
-    (own! token)))
+  (let [per-row (value/add-charge 192 (value/row-charge width))
+        bytes   (value/relation-charge rows width per-row)]
+    (own! (rt/reserve-container! runtime rows bytes))))
 
 (defn- capture-body! [runtime own! branch body check!]
   (let [ctl     (:control runtime)
@@ -468,8 +465,8 @@
       (dotimes [i n]
         (check!)
         (let [tuple   (.get tuples i)
-              scratch (control/reserve! ctl
-                                        {:retained-bytes (+ 512 (* 64 width))})]
+              scratch (control/reserve!
+                        ctl {:retained-bytes (value/indexed-row-charge width)})]
           (try
             (ensure! (and (instance? object-array-class tuple)
                            (value/at-most? max-index
