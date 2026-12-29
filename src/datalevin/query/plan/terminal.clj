@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.join :as j]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.composition :as composition]
@@ -30,7 +31,7 @@
     (dotimes [i (.size source)]
       (let [entity (aget ^objects (.get source i) index)]
         (when (.add seen entity)
-          (.add tuples (object-array [entity])))))
+          (.add tuples (inl/array entity)))))
     tuples))
 
 (defn- composition-target
@@ -99,7 +100,7 @@
         (if-some [n (.get counts key)]
           (.put counts key (inc (long n)))
           (do (.put counts key 1)
-              (.add keys (object-array [key]))))))
+              (.add keys (inl/array key))))))
     [keys counts]))
 
 (defn count-posting-keys

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.execute.triangle
   "Intersect triangle edges and join paths in cyclic queries."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.query.execute.result :as result]
    [datalevin.query.execute.triangle-index :as index]
    [datalevin.query.optimizer.generic-join :as generic]
@@ -66,7 +67,7 @@
   [^IPersistentCollection rows [i j k]]
   (fn [a b c]
     (let [values [a b c]]
-      (.cons rows (object-array [(values i) (values j) (values k)])))))
+      (.cons rows (inl/array (values i) (values j) (values k))))))
 
 (defn- build-graphs
   "Scan each relation once, building only the requested directions."
@@ -186,7 +187,7 @@
           (aset row 1 b)
           (aset row 2 c)
           (when (accept? row) (append (aclone row)))))
-      (fn [a b c] (append (object-array [a b c]))))))
+      (fn [a b c] (append (inl/array a b c))))))
 
 (defn- execute-subgraph
   "Pass distinct triangle bindings to the ordinary binary join and filter

@@ -286,19 +286,14 @@
                     #(not (contains? plain (:variable %)))
                     (collection/columns check! rel))
           ;; Dropped window parameters do not change row multiplicity.
-          attrs   (:attrs rel)
-          rows    (FastList.)]
-      (rt/retain-rows! runtime (.size ^List (:tuples rel)) (count columns))
-      (doseq [^objects row (:tuples rel)]
-        (check!)
-        (.add rows
-              (object-array (mapv #(aget row (int (attrs (:variable %))))
-                                  columns))))
+          vars    (mapv :variable columns)]
+      (rt/retain-rows! runtime (.size ^List (:tuples rel)) (count vars))
       (assoc prepared :parsed parsed
              :columns columns
              :bindings (apply dissoc (:bindings prepared) plain)
              :relation (relation/relation!
-                         (zipmap (map :variable columns) (range)) rows)))))
+                         (zipmap vars (range))
+                         (relation/project-tuples rel vars check!))))))
 
 (defn scoped-input!
   "Keep only the declared inputs of an existential body. Equal projected

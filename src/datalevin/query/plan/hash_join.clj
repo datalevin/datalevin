@@ -15,7 +15,7 @@
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.inline :refer [update assoc]]
+   [datalevin.inline :as inl :refer [update assoc]]
    [datalevin.interface :as i]
    [datalevin.join :as j]
    [datalevin.pipe :as p]
@@ -195,7 +195,7 @@
         values   (.getLongIterator ^Roaring64Bitmap bitmap)
         measure  (fn [^long i ^long end]
                    (dotimes [_ (- end i)]
-                     (.add keys (object-array [(.next values)])))
+                     (.add keys (inl/array (.next values))))
                    (posting-count (.-store database) (:attr target)
                                   (.subList keys i end)))
         decision (probe/decide database target (long domain-size) measure)]
@@ -218,8 +218,8 @@
     (visit-postings
       database attr keys
       (if include-key?
-        (fn [k e] (.add out (object-array [e k])))
-        (fn [_ e] (.add out (object-array [e])))))
+        (fn [k e] (.add out (inl/array e k)))
+        (fn [_ e] (.add out (inl/array e)))))
     out))
 
 (defn- bitmap-tuples
@@ -230,6 +230,7 @@
         aid  (:db/aid (get (db/-schema database) (:attr init)))
         bits (BitSet. (int bitmap-bits))
         mask (dec (long bitmap-bits))
+        seen (long-array 1)
         out  (FastList.)]
     (visit-postings database attr keys
                     (fn [_ e] (.set bits (int (bit-and mask (long e))))))
@@ -238,10 +239,12 @@
       (i/visit-list
         lmdb c/ave
         (fn [^ByteBuffer row]
-          (timeout/assert-time-left)
-          (let [e (.getLong row 0)]
+          (let [n (inc (aget seen 0))
+                e (.getLong row 0)]
+            (aset seen 0 n)
+            (timeout/check-every! n)
             (when (.get bits (int (bit-and mask e)))
-              (.add out (object-array [e v])))))
+              (.add out (inl/array e v)))))
         (b/indexable nil aid v :db.type/string c/g0) :avg :id true))
     out))
 

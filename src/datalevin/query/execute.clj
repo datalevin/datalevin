@@ -14,7 +14,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
-   [datalevin.inline :refer [update assoc]]
+   [datalevin.inline :as inl :refer [update assoc]]
    [datalevin.parser :as dp]
    [datalevin.query-optimizer :as qo]
    [datalevin.query.optimizer.options :as o]
@@ -173,7 +173,7 @@
       (if (= 1 width)
         (let [value (aget tuple (aget idxs 0))]
           (when (.add seen value)
-            (.add projected (object-array [value]))))
+            (.add projected (inl/array value))))
         (do
           (dotimes [i width]
             (aset scratch i (aget tuple (aget idxs i))))
@@ -614,7 +614,7 @@
       :merged-datoms
       (binding [qu/*implicit-source* (get (:sources context) '$)
                 o/*options*
-                (assoc o/*options* :singleton-domain-scan? false)]
+                (o/overriding {:singleton-domain-scan? false})]
         (reduce qresolve/resolve-clause context (:late-clauses context)))
       :conventional (execute-materialized-plan context)
       ;; An access fragment can delegate its residual to a native plan.
@@ -1994,8 +1994,7 @@
   [parsed-q inputs]
   ;; A result-producing root can bypass the binary steps entirely.
   (binding [*specialize?*             false
-            o/*options*
-            (assoc o/*options* :live-projection? false)
+            o/*options*                (o/overriding {:live-projection? false})
             allowance/*account*        (allowance/account)
             placement/*budget*         (placement/query-budget)
             probe/*budget*             (probe/query-budget inputs)

@@ -42,7 +42,8 @@
   2097152)
 
 (def ^:private kinds
-  {:db.type/long :long :db.type/ref :ref :db.type/string :string})
+  {:db.type/long :long :db.type/ref :ref :db.type/string :string
+   :db.type/double :double})
 
 (defn- shape
   "A row count must retain entity identity. A distinct count can discard
@@ -70,14 +71,14 @@
                (apply distinct? target groups)
                (or (instance? FindScalar qfind)
                    (instance? FindRel qfind))
-               (or (seq groups) distinct)
+               (or (seq groups) distinct (seq clauses))
                (or (every? #(= :string (types %)) groups)
                    (and (= 1 (count groups))
                         (#{:long :ref} (types (first groups)))
                         (nil? distinct)))
                (or (= target entity)
                    (and distinct
-                        (types target)))
+                        (#{:long :ref :string} (types target))))
                (or (resolve/server-safe-resolver?)
                    (not-any? #(some? (resolve/resolve-sym %))
                              (cons entity vars))))

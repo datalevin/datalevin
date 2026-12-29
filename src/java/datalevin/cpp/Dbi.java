@@ -1,8 +1,6 @@
 package datalevin.cpp;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import org.bytedeco.javacpp.*;
 import datalevin.dtlvnative.DTLV;
 
@@ -15,6 +13,7 @@ public class Dbi {
     private int handle;
     private String name;
     private final boolean kvInfo;
+    private final boolean dupFixed;
 
     public Dbi(Env env, String name, int flags) {
         this.name = name;
@@ -24,8 +23,7 @@ public class Dbi {
         Txn txn = null;
         try {
             txn = Txn.create(env);
-            Util.checkRc(DTLV.mdb_dbi_open(txn.get(), name, flags, ptr));
-            handle = (int) ptr.get();
+            dupFixed = openHandle(txn, flags);
             txn.commit();
         } catch (RuntimeException | Error e) {
             ptr.close();
@@ -45,12 +43,26 @@ public class Dbi {
         this.kvInfo = "datalevin/kv-info".equals(name);
         this.ptr = new IntPointer(1);
         try {
-            Util.checkRc(DTLV.mdb_dbi_open(txn.get(), name, flags, ptr));
-            handle = (int) ptr.get();
+            dupFixed = openHandle(txn, flags);
         } catch (RuntimeException | Error e) {
             ptr.close();
             throw e;
         }
+    }
+
+    private boolean openHandle(Txn txn, int flags) {
+        Util.checkRc(DTLV.mdb_dbi_open(txn.get(), name, flags, ptr));
+        handle = ptr.get();
+        if ((flags & DTLV.MDB_DUPFIXED) == 0) return false;
+        // Reopening an existing DBI retains its original layout.
+        int[] actual = new int[1];
+        Util.checkRc(DTLV.mdb_dbi_flags(txn.get(), handle, actual));
+        return (actual[0] & DTLV.MDB_DUPFIXED) != 0;
+    }
+
+    /** Both the catalog and the native DBI must allow packed reads. */
+    public boolean supportsFixedDuplicates() {
+        return dupFixed;
     }
 
     /**
@@ -97,20 +109,9 @@ public class Dbi {
     }
 
     // Older platform jars only expose mdb_del. Resolve once per class loader.
-    private static final MethodHandle DELETE_WITH_HINT = findDeleteWithHint();
-
-    private static MethodHandle findDeleteWithHint() {
-        try {
-            return MethodHandles.publicLookup().findStatic(DTLV.class,
-                "dtlv_del_with_hint", MethodType.methodType(int.class,
-                    DTLV.MDB_txn.class, int.class, DTLV.MDB_val.class,
-                    DTLV.MDB_val.class, long.class));
-        } catch (NoSuchMethodException e) {
-            return null;
-        } catch (IllegalAccessException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private static final MethodHandle DELETE_WITH_HINT = Util.find(
+        "dtlv_del_with_hint", int.class, DTLV.MDB_txn.class, int.class,
+        DTLV.MDB_val.class, DTLV.MDB_val.class, long.class);
 
     /** Delete a duplicate that will be followed by a put at the same key. */
     public void delWithHint(Txn txn, BufVal k, BufVal v, long replacementSize) {

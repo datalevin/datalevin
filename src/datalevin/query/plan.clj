@@ -1004,13 +1004,13 @@
                    (do
                      (-add-distinct-batch! sink (:tuples relation))
                      (save-intermediates
-                       context raw (object-array [src]) sink)
+                       context raw (inl/array src) sink)
                      (dissoc composition :relation))
                    (do
                      (step-execute-pipe
                        (peek steps) db (p/list-tuple-pipe src) sink)
                      (save-intermediates
-                       context steps (object-array [src]) sink)
+                       context steps (inl/array src) sink)
                      {:operator :pipeline})))
 
                :else

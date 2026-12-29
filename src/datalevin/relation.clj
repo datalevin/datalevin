@@ -11,6 +11,7 @@
   "Functions for relational algebra"
   (:require
    [clojure.pprint :as pp]
+   [datalevin.inline :as inl]
    [datalevin.util :as u :refer [raise]]
    [datalevin.timeout :as timeout])
   (:import
@@ -140,6 +141,40 @@
                 (alength ^objects (.get tuples 0)))))))
 
 ;; Relation algebra
+
+(defn project-into!
+  "Copy selected cells into the prefix of an owned or borrowed output row."
+  ^objects [^objects tuple ^ints indexes ^objects row]
+  (dotimes [i (alength indexes)]
+    (aset row i (aget tuple (aget indexes i))))
+  row)
+
+(def ^:private objects-class (class (object-array 0)))
+
+(defn project-tuple
+  "Project an array or collection into a fresh row in the requested order."
+  ^objects [tuple ^ints indexes]
+  (let [n   (alength indexes)
+        row (object-array n)]
+    (if (instance? objects-class tuple)
+      (project-into! tuple indexes row)
+      (do
+        (dotimes [i n]
+          (aset row i (nth tuple (aget indexes i))))
+        row))))
+
+(defn project-tuples
+  "Resolve columns once per nonempty relation. Keep every input witness,
+  including duplicates and rows projected to zero columns."
+  ^FastList [{:keys [attrs ^List tuples]} vars check!]
+  (let [n    (.size tuples)
+        rows (FastList. n)]
+    (when (pos? n)
+      (let [indexes (int-array (map attrs vars))]
+        (dotimes [i n]
+          (check!)
+          (.add rows (project-tuple (.get tuples i) indexes)))))
+    rows))
 
 (defn join-tuples
   ([^objects t1 ^objects t2]
@@ -322,11 +357,7 @@
               ;; Projection retains a proven key, so it cannot introduce
               ;; duplicate rows even when columns are reordered or dropped.
               (dotimes [i size]
-                (let [^objects tuple (.get tuples i)
-                      row            (object-array width)]
-                  (dotimes [j width]
-                    (aset row j (aget tuple (aget idxs j))))
-                  (.add output row)))
+                (.add output (project-tuple (.get tuples i) idxs)))
               (relation! output-attrs output))
 
             (= 1 width)
@@ -335,7 +366,7 @@
               (dotimes [i size]
                 (let [value (aget ^objects (.get tuples i) idx)]
                   (when (.add seen value)
-                    (.add output (object-array [value])))))
+                    (.add output (inl/array value)))))
               (relation! output-attrs output))
 
             :else
@@ -343,14 +374,12 @@
                   scratch (object-array width)
                   lookup  (array-lookup)]
               (dotimes [i size]
-                (let [^objects tuple (.get tuples i)]
-                  (dotimes [j width]
-                    (aset scratch j (aget tuple (aget idxs j))))
-                  (reset-array-lookup! lookup scratch)
-                  (when-not (.contains seen lookup)
-                    (let [key (aclone scratch)]
-                      (.add seen (wrap-array key))
-                      (.add output key)))))
+                (project-into! (.get tuples i) idxs scratch)
+                (reset-array-lookup! lookup scratch)
+                (when-not (.contains seen lookup)
+                  (let [key (aclone scratch)]
+                    (.add seen (wrap-array key))
+                    (.add output key))))
               (relation! output-attrs output)))
           vars)))))
 
@@ -387,7 +416,7 @@
        (dedupe-rel (sum-rel a b))))))
 
 (defn prod-tuples
-  ([] (doto (FastList.) (.add (object-array []))))
+  ([] (doto (FastList.) (.add (object-array 0))))
   ([tuples] tuples)
   ([^List tuples1 ^List tuples2]
    (let [l1  (.size tuples1)
@@ -428,7 +457,7 @@
               (not-any? (:attrs rel1) attrs2))
          (with-unique-keys-from rel2))))))
 
-(defn vertical-tuples [coll] (u/map-fl #(object-array [%]) coll))
+(defn vertical-tuples [coll] (u/map-fl #(inl/array %) coll))
 
 (defn single-tuples [tuple] (doto (FastList.) (.add tuple)))
 

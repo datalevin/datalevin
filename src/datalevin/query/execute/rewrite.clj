@@ -12,7 +12,7 @@
   (:refer-clojure :exclude [update])
   (:require
    [datalevin.db :as db]
-   [datalevin.inline :refer [update]]
+   [datalevin.inline :as inl :refer [update]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.memo.choice :as mc]
@@ -488,7 +488,7 @@
   (reduce (fn [c [sym v]]
             (update c :rels conj
                     (r/relation! {sym 0}
-                                 (doto (FastList.) (.add (object-array [v]))))))
+                                 (doto (FastList.) (.add (inl/array v))))))
           context bindings))
 
 (defn- pattern-template [parsed]

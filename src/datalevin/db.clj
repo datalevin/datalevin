@@ -36,7 +36,7 @@
    [datalevin.udf :as udf]
    [datalevin.validate :as vld]
    [datalevin.relation :as rel]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.interface :as i
     :refer [last-modified opts schema rschema ave-tuples ave-tuples-list
             sample-ave-tuples sample-ave-tuples-list e-sample eav-scan-v
@@ -252,7 +252,7 @@
   (if (some? entity)
     (when (some #(QueryKey/equiv value (aget ^objects % 0))
                 (s/ea-tuples store entity attr))
-      (rel/single-tuples (object-array [entity attr value])))
+      (rel/single-tuples (inl/array entity attr value)))
     (s/av-tuples store attr value)))
 
 (defn- stored-datoms
@@ -382,7 +382,7 @@
           [(when (if (cd/custom-type? (:db/valueType ((schema store) a)))
                    (seq (fetch store (d/datom e a v)))
                    (populated? store :eav (d/datom e a v) (d/datom e a v)))
-             (rel/single-tuples (object-array [e a v]))) ; e a v
+             (rel/single-tuples (inl/array e a v))) ; e a v
            (s/ea-tuples store e a) ; e a _
            (s/ev-tuples store e v)  ; e _ v
            (s/e-tuples store e) ; e _ _

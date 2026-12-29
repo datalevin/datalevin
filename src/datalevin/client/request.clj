@@ -11,6 +11,7 @@
   "A caller-owned budget shared by transport, restoration, and HA attempts."
   (:require
    [datalevin.command :as cmd]
+   [datalevin.native-value :as nv]
    [datalevin.util :as u])
   (:import
    [java.io Closeable]
@@ -104,6 +105,26 @@
       *request*)))
 
 (defn wire-request [] (.get wire-local))
+
+(defn encoding-error
+  "Tag client serialization failures before any part of the frame is sent.
+  Preserve the original exception for server and standalone protocol writes."
+  [cause]
+  (if-let [req (wire-request)]
+    (ex-info (str "Cannot serialize remote request input"
+                  (when-let [op (:type req)] (str " for " op))
+                  ". " (ex-message cause))
+             {:error :client/request-encoding :retryable? false}
+             cause)
+    cause))
+
+(defn encoding-error? [e]
+  (= :client/request-encoding (:error (ex-data e))))
+
+(defn codec-error?
+  "Retrying on another connection cannot repair a local codec failure."
+  [e]
+  (or (encoding-error? e) (nv/decoding-error? e)))
 
 (defn set-wire-request! [value] (.set wire-local value))
 

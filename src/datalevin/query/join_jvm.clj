@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.join-jvm
   "Compile distinct projections over single and duplicate buckets."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.query.jvm :as jvm
     :refer [argument array-type fn-type list-type local object-type]])
   (:import
@@ -105,4 +106,4 @@
   (let [loop-fn (jvm/implementation
                   BiConsumer #(emit-loop % plan build-side many?))
         seen    (QueryKey$RowSet. (int (min 262144 (.size rows))))]
-    (.accept ^BiConsumer loop-fn rows (object-array [probe seen output]))))
+    (.accept ^BiConsumer loop-fn rows (inl/array probe seen output))))

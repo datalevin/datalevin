@@ -12,7 +12,11 @@
 
 (def ^:dynamic *select-plan*
   "Test hook receiving a decision key, winner and executable alternatives.
-  Return one of those choices. Callers must isolate the plan cache."
+  Return one of the offered choices. For a prefer decision with a nil rival,
+  the selector may return nil to decline the rewrite. Replay selects the
+  :conventional choice whose ::value is nil. For a memo decision, the
+  selector must always return a non-nil plan.
+  Callers must isolate the plan cache."
   nil)
 
 (defn prefer
@@ -20,5 +24,8 @@
   Only the selected implementation runs. A nil rival declines the rewrite."
   [key winner rival]
   (if *select-plan*
-    (*select-plan* key winner [rival])
+    ;; Keep the role separate from the payload. Even nil can be a valid
+    ;; conventional choice, and a shape may have its own :kind.
+    (::value (*select-plan* key {:kind :rewrite ::value winner}
+                            [{:kind :conventional ::value rival}]))
     winner))

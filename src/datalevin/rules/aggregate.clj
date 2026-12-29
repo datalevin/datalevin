@@ -47,9 +47,7 @@
         copy? (not= (seq idxs) (range width))]
     (doseq [^objects tuple (:tuples rel)]
       (timeout/assert-time-left)
-      (let [row (if copy?
-                  (fusion/project! tuple idxs (object-array width))
-                  tuple)]
+      (let [row (if copy? (r/project-tuple tuple idxs) tuple)]
         (when (or (nil? seen) (.add seen (r/wrap-array row)))
           (.add groups row))))))
 

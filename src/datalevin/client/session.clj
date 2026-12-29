@@ -16,7 +16,6 @@
    [datalevin.client.request :as cr]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
-   [datalevin.native-value :as nv]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Set]
@@ -29,13 +28,16 @@
        (= :server/busy (:error err-data))
        (true? (:retryable? err-data))))
 
-(defn- wait-server-busy-retry
+(defn- wait-retry
   "Back off after releasing the connection, within the existing request budget."
-  ^long [^long delay-ms]
-  (cr/check! :server-busy)
+  ^long [phase ^long delay-ms]
+  (cr/check! phase)
   (Thread/sleep (min delay-ms (cr/remaining-ms delay-ms)))
-  (cr/check! :server-busy)
+  (cr/check! phase)
   (min 200 (* 2 delay-ms)))
+
+(defn- wait-server-busy-retry ^long [^long delay-ms]
+  (wait-retry :server-busy delay-ms))
 
 (defn- reopen-after-transport-failure
   "Run a reopen. The server answered the request with `:reopen`, so it did not
@@ -47,7 +49,7 @@
     (open!)
     (catch Exception e
       (cr/rethrow-interrupted! e)
-      (when (or (nv/decoding-error? e)
+      (when (or (cr/codec-error? e)
                 (ha/write-indeterminate? e)
                 (not (contains? (ex-data e) :msg)))
         (throw e)))))
@@ -84,6 +86,9 @@
                {:error :transaction/invalid-open}))
       reply)
     (catch Throwable t
+      ;; Encoding failed before the first byte. Return the healthy socket
+      ;; through request-bound!'s finally without scheduling a replacement.
+      (when (cr/encoding-error? t) (throw t))
       (cr/cleanup-after-failure! t #(close conn))
       (cr/failed-exchange! req)
       (when-not (instance? Exception t) (throw t))
@@ -117,7 +122,8 @@
         reserved? (when reserve-reader? (volatile! false))
         read?     (and (not (:writing? req))
                        (cmd/read-only? (:type req)))]
-    (loop [busy-delay-ms 25]
+    (loop [busy-delay-ms 25
+           retry-delay-ms 0]
       (cr/check! :request)
       (when (and file-copy/*receiver*
                  (= :copy (:type req)))
@@ -180,12 +186,17 @@
           (and (not reserve-reader?)
                (not admin?)
                (retryable-server-busy? res'))
-          (recur (wait-server-busy-retry busy-delay-ms))
+          (recur (wait-server-busy-retry busy-delay-ms) 0)
 
           res' res'
 
+          ;; Replace a stale connection immediately, but bound the rate
+          ;; when successive exchanges fail on fresh connections.
+          (zero? retry-delay-ms)
+          (do (cr/check! :retry) (recur busy-delay-ms 25))
+
           :else
-          (do (cr/check! :retry) (recur busy-delay-ms)))))))
+          (recur busy-delay-ms (wait-retry :retry retry-delay-ms)))))))
 
 (defn copy-in!
   [client req data batch-size

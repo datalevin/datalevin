@@ -528,7 +528,7 @@
   [lmdb]
   (when-let [state (txlog/state lmdb)]
     (or (clean-open-recovery-fast-path lmdb state)
-        (let [{:keys [records valid-marker from-lsn]}
+        (let [{:keys [records valid-marker marker-record from-lsn]}
               (txlog-recovery-context lmdb state)]
           (when (and (:commit-marker? state)
                      valid-marker)
@@ -539,9 +539,20 @@
                                                (long from-lsn)))
                               (mapv #(txlog-replay-record! lmdb state %)))]
             (i/set-max-val-size lmdb (i/max-val-size lmdb))
-            {:from-lsn    (long from-lsn)
-             :last-record (peek replayed)
-             :replayed    (count replayed)})))))
+            {:from-lsn (long from-lsn)
+             :replayed (count replayed)
+             ;; A crash can leave the native commit marker at the WAL
+             ;; tail before the applied watermark reaches the metadata
+             ;; file. Republish that verified record without replaying it.
+             :last-record
+             (or (peek replayed)
+                 (when (and (:commit-marker? state)
+                            valid-marker
+                            (= (long (:applied-lsn valid-marker))
+                               (dec (long @(:next-lsn state))))
+                            (< (long @(:meta-last-applied-lsn state))
+                               (long (:applied-lsn valid-marker))))
+                   marker-record))})))))
 
 (defn- sync-recovery-segments! [state]
   (doseq [{:keys [file]} (tseg/segment-files (:dir state))]
@@ -563,11 +574,13 @@
             (tmeta/publish-meta-durable! state last))))
       (let [{:keys [last-record] :as recovery} (txlog-recover-on-open! lmdb)]
         (when last-record
+          (phase/phase! :before-recovery-meta-commit (:lsn last-record))
           (tmeta/publish-meta-commit!
             state {:lsn        (:lsn last-record)
                    :segment-id (:segment-id last-record)
                    :offset     (:offset last-record)
-                   :synced?    true}))
+                   :synced?    true})
+          (phase/phase! :after-recovery-meta-commit (:lsn last-record)))
         (dissoc recovery :last-record)))))
 
 (defn- repair-open-marker! [lmdb state]

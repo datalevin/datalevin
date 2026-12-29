@@ -17,8 +17,10 @@
    [clojure.asm.commons GeneratorAdapter Method]
    [clojure.lang Numbers Util]
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnBuild
-    ColumnInput$Batch ColumnInput$Block EavProjection$DoubleCell]
+    ColumnInput$Batch ColumnInput$Block EavProjection$DoubleCell
+    EavProjection$NumericLoop]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
+   [java.nio LongBuffer]
    [java.util.function ToIntBiFunction ToIntFunction]))
 
 (def ^:private arithmetic {'+ "add" '- "minus" '* "multiply"})
@@ -175,12 +177,18 @@
     (return-code gen -1)
     (.endMethod gen)))
 
+(declare emit-numeric-loop)
+
 (defn compile-row
   "Compile the row fallback once, shared by all workers that need it."
-  [{:keys [guards ops adds double-inputs]}]
+  [{:keys [guards ops adds double-inputs numeric-batch]}]
   (jvm/implementation
-    (if adds ToIntBiFunction ToIntFunction)
-    #(emit-program % guards ops adds double-inputs)))
+    (cond numeric-batch EavProjection$NumericLoop
+          adds ToIntBiFunction
+          :else ToIntFunction)
+    (fn [writer]
+      (emit-program writer guards ops adds double-inputs)
+      (when numeric-batch (emit-numeric-loop writer numeric-batch adds)))))
 
 (defn compile-program
   "A unary program writes tuple slots. A binary program consumes the row
@@ -236,6 +244,52 @@
               (do (emit-filter gen locals comparison left right skip)
                   locals)))
           inputs steps))
+
+(defn- emit-numeric-input
+  [^GeneratorAdapter gen index {:keys [slot type]}]
+  (.loadArg gen 2)
+  (.loadArg gen 3)
+  (.push gen (int slot))
+  (.math gen GeneratorAdapter/MUL Type/INT_TYPE)
+  (.loadLocal gen (int index))
+  (.math gen GeneratorAdapter/ADD Type/INT_TYPE)
+  (.invokeVirtual gen (Type/getType LongBuffer) (Method. "get" "(I)J"))
+  (when (= type :double)
+    (.invokeStatic gen (Type/getType Double)
+                   (Method. "longBitsToDouble" "(J)D")))
+  [slot (jvm/local gen (primitive type))])
+
+(defn- emit-numeric-loop
+  "Read the native buffer directly. Word zero is the row count. Only
+  group keys need boxed row slots after predicates have passed."
+  [^ClassWriter writer {:keys [loads groups steps]} adds]
+  (let [buffer (Type/getType LongBuffer)
+        acc    (Type/getType GroupedAggregate)
+        sig    (Method. "reduce" (str "(" array-type acc buffer "II)V"))
+        gen    (GeneratorAdapter. Opcodes/ACC_PUBLIC sig nil nil writer)
+        done   (.newLabel gen)
+        skip   (.newLabel gen)]
+    (.visitCode gen)
+    (.push gen (int 1))
+    (let [i   (jvm/local gen Type/INT_TYPE)
+          top (.mark gen)]
+      (.loadLocal gen i)
+      (.loadArg gen 4)
+      (.ifICmp gen GeneratorAdapter/GT done)
+      (let [inputs (into {} (map #(emit-numeric-input gen i %)) loads)
+            locals (emit-steps gen inputs steps skip)]
+        (doseq [[slot kind] groups]
+          (.loadArg gen 0)
+          (.push gen (int slot))
+          (emit-expr gen locals [kind :slot slot] true)
+          (.arrayStore gen object-type))
+        (emit-updates gen locals adds))
+      (.mark gen skip)
+      (.iinc gen i 1)
+      (.goTo gen top))
+    (.mark gen done)
+    (.returnValue gen)
+    (.endMethod gen)))
 
 (defn- emit-loop
   "Generate a counted loop over selected offsets, loading only live inputs."

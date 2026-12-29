@@ -13,6 +13,7 @@
    [datalevin.db.tx.compile.shared
     :refer [literal-tempid-key]]
    [datalevin.db.tx.plan :as plan]
+   [datalevin.inline :as inl]
    [datalevin.util :as u])
   (:import
    [java.util ArrayList HashMap HashSet]))
@@ -53,7 +54,7 @@
   "Own the scratch state for one ordered walk. Materialize identity owners
   only after writer admission."
   [extended?]
-  (object-array [true (boolean extended?) nil nil nil nil false false]))
+  (inl/array true (boolean extended?) nil nil nil nil false false))
 
 (defn active-upserts
   [^objects upserts]

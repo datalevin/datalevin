@@ -557,5 +557,18 @@ queries, including cached queries.
 
 On a [remote server](server.md), `q` and `explain` can call built-ins,
 registered UDFs and sandboxed `inter-fn` inputs. The server rejects
-arbitrary qualified Clojure symbols, reflective dot forms and raw client
-functions.
+arbitrary qualified Clojure symbols and reflective dot forms.
+
+If you pass an ordinary Clojure `fn` as a query input, the client raises
+`:client/request-encoding` before sending the query. Use
+`datalevin.interpret/inter-fn` for a function that can run in the server
+sandbox. For example, given a remote connection `conn` with numeric `:n`
+values, this query returns each value incremented by one.
+
+```clojure
+(require '[datalevin.interpret :as i])
+
+(d/q '[:find ?next :in $ ?f
+       :where [_ :n ?v] [(?f ?v) ?next]]
+     (d/db conn) (i/inter-fn [x] (inc x)))
+```

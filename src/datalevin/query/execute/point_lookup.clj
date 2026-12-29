@@ -14,7 +14,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
    [datalevin.db.tx.common :as tx]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.query.execute.bound-projection :as bound]
    [datalevin.query.execute.result
     :refer [indexed-unique-result-set query-result-size result-explain
@@ -220,7 +220,7 @@
                         (db/entid database lookup-value)
                         lookup-value)
                       (identity-eid database shape lookup-value))]
-      (let [input (doto (FastList.) (.add (object-array [eid])))]
+      (let [input (doto (FastList.) (.add (inl/array eid)))]
         (db/-eav-scan-v-list
           database input 0 (.-attrs-v layout) (.-scan layout))))))
 

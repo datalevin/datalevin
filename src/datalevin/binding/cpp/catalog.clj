@@ -151,7 +151,7 @@
                     open!    (fn [^Txn txn]
                                (own! :dbi/handle #(Dbi/open txn dbi-name mask)
                                      close-dbi!))
-                    dbi
+                    ^Dbi dbi
                     (cond
                       create?
                       (create-dbi! lmdb write-txn dbi-name opts open! own!)
@@ -173,7 +173,12 @@
                     (buffer/->DBI
                       lmdb (when-not raw? k-comp)
                       (when-not (or raw? dupfixed?) v-comp)
-                      dbi kp vp kc vc 0 dupsort? dupfixed? counted?
+                      dbi kp vp kc vc 0 dupsort? dupfixed?
+                      (and (= dbi-name c/ave)
+                           (= val-size c/+id-bytes+)
+                           (not custom?)
+                           (.supportsFixedDuplicates dbi))
+                      counted?
                       ;; The custom adapter validates before encoding.
                       (and validate-data?
                            (not custom?))

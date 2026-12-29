@@ -263,8 +263,7 @@
             (doseq [[j kind] (map-indexed vector layout)
                     :when (= kind EavColumns/DOUBLE)]
               (aset row (inc (long j)) (EavProjection$DoubleCell.)))
-            (columns/fold projection bounds row (constantly nil)
-                          check! false read!)))
+            (columns/fold projection bounds row nil check! false read!)))
         parts (ranges lo hi)]
     (binding [scan/*selective-materialization?*
               (EavProjection/selectiveAvailable)]

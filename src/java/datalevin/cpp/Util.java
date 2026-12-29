@@ -2,9 +2,23 @@ package datalevin.cpp;
 
 import org.bytedeco.javacpp.*;
 import datalevin.dtlvnative.DTLV;
-import java.lang.reflect.Field;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 
 public class Util {
+
+    /** Look up an optional entry point in the loaded dtlvnative release. */
+    static MethodHandle find(String name, Class<?> result, Class<?>... args) {
+        try {
+            return MethodHandles.publicLookup().findStatic(
+                DTLV.class, name, MethodType.methodType(result, args));
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (IllegalAccessException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
 
     public static class DTLVException extends RuntimeException {
         public DTLVException(String msg) {

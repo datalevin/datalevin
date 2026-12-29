@@ -1,17 +1,50 @@
 package datalevin.cpp;
 
+import static datalevin.cpp.Util.find;
+
+import clojure.lang.AFn;
+import clojure.lang.IFn;
 import datalevin.dtlvnative.DTLV;
+import datalevin.utl.GroupedAggregate;
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.DoubleBuffer;
+import java.nio.LongBuffer;
+import java.util.function.ToIntBiFunction;
 import org.bytedeco.javacpp.IntPointer;
+import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.PointerPointer;
 
 /** Borrow one entity's projected EAV values until the next cursor advance. */
 public final class EavProjection implements AutoCloseable {
+    /** A compiled row program with a second entry for verified columns. */
+    public interface NumericLoop extends ToIntBiFunction<Object, Object> {
+        void reduce(Object[] row, GroupedAggregate output, LongBuffer data,
+                    int stride, int size);
+    }
+
+    /** Share one worker's accumulator across row and batch callbacks. */
+    public static final class Reduction extends AFn {
+        private final NumericLoop loop;
+        private final long doubles;
+        private final GroupedAggregate output;
+        private final IFn fallback;
+
+        public Reduction(NumericLoop loop, long doubles,
+                         GroupedAggregate output, IFn fallback) {
+            this.loop = loop;
+            this.doubles = doubles;
+            this.output = output;
+            this.fallback = fallback;
+        }
+
+        @Override public Object invoke(Object row) {
+            return fallback.invoke(row);
+        }
+    }
+
     /** Borrowed entity ID for a consumer that does not need a boxed key. */
     public static final class EntityCell {
         public long value;
@@ -22,17 +55,6 @@ public final class EavProjection implements AutoCloseable {
         public double value;
     }
 
-    private static MethodHandle find(String name, Class<?> result, Class<?>... args) {
-        try {
-            return MethodHandles.publicLookup().findStatic(
-                DTLV.class, name, MethodType.methodType(result, args));
-        } catch (NoSuchMethodException e) {
-            return null;
-        } catch (IllegalAccessException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
-
     private static final MethodHandle FULL_NEXT = find("dtlv_eav_project_next",
         int.class, DTLV.MDB_cursor.class, DTLV.MDB_val.class,
         DTLV.MDB_val.class, IntPointer.class, int.class, int.class);
@@ -41,6 +63,9 @@ public final class EavProjection implements AutoCloseable {
         DTLV.MDB_val.class, DTLV.MDB_val.class, IntPointer.class, int.class);
     private static final MethodHandle NEXT = find("dtlv_eav_projector_next",
         int.class, Pointer.class);
+    private static final MethodHandle BATCH = find("dtlv_eav_projector_batch",
+        int.class, Pointer.class, long.class, long.class, int.class,
+        LongPointer.class, int.class);
     private static final MethodHandle SEEK = find("dtlv_eav_projector_seek",
         int.class, Pointer.class, long.class);
     private static final MethodHandle DESTROY = find("dtlv_eav_projector_destroy",
@@ -53,6 +78,14 @@ public final class EavProjection implements AutoCloseable {
 
     public static boolean selectiveAvailable() {
         return CREATE != null && NEXT != null && DESTROY != null;
+    }
+
+    public boolean canBatch() {
+        return projector != null && BATCH != null && count <= Long.SIZE;
+    }
+
+    public static boolean batchAvailable() {
+        return BATCH != null && selectiveAvailable();
     }
 
     public static boolean seekAvailable() {
@@ -224,6 +257,85 @@ public final class EavProjection implements AutoCloseable {
 
     public long entity() {
         return key.outBuf().getLong(0);
+    }
+
+    /**
+     * Continue after the first complete row, using its numeric types as
+     * hints. Native code verifies every tag. On a miss, advance() returns
+     * the still-borrowed exceptional row before moving the cursor again.
+     * Return true only when the range is exhausted.
+     */
+    public boolean foldNumeric(int[] columns, Object[] row, boolean ids,
+                               IFn consume, IFn check) {
+        if (closed) throw new IllegalStateException("Projection is closed");
+        if (!canBatch() || exhausted || pending != -2) return false;
+        long doubles = 0;
+        for (int j = 0; j < count; j++) {
+            Object v = row[columns[j]];
+            if (v instanceof DoubleCell || v instanceof Double)
+                doubles |= 1L << j;
+            else if (!(v instanceof Long)) return false;
+        }
+        EavColumns.Recorder recorder = ids
+            && consume instanceof EavColumns.Recorder r
+            && r.matches(columns, doubles) ? r : null;
+        IFn sink = recorder == null ? consume : recorder.consume;
+        Reduction reduction = sink instanceof Reduction r
+            && r.doubles == doubles ? r : null;
+        if (sink != null && reduction == null) recorder = null;
+        // Limit both cursor visits between checks and scratch to 128 KiB.
+        int capacity = Math.min(4096, (16384 - 1) / (count + 1));
+        int words = 1 + capacity * (count + 1);
+        try (LongPointer scratch = new LongPointer(words)) {
+            LongBuffer data = scratch.asBuffer();
+            DoubleBuffer values = recorder == null || doubles == 0 ? null
+                : scratch.asByteBuffer().asDoubleBuffer();
+            while (true) {
+                check.invoke();
+                int rc;
+                try {
+                    rc = (int) BATCH.invokeExact(projector, endExclusive,
+                        doubles, capacity, scratch, words);
+                } catch (Throwable e) {
+                    throw failure(e);
+                }
+                if (rc == DTLV.DTLV_FALSE) pending = 1;
+                else if (rc == DTLV.MDB_NOTFOUND) exhausted = true;
+                else if (rc != DTLV.DTLV_TRUE) Util.checkRc(rc);
+                int n = (int) data.get(0);
+                if (recorder != null)
+                    recorder.append(data, values, capacity, n);
+                if (reduction != null) {
+                    reduction.loop.reduce(row, reduction.output, data,
+                                          capacity, n);
+                } else if (recorder == null) {
+                    for (int i = 1; i <= n; i++) {
+                        if (ids) {
+                            long id = data.get(i);
+                            if (row[0] instanceof EntityCell cell)
+                                cell.value = id;
+                            else row[0] = id;
+                        }
+                        for (int j = 0; j < count; j++) {
+                            int col = columns[j];
+                            long x = data.get((j + 1) * capacity + i);
+                            if ((doubles & (1L << j)) == 0) row[col] = x;
+                            else {
+                                double v = Double.longBitsToDouble(x);
+                                if (row[col] instanceof DoubleCell cell)
+                                    cell.value = v;
+                                else row[col] = v;
+                            }
+                        }
+                        consume.invoke(row);
+                    }
+                }
+                if (rc != DTLV.DTLV_TRUE) {
+                    check.invoke();
+                    return exhausted;
+                }
+            }
+        }
     }
 
     /** The returned buffer is reused by every call; decode it immediately. */

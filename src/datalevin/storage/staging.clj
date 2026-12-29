@@ -17,6 +17,7 @@
    [datalevin.datom :as d]
    [datalevin.db.tx.plan]
    [datalevin.index :as idx]
+   [datalevin.inline :as inl]
    [datalevin.interface :refer [schema]]
    [datalevin.kv :as kv]
    [datalevin.kv.encoding]
@@ -87,8 +88,8 @@
   [store-schema attr]
   (let [props (store-schema attr)]
     ;; The physical table belongs to the group, not to any compiler request.
-    (object-array [(:db/aid props) (idx/value-type props) (:db/noindex props)
-                   props])))
+    (inl/array (:db/aid props) (idx/value-type props) (:db/noindex props)
+               props)))
 
 (defn seed-storage-attributes!
   [^HashMap attrs store-schema captured-schema ^HashMap bindings]
@@ -102,8 +103,8 @@
           (let [^AttrInfo info info
                 props          (.-props info)]
             (.put attrs attr
-                  (object-array [(:db/aid props) (.-storage-type info)
-                                 (:db/noindex props) props]))))))))
+                  (inl/array (:db/aid props) (.-storage-type info)
+                             (:db/noindex props) props))))))))
 
 (defn group-storage-attr-info!
   [^HashMap attrs store-schema attr]

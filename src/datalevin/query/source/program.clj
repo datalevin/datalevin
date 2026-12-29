@@ -316,16 +316,8 @@
                         resolved (reduce resolve/resolve-clause context forms)
                         result   (reduce #(joined! runtime check! %1 %2)
                                          (:rels resolved))
-                        ^List rows
-                        (:tuples result)
-                        output   (FastList. (.size rows))]
-                    (dotimes [i (.size rows)]
-                      (check!)
-                      (let [^objects row (.get rows i)]
-                        (.add output
-                              (object-array
-                                (mapv #(aget row (int (get (:attrs result) %)))
-                                      output-cols)))))
+                        output   (relation/project-tuples result output-cols
+                                                          check!)]
                     (rt/retain! runtime token)
                     output))))))))))
 

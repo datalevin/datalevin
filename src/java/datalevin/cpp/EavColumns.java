@@ -15,6 +15,8 @@ import clojure.lang.Keyword;
 import clojure.lang.RT;
 import datalevin.cpp.EavProjection.DoubleCell;
 import datalevin.utl.QueryKey;
+import java.nio.DoubleBuffer;
+import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -181,14 +183,69 @@ public final class EavColumns implements ColumnInput {
         return true;
     }
 
-    /** A runtime type or dictionary miss abandons only the projection. */
+    /** A null consumer requests a build without streaming the rows. */
     public IFn recorder(int[] columns, IFn consume) {
-        return new AFn() {
-            @Override public Object invoke(Object tuple) {
-                if (valid) valid = add((Object[]) tuple, columns);
-                return consume.invoke(tuple);
+        return new Recorder(columns, consume);
+    }
+
+    final class Recorder extends AFn {
+        private final int[] columns;
+        final IFn consume;
+
+        Recorder(int[] columns, IFn consume) {
+            this.columns = columns;
+            this.consume = consume;
+        }
+
+        @Override public Object invoke(Object tuple) {
+            if (valid) valid = add((Object[]) tuple, columns);
+            return consume == null ? null : consume.invoke(tuple);
+        }
+
+        /** Verify that native and retained columns share the same order. */
+        boolean matches(int[] scan, long doubles) {
+            if (!valid || columns.length == 0 ||
+                columns.length != layout.length) return false;
+            int skip = columns[0] == 0 ? 1 : 0;
+            if (layout.length != scan.length + skip) return false;
+            if (skip == 1 && layout[0] != LONG) return false;
+            for (int j = 0; j < scan.length; j++) {
+                int kind = (doubles & (1L << j)) == 0 ? LONG : DOUBLE;
+                if (columns[skip + j] != scan[j] || layout[skip + j] != kind)
+                    return false;
             }
-        };
+            return true;
+        }
+
+        /** Retain a prefix up to the memory limit, counting every row. */
+        void append(LongBuffer longs, DoubleBuffer doubles, int stride, int n) {
+            if (writers == null) throw new IllegalStateException("Sealed");
+            count += n;
+            int base = columns[0] == 0 ? 1 : 1 + stride;
+            for (int start = 0; start < n && !full;) {
+                int offset = (int) (size % ROWS);
+                if (offset == 0 && !allocate()) {
+                    full = true;
+                    break;
+                }
+                Object[] block = blocks.get(blocks.size() - 1);
+                int length = Math.min(n - start, ROWS - offset);
+                for (int c = 0; c < layout.length; c++) {
+                    int from = base + c * stride + start;
+                    if (layout[c] == DOUBLE)
+                        doubles.get(from, (double[]) block[c], offset, length);
+                    else
+                        longs.get(from, (long[]) block[c], offset, length);
+                }
+                // EAV keys strictly increase. The last retained ID proves
+                // density for the whole run, including the previous block.
+                if (size == 0) first = longs.get(1);
+                start += length;
+                size += length;
+                last = longs.get(start);
+                if (last != first + size - 1) dense = false;
+            }
+        }
     }
 
     public boolean seal() {

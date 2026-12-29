@@ -11,6 +11,16 @@
   "Inlined versions of common functions"
   (:refer-clojure :exclude [assoc update]))
 
+(defmacro array
+  "Build a fresh Object[] without an intermediate collection. Evaluate each
+  element once, from left to right."
+  [& elements]
+  ;; Select the Object[] overload even when an element is primitive.
+  `(doto (object-array ~(count elements))
+     ~@(map-indexed
+         (fn [i x] (list '^[_ int Object] clojure.lang.RT/aset i x))
+         elements)))
+
 (defmacro implements-protocol?
   "Check a protocol's JVM interface first. Resolve registered extensions only
   when the protocol has any. Takes a protocol symbol and evaluates value once."

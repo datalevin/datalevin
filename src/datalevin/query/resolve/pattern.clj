@@ -17,7 +17,7 @@
    [datalevin.datom :as datom]
    [datalevin.db :as db]
    [datalevin.index :as index]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.shape :as shape]
@@ -141,12 +141,12 @@
       existence-only?
       (let [input (FastList. (count entity-pairs))]
         (doseq [[e eid] entity-pairs]
-          (.add input (object-array [e eid])))
+          (.add input (inl/array e eid)))
         (when-let [^List matches
                    (db/-eav-filter-presence-list db input 1 a')]
           (dotimes [i (.size matches)]
             (let [^objects tuple (.get matches i)]
-              (.add acc (object-array [(aget tuple 0)]))))))
+              (.add acc (inl/array (aget tuple 0)))))))
 
       (and v-is-var?
            (<= merged-eav-lookup-threshold (count entity-pairs)))
@@ -155,13 +155,13 @@
         ;; attribute value, after which the resolved eid is projected away.
         ;; This preserves lookup refs (and aliases resolving to the same eid).
         (doseq [[e eid] entity-pairs]
-          (.add input (object-array [e eid])))
+          (.add input (inl/array e eid)))
         (when-let [^List matches
                    (db/-eav-scan-v-list
                      db input 1 [[a' {:skip? false}]])]
           (dotimes [i (.size matches)]
             (let [^objects tuple (.get matches i)]
-              (.add acc (object-array [(aget tuple 0) (aget tuple 2)]))))))
+              (.add acc (inl/array (aget tuple 0) (aget tuple 2)))))))
 
       :else
       (doseq [[e eid] entity-pairs]
@@ -171,13 +171,10 @@
                   n        (.size ts)]
               (if v-is-var?
                 (dotimes [i n]
-                  (let [^objects t (.get ts i)
-                        result     (object-array 2)]
-                    (aset result 0 e)
-                    (aset result 1 (aget t 0))
-                    (.add acc result)))
+                  (let [^objects t (.get ts i)]
+                    (.add acc (inl/array e (aget t 0)))))
                 (when (pos? n)
-                  (.add acc (object-array [e])))))))))
+                  (.add acc (inl/array e)))))))))
     acc))
 
 (defn- integer-representations
@@ -253,13 +250,12 @@
                  (lookup/exact-index-key? value-type v'))
           (let [^List tuples (db/-search-tuples db [nil a v'])]
             (dotimes [i (.size tuples)]
-              (.add acc (object-array
-                          (if e-is-var?
-                            [(aget ^objects (.get tuples i) 0) v]
-                            [v])))))
+              (.add acc (if e-is-var?
+                          (inl/array (aget ^objects (.get tuples i) 0) v)
+                          (inl/array v)))))
           (doseq [datom (key-candidates db [nil a v'])
                   :when (QueryKey/equals v' (:v datom))]
-            (.add acc (object-array (if e-is-var? [(:e datom) v] [v])))))))
+            (.add acc (if e-is-var? (inl/array (:e datom) v) (inl/array v)))))))
     acc))
 
 (defn- resolve-value-pairs
@@ -299,14 +295,14 @@
   [pairs]
   (let [input (FastList. (count pairs))]
     (doseq [[_ resolved] pairs]
-      (.add input (object-array [resolved])))
+      (.add input (inl/array resolved)))
     input))
 
 (defn- add-bounded-match!
   [^List acc entity-originals value-originals]
   (doseq [entity entity-originals
           value  value-originals]
-    (.add acc (object-array [entity value])))
+    (.add acc (inl/array entity value)))
   acc)
 
 (defn lookup-pattern-domain-filtered-entity
@@ -325,7 +321,7 @@
         ;; Preserve each original entity binding beside the eid used by EAV.
         ;; The scan appends the matched value, so the eid can be discarded.
         (doseq [[entity eid] entity-pairs]
-          (.add input (object-array [entity eid])))
+          (.add input (inl/array entity eid)))
         (when-let [^List matches
                    (db/-eav-scan-v-list
                      db input 1 [[attr {:skip? false :pred pred}]])]
@@ -334,13 +330,13 @@
                   entity         (aget tuple 0)
                   value          (aget tuple 2)]
               (doseq [original (get values value)]
-                (.add acc (object-array [entity original])))))))
+                (.add acc (inl/array entity original)))))))
       (doseq [[entity eid] entity-pairs]
         (when-let [^List tuples (db/-search-tuples db [eid attr nil])]
           (dotimes [i (.size tuples)]
             (let [value (aget ^objects (.get tuples i) 0)]
               (doseq [original (get values value)]
-                (.add acc (object-array [entity original]))))))))
+                (.add acc (inl/array entity original))))))))
     acc))
 
 (defn- collect-domain-matches!
@@ -356,7 +352,7 @@
             (when-let [originals (get entities entity)]
               (add-bounded-match! acc originals matches))
             (doseq [value matches]
-              (.add acc (object-array [entity value]))))))))
+              (.add acc (inl/array entity value))))))))
   acc)
 
 (defn- lookup-pattern-bounded-both
@@ -453,21 +449,21 @@
                           entity-values [value])]
         (dotimes [i (.size tuples)]
           (let [^objects tuple (.get tuples i)]
-            (.add rows (object-array [(aget tuple 0) attr (aget tuple 1)])))))
+            (.add rows (inl/array (aget tuple 0) attr (aget tuple 1))))))
       (doseq [[original eid] entities]
         (if exact?
           (when-let [^List tuples
                      (db/-search-tuples database (assoc search-pattern 0 eid))]
             (dotimes [i (.size tuples)]
-              (.add rows (object-array
-                           [(if (some? original) original
-                                (aget ^objects (.get tuples i) 0))
-                            attr value]))))
+              (.add rows (inl/array
+                           (if (some? original) original
+                               (aget ^objects (.get tuples i) 0))
+                           attr value))))
           (doseq [datom (key-candidates database (assoc search-pattern 0 eid))
                   :when (QueryKey/equals resolved-value (:v datom))]
-            (.add rows (object-array
-                         [(if (some? original) original (:e datom))
-                          (:a datom) value]))))))
+            (.add rows (inl/array
+                         (if (some? original) original (:e datom))
+                         (:a datom) value))))))
     (r/relation! (pattern-columns pattern) rows)))
 
 (defn- lookup-same-entity-value
@@ -478,7 +474,7 @@
     (let [input (FastList.)
           fidx  (if (db/ref? db attr) 1 0)]
       (doseq [[original eid] (resolve-entity-pairs db entity-values)]
-        (.add input (object-array [original eid])))
+        (.add input (inl/array original eid)))
       (r/relation! {e 0}
                    (db/-eav-scan-v-list
                      db input 1 [[attr {:skip? true :fidx fidx}]])))
@@ -502,7 +498,9 @@
           (b/indexable nil (:db/aid props) value (:db/valueType props) c/g0)))
       timeout/assert-time-left
       (fn [attr eid]
-        (.add rows (object-array (if bound? [eid attr value] [eid attr])))))
+        (.add rows (if bound?
+                     (inl/array eid attr value)
+                     (inl/array eid attr)))))
     (r/relation! (pattern-columns pattern) rows)))
 
 (defn lookup-pattern-db
@@ -703,7 +701,9 @@
   rule relation after ordinary predicate matching."
   [coll pattern {:keys [check! admit-row! invalid! columns positions
                         literal-values key-values key-equalities]}]
-  (let [rows (FastList.)]
+  (let [indexes  (int-array positions)
+        last-idx (long (reduce max -1 positions))
+        rows     (FastList.)]
     (doseq [tuple coll]
       (check!)
       (when (and (matches-pattern? pattern tuple)
@@ -726,9 +726,9 @@
                           (< b (count tuple))
                           (QueryKey/equals (nth tuple a) (nth tuple b))))
                    key-equalities))
-        (when (some #(>= (long %) (count tuple)) positions) (invalid!))
+        (when (>= last-idx (count tuple)) (invalid!))
         (admit-row!)
-        (.add rows (object-array (mapv #(nth tuple %) positions)))))
+        (.add rows (r/project-tuple tuple indexes))))
     (r/relation! (zipmap columns (range)) rows)))
 
 (defn lookup-pattern

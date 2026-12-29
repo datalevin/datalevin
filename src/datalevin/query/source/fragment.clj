@@ -528,25 +528,24 @@
         shape
 
         indices (mapv (:attrs relation) prefix-vars)
+        inputs  (:inputs request)
+        labels  (if (and aggregate?
+                         (seq native-with))
+                  2 1)
+        typed   (take (- (count inputs) labels) inputs)
+        charge! (rt/row-charger runtime)
         groups  (QueryKey$KeyMap.)
         order   (atom [])]
     (doseq [^objects tuple (:tuples relation)]
-      (control/check-active! (:control runtime))
-      (rt/retain-bytes! runtime 2048)
+      (charge! 2048)
       (let [values (mapv #(aget tuple (int %)) indices)
-            _      (rt/retain-copy! runtime values)
+            _      (charge! 0 values)
             row    (zipmap prefix-vars (value/owned-copy values))
             key    (if aggregate? (mapv row native-find) values)]
         (when (every?
                 (fn [{:keys [variable type]}]
                   (value/matches-type? type (row variable)))
-                (take
-                  (- (count (:inputs request))
-                     (if (and aggregate?
-                              (seq native-with))
-                       2
-                       1))
-                  (:inputs request)))
+                typed)
           (let [group
                 (or (.get groups key)
                     (let [g {:id        (long (count @order))
@@ -565,10 +564,11 @@
                     (cond (= variable (:group-var shape))   (:id group)
                           (= variable (:witness-var shape)) witness-id
                           :else                             (row variable)))
-                  (:inputs request))]
+                  inputs)]
             (when (.add ^QueryKey$KeySet (:seen group) values)
-              (rt/retain-copy! runtime values)
+              (charge! 0 values)
               (swap! (:bindings group) conj values))))))
+    (charge!)
     @order))
 
 (defn- batches

@@ -24,6 +24,7 @@ public class Cursor {
     private BufVal key;
     private BufVal val;
     private BufVal[] iteratorBuffers;
+    private ByteBuffer iteratorId;
     private DTLV.MDB_val multipleVals;
     private boolean ownsMultipleVals;
     Txn.ReadCursorPool pool;
@@ -154,6 +155,14 @@ public class Cursor {
 
     public BufVal iteratorVal() {
         return iteratorBuffer(5, 0);
+    }
+
+    /** Scratch for the one-ID view of a packed AVE page. */
+    ByteBuffer iteratorId() {
+        if (iteratorId == null) {
+            iteratorId = ByteBuffer.allocateDirect(Long.BYTES);
+        }
+        return iteratorId.order(ByteOrder.BIG_ENDIAN);
     }
 
     /**

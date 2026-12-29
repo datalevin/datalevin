@@ -103,7 +103,7 @@
           (transport/exchange-request! this msg (.get wire-options)
                                        prepared-handles exchange-message!)
           (catch Exception e
-            (when (nv/decoding-error? e) (throw e))
+            (when (cr/codec-error? e) (throw e))
             (throw
               (ex-info (str "Error sending message and receiving response: "
                             (ex-message e))
@@ -122,6 +122,7 @@
                                         (.get wire-options) time-out)
               (finally (set! bf @receive-buffer))))
           (catch Exception e
+            (when (cr/encoding-error? e) (throw e))
             (throw (ex-info (str "Error sending message: " (ex-message e))
                             (assoc (ex-data e) :msg msg) e)))))))
 
@@ -572,7 +573,7 @@
       ;; A failed payload exchange may have an incomplete frame. Cleanup is
       ;; local: never spend another network budget sending copy-fail.
       (cr/cleanup-after-failure! e #(close conn))
-      (when (nv/decoding-error? e) (throw e))
+      (when (cr/codec-error? e) (throw e))
       (raise "Unable to copy in:" e
                {:req req :count (count data)}))))
 
@@ -589,6 +590,7 @@
         (:command-complete :error-response) reply
         (raise "Remote read session ended" {:type type})))
     (catch Throwable t
+      (when (cr/encoding-error? t) (throw t))
       (cr/cleanup-after-failure! t #(close connection))
       (cr/rethrow-interrupted! t)
       (when (or (instance? Error t) (nv/decoding-error? t)) (throw t))
@@ -1152,7 +1154,7 @@
   response with transaction metadata, or nil when no retry is available.
   Decoding errors, indeterminate writes, and exhausted retries propagate."
   [client req request-fn known-endpoints throwable]
-  (when (or (nv/decoding-error? throwable) (ha/write-indeterminate? throwable))
+  (when (or (cr/codec-error? throwable) (ha/write-indeterminate? throwable))
     (throw throwable))
   (when-let [retry-context (client-retry-context client)]
     (routing/retry-transport-failure

@@ -769,8 +769,8 @@
                                                     (double (:mw %))) members))
                             alts
                             (into-array Object
-                                        (map #(object-array
-                                               [(:sl %) (:boost %)])
+                                        (map #(inl/array
+                                               (:sl %) (:boost %))
                                              members))]
                         (doseq [{:keys [sl]} members]
                           (.or bm (bitmap-provider->roaring

@@ -20,7 +20,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.dtlvnative DTLV DTLV$MDB_val DTLV$MDB_stat]
-   [datalevin.cpp BufVal Cursor Dbi Stat Txn Util]
+   [datalevin.cpp AveBatch BufVal Cursor Dbi Stat Txn Util]
    [java.lang AutoCloseable]
    [java.nio BufferOverflowException ByteBuffer]
    [java.util.concurrent ConcurrentHashMap]
@@ -242,6 +242,7 @@
               ^:unsynchronized-mutable ^long value-capacity-hint
               ^boolean dupsort?
               ^boolean dupfixed?
+              ^boolean ave-ids?
               ^boolean counted?
               ^boolean validate-data?
               ^:volatile-mutable ^BufVal multiple-vp
@@ -447,10 +448,18 @@
   (iterate-list-key-range-val-full
     [this rtx cur bounds k-type]
     (let [ctx (cursor-range cur 0 bounds k-type key-codec (l/key-bf rtx))]
-      (iter/->ListKeyRangeFullValIterable lmdb this cur rtx ctx)))
+      (if (and ave-ids?
+               (l/read-only? rtx)
+               (AveBatch/rangeAvailable)
+               (.-forward? ^datalevin.lmdb.RangeContext ctx))
+        (iter/->AveIterable this cur rtx ctx)
+        (iter/->ListKeyRangeFullValIterable lmdb this cur rtx ctx))))
   (iterate-list-val-full
     [this rtx cur]
-    (iter/->ListFullValIterable lmdb this cur rtx))
+    (if (and ave-ids?
+             (l/read-only? rtx))
+      (iter/->AveIterable this cur rtx (l/range-table :all nil nil))
+      (iter/->ListFullValIterable lmdb this cur rtx)))
   (iterate-kv
     [this rtx cur k-range k-type v-type]
     (if dupsort?

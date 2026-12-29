@@ -113,7 +113,8 @@
                          [i col (kinds col)]))
                      pairs)]
       (when (and (or (:multi? join)
-                     (and (or join column-only?) (seq adds))
+                     (and (or join column-only?)
+                          (seq adds))
                      (some #(contains? computed (second %)) adds))
                  (every? #(primitive (last %)) adds)
                  (not-any? (fn [[col op]]
@@ -241,6 +242,32 @@
   (if (= action :store)
     {:op :compute :slot target :expr a}
     {:op :filter :comparison target :left a :right b}))
+
+(defn numeric-batch
+  "Bind a direct row reduction to the selective projector's numeric
+  columns. Slot zero holds IDs and the remaining slots follow aid order."
+  [{:keys [ops adds guards] :as row}
+   {:keys [aggregate-columns aggregate-operations scan-columns] :as plan}]
+  (when (and (seq adds)
+             (<= (count scan-columns) Long/SIZE)
+             (= (seq scan-columns) (range 1 (inc (count scan-columns)))))
+    (let [columns (:columns (scan-input row plan))
+          types   (into {} (map (juxt :slot :type)) columns)
+          groups  (for [[slot op] (map vector aggregate-columns
+                                      aggregate-operations)
+                        :when (= op GroupedAggregate/KEY)]
+                    slot)
+          live    (into (set groups) (map last) guards)]
+      (when (and (every? primitive (vals types))
+                 (every? types live))
+        {:loads   (filterv #(live (:slot %)) columns)
+         :groups  (mapv (fn [slot] [slot (types slot)]) groups)
+         :steps   (mapv instruction ops)
+         :doubles (reduce (fn [^long mask {:keys [slot type]}]
+                            (if (= type :double)
+                              (bit-set mask (dec (long slot)))
+                              mask))
+                          0 columns)}))))
 
 (defn- count-probe
   "A count of distinct entity pairs can use build multiplicities if no
@@ -469,7 +496,7 @@
 (defn- counts
   "The primitive count kernels consume one aggregate after zero to two
   keys. A joined count groups by the unique probe's payload."
-  [types probe outputs]
+  [types probe outputs tests]
   (let [keys     (butlast outputs)
         groups   (mapv second keys)
         last-op  (last outputs)
@@ -481,7 +508,7 @@
                (or (= [:count] last-op)
                    (and (= [:count-distinct distinct] last-op)
                         (#{:string :long} (types distinct))))
-               (or (seq groups) distinct)
+               (or (seq groups) distinct (seq tests))
                (if probe
                  (and (nil? distinct)
                       (= [(:slot probe)] groups))
@@ -662,7 +689,7 @@
                          (when (and (= 1 (count operators))
                                     (nil? weight))
                            (reference-counts columns types head outputs))
-                         (or (when simple? (counts types probe outputs))
+                         (or (when simple? (counts types probe outputs tests))
                              (aggregate types columns base body outputs))))
                      nil)]
           (merge base kernel))))))

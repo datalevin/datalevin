@@ -139,7 +139,7 @@
             (db/-init-tuples-list db attribute ranges test value?)))
         :eav-point
         (let [e   (first vars)
-              row (object-array [e])]
+              row (inl/array e)]
           (if (= :value mode)
             (let [fields [[attribute {:skip? false :pred test}]]]
               (if sink

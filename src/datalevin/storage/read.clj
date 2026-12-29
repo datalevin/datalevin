@@ -16,6 +16,7 @@
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
    [datalevin.index :as idx :refer [index->k index->v retrieved->v]]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i
     :refer [list-range get-list list-range-keep attrs schema]]
    [datalevin.kv :as kv]
@@ -95,7 +96,7 @@
           size    (.size ^Collection coll)
           res     (FastList. size)]
       (doseq [[_ r] coll]
-        (.add res (object-array [(retrieved->v lmdb r)])))
+        (.add res (inl/array (retrieved->v lmdb r))))
       res)))
 
 (defn ev-tuples
@@ -112,7 +113,7 @@
         coll    (list-range-keep lmdb c/eav pred kr :id vr :avg)
         size    (.size ^Collection coll)
         res     (FastList. size)]
-    (doseq [attr coll] (.add res (object-array [attr])))
+    (doseq [attr coll] (.add res (inl/array attr)))
     res))
 
 (defn e-tuples
@@ -124,7 +125,7 @@
           size  (.size ^Collection coll)
           res   (FastList. size)]
       (doseq [^Retrieved r coll]
-        (.add res (object-array [(attrs (.-a r)) (retrieved->v lmdb r)])))
+        (.add res (inl/array (attrs (.-a r)) (retrieved->v lmdb r))))
       res)))
 
 (defn av-tuples
@@ -138,7 +139,7 @@
                  (av-entities lmdb schema a v))
         size   (.size ^Collection coll)
         res    (FastList. size)]
-    (doseq [e coll] (.add res (object-array [e])))
+    (doseq [e coll] (.add res (inl/array e)))
     res))
 
 (defn a-tuples
@@ -165,8 +166,8 @@
           :datalevin/terminate-visit
           (let [^Retrieved r (b/read-buffer (lmdb/v kv) :avg)]
             (when ((scans/vpred (retrieved->v lmdb r)) v)
-              (.add res (object-array [(b/read-buffer (lmdb/k kv) :id)
-                                       (attrs (.-a r))]))))))
+              (.add res (inl/array (b/read-buffer (lmdb/k kv) :id)
+                                   (attrs (.-a r))))))))
       kr :id vr :avg true)
     (timeout/assert-time-left deadline)
     res))
@@ -181,7 +182,7 @@
           size    (.size ^Collection coll)
           res     (FastList. size)]
       (doseq [[e r] coll]
-        (.add res (object-array [e
-                                 (retrieved->attr attrs r)
-                                 (retrieved->v lmdb r)])))
+        (.add res (inl/array e
+                             (retrieved->attr attrs r)
+                             (retrieved->v lmdb r))))
       res)))

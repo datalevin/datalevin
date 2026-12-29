@@ -315,10 +315,12 @@
                   256 1 false)]
     [token (when-not @custom? @size)]))
 
+(def ^:private copy-overhead 256)
+
 (defn charge-copy!
   "Reserve before owned-copy, which detaches vector views from their parents.
   The overhead defaults to 256 bytes."
-  ([runtime x] (charge-copy! runtime x 256))
+  ([runtime x] (charge-copy! runtime x copy-overhead))
   ([runtime x overhead]
    (charge-value! runtime x value/copy-charge overhead 1 false)))
 
@@ -326,6 +328,51 @@
   "Keep the reservation for an owned copy until runtime cleanup."
   [runtime x]
   (retain! runtime (charge-copy! runtime x)))
+
+(defn row-charger
+  "Accumulate retained bytes for a synchronous row builder. Call with fixed
+  bytes and optionally a value to charge as an owned copy. Call without
+  arguments before handing off the rows to reserve the final chunk.
+  Discard the builder and charger together on failure."
+  [runtime]
+  (let [ctl      (:control runtime)
+        maximum  (long (:retained-bytes (control/limits ctl)))
+        pending  (long-array 1)
+        flush!   (fn []
+                   (let [n (aget pending 0)]
+                     (when (pos? n)
+                       (retain-bytes! runtime n)
+                       (aset pending 0 0))))
+        add!
+        (fn [bytes]
+          ;; A custom size hook can change usage while sizing a copy.
+          ;; Compare before adding to preserve exact overflow diagnostics.
+          (let [used (long (:retained-bytes (control/usage ctl)))
+                held (aget pending 0)]
+            (when-not (value/at-most? bytes (- maximum held used))
+              (control/check-active! ctl)
+              (value/fail! :query-source/limit :reserve
+                           {:category  :retained-bytes
+                            :maximum   maximum
+                            :attempted (value/add-charge
+                                         used (value/add-charge held bytes))}))
+            (aset pending 0 (+ held (long bytes)))))
+        fixed!   (fn [bytes]
+                   (when-not (value/nonnegative-long? bytes)
+                     (value/fail! :query-source/invalid :reserve))
+                   (when (pos? (long bytes)) (add! bytes)))
+        observe! (fn [bytes]
+                   (control/check-active! ctl)
+                   (when-not (zero? (long bytes)) (add! bytes)))
+        finish!  #(when (>= (aget pending 0) 65536) (flush!))]
+    (fn
+      ([] (flush!))
+      ([bytes] (fixed! bytes) (finish!))
+      ([bytes x]
+       (fixed! bytes)
+       (add! copy-overhead)
+       (value/copy-charge x observe!)
+       (finish!)))))
 
 (defn charge-result!
   "Check all output limits while sizing, then atomically reserve one result row
@@ -391,7 +438,7 @@
       ([x result?]
        (let [base     @retained
              base-out @result-bytes
-             bytes    (volatile! 256)
+             bytes    (volatile! copy-overhead)
              ;; A result row is retained twice: as a result and as a copy.
              held     #(if result? (value/multiply-charge 2 @bytes) @bytes)
              ;; The same live checks as charge-value!, with the pending

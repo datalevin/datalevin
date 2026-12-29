@@ -38,7 +38,8 @@
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp EavColumns EavProjection$DoubleCell]
+   [datalevin.cpp EavColumns EavProjection EavProjection$DoubleCell
+    EavProjection$NumericLoop EavProjection$Reduction]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.parser Aggregate BindScalar Constant FindRel FindScalar
@@ -174,6 +175,17 @@
                                             (eligible col))]
                              col))))))
 
+(defn- numeric-scan?
+  [{:keys [summary schema materialization input-values]}]
+  (and (= :selective (:mode materialization))
+       (empty? input-values)
+       (o/enabled? :compile-columns?)
+       (o/enabled? :direct-updates?)
+       (EavProjection/batchAvailable)
+       (every? #(#{:db.type/long :db.type/ref :db.type/double}
+                  (:db/valueType (schema %)))
+               (:attributes summary))))
+
 (defn- lower-rows
   [{:keys [summary program-columns program-clauses program-types columns]
     :as plan}
@@ -196,8 +208,10 @@
                 (not-any? #(some? (resolve/resolve-sym %))
                           (shape/collect-vars (mapv last forms))))
         (let [direct (when (o/enabled? :direct-updates?)
-                       (assoc plan :double-inputs (double-inputs plan)))]
-          (ir/row-plan program-columns program-types forms direct))))))
+                       (assoc plan :double-inputs (double-inputs plan)))
+              row    (ir/row-plan program-columns program-types forms direct)]
+          ;; A plain count has neither expressions nor numeric updates.
+          (when (or (seq forms) (:adds row)) row))))))
 
 (defn- column-filters
   [{:keys [program-clauses program-columns program-types entity-value?
@@ -629,7 +643,13 @@
               1 (.add accumulator row)
               0 nil
               (fallback row)))
-          :else fallback)]
+          :else fallback)
+        consume!
+        (if (instance? EavProjection$NumericLoop projector)
+          (EavProjection$Reduction.
+            projector (long (get-in row-plan [:numeric-batch :doubles]))
+            accumulator consume!)
+          consume!)]
     (doseq [col inputs]
       (aset row (int col) (EavProjection$DoubleCell.)))
     (dotimes [i (count input-values)]
@@ -819,8 +839,14 @@
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
     (let [joined?   (some? (:physical-ir plan))
+          numeric?  (and (not joined?)
+                         (numeric-scan? plan))
           {:keys [adds double-inputs] :as row}
-          (when-not joined? (lower-rows plan context))
+          (when-not joined?
+            (lower-rows (cond-> plan numeric? (assoc :column-only? true))
+                        context))
+          batch     (when numeric? (ir/numeric-batch row plan))
+          row       (cond-> row batch (assoc :numeric-batch batch))
           plan      (cond-> plan
                       row
                       (assoc :row-plan row
@@ -832,6 +858,7 @@
                       (or row joined?) (assoc :row-execution :jvm)
                       double-inputs
                       (assoc :primitive-inputs (count double-inputs))
+                      batch (assoc :numeric-batch-eligible? true)
                       (or adds joined?) (assoc :direct-updates true))
           participants
           (if parallel?

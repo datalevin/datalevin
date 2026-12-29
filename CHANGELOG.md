@@ -37,6 +37,8 @@
 - [Datalog] accept integer literals and Clojure `BigInt` values in queries
   against `:db.type/bigint` attributes
   [#409](https://github.com/datalevin/datalevin/issues/409).
+- [Server] exponential backoff transport failure, capped at 200ms
+  [#410](https://github.com/datalevin/datalevin/issues/410).
 
 ### Changed
 - [Datalog] removed background sampler, collecting during txn instead.
@@ -46,6 +48,8 @@
 `clojure.core/Inst` [#398](https://github.com/datalevin/datalevin/issues/398).
 - [Datalog] port applicable fixes from Datascript up to 1.8.1.
 - [Datalog] faster EAV projected scan for scattered attributes.
+- [Datalog] push some EAV and AVE paths down to C and operate in batches, where
+  compiler may automatically use SIMD instructions.
 - [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)

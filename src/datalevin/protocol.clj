@@ -560,7 +560,7 @@
        (if (= :error-response (:type msg))
          (write-message-bf bf (minimal-error-response msg)
                            c/message-format-nippy wire-opts)
-         (throw e))))
+         (throw (cr/encoding-error e)))))
    (when before-send! (before-send!))
    ;; Encoding and custom codecs are synchronous. Their elapsed time consumes
    ;; the budget, and an overrun must never be followed by a socket write.

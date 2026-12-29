@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.join :as j]
    [datalevin.query.optimizer.count :as optimizer]
    [datalevin.query.plan.pipeline :as pipeline]
@@ -82,7 +83,7 @@
     (loop [i (.nextSetBit live 0)]
       (when (<= 0 i)
         (let [key (key-fn (.get rows i))]
-          (when (.add seen key) (.add keys (object-array [key]))))
+          (when (.add seen key) (.add keys (inl/array key))))
         (recur (.nextSetBit live (inc i)))))
     keys))
 
@@ -334,7 +335,7 @@
   (let [keys               (FastList. (.size counts))
         ^LongIterator iter (.longIterator (.keySet counts))]
     (while (.hasNext iter)
-      (.add keys (object-array [(.next iter)])))
+      (.add keys (inl/array (.next iter))))
     keys))
 
 (defn execute-bridge

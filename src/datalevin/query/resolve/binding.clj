@@ -11,7 +11,7 @@
   "Tuple conversion and compiled products for input and function bindings."
   (:refer-clojure :exclude [assoc])
   (:require
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.parser :as dp]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -145,26 +145,26 @@
                              left-vars)
         new-right-vars (into [] (remove #(contains? left-attrs %))
                              right-vars)]
-    (object-array
-      [right-attrs
-       (zipmap (u/concatv left-vars new-right-vars) (range))
-       (int-array (map left-attrs left-vars))
-       (int-array (map right-attrs new-right-vars))
-       (int-array (map left-attrs common-vars))
-       (int-array (map right-attrs common-vars))])))
+    (inl/array
+      right-attrs
+      (zipmap (u/concatv left-vars new-right-vars) (range))
+      (int-array (map left-attrs left-vars))
+      (int-array (map right-attrs new-right-vars))
+      (int-array (map left-attrs common-vars))
+      (int-array (map right-attrs common-vars)))))
 
 (defn- compile-flat-tuple-product
   [left-attrs {:keys [cols source-attrs source-width]}]
   (let [left-vars      (vec (keys left-attrs))
         common-vars    (into [] (filter #(contains? left-attrs %)) cols)
         new-right-vars (into [] (remove #(contains? left-attrs %)) cols)]
-    (object-array
-      [(zipmap (u/concatv left-vars new-right-vars) (range))
-       (int-array (map left-attrs left-vars))
-       (int-array (map left-attrs common-vars))
-       (int-array (map source-attrs common-vars))
-       (int-array (map source-attrs new-right-vars))
-       (long source-width)])))
+    (inl/array
+      (zipmap (u/concatv left-vars new-right-vars) (range))
+      (int-array (map left-attrs left-vars))
+      (int-array (map left-attrs common-vars))
+      (int-array (map source-attrs common-vars))
+      (int-array (map source-attrs new-right-vars))
+      (long source-width))))
 
 (defn- flat-tuple-product-match?
   [^objects left-tuple value ^objects product-plan]

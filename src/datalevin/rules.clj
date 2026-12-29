@@ -16,6 +16,7 @@
    [clojure.walk :as walk]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.options :as o]
@@ -799,7 +800,7 @@
           seeds))
       seeds rels)
     (conj seeds (r/relation! {head-var 0}
-                             (r/single-tuples (object-array [arg]))))))
+                             (r/single-tuples (inl/array arg))))))
 
 (defn- build-stratum-seeds
   [context args branches head stratum recursive?]

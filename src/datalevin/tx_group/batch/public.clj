@@ -6,6 +6,7 @@
    [datalevin.bits :as bits]
    [datalevin.binding.cpp :as cpp]
    [datalevin.constants :as c]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.kv.txlog :as kvtx]
@@ -299,7 +300,7 @@
                          {:error :txlog/retention-backpressure
                           :outcome :not-committed :retryable? true})))
             (let [token (wal/begin-prepared-group! state lsn
-                                                   (object-array [body]))]
+                                                   (inl/array body))]
               (vreset! append-token token)
               (vreset! status :appended)
               (if (wal/finish-prepared-group! state token 0)

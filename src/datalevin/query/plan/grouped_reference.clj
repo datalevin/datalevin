@@ -13,6 +13,7 @@
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.execute.pipeline :as pipeline]
@@ -179,7 +180,7 @@
                  #(and (.hasNext input) (< (.peekNext input) (long upper)))
                  #(.hasNext input))]
     (read-batches database schema ref-attr more?
-                  #(object-array [(.next input)])
+                  #(inl/array (.next input))
                   (fn [^objects row]
                     (let [id (long (aget row 1))]
                       (when (.contains ids id) (.addToValue counts id 1)))))
@@ -271,7 +272,7 @@
 (defn- count-owners [plan ^LongLongHashMap counts]
   (let [keys (.longIterator (.keySet counts))]
     (aggregate-owners plan (owner-counts)
-                      #(.hasNext keys) #(object-array [(.next keys)]) 1
+                      #(.hasNext keys) #(inl/array (.next keys)) 1
                       (fn [^objects row] (.get counts (long (aget row 0)))))))
 
 (defn- scan-ordered-owners
@@ -284,7 +285,7 @@
         next-row (fn []
                    (let [i (aget pos 0)]
                      (aset-int pos 0 (+ i 2))
-                     (object-array [(.get pairs i) (.get pairs (inc i))])))
+                     (inl/array (.get pairs i) (.get pairs (inc i)))))
         flush!   (fn []
                    (aggregate-owners plan counts more? next-row 2
                                      (fn [^objects row] (aget row 1)))
@@ -390,8 +391,7 @@
         read!  (fn [projection bounds]
                  (let [row (object-array 4)]
                    (columns/fold
-                     projection bounds row (constantly nil) parallel/check!
-                     true
+                     projection bounds row nil parallel/check! true
                      (fn [interval consume ids?]
                        (index-scan/fold-entity-rows
                          lmdb aids scan-columns row consume parallel/check!

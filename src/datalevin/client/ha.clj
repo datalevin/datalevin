@@ -15,7 +15,6 @@
    [datalevin.client.response :as response]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
-   [datalevin.native-value :as nv]
    [datalevin.util :as u])
   (:import
    [java.util.concurrent.atomic AtomicBoolean]))
@@ -211,7 +210,7 @@
 (defn reject-unsafe-transport-replay!
   [req endpoint e]
   (cr/rethrow-interrupted! e)
-  (when (or (nv/decoding-error? e) (write-indeterminate? e))
+  (when (or (cr/codec-error? e) (write-indeterminate? e))
     (throw e))
   (when-not (transport-replay-safe? req)
     (let [budget (cr/current)]

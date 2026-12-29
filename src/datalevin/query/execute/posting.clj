@@ -13,6 +13,7 @@
   (:require
    [datalevin.bits :as bits]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.query.view :as view]
    [datalevin.query.explain :as qe]
    [datalevin.timeout :as timeout])
@@ -91,7 +92,7 @@
                    (fn [out binding]
                      (vreset! matches nil)
                      (db/-lookup-tuples-controlled
-                       database nil attr [(object-array [(binding key-slot)])]
+                       database nil attr [(inl/array (binding key-slot))]
                        true scan)
                      (when-not (and room
                                     (neg? (long @room)))

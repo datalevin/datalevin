@@ -20,6 +20,7 @@
    [datalevin.datom :as d]
    [datalevin.index :as idx
     :refer [datom->indexable index->ktype index->vtype gt->datom retrieved->v]]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i
     :refer [visit-list-sample visit-list-key-range near-list get-list]]
    [datalevin.lmdb :as lmdb]
@@ -339,7 +340,7 @@
             (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
                   v (idx/avg-buffer->v lmdb key)]
               (when (vpred v)
-                (.add out (object-array (if get-v? [e v] [e])))))))))
+                (.add out (if get-v? (inl/array e v) (inl/array e)))))))))
 
     (and vpred
          get-v?)
@@ -347,24 +348,24 @@
       (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
             v (idx/avg-buffer->v lmdb (lmdb/k kv))]
         (when (vpred v)
-          (.add out (object-array [e v])))))
+          (.add out (inl/array e v)))))
 
     vpred
     (fn [kv]
       (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
             v (idx/avg-buffer->v lmdb (lmdb/k kv))]
         (when (vpred v)
-          (.add out (object-array [e])))))
+          (.add out (inl/array e)))))
 
     get-v?
     (fn [kv]
       (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
             v (idx/avg-buffer->v lmdb (lmdb/k kv))]
-        (.add out (object-array [e v]))))
+        (.add out (inl/array e v))))
 
     :else
     (fn [kv]
-      (.add out (object-array [(.getLong ^ByteBuffer (lmdb/v kv) 0)])))))
+      (.add out (inl/array (.getLong ^ByteBuffer (lmdb/v kv) 0))))))
 
 (defn ave-tuples-scan-need-v
   [lmdb ^Collection out aid vt val-ranges sample-indices]
@@ -383,10 +384,7 @@
               (i/visit-list
                 lmdb c/ave
                 (fn [^ByteBuffer row]
-                  (let [tuple (object-array 2)]
-                    (aset tuple 0 (Long/valueOf (.getLong row 0)))
-                    (aset tuple 1 v)
-                    (.add out tuple)))
+                  (.add out (inl/array (.getLong row 0) v)))
                 key :avg :id true))
             (visit-ave-interval lmdb vt interval bounds nil visit))))
       (ave-tuples-scan* lmdb aid vt val-ranges sample-indices visit))))
@@ -427,7 +425,9 @@
                   (visit-list* postings
                     (fn [^ByteBuffer row]
                       (let [e (.getLong row 0)]
-                        (.add out (object-array (if get-v? [e value] [e])))))
+                        (.add out (if get-v?
+                                    (inl/array e value)
+                                    (inl/array e)))))
                     (or giant-key (b/get-bytes (.duplicate key))) :raw :id
                                true)))))
           (finally
@@ -468,10 +468,10 @@
                           (lmdb/k kv) eid
                           (fn [value]
                             (check!) (admit-row!)
-                            (.add out (object-array
-                                        (if value-first? [value eid]
-                                            [eid value])))))
-                        (do (admit-row!) (.add out (object-array [eid])))))
+                            (.add out (if value-first?
+                                        (inl/array value eid)
+                                        (inl/array eid value)))))
+                        (do (admit-row!) (.add out (inl/array eid)))))
                     (catch Throwable e (vreset! failure e) (throw e))))]
             (cond
               sample-ranges
@@ -528,10 +528,10 @@
                                       (fn [value]
                                         (check!) (admit-row!)
                                         (.add out
-                                              (object-array
-                                                (if (:value-first? policy)
-                                                  [value eid] [eid value])))))
-                        (do (admit-row!) (.add out (object-array [eid]))))
+                                              (if (:value-first? policy)
+                                                (inl/array value eid)
+                                                (inl/array eid value)))))
+                        (do (admit-row!) (.add out (inl/array eid))))
                       (catch Throwable e (vreset! failure e) (throw e))))
                   [:closed eid eid] :id value-range value-type))))))
       (catch Throwable e (throw (or @failure e)))))
@@ -550,7 +550,7 @@
           (try
             (check!)
             (eav-tuples-scan-controlled lmdb out aid
-              [(object-array [(.getLong key 0)])] get-v? policy)
+              [(inl/array (.getLong key 0))] get-v? policy)
             (catch Throwable e (vreset! failure e) (throw e))))
         [:all] :id true)
       (catch Throwable e (throw (or @failure e)))))
@@ -1089,20 +1089,25 @@
   [^EavProjection projection ^ints columns ^objects row consume! check!
    entity-value? ^ints active ordinary specialized]
   (let [n (alength columns)]
-    (loop [visited (long 0)]
+    (loop [visited (long 0)
+           batch?  (.canBatch projection)]
       (timeout/check-every! visited (check!))
       (let [status (.advance projection)]
-        (if (neg? status)
-          (do (check!) true)
+        (cond
+          (neg? status) (do (check!) true)
+          (zero? status) (recur (inc visited) batch?)
+          :else
           (do
-            (when (pos? status)
-              (when entity-value? (put-entity! row projection))
-              (let [^IFn$LO decode (if (zero? (aget active 0))
-                                     ordinary specialized)]
-                (dotimes [i n]
-                  (aset row (aget columns i) (.invokePrim decode i))))
-              (consume! row))
-            (recur (inc visited))))))))
+            (when entity-value? (put-entity! row projection))
+            (let [^IFn$LO decode (if (zero? (aget active 0))
+                                   ordinary specialized)]
+              (dotimes [i n]
+                (aset row (aget columns i) (.invokePrim decode i))))
+            (consume! row)
+            (or (and batch?
+                     (.foldNumeric projection columns row
+                                   (boolean entity-value?) consume! check!))
+                (recur (inc visited) (boolean false)))))))))
 
 (defn- fold-projected-entity-rows
   [^EavProjection projection lmdb ^ints columns ^objects row consume! check!

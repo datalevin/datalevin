@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.datom :as d]
    [datalevin.embedding :as emb]
+   [datalevin.inline :as inl]
    [datalevin.interface :refer [rschema opts schema]]
    [datalevin.secondary-index :as si]
    [datalevin.storage.access
@@ -87,7 +88,7 @@
               (locking views
                 (or (bound-index-view views index lmdb)
                     (let [view (transfer index lmdb)]
-                      (.put views index (object-array [lmdb view]))
+                      (.put views index (inl/array lmdb view))
                       view)))))))
     indices))
 
@@ -112,7 +113,7 @@
   ^objects [state ^Datom datom added?]
   (let [attr                (.-a datom)
         value               (.-v datom)
-        ^objects state      (or state (object-array [(FastList.) nil nil]))
+        ^objects state      (or state (inl/array (FastList.) nil nil))
         ^FastList additions (aget state 0)
         ^HashMap pending    (aget state 1)]
     (if added?

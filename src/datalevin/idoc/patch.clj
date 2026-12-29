@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.idoc.patch
   "Apply document patches and identify the paths that need reindexing."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.util :refer [raise]]))
 
 (def ^:private patch-update-ops
@@ -80,18 +81,18 @@
                 (when-not (= 3 argc)
                   (raise "Idoc patch :set expects exactly one value"
                          {:op op :path path :args (drop 2 op)}))
-                (object-array [:set path (nth op 2) nil]))
+                (inl/array :set path (nth op 2) nil))
       :unset  (do
                 (when-not (= 2 argc)
                   (raise "Idoc patch :unset does not take extra args"
                          {:op op :path path :args (drop 2 op)}))
-                (object-array [:unset path nil nil]))
+                (inl/array :unset path nil nil))
       :update (let [update-op (nth op 2 nil)
                     uargs     (drop 3 op)]
                 (when-not (patch-update-ops update-op)
                   (raise "Unknown idoc patch update op"
                          {:op op :update-op update-op}))
-                (object-array [:update path update-op uargs]))
+                (inl/array :update path update-op uargs))
 
       (raise "Unknown idoc patch op" {:op op :path path}))))
 

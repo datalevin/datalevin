@@ -11,6 +11,7 @@ package datalevin.cpp;
 
 import static datalevin.cpp.ColumnInput.*;
 import clojure.lang.IFn;
+import java.util.Arrays;
 import java.util.BitSet;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
@@ -51,13 +52,28 @@ public record ColumnFilter(int position, String op, Object bound) {
 
     /** Bind dictionaries once per partition. Compact offsets in scan order. */
     static final class Selection {
-        final int[] rows = new int[ROWS];
+        final int[] rows;
         private final int[] slots;
+        private final byte[] keep;
         private final ColumnFilter[] tests;
         private final boolean[][] masks;
 
         Selection(ColumnInput input, int[] sources, ColumnFilter[] tests) {
+            this(input, sources, tests, false);
+        }
+
+        Selection(ColumnInput input, int[] sources, ColumnFilter[] tests,
+                  boolean countOnly) {
             this.tests = tests;
+            boolean ranges = tests.length >= (countOnly ? 1 : 2);
+            for (var test : tests) {
+                ranges &= switch (test.op) {
+                    case "<", "<=", ">", ">=" -> true;
+                    default -> false;
+                };
+            }
+            keep = ranges ? new byte[ROWS] : null;
+            rows = ranges && countOnly ? null : new int[ROWS];
             // An unfiltered batch borrows the identity selection.
             if (tests.length == 0)
                 for (int i = 0; i < rows.length; i++) rows[i] = i;
@@ -68,13 +84,14 @@ public record ColumnFilter(int position, String op, Object bound) {
                 int slot = slots[j] = sources[test.position];
                 int capacity = input.kind(slot);
                 if (capacity <= 0) continue;
-                boolean[] mask = new boolean[capacity];
+                boolean reuse = ranges && j > 0 && slot == slots[j - 1];
+                boolean[] mask = reuse ? masks[j - 1] : new boolean[capacity];
                 masks[j] = mask;
                 for (int k = 0; k < capacity; k++) {
                     String value = input.dictionaryValue(slot, k);
                     if (value == null) break;
                     int cmp = value.compareTo((String) test.bound);
-                    mask[k] = test.accepts(cmp);
+                    mask[k] = (!reuse || mask[k]) && test.accepts(cmp);
                 }
             }
         }
@@ -85,7 +102,65 @@ public record ColumnFilter(int position, String op, Object bound) {
             return size == 0 ? null : new Batch(block, rows, size);
         }
 
+        /**
+         * Intersect literal tests in a block-local mask. Only the final
+         * pass compacts row offsets, and plain counts need no offsets.
+         */
+        private int intersect(Block block) {
+            int n = block.size;
+            Arrays.fill(keep, 0, n, (byte) 1);
+            for (int j = 0; j < tests.length; j++) {
+                int slot = slots[j];
+                if (masks[j] != null) {
+                    if (j > 0 && masks[j] == masks[j - 1]) continue;
+                    boolean[] mask = masks[j];
+                    for (int i = 0; i < n; i++)
+                        keep[i] &= mask[block.code(slot, i)] ? 1 : 0;
+                    continue;
+                }
+                ColumnFilter test = tests[j];
+                // Negate strict order for inclusive comparisons. NaNs
+                // and both signed zeros compare as ties in the row VM.
+                int pass = test.op.endsWith("=") ? 0 : 1;
+                int fail = 1 - pass;
+                boolean lt = test.op.equals("<") || test.op.equals(">=");
+                if (test.bound instanceof Double v) {
+                    if (lt) {
+                        for (int i = 0; i < n; i++)
+                            keep[i] &= block.doubleValue(slot, i) < v
+                                ? pass : fail;
+                    } else {
+                        for (int i = 0; i < n; i++)
+                            keep[i] &= block.doubleValue(slot, i) > v
+                                ? pass : fail;
+                    }
+                } else {
+                    long v = (long) test.bound;
+                    if (lt) {
+                        for (int i = 0; i < n; i++)
+                            keep[i] &= block.longValue(slot, i) < v
+                                ? pass : fail;
+                    } else {
+                        for (int i = 0; i < n; i++)
+                            keep[i] &= block.longValue(slot, i) > v
+                                ? pass : fail;
+                    }
+                }
+            }
+            int m = 0;
+            if (rows == null) {
+                for (int i = 0; i < n; i++) m += keep[i];
+            } else {
+                for (int i = 0; i < n; i++) {
+                    rows[m] = i;
+                    m += keep[i];
+                }
+            }
+            return m;
+        }
+
         int select(Block block) {
+            if (keep != null) return intersect(block);
             int n = block.size;
             for (int j = 0; j < tests.length && n > 0; j++) {
                 int slot = slots[j];

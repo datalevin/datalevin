@@ -14,3 +14,14 @@
         (is (true? (o/enabled? :compile-recursive-loops?))))
       (is (true? (o/enabled? :magic-rewrite?))))
     (is (identical? defaults o/*options*))))
+
+(deftest unknown-options-fail-on-read-and-override
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                        #"Unknown optimizer option :compile-row\?"
+                        (o/enabled? :compile-row?)))
+  (o/with-options {:compile-rows? false}
+    (let [overrides {:compile-rows? true :compile-row? false}]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #":compile-row\?"
+                            (o/with-options overrides
+                              (is false "Invalid overrides ran the body"))))
+      (is (false? (o/enabled? :compile-rows?))))))

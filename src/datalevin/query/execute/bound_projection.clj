@@ -12,6 +12,7 @@
   (:require
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.query.optimizer.bound-projection :as bound]
    [datalevin.storage :as storage])
   (:import
@@ -32,10 +33,10 @@
         (cond
           (some? eid)
           (doto rows
-            (.add (object-array (case batch
-                                  :relation (cons eid row)
-                                  :collection [eid row]
-                                  [eid]))))
+            (.add (case batch
+                    :relation (object-array (cons eid row))
+                    :collection (inl/array eid row)
+                    (inl/array eid))))
           attr rows
           ;; The resolver decides whether a missing lookup ref raises
           ;; or drops a row. Decline before scanning any projected fields.

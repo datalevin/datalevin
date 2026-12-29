@@ -1173,8 +1173,9 @@
 
 (defn- plan-runtime-key [parsed-q rules sources]
   (let [qualified (:qwhere-qualified-fns parsed-q)
-        runtime   (if (or rules (seq qualified))
-                    [qresolve/*resolver-mode* rules qualified]
+        options   (o/plan-cache-key)
+        runtime   (if (or options rules (seq qualified))
+                    [qresolve/*resolver-mode* rules qualified options]
                     qresolve/*resolver-mode*)]
     ;; A replay must neither consume nor publish ordinary cached plans.
     (when-not pricing/*profile*

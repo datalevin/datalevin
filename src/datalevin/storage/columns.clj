@@ -382,17 +382,21 @@
         [(execute nil) {:mode (or mode :bypass)}]))))
 
 (defn fold
-  "Supply the projected prefix and resume EAV at the next entity when needed."
+  "Supply the projected prefix and resume EAV at the next entity when needed.
+  A nil consumer only builds columns and needs no replay on a cache hit."
   [{:keys [parts columns sources filters]}
    bounds row consume check entity? read!]
   (let [^EavColumns part (get parts bounds)]
-    (if sources
+    (cond
+      (and sources (nil? consume)) true
+      sources
       (do (.fold ^ColumnInput part sources columns row consume check filters)
           (cond
             (= (.size part) (.count part)) true
             (zero? (.size part)) (read! bounds consume entity?)
             :else (read! [(inc (.lastId part)) (second bounds)]
                          consume entity?)))
+      :else
       (do
         (when-not entity? (aset ^objects row 0 (EavProjection$EntityCell.)))
         (read! bounds (.recorder part columns consume) true)))))

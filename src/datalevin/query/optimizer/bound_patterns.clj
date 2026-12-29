@@ -11,6 +11,7 @@
   "Materialization and projected cost of patterns constrained by bound
   input relations."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo :as memo]
@@ -413,7 +414,7 @@
                 (when (and (int? v)
                            (or (not ref?) (not (neg? (long v)))))
                   (when (= 1 (.addToValue frequencies (long v) (int 1)))
-                    (.add keys (object-array [v])))
+                    (.add keys (inl/array v)))
                   (when (<= (.size keys) max-keys)
                     (recur (unchecked-inc-int i)))))
               true))

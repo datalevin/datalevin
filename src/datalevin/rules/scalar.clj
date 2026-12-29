@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.custom-data :as custom]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.options :as o]
@@ -292,9 +293,7 @@
             (Arrays/fill values (int base) (alength values) nil)
             (.clear ids)
             (dotimes [i size]
-              (let [key (object-array 1)]
-                (aset key 0 (Long/valueOf (+ id i)))
-                (.add ids key)))
+              (.add ids (inl/array (+ id i))))
             (when *batch-observer* (*batch-observer* id size))
             (let [^List rows (db/-eav-scan-v-list source ids 0 attrs prepared)]
               (dotimes [i (.size rows)]
@@ -332,10 +331,10 @@
         emit   (if fused?
                  (fn [^long i ^long s ^long t]
                    (timeout/assert-time-left)
-                   (.add rows (object-array [i s t])))
+                   (.add rows (inl/array i s t)))
                  (fn [^long i ^long s]
                    (timeout/assert-time-left)
-                   (.add rows (object-array [i s]))))]
+                   (.add rows (inl/array i s))))]
     (when (if-let [lmdb (batch-source source plan)]
             (run-batches run source lmdb (first attrs) emit)
             (completed? run (reader source attrs) emit))
@@ -430,12 +429,7 @@
           (fn [^long i ^long s ^long t]
             (timeout/assert-time-left)
             (when (.get accepted (int i))
-              (let [row (object-array 4)]
-                (aset row 0 (Long/valueOf i))
-                (aset row 1 (Long/valueOf s))
-                (aset row 2 (Long/valueOf t))
-                (aset row 3 (aget values (int i)))
-                (.add rows row))))]
+              (.add rows (inl/array i s t (aget values (int i))))))]
       (dotimes [i (.size selected)]
         (timeout/check-every! i timeout/short-mask (timeout/assert-time-left))
         (let [id (long (aget ^objects (.get selected i) 0))]

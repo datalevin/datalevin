@@ -11,6 +11,7 @@
   "Batched fulltext, vector, embedding, and document index updates."
   (:require
    [datalevin.idoc :as idoc]
+   [datalevin.inline :as inl]
    [datalevin.interface :refer [add-doc remove-doc add-vec remove-vec]]
    [datalevin.search :as s]
    [datalevin.vector :as v]
@@ -44,18 +45,11 @@
 
 (defn- index-entry
   [ref value]
-  (let [entry (object-array 2)]
-    (aset entry 0 ref)
-    (aset entry 1 value)
-    entry))
+  (inl/array ref value))
 
 (defn- fulltext-op-entry
   [kind ref text]
-  (let [entry (object-array 3)]
-    (aset entry 0 kind)
-    (aset entry 1 ref)
-    (aset entry 2 text)
-    entry))
+  (inl/array kind ref text))
 
 (def ^:private ^:const max-fulltext-batch-size 1024)
 
@@ -104,7 +98,7 @@
                 kind (kind-fn op)]
             (if-let [state (.get states ref)]
               (record-fulltext-transition! state kind position)
-              (.put states ref (object-array [kind kind position position])))))
+              (.put states ref (inl/array kind kind position position)))))
         (loop [idx    0
                result nil]
           (if (< idx n)
@@ -186,8 +180,8 @@
                       (do (record-fulltext-transition!
                             state kind position)
                           state)
-                      (let [state (object-array
-                                    [kind kind position position engine])]
+                      (let [state (inl/array
+                                    kind kind position position engine)]
                         (.put states ref state)
                         state))]
                 (.add transitions state)

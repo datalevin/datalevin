@@ -5,6 +5,8 @@
   Native runners collect under their writer and publish after physical commit.
   WAL writes use `datalevin.tx-group.batch`."
   (:refer-clojure :exclude [run!])
+  (:require
+   [datalevin.inline :as inl])
   (:import
    [java.util.concurrent ConcurrentLinkedQueue Semaphore]
    [java.util.concurrent.atomic AtomicBoolean]
@@ -102,9 +104,7 @@
                     (when (= (inc idx) (.size batch)) (collect! this false))
                     (recur (inc idx)))
                   (.toArray results))))
-            (let [values (object-array 1)]
-              (aset values 0 value)
-              values))))
+            (inl/array value))))
       (finally (set! sealed? true)))))
 
 (defn committed

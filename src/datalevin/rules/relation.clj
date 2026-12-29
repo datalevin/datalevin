@@ -12,6 +12,7 @@
   relations."
   (:require
    [datalevin.constants :as c]
+   [datalevin.inline :as inl]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause :refer [rule-call?]]
@@ -352,7 +353,7 @@
           (let [^objects tuple (.get tuples i)
                 v              (aget tuple idx)]
             (when (.add seen v)
-              (.add res (object-array [v])))))
+              (.add res (inl/array v)))))
         res)
       (FastList.))))
 

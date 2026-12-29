@@ -14,6 +14,7 @@
    [datalevin.built-ins :as built-ins]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i]
    [datalevin.join :as join]
    [datalevin.lmdb :as lmdb]
@@ -322,7 +323,7 @@
                 ^List bucket (or (.get active value)
                                  (let [bucket (FastList.)]
                                    (.put active value bucket)
-                                   (.add keys (object-array [value]))
+                                   (.add keys (inl/array value))
                                    bucket))]
             (.add bucket key)))
         (let [flush!
@@ -362,7 +363,7 @@
                 (aset-long counts 0 (inc (aget counts 0)))
                 (timeout/check-every! (aget counts 0) (parallel/check!))
                 (if (.containsKey active value)
-                  (do (.add buffer (object-array [value eid]))
+                  (do (.add buffer (inl/array value eid))
                       (aset-long counts 3 (max (aget counts 3) (.size buffer)))
                       (when (<= batch-size (.size buffer)) (flush!))
                       (when-not (.containsKey active value)

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.db.cache-commit
   "Coordinate cache publication with native data and schema commits."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l])
   (:import
@@ -71,7 +72,7 @@
   ;; it, then all data and schema changes contribute to the same batch.
   (let [^ReadCacheCommit boundary
         (or (l/transaction-commit-boundary rtx)
-            (let [pending  (object-array [nil 0 0 nil])
+            (let [pending  (inl/array nil 0 0 nil)
                   boundary (ReadCacheCommit. cache-dir store invalidate!
                                             pending)]
               (l/enlist-commit-boundary! rtx boundary)

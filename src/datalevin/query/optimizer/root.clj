@@ -23,6 +23,7 @@
    [datalevin.query.optimizer.grouped-reference :as reference]
    [datalevin.query.optimizer.live-projection :as projection]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.optimizer.properties :as props]
@@ -257,7 +258,9 @@
                  (reduce + 0 (vals (:sizes choice))))
           memo (optimize context demand nil [choice] rows)]
       (when (= :graph (get-in memo [:selected :plan :kernel]))
-        memo))))
+        ;; No component schedule exists yet. Declining this shortcut lets
+        ;; normal planning build and bind the binary joins on this reader.
+        (mc/prefer :indexed-graph memo nil)))))
 
 (defn plan [context demand specialize?]
   (let [reduce? (and specialize?

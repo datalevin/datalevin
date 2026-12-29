@@ -12,6 +12,7 @@
   outside the IR ends the region and provides the next input layout."
   (:require
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.pipe :as pipe]
    [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.tuple-pipeline :as opt]
@@ -240,7 +241,7 @@
         (nil? scratch)
         (let [v (aget ^objects tuple (aget slots 0))]
           (when (.add ^QueryKey$KeySet seen v)
-            (.add target (object-array [v]))))
+            (.add target (inl/array v))))
         :else
         (let [n (alength slots)]
           (dotimes [i n]

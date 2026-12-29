@@ -12,6 +12,7 @@
   (:require
    [datalevin.datom :as datom]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
    [datalevin.query.access :as access]
@@ -224,8 +225,8 @@
                   :while (< (.size selected) limit)]
             (when (accepts? (datom/compare-with-type (aget tuple 1)
                                                      start-value))
-              (.add selected (object-array [(aget tuple 0) (aget tuple 1)
-                                            (.size selected)]))))
+              (.add selected (inl/array (aget tuple 0) (aget tuple 1)
+                                        (.size selected)))))
           (cond
             (or exhausted? (>= (.size selected) limit)) selected
             ;; A spent allowance cannot prove a short page. Decline before

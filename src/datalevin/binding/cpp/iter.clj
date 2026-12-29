@@ -19,7 +19,7 @@
     DTLV$dtlv_key_rank_sample_iter DTLV$dtlv_list_iter
     DTLV$dtlv_list_key_range_full_val_iter DTLV$dtlv_list_rank_sample_iter
     DTLV$dtlv_list_val_full_iter]
-   [datalevin.cpp BufVal Cursor Util]
+   [datalevin.cpp AveBatch BufVal Cursor Util]
    [datalevin.lmdb RangeContext]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
@@ -52,17 +52,18 @@
         (.flip cbf))
       bf)))
 
+(defn- k-bf
+  [^BufVal kp key-codec rtx]
+  (let [bf (.outBuf kp)]
+    (if key-codec
+      (let [^ByteBuffer cbf (l/key-bf rtx)]
+        (bf-uncompress key-codec bf cbf)
+        (.flip cbf))
+      bf)))
+
 (deftype KV [^BufVal kp ^BufVal vp key-codec value-compressor rtx]
   IKV
-  (k
-    [_]
-    (let [bf (.outBuf kp)]
-      (if-let [compressor key-codec]
-        (let [^ByteBuffer cbf (l/key-bf rtx)]
-          (bf-uncompress compressor bf cbf)
-          (.flip cbf))
-        bf)))
-
+  (k [_] (k-bf kp key-codec rtx))
   (v [_] (v-bf vp value-compressor rtx)))
 
 (defn- dtlv-bool [x] (if x DTLV/DTLV_TRUE DTLV/DTLV_FALSE))
@@ -80,6 +81,18 @@
     (raise "Native counter returns error code" x {})
     x))
 
+(defn- key-iter
+  ^DTLV$dtlv_key_iter [^Cursor cur ^RangeContext ctx]
+  (let [iter (DTLV$dtlv_key_iter.)]
+    (Util/checkRc
+      (DTLV/dtlv_key_iter_create
+        iter (.ptr cur) (.ptr (.iteratorKey cur)) (.ptr (.iteratorVal cur))
+        (int (dtlv-bool (.-forward? ctx)))
+        (int (dtlv-bool (.-include-start? ctx)))
+        (int (dtlv-bool (.-include-stop? ctx)))
+        (dtlv-val (.-start-bf ctx)) (dtlv-val (.-stop-bf ctx))))
+    iter))
+
 (deftype KeyIterable [lmdb
                       db
                       ^Cursor cur
@@ -88,19 +101,10 @@
   Iterable
   (iterator
     [_]
-    (let [forward?         (dtlv-bool (.-forward? ctx))
-          include-start?   (dtlv-bool (.-include-start? ctx))
-          include-stop?    (dtlv-bool (.-include-stop? ctx))
-          sk               (dtlv-val (.-start-bf ctx))
-          ek               (dtlv-val (.-stop-bf ctx))
-          k                (.iteratorKey cur)
+    (let [k                (.iteratorKey cur)
           v                (.iteratorVal cur)
           value-compressor (dbi-value-codec db)
-          iter             (DTLV$dtlv_key_iter.)]
-      (Util/checkRc
-        (DTLV/dtlv_key_iter_create
-          iter (.ptr cur) (.ptr k) (.ptr v)
-          ^int forward? ^int include-start? ^int include-stop? sk ek))
+          iter             (key-iter cur ctx)]
       (reify
         Iterator
         (hasNext [_] (dtlv-rc (DTLV/dtlv_key_iter_has_next iter)))
@@ -207,6 +211,42 @@
 
         AutoCloseable
         (close [_] (DTLV/dtlv_list_rank_sample_iter_destroy iter))))))
+
+(deftype AveIterable [db ^Cursor cur rtx ^RangeContext ctx]
+  Iterable
+  (iterator [_]
+    (let [key   (.iteratorKey cur)
+          codec (dbi-key-codec db)
+          batch (AveBatch. cur (key-iter cur ctx) true)]
+      (reify
+        Iterator
+        (hasNext [_] (.advance batch))
+        (next [this] this)
+
+        l/IBorrowedKVIterator
+        (current-kv [this] this)
+
+        IKV
+        (k [_] (k-bf key codec rtx))
+        (v [_] (.value batch))
+
+        AutoCloseable
+        (close [_] (.close batch)))))
+
+  IListRandKeyValIterable
+  (val-iterator [_]
+    (let [keys  (when (AveBatch/rangeAvailable) (key-iter cur ctx))
+          batch (AveBatch. cur keys false)]
+      (reify
+        IListRandKeyValIterator
+        (seek-key [_ x t]
+          (l/put-read-key db rtx x t)
+          (.seek batch (rtx-key-buf rtx)))
+        (has-next-val [_] (.advance batch))
+        (next-val [_] (.value batch))
+
+        AutoCloseable
+        (close [_] (.close batch))))))
 
 (deftype ListKeyRangeFullValIterable [lmdb
                                       db

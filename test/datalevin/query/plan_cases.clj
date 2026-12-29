@@ -89,20 +89,36 @@
                   #(vswap! reports conj %))
     @reports))
 
-(defn ordinary
-  "Run the conventional memo alternative wherever one is legal. Use the
-  normal result processor, including ordering and pagination, for DB and
-  collection inputs alike."
-  [query & inputs]
-  (let [select (fn [_ winner rivals]
-                 (if (= :conventional (:kind winner))
-                   winner
-                   (or (some #(when (= :conventional (:kind %)) %) rivals)
-                       winner)))]
+(defn with-ordinary
+  "Run f with conventional rivals selected. Require at least one actual
+  change of plan so an equivalence check cannot silently test the winner
+  against itself."
+  [f]
+  (let [changed? (volatile! false)
+        observed (atom #{})
+        plain    #(when (= :conventional (:kind %)) %)
+        select
+        (fn [_ winner rivals]
+          (swap! observed conj (:kind winner))
+          (or (plain winner)
+              (when-let [rival (some plain rivals)]
+                (vreset! changed? true)
+                rival)
+              winner))]
     (binding [mc/*select-plan* select
               pc/*plan-cache*  (LRUCache. 16)
               q/*cache?*       false]
-      (apply q/q query inputs))))
+      (let [result (f)]
+        (when-not @changed?
+          (throw (ex-info "No conventional rival selected"
+                          {:error ::no-conventional-rival
+                           :winners @observed})))
+        result))))
+
+(defn ordinary
+  "Run a query with conventional rivals and the normal result processor."
+  [query & inputs]
+  (with-ordinary #(apply q/q query inputs)))
 
 (defn- check-prices! [report expected]
   (doseq [[op winner] expected]

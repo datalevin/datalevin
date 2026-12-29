@@ -8,17 +8,22 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.options
-  "Internal controls for exercising fallback implementations. Keep eligibility
-  proofs and prices in their planners. Equivalent legal rewrites can instead
-  be replayed with datalevin.query.plan-cases/visit-plans!.")
+  "Internal optimizer controls. Execution disables some optimizations for
+  correctness. Tests also use these controls to exercise fallback paths.
+  Keep eligibility proofs and prices in their planners. Replay equivalent
+  legal rewrites with datalevin.query.plan-cases/visit-plans!.")
 
-(def ^:dynamic *options*
-  "Enabled by default. Bind with with-options to preserve enclosing choices."
-  {;; Producers and access paths
+(def ^:private defaults
+  {;; Required by production execution
+   ;; count-plan* disables distinct projection to count every assignment.
+   :live-projection? true
+   ;; execute-plan disables this scan for merged datoms because a local
+   ;; index alone may omit datoms visible to the query.
+   :singleton-domain-scan? true
+
+   ;; Producers and access paths
    :column-top-k? true          ; Select top rows over columns.
-   :live-projection? true       ; Drop columns after their final use.
    :or-branches? true           ; Plan disjunction branches separately.
-   :singleton-domain-scan? true ; Scan a singleton domain in the resolver.
    :tuple-pipeline? true        ; Lower a chain of tuple operations.
    :tuples? true                ; Run the physical tuple kernel.
    :witness? true               ; Probe for existence on correlated keys.
@@ -48,11 +53,38 @@
    :compile-suffixes? true            ; Compile rule suffixes.
    :fuse-reductions? true})           ; Fuse reductions into rule loops.
 
+(def ^:dynamic *options*
+  "Enabled by default. Use with-options for scoped overrides or overriding
+  inside a binding with other dynamic vars. Both preserve enclosing choices."
+  defaults)
+
+(defn plan-cache-key
+  "Omit defaults, including when nested overrides restore them."
+  []
+  (let [options *options*]
+    (when-not (= options defaults) options)))
+
+(defn- check-option! [options option]
+  (when-not (contains? options option)
+    (throw (ex-info (str "Unknown optimizer option " option)
+                    {:error ::unknown-option :option option}))))
+
 (defn enabled? [option]
-  (get *options* option))
+  (let [options *options*]
+    (check-option! options option)
+    (get options option)))
+
+(defn overriding
+  "Validate overrides and preserve enclosing choices in a mixed binding."
+  [overrides]
+  (reduce-kv (fn [options option value]
+               (check-option! defaults option)
+               (assoc options option value))
+             *options* overrides))
 
 (defmacro with-options
-  "Override only the supplied flags for the dynamic extent of body."
+  "Override only the supplied flags for the dynamic extent of body.
+  Cached plans are shared across calls with the same effective options."
   [overrides & body]
-  `(binding [*options* (merge *options* ~overrides)]
+  `(binding [*options* (overriding ~overrides)]
      ~@body))

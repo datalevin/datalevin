@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.parser :as dp]
    [datalevin.query.access :as access]
    [datalevin.query.optimizer.range :as ranges]
@@ -104,7 +105,7 @@
           (when (< i end)
             (let [^Datom datom (.get found i)]
               (.add tuples
-                    (object-array [(.-e datom) (.-v datom)]))
+                    (inl/array (.-e datom) (.-v datom)))
               (recur (unchecked-inc-int i)))))
         (vreset! state {:frontier frontier
                         :emitted  (+ (long emitted) (.size tuples))})

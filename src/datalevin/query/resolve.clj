@@ -143,7 +143,7 @@
     ([binding value] (in->rel binding value timeout/*deadline*))
     ([binding value deadline]
      (r/relation! {(get-in binding [:variable :symbol]) 0}
-                  (r/single-tuples (into-array Object [value])) deadline)))
+                  (r/single-tuples (inl/array value)) deadline)))
 
   BindColl
   (in->rel
@@ -958,7 +958,7 @@
                                 (let [v (aget ^objects (.get tuples i)
                                               bound-idx)]
                                   (when (.add seen v)
-                                    (.add res (object-array [v])))))
+                                    (.add res (inl/array v)))))
                               res))
            or-context     {:sources sources
                            :rules   rules

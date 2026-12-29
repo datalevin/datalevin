@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.optimizer.existence-placement
   "Bounded work samples for placing keyed existence filters."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.query.view :as view]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.bits :as bits]
@@ -139,7 +140,7 @@
   (let [schema (db/-schema database)
         props  (get schema attr)
         keys   (FastList.
-                 ^Collection (mapv #(object-array [%]) (distinct values)))
+                 ^Collection (mapv #(inl/array %) (distinct values)))
         output (FastList.)
         policy {:schema       schema
                 :check!       timeout/assert-time-left
@@ -368,7 +369,7 @@
                     (when (or (nil? pred) (pred v))
                       (cond
                         value? (emit v)
-                        range  (.add output (object-array [eid]))
+                        range  (.add output (inl/array eid))
                         :else  (vreset! match? true)))))}]
     (when-not (#{:db.type/long :db.type/ref :db.type/boolean
                  :db.type/instant :db.type/double :db.type/float} type)
@@ -413,7 +414,7 @@
       (let [type  (:db/valueType (sampled-props database attr))
             found (facts database attr [(lookup-key type value)] false budget)
             rows  (FastList.
-                    ^Collection (mapv #(object-array [(aget ^objects % 1)])
+                    ^Collection (mapv #(inl/array (aget ^objects % 1))
                                       found))]
         {:rel       (r/relation! {entity 0} (bounded rows))
          :rows      (.size rows)

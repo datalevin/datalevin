@@ -17,6 +17,7 @@
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
    [datalevin.index :as idx :refer [retrieved->v encode-giant-datom]]
+   [datalevin.inline :as inl]
    [datalevin.interface :as i
     :refer [list-range rschema max-tx opts swap-attr schema]]
    [datalevin.lmdb :as lmdb]
@@ -177,22 +178,19 @@
         props  (if insert?
                  (or props (swap-attr store attr identity))
                  props)
-        vt     (idx/storage-type (store-lmdb store) props)
-        info   (object-array 7)]
+        vt     (idx/storage-type (store-lmdb store) props)]
     ;; Nonempty domain lists also serve as the enabled flags. They
     ;; share this cache's schema epoch; indexing modes remain live.
-    (aset info 0 props)
-    (aset info 1 vt)
-    (aset info 2 (:db/aid props))
-    (aset info 3 (attr-index-domains attr props :embedding))
-    (aset info 4 (attr-index-domains attr props :fulltext))
-    (aset info 5 (:db/noindex props))
-    ;; Vector and document domains are mutually exclusive by value type.
-    (case vt
-      :db.type/vec  (aset info 6 (attr-index-domains attr props :vector))
-      :db.type/idoc (aset info 6 (attr-index-domains attr props :idoc))
-      nil)
-    info))
+    (inl/array
+      props vt (:db/aid props)
+      (attr-index-domains attr props :embedding)
+      (attr-index-domains attr props :fulltext)
+      (:db/noindex props)
+      ;; Vector and document domains are mutually exclusive by value type.
+      (case vt
+        :db.type/vec  (attr-index-domains attr props :vector)
+        :db.type/idoc (attr-index-domains attr props :idoc)
+        nil))))
 
 (defn write-attr-info
   [store ^objects cache attr value insert?]

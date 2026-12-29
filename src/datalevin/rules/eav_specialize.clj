@@ -11,6 +11,7 @@
   "Recognition and execution of linear, transitive, and synchronized EAV rules."
   (:require
    [datalevin.db :as db]
+   [datalevin.inline :as inl]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
@@ -201,7 +202,7 @@
 
 (defn add-bound-transitive-tuple!
   [^FastList tuples ^long neighbor]
-  (.add tuples (object-array [(Long/valueOf neighbor)])))
+  (.add tuples (inl/array (Long/valueOf neighbor))))
 
 (defn singleton-bound-binary-result
   [^FastList tuples args ^long bound-idx]
@@ -275,8 +276,8 @@
       (let [output (Long/valueOf (aget final-frontier i))]
         (.add tuples
               (if (zero? bound-idx)
-                (object-array [bound-value output])
-                (object-array [output bound-value])))))
+                (inl/array bound-value output)
+                (inl/array output bound-value)))))
     (map-rule-result
       (r/relation! (zipmap head-vars (range)) tuples)
       head-vars args)))
@@ -450,7 +451,7 @@
         (loop [y (.nextSetBit row 0)]
           (when-not (neg? y)
             (.add tuples
-                  (object-array [(.get values x) (.get values y)]))
+                  (inl/array (.get values x) (.get values y)))
             (recur (.nextSetBit row (unchecked-inc-int y)))))))
     (r/relation! (zipmap head-vars (range)) tuples)))
 
@@ -537,8 +538,8 @@
         (loop [ordinal (.nextSetBit row 0)]
           (when-not (neg? ordinal)
             (.add tuples
-                  (object-array
-                    [start (Long/valueOf (.get endpoint-values ordinal))]))
+                  (inl/array
+                    start (Long/valueOf (.get endpoint-values ordinal))))
             (recur (.nextSetBit row (unchecked-inc-int ordinal)))))))
     (r/relation! (zipmap head-vars (range)) tuples)))
 
@@ -728,8 +729,8 @@
           (let [answer (.get full-answers i)]
             (.add tuples
                   (if (zero? bound-idx)
-                    (object-array [bound-value answer])
-                    (object-array [answer bound-value])))))
+                    (inl/array bound-value answer)
+                    (inl/array answer bound-value)))))
         (map-rule-result
           (r/relation! (zipmap head-vars (range)) tuples)
           head-vars args))
@@ -775,8 +776,8 @@
             (doseq [answer answers]
               (.add tuples
                     (if (zero? bound-idx)
-                      (object-array [bound-value answer])
-                      (object-array [answer bound-value])))))
+                      (inl/array bound-value answer)
+                      (inl/array answer bound-value)))))
           (map-rule-result
             (r/relation! (zipmap head-vars (range)) tuples)
             head-vars args))))))

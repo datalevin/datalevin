@@ -104,13 +104,6 @@
                 (keyword-witness? (rest (branches j)) (get (inputs j) k)))))
           [0 1])))
 
-(defn project!
-  "Copy selected cells into an owned or borrowed output row."
-  [^objects tuple ^ints indexes ^objects row]
-  (dotimes [i (alength indexes)]
-    (aset row i (aget tuple (aget indexes i))))
-  row)
-
 (defn- program
   [ctx inputs forms outputs]
   (loop [columns (zipmap inputs (range))
@@ -206,18 +199,17 @@
   (let [^List tuples (:tuples rel)
         columns      (int-array (vals (:attrs rel)))
         row          (object-array (+ (count inputs) (alength operations)))
-        width        (alength indexes)
-        borrowed     (when sink (object-array width))
+        borrowed     (when sink (object-array (alength indexes)))
         seen         (when-not sink (QueryKey$KeySet.))
         rows         (when-not sink (FastList.))
         deadline     timeout/*deadline*
         step
         (fn [tuple]
-          (project! tuple columns row)
+          (r/project-into! tuple columns row)
           (when (binding/project-row! operations row)
             (if sink
-              (.add sink (project! row indexes borrowed))
-              (let [out (project! row indexes (object-array width))]
+              (.add sink (r/project-into! row indexes borrowed))
+              (let [out (r/project-tuple row indexes)]
                 (when (.add seen (r/wrap-array out))
                   (.add rows out))))))]
     ;; Guard misses see the same batch values as the compiled loop.

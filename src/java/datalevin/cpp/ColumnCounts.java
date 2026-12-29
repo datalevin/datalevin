@@ -58,8 +58,9 @@ public final class ColumnCounts {
         if (value >= 0 && groups * input.kind(value) > limit) return null;
         var state = new ColumnCounts(input, first, second, value,
                                      stride, (int) groups);
+        boolean countOnly = first < 0 && value < 0;
         var selection = filters.length == 0 ? null
-            : new ColumnFilter.Selection(input, slots, filters);
+            : new ColumnFilter.Selection(input, slots, filters, countOnly);
         return state.read(selection, limit, check) ? state : null;
     }
 
@@ -71,6 +72,10 @@ public final class ColumnCounts {
             var block = input.block(b);
             int n = selection == null ? block.size : selection.select(block);
             matched += n;
+            if (first < 0 && value < 0) {
+                counts[0] += n;
+                continue;
+            }
             for (int j = 0; j < n; j++) {
                 int i = selection == null ? j : selection.rows[j];
                 if (frequencies != null) {

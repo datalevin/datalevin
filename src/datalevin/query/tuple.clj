@@ -12,6 +12,7 @@
   (:require
    [datalevin.datom :as dd]
    [datalevin.index :as idx]
+   [datalevin.inline :as inl]
    [datalevin.parser])
   (:import
    [datalevin.parser BindIgnore BindScalar BindTuple]))
@@ -73,14 +74,12 @@
        (< 3 (count doc-ref))))
 
 (defn doc-ref->eav
-  [lmdb aid->attr doc-ref]
-  (if (and (vector? doc-ref)
-           (= :g (first doc-ref)))
+  "Decode a document reference directly into a fresh EAV tuple."
+  ^objects [lmdb aid->attr doc-ref]
+  (if (giant-doc-ref? doc-ref)
     (let [d (idx/gt->datom lmdb (second doc-ref))]
-      [(dd/datom-e d) (dd/datom-a d) (dd/datom-v d)])
-    [(nth doc-ref 0)
-     (aid->attr (nth doc-ref 1))
-     (peek doc-ref)]))
+      (inl/array (dd/datom-e d) (dd/datom-a d) (dd/datom-v d)))
+    (inl/array (nth doc-ref 0) (aid->attr (nth doc-ref 1)) (peek doc-ref))))
 
 (defn make-datom-emitter
   "Build an emitter for access-method document references. The optional
@@ -134,13 +133,13 @@
           ([doc-ref value] (emit doc-ref true value)))))
     (fn
       ([doc-ref]
-       (object-array (doc-ref->eav lmdb aid->attr doc-ref)))
+       (doc-ref->eav lmdb aid->attr doc-ref))
       ([doc-ref value]
        (if (rich-giant-doc-ref? doc-ref)
-         (object-array [(nth doc-ref 2)
-                        (aid->attr (nth doc-ref 3))
-                        value])
-         (object-array (doc-ref->eav lmdb aid->attr doc-ref)))))))
+         (inl/array (nth doc-ref 2)
+                    (aid->attr (nth doc-ref 3))
+                    value)
+         (doc-ref->eav lmdb aid->attr doc-ref))))))
 
 (defn- make-ref-emitter
   "Emit the requested EAV columns in projection order. Results that need
@@ -234,8 +233,8 @@
       (let [emit-ref (make-datom-emitter lmdb aid->attr nil)]
         (fn [result]
           (let [^objects tuple (emit-ref (nth result 0))]
-            (object-array [(aget tuple 0)
-                           (aget tuple 1)
-                           (aget tuple 2)
-                           (nth result 1)])))))
+            (inl/array (aget tuple 0)
+                       (aget tuple 1)
+                       (aget tuple 2)
+                       (nth result 1))))))
     (make-datom-emitter lmdb aid->attr needed)))

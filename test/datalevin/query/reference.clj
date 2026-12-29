@@ -429,3 +429,14 @@
       (results parts (if (seq (:rules ctx))
                        (fixpoint ctx where)
                        (conjunction ctx (:envs ctx) where))))))
+
+(defn edge-query
+  "Interpret a single binary relation as EAV facts with a fixed attribute.
+  Keep predicates intact and match the two columns named by each pattern."
+  [query edges]
+  (let [{:keys [in] :as parts} (query-map query)
+        source                 (first in)
+        pattern                (fn [[op a b :as clause]]
+                                 (if (= source op) [a :edge b] clause))]
+    (q (-> parts (dissoc :in) (update :where #(mapv pattern %)))
+       (mapv (fn [[a b]] [a :edge b]) edges))))

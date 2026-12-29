@@ -16,7 +16,6 @@
    [datalevin.client.session :as session]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
-   [datalevin.native-value :as nv]
    [datalevin.prepared]
    [datalevin.util :as u :refer [raise]])
   (:import
@@ -270,6 +269,7 @@
             {:kind   :success
              :result (response/request-result req response)}))
         (catch Exception e
+          (when (cr/encoding-error? e) (throw e))
           (cr/failed-exchange! req)
           (when cached?
             (evict-retry-client! base-client endpoint disconnect-fn
@@ -285,7 +285,7 @@
                                            dispose-client!)))))
     (catch Exception e
       (cr/rethrow-interrupted! e)
-      (when (or (nv/decoding-error? e) (ha/write-indeterminate? e)) (throw e))
+      (when (or (cr/codec-error? e) (ha/write-indeterminate? e)) (throw e))
       {:kind      :exception
        :exception e})))
 
@@ -530,7 +530,7 @@
               result)))
         (catch Exception e
           (cr/rethrow-interrupted! e)
-          (if (or (not read-route?) (nv/decoding-error? e))
+          (if (or (not read-route?) (cr/codec-error? e))
             (throw e)
             (or (retry-ha-read-request
                   client

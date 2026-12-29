@@ -16,6 +16,7 @@
    [datalevin.query.source.inputs :as inputs]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [fail! unsupported!]]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [datalevin.parser Constant Placeholder Variable]
@@ -45,30 +46,35 @@
   [runtime input]
   (if (owned? input)
     (do (check! runtime input) input)
-    (let [check!  #(control/check-active! (:control runtime))
-          read!   (inputs/item-reader input)
-          closed? (atom false)
-          _       (rt/retain-rows! runtime 0 0)
-          rows    (FastList.)]
+    (let [ctl        (:control runtime)
+          check!     #(control/check-active! ctl)
+          read!      (inputs/item-reader input)
+          closed?    (atom false)
+          charge!    (rt/row-charger runtime)
+          row-bytes  (value/rows-charge 1 0)
+          cell-bytes (value/rows-charge 1 1)
+          _          (rt/retain-rows! runtime 0 0)
+          rows       (FastList.)]
       (rt/own! runtime #(do (reset! closed? true) (.clear rows)))
       (loop []
         (check!)
         (when-let [[input-row] (read!)]
           (when (= (.size rows) Integer/MAX_VALUE)
             (fail! :query-source/limit :inputs))
-          (rt/retain-rows! runtime 1 0)
+          (check!)
+          (charge! row-bytes)
           (let [read-value! (inputs/item-reader input-row)
                 row
                 (loop [row []]
                   (check!)
                   (if-let [[x] (read-value!)]
-                    (do (rt/retain-rows! runtime 1 1)
-                        (rt/retain-copy! runtime x)
+                    (do (charge! cell-bytes x)
                         (value/execution-value! x check!)
                         (recur (conj row (value/owned-copy x check!)))) row))]
             (.add rows row))
           (recur)))
-      (->OwnedCollection (:control runtime) (:query-id runtime) closed? rows))))
+      (charge!)
+      (->OwnedCollection ctl (:query-id runtime) closed? rows))))
 
 (defn capture-entries!
   "Detach local sources before the first external descriptor callback. Aliases
@@ -147,17 +153,24 @@
                              :else                  '_))
                      (range)
                      terms)
-         width     (count variables)
+         row-bytes (value/rows-charge 1 (count variables))
+         charge!   (rt/row-charger runtime)
+         checks    (long-array 1)
+         poll!     (fn []
+                     (let [i (aget checks 0)]
+                       (timeout/check-every! i timeout/short-mask (check!))
+                       (aset checks 0 (inc i))))
          rel       (pattern/lookup-pattern-coll-controlled
                      rows raw
-                     {:check!         check!
+                     {:check!         poll!
                       :columns        variables
                       :positions      (mapv positions variables)
                       :literal-values literals
                       :key-values     key-values
                       :key-equalities key-equalities
                       :invalid!       #(fail! :query-source/invalid :inputs)
-                      :admit-row!     #(rt/retain-rows! runtime 1 width)})]
+                      :admit-row!     #(charge! row-bytes)})]
+     (charge!)
      (check!) rel)))
 
 (defn spec!
