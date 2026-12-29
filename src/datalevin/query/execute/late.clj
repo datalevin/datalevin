@@ -762,7 +762,7 @@
     (let [database (get (:sources context) source)
           attrs    (zipmap outputs (range))
           branch   (fn [[key values]]
-                     (let [rows (db/-search-tuples database [nil attr key])
+                     (let [rows (db/probe-tuples database [nil attr key])
                            tags (r/single-tuples (object-array values))]
                        (r/prod-rel (r/relation! {entity 0} rows)
                                    (r/relation! attrs tags))))]

@@ -159,12 +159,15 @@
     (fn [parts slots n snapshot]
       (when (and (view/current? stamp lmdb)
                  (cols/broad-scan? n (:estimated-input summary)))
-        (when-let [{:keys [first-key second-key distinct filters report]}
+        (when-let [{:keys [first-key second-key distinct filters report
+                           native-reduction]}
                    (pipeline/prepare physical-ir slots parts)]
           (let [limit (quot (long *max-entries*) (count parts))
-                read! #(ColumnCounts/scan
-                         % slots first-key second-key distinct limit filters
-                         parallel/check!)
+                read! (if native-reduction
+                        #(ColumnCounts/count % native-reduction parallel/check!)
+                        #(ColumnCounts/scan
+                           % slots first-key second-key distinct limit filters
+                           parallel/check!))
                 local (parallel/map-read lmdb snapshot read! parts)]
             (when (every? some? local)
               (let [rows (ColumnCounts/finish local parallel/check!)

@@ -29,8 +29,6 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
-(def ^:private objects-class (class (object-array 0)))
-
 (defn- add-edge!
   [^LongObjectHashMap graph ^long from ^long to]
   (let [^LongHashSet neighbors
@@ -47,7 +45,7 @@
     (timeout/check-every! n (parallel/check!))
     (if xs
       (let [row (first xs)]
-        (when (and (or (vector? row) (instance? objects-class row))
+        (when (and (or (vector? row) (instance? u/object-array-class row))
                    (= 2 (count row)))
           (let [a (nth row 0)
                 b (nth row 1)]

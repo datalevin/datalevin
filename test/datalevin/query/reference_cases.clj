@@ -77,6 +77,23 @@
     (example {:a (attr type many?) :b (attr type other?)}
              {:find find :where clauses})))
 
+(def entity-lookups
+  ;; At most one value per entity keeps scalar and tuple answers unambiguous.
+  (gen/let [id      id-gen
+            field   scalar-type
+            input?  gen/boolean
+            find    (gen/elements '[[?v] [?v .] [[?v]] [[?v ...]]])
+            guard   (gen/elements '[nil < = >= not=])
+            bound   number-gen]
+    (let [where (cond-> [[(if input? '?id id) :a '?v]]
+                  (and guard
+                       (= field :db.type/long))
+                  (conj [(list guard '?v bound)]))]
+      (example {:a (attr field false)}
+               (cond-> {:find find :where where}
+                 input? (assoc :in '[$ ?id]))
+               (if input? [id] [])))))
+
 (def bound-inputs
   (gen/let [type   scalar-type
             many?  gen/boolean
@@ -304,6 +321,7 @@
 (def families
   (mapv (fn [[family generator]] [family (shuffled generator)])
         [[:repeated repeated-attributes] [:inputs bound-inputs]
+         [:entity-lookup entity-lookups]
          [:intersection intersections] [:correlation correlations]
          [:function functions-and-negation] [:join reference-joins]
          [:rule recursive-rules] [:bound-rule bound-rules]
@@ -388,15 +406,19 @@
                        :candidate (count candidate)})))
     (into [] (keep identity) (map triage examples baseline candidate))))
 
-(defn check!
-  "Replay one case. Compare unordered relations as bags so duplicate output
-  rows cannot disappear. Return true or throw with both answers."
+(defn check-with!
+  "Check one case and optionally visit each verified estimate replay.
+  Run additional checks against the same database and reference answer
+  before a planning refresh can change the facts."
   [{:keys [schema datoms query args chunks threshold runs estimates pair-limit
            planning planning-retract]
     :or   {runs 1 estimates [1 20000]}
-    :as   example}]
+    :as   example}
+   {:keys [visit-plan! check-db! cache-limit] :or {cache-limit 0}}]
   (replay/validate! example)
-  (with-open [^Closeable conn (replay/facts-conn schema datoms)]
+  (with-open [^Closeable conn
+              (replay/facts-conn schema datoms
+                                 {:wal? false :cache-limit cache-limit})]
     (binding [q/*cache?*                  false
               pc/*plan-cache*             (LRUCache. 16)
               u/*reservoir-sampling-seed* 404
@@ -449,7 +471,10 @@
             {:cardinality-estimates n :max-plans 8 :clause-schedule? true
              :intermediate-counts? true}
             query db args
-            #(verify-report % n datoms expected)))
+            (fn [report]
+              (verify-report report n datoms expected)
+              (when visit-plan! (visit-plan! n report)))))
+        (when check-db! (check-db! db expected))
         (when planning-retract
           (let [facts   (filterv #(not= planning-retract %) datoms)
                 changed (apply ref/q query facts args)
@@ -467,19 +492,27 @@
                  (verify-report % nil facts changed))))))))
   true)
 
+(defn check!
+  "Replay one case. Compare unordered relations as bags so duplicate output
+  rows cannot disappear. Return true or throw with both answers."
+  [example]
+  (check-with! example {}))
+
 (defn failure
   "Run a family with shrinking. On failure, return an executable replay
-  form containing the smallest failing example, including database input."
-  [generator trials seed]
-  (let [property (prop/for-all* [generator] check!)
-        result   (tc/quick-check trials property :seed seed)]
-    (when-not (:pass? result)
-      (let [shrunk  (:shrunk result)
-            example (first (or (:smallest shrunk) (:fail result)))
-            error   (or (:result shrunk) (:result result))]
-        {:seed   (:seed result)
-         :trial  (:num-tests result)
-         :replay (list 'datalevin.query.reference-cases/check!
-                       (list 'quote example))
-         :error  (ex-message error)
-         :data   (ex-data error)}))))
+  form containing the smallest failing example, including database input.
+  A custom checker must supply its corresponding replay symbol."
+  ([generator trials seed]
+   (failure generator trials seed check! `check!))
+  ([generator trials seed check replay]
+   (let [property (prop/for-all* [generator] check)
+         result   (tc/quick-check trials property :seed seed)]
+     (when-not (:pass? result)
+       (let [shrunk  (:shrunk result)
+             example (first (or (:smallest shrunk) (:fail result)))
+             error   (or (:result shrunk) (:result result))]
+         {:seed   (:seed result)
+          :trial  (:num-tests result)
+          :replay (list replay (list 'quote example))
+          :error  (ex-message error)
+          :data   (ex-data error)})))))

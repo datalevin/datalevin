@@ -375,7 +375,7 @@
                            db attr (aget tuple (long value-idx)))]
               (if (and entity
                        (some? value))
-                (if (db/-populated? db :eav entity attr value) 1 0)
+                (if (db/probe-populated? db :eav entity attr value) 1 0)
                 0)))
 
           (and entity-bound?
@@ -387,7 +387,7 @@
                   value  (resolved-bound-value db attr value)]
               (if (and entity
                        (some? value))
-                (if (db/-populated? db :eav entity attr value) 1 0)
+                (if (db/probe-populated? db :eav entity attr value) 1 0)
                 0)))
 
           (and entity-bound?
@@ -398,7 +398,7 @@
               (if (identical? :db.cardinality/many
                               (get-in (db/-schema db)
                                       [attr :db/cardinality]))
-                (count (db/-datoms db :eav entity attr))
+                (db/probe-count db [entity attr nil])
                 (if (db/-ea-populated? db entity attr) 1 0))
               0))
 

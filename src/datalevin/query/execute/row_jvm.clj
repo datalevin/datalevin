@@ -291,10 +291,50 @@
     (.returnValue gen)
     (.endMethod gen)))
 
+(defn- emit-group
+  [^GeneratorAdapter gen locals {:keys [long-key probe weight adds]}
+   state group block data row value]
+  (.loadArg gen 1)
+  (if long-key
+    (do (if (= long-key (:slot probe))
+          (.loadLocal gen (int value))
+          (emit-expr gen locals [:long :slot long-key] true))
+        (.invokeVirtual gen state
+                        (Method. "beginKey" (str "(Ljava/lang/Long;)" group))))
+    (do (.loadLocal gen (int data))
+        (.loadLocal gen (int row))
+        (.invokeVirtual gen state
+                        (Method. "begin" (str "(" block "I)" group)))))
+  (if weight
+    (do (.loadLocal gen (int value))
+        (.unbox gen Type/LONG_TYPE)
+        (.invokeVirtual gen group (Method. "countMatches" "(J)V")))
+    (emit-adds gen locals adds)))
+
+(defn- emit-flat
+  "Accumulate each distinct sum once, including shared sum/avg inputs."
+  [^GeneratorAdapter gen locals state block data row totals slots]
+  (.loadArg gen 1)
+  (.loadLocal gen (int data))
+  (.loadLocal gen (int row))
+  (.push gen (int (inc (count slots))))
+  (.invokeVirtual gen state (Method. "offset" (str "(" block "II)I")))
+  (let [base (jvm/local gen Type/INT_TYPE)]
+    (doseq [[i slot] (map-indexed vector slots)]
+      (.loadLocal gen (int totals))
+      (.loadLocal gen (int base))
+      (.push gen (int (inc (long i))))
+      (.math gen GeneratorAdapter/ADD Type/INT_TYPE)
+      (.dup2 gen)
+      (.arrayLoad gen Type/DOUBLE_TYPE)
+      (.loadLocal gen (int (locals slot)))
+      (.math gen GeneratorAdapter/ADD Type/DOUBLE_TYPE)
+      (.arrayStore gen Type/DOUBLE_TYPE))))
+
 (defn- emit-loop
   "Generate a counted loop over selected offsets, loading only live inputs."
   [^ClassWriter writer
-   {:keys [probe expand physical steps adds long-key weight] :as pipeline}]
+   {:keys [probe expand physical steps flat] :as pipeline}]
   (let [batch (Type/getType ColumnInput$Batch)
         block (Type/getType ColumnInput$Block)
         state (Type/getType ColumnAggregate)
@@ -309,6 +349,10 @@
     (let [data    (field "block" block)
           offsets (field "rows" (Type/getType "[I"))
           size    (field "size" Type/INT_TYPE)
+          totals  (when flat
+                    (.loadArg gen 1)
+                    (.invokeVirtual gen state (Method. "totals" "()[D"))
+                    (jvm/local gen (Type/getType "[D")))
           build   (when expand (field "build" (Type/getType ColumnBuild)))
           hits    (when expand (field "hits" (Type/getType "[I")))
           i       (.newLocal gen Type/INT_TYPE)
@@ -334,23 +378,9 @@
                        (jvm/local gen Type/INT_TYPE))
               inputs (emit-inputs gen pipeline block data row value build hit)
               locals (emit-steps gen inputs steps skip)]
-          (.loadArg gen 1)
-          (if long-key
-            (do (if (= long-key (:slot probe))
-                  (.loadLocal gen (int value))
-                  (emit-expr gen locals [:long :slot long-key] true))
-                (.invokeVirtual gen state
-                                (Method. "beginKey"
-                                         (str "(Ljava/lang/Long;)" group))))
-            (do (.loadLocal gen (int data))
-                (.loadLocal gen (int row))
-                (.invokeVirtual gen state
-                                (Method. "begin" (str "(" block "I)" group)))))
-          (if weight
-            (do (.loadLocal gen (int value))
-                (.unbox gen Type/LONG_TYPE)
-                (.invokeVirtual gen group (Method. "countMatches" "(J)V")))
-            (emit-adds gen locals adds)))
+          (if flat
+            (emit-flat gen locals state block data row totals flat)
+            (emit-group gen locals pipeline state group block data row value)))
         (.mark gen skip)
         (.iinc gen i 1)
         (.goTo gen top))

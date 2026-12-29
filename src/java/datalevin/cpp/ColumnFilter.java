@@ -12,15 +12,15 @@ package datalevin.cpp;
 import static datalevin.cpp.ColumnInput.*;
 import clojure.lang.IFn;
 import java.util.Arrays;
-import java.util.BitSet;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 /** A literal comparison or domain test on one logical input position. */
 public record ColumnFilter(int position, String op, Object bound) {
-    private record Domain(long first, long last, BitSet bits) {
+    private record Domain(long first, long[] words) {
         boolean contains(long value) {
-            return value >= first && value <= last
-                && bits.get((int) (value - first));
+            long k = value - first;
+            long word = k >>> 6;
+            return word < words.length && (words[(int) word] & (1L << k)) != 0;
         }
     }
 
@@ -28,15 +28,17 @@ public record ColumnFilter(int position, String op, Object bound) {
     public static ColumnFilter member(int position, Roaring64Bitmap domain,
                                       IFn check) {
         long first = domain.first();
-        long last = domain.last();
-        BitSet bits = new BitSet(Math.toIntExact(last - first + 1));
+        int end = Math.toIntExact(domain.last() - first);
+        if (end < 0) throw new ArithmeticException("Domain span overflow");
+        long[] words = new long[(end >>> 6) + 1];
         var keys = domain.getLongIterator();
         int n = 0;
         while (keys.hasNext()) {
             if (n++ % ROWS == 0) check.invoke();
-            bits.set(Math.toIntExact(keys.next() - first));
+            int k = Math.toIntExact(keys.next() - first);
+            words[k >>> 6] |= 1L << k;
         }
-        return new ColumnFilter(position, "in", new Domain(first, last, bits));
+        return new ColumnFilter(position, "in", new Domain(first, words));
     }
 
     private boolean accepts(int order) {
@@ -48,6 +50,17 @@ public record ColumnFilter(int position, String op, Object bound) {
             case ">=" -> order >= 0;
             default -> throw new IllegalArgumentException(op);
         };
+    }
+
+    boolean[] dictionaryMask(ColumnInput input, int slot, boolean[] prior) {
+        boolean[] mask = prior == null ? new boolean[input.kind(slot)] : prior;
+        for (int k = 0; k < mask.length; k++) {
+            String value = input.dictionaryValue(slot, k);
+            if (value == null) break;
+            mask[k] = (prior == null || mask[k])
+                && accepts(value.compareTo((String) bound));
+        }
+        return mask;
     }
 
     /** Bind dictionaries once per partition. Compact offsets in scan order. */
@@ -85,14 +98,8 @@ public record ColumnFilter(int position, String op, Object bound) {
                 int capacity = input.kind(slot);
                 if (capacity <= 0) continue;
                 boolean reuse = ranges && j > 0 && slot == slots[j - 1];
-                boolean[] mask = reuse ? masks[j - 1] : new boolean[capacity];
-                masks[j] = mask;
-                for (int k = 0; k < capacity; k++) {
-                    String value = input.dictionaryValue(slot, k);
-                    if (value == null) break;
-                    int cmp = value.compareTo((String) test.bound);
-                    mask[k] = (!reuse || mask[k]) && test.accepts(cmp);
-                }
+                masks[j] = test.dictionaryMask(
+                    input, slot, reuse ? masks[j - 1] : null);
             }
         }
 
@@ -174,6 +181,13 @@ public record ColumnFilter(int position, String op, Object bound) {
                         m += mask[block.code(slot, i)] ? 1 : 0;
                     }
                 } else if (test.bound instanceof Domain domain) {
+                    if (j == 0 && slot >= 0 &&
+                        ColumnKernels.membershipAvailable()) {
+                        n = ColumnKernels.member((long[]) block.vector(slot),
+                                                 n, domain.first,
+                                                 domain.words, rows);
+                        continue;
+                    }
                     for (int k = 0; k < n; k++) {
                         int i = j == 0 ? k : rows[k];
                         rows[m] = i;

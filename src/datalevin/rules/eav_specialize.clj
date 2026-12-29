@@ -244,15 +244,16 @@
             (dotimes [j (.size values)]
               (.add next (.get values j))))))
       (dotimes [i (alength frontier)]
-        (let [node      (aget frontier i)
-              pattern   (if (= bound-side :e)
-                          [node attr nil]
-                          [nil attr node])
-              neighbors ^List (db/-search-tuples db pattern)]
-          (when neighbors
-            (dotimes [j (.size neighbors)]
-              (.add next
-                    (long (aget ^objects (.get neighbors j) 0))))))))
+        (let [node    (aget frontier i)
+              pattern (if (= bound-side :e)
+                        [node attr nil]
+                        [nil attr node])]
+          (if pending-tx?
+            (doseq [d (db/probe-search db pattern)]
+              (.add next (long (if (= bound-side :e) (:v d) (:e d)))))
+            (when-let [^List neighbors (db/probe-tuples db pattern)]
+              (dotimes [j (.size neighbors)]
+                (.add next (long (aget ^objects (.get neighbors j) 0)))))))))
     (.toArray next)))
 
 (defn eval-bound-linear-eav

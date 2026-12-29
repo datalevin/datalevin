@@ -6,6 +6,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.plan-cache :as pc]
    [datalevin.util :as u])
@@ -64,7 +65,8 @@
   "Visit the winner first, then all combinations of executable memo choices
   and retained join orders, cheapest siblings first. Supply :max-plans to
   bound the number of executions or :decision-key to vary one decision
-  while keeping other winners. The visitor receives each explain report."
+  while keeping other winners. The last report has :plans-truncated? true
+  only if the limit prevents visiting another known decision path."
   [{:keys [max-plans] :as opts} query database args visit!]
   {:pre [(or (nil? max-plans) (pos-int? max-plans))]}
   (db/with-read-view database
@@ -74,11 +76,15 @@
         (loop [path []
                run  1]
           (let [report (run-path (dissoc opts :max-plans)
-                                 query database args path)]
-            (visit! report)
-            (when (or (nil? max-plans) (< run (long max-plans)))
-              (when-let [path (next-path (:decisions report))]
-                (recur path (inc run))))))))))
+                                 query database args path)
+                more   (next-path (:decisions report))
+                stop?  (= run max-plans)]
+            (visit! (cond-> report
+                      (and more
+                           stop?) (assoc :plans-truncated? true)))
+            (when (and more
+                       (not stop?))
+              (recur more (inc run)))))))))
 
 (defn replay
   "Return reports for one decision, winner first. An ineligible rewrite
@@ -89,11 +95,7 @@
                   #(vswap! reports conj %))
     @reports))
 
-(defn with-ordinary
-  "Run f with conventional rivals selected. Require at least one actual
-  change of plan so an equivalence check cannot silently test the winner
-  against itself."
-  [f]
+(defn- run-ordinary [f]
   (let [changed? (volatile! false)
         observed (atom #{})
         plain    #(when (= :conventional (:kind %)) %)
@@ -109,11 +111,26 @@
               pc/*plan-cache*  (LRUCache. 16)
               q/*cache?*       false]
       (let [result (f)]
-        (when-not @changed?
-          (throw (ex-info "No conventional rival selected"
-                          {:error ::no-conventional-rival
-                           :winners @observed})))
-        result))))
+        {:result result :rival? @changed? :winners @observed}))))
+
+(defn with-ordinary
+  "Run f with conventional rivals selected. Require at least one actual
+  change of plan so an equivalence check cannot silently test the winner
+  against itself."
+  [f]
+  (let [{:keys [result rival? winners]} (run-ordinary f)]
+    (when-not rival?
+      (throw (ex-info "No conventional rival selected"
+                      {:error ::no-conventional-rival :winners winners})))
+    result))
+
+(defn with-simple-plan
+  "Run f with optimizer switches off and prefer conventional choices when
+  offered. Return :result and whether a retained rival was selected. A
+  simple query may already use the same implementation by default."
+  [f]
+  (o/with-options (update-vals o/*options* (constantly false))
+    (select-keys (run-ordinary f) [:result :rival?])))
 
 (defn ordinary
   "Run a query with conventional rivals and the normal result processor."

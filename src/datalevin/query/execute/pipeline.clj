@@ -16,7 +16,8 @@
   (:import
    [clojure.lang Numbers Util]
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnExpansion
-    ColumnFilter ColumnHashJoin ColumnInput ColumnScan ReferenceCounts]
+    ColumnFilter ColumnHashJoin ColumnInput ColumnKernels
+    ColumnKernels$Reduction ColumnScan ReferenceCounts]
    [datalevin.utl GroupedAggregate QueryKey$KeyAccumulator]
    [java.util List]
    [org.roaringbitmap.longlong Roaring64Bitmap]))
@@ -171,19 +172,94 @@
                   (ColumnFilter. (logical slot) (name comparison) bound)))]
      (into-array ColumnFilter (map bind tests)))))
 
+(defn- product-factor
+  "The only computation is the output product, with one range operand."
+  [steps outputs slot]
+  (let [{:keys [op expr] target :slot} (first steps)
+        [kind f a b] expr
+        factor (cond
+                 (= a [:double :slot slot]) b
+                 (= b [:double :slot slot]) a)]
+    (when (and (= 1 (count steps))
+               (= :compute op)
+               (= outputs [[:sum target]])
+               (= :double kind)
+               (= '* f)
+               (= [:double :slot] (take 2 factor)))
+      (nth factor 2))))
+
+(defn- native-reduction
+  "Cover every test, computation and output before replacing the row loop."
+  [{:keys [kernel tests steps groups probe expand]} physical outputs]
+  (when (and (= *backend* :jvm)
+             (not probe)
+             (not expand)
+             (empty? groups)
+             (<= 3 (count tests))
+             (ColumnKernels/reductionAvailable))
+    (let [numbers (filterv #(double? (:bound %)) tests)
+          strings (filterv #(string? (:bound %)) tests)
+          by-op   (group-by :comparison numbers)
+          lo      (first (by-op '>=))
+          hi      (first (by-op '<=))
+          upper   (first (by-op '<))
+          slot    (:slot lo)
+          dict    (:slot (first strings))
+          factor  (product-factor steps outputs slot)]
+      (when (and (= 3 (count numbers))
+                 (= (count tests) (+ 3 (count strings)))
+                 lo
+                 hi
+                 upper
+                 (= slot (:slot hi))
+                 (every? #(= dict (:slot %)) strings)
+                 (or (and (= kernel :counts)
+                          (= outputs [[:count]]))
+                     (and (= kernel :aggregate)
+                          factor)))
+        (ColumnKernels$Reduction.
+          (physical slot) (physical (:slot upper))
+          (if factor (physical factor) -1)
+          (:bound lo) (:bound hi) (:bound upper)
+          (physical dict -1) (block-filters physical strings))))))
+
+(defn- flat-sums
+  "Deduplicate double accumulators for small partition-local domains."
+  [{:keys [probe expand adds]} parts slots]
+  (when (and (= *backend* :jvm)
+             slots
+             (not probe)
+             (not expand)
+             (seq adds)
+             (every? #(= :double (last %)) adds))
+    (let [sums  (vec (distinct (map second adds)))
+          width (inc (count sums))]
+      (when (every? #(ColumnAggregate/fits % slots width) parts)
+        sums))))
+
 (defn- reduction
   [{:keys [long-key groups expand batch] :as analysis} physical parts outputs]
   (let [keys (when-not long-key (int-array (map physical groups)))]
     (when (or long-key (every? #(ColumnAggregate/supported % keys) parts))
-      (let [bound (assoc analysis :physical physical)]
-        {:program (case *backend*
-                    :jvm (@compiler bound)
-                    :interpreter (interpret bound))
-         :expand-key (when expand (physical (:key expand)))
-         :capacity (:capacity batch)
-         :keys (int-array groups) :key-slots keys
-         :columns (int-array (map #(or (second %) 0) outputs))
-         :operations (int-array (map (comp operations first) outputs))}))))
+      (let [native (native-reduction analysis physical outputs)
+            flat   (when-not native (flat-sums analysis parts keys))
+            bound  (assoc analysis :physical physical :flat flat)]
+        (cond->
+          {:program (when-not native
+                      (case *backend*
+                        :jvm (@compiler bound)
+                        :interpreter (interpret bound)))
+           :expand-key (when expand (physical (:key expand)))
+           :capacity (:capacity batch)
+           :keys (int-array groups) :key-slots keys
+           :columns (int-array (map #(or (second %) 0) outputs))
+           :operations (int-array (map (comp operations first) outputs))}
+          native (assoc :native-reduction native)
+          flat
+          (assoc :width (inc (count flat))
+                 :positions
+                 (let [positions (zipmap flat (range 1 (inc (count flat))))]
+                   (int-array (map #(positions (second %) 0) outputs)))))))))
 
 (defn- ranking
   "A joined block appends its payload after all physical fields, even
@@ -215,7 +291,8 @@
     :counts
     {:first-key (physical (first groups) -1)
      :second-key (physical (second groups) -1)
-     :distinct (physical distinct -1)}
+     :distinct (physical distinct -1)
+     :native-reduction (native-reduction analysis physical outputs)}
     :joined-counts {}
     :reference-counts
     (let [[entity & attrs :as slots] (mapv physical (:slots analysis))]
@@ -267,7 +344,11 @@
                   :report (cond-> {:physical-ir plan}
                             (= :aggregate kernel)
                             (assoc :pipeline *backend*
-                                   :filters (count tests))))))))))
+                                   :filters (count tests))
+                            (:native-reduction bound)
+                            (assoc :pipeline :native)
+                            (:positions bound)
+                            (assoc :accumulators :flat)))))))))
 
 (defn report!
   "Record only completed operators, without their borrowed inputs."
@@ -298,11 +379,19 @@
 
 (defn scan
   "Consume one partition, keeping its dictionary codes private."
-  [{:keys [program sources filters keys key-slots columns operations]}
+  [{:keys [program sources filters keys key-slots columns operations
+           native-reduction positions width]}
    part check!]
   (let [out (GroupedAggregate. columns operations)]
-    (ColumnAggregate/scan program part sources filters keys key-slots
-                          out check!)
+    (cond
+      native-reduction
+      (.scan ^ColumnKernels$Reduction native-reduction part out check!)
+      positions
+      (ColumnAggregate/scanFlat program part sources filters keys key-slots
+                                out check! positions width)
+      :else
+      (ColumnAggregate/scan program part sources filters keys key-slots
+                            out check!))
     out))
 
 (defn join

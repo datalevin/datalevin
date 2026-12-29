@@ -12,7 +12,8 @@
   (:require
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.requirements :as req]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$RowSet]
    [java.util List]))
@@ -38,8 +39,6 @@
   (let [size (Integer/valueOf (int n))]
     (conj! rows (if key-first? [group size] [size group]))))
 
-(def ^:private tuple-class (class (object-array 0)))
-
 (defn- reduce-runs
   "Verify layout, key type and order on the actual relation. A miss discards
   every private group and leaves the original relation available for replay."
@@ -55,7 +54,7 @@
       (if (= i n)
         (persistent! (if group (emit rows key-first? group size) rows))
         (let [tuple ^objects (.get tuples i)
-              value (when (and (.isInstance ^Class tuple-class tuple)
+              value (when (and (instance? u/object-array-class tuple)
                                (< end (alength tuple)))
                       (aget tuple column))]
           (timeout/check-every! i timeout/medium-mask

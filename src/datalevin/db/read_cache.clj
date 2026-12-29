@@ -517,15 +517,19 @@
           pattern)
         pattern))))
 
-(defmacro wrap-cache
-  [store pattern body]
+(defmacro wrap-cache-when
+  "Skip cache lookup and key construction for local executor probes.
+  Remote reads always retain their freshness and termination checks."
+  [cache? store pattern body]
   `(let [store#      ~store
          remote?#    (remote-store? store#)
          ;; Direct index reads can bypass db?, including on retained DB views.
          _#          (when (and remote?#
                                 (cache-active? store#))
                        (refresh-remote-cache! store#))
-         cache#      (when-not (writing-view? store#) (cache-for-store store#))
+         cache#      (when (and (or ~cache? remote?#)
+                                (not (writing-view? store#)))
+                       (cache-for-store store#))
          cache?#     (and cache#
                           (pos? (.capacity cache#))
                           (not (.isDisabled cache#))
@@ -545,6 +549,9 @@
                   (or (not remote?#) (remote-read-cacheable? store#)))
            (cache-result store# [cache# generation#] key# res#)
            res#)))))
+
+(defmacro wrap-cache [store pattern body]
+  `(wrap-cache-when true ~store ~pattern ~body))
 
 (defn cached-string-capacity
   "Cache advisory string-dictionary eligibility until the attribute changes.

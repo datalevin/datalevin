@@ -1482,22 +1482,47 @@
                 :resolved  callable}))
     callable))
 
+(defn- attr-pred-check
+  [a pred registry resolve-udf]
+  ;; Resolve in order. An earlier predicate can fail or rebind this UDF.
+  (let [registry (when (attr-pred-udf-ref? pred) registry)
+        resolved (volatile! nil)]
+    (fn [e v]
+      (let [generation (when registry (udf/generation registry))
+            cached     @resolved
+            callable
+            (if (and cached
+                     (= generation (:generation cached)))
+              (:callable cached)
+              (let [f (resolve-attr-pred pred resolve-udf)]
+                (vreset! resolved {:generation generation :callable f})
+                f))
+            pred-return (callable v)]
+        (when-not (true? pred-return)
+          (raise "Entity " e " attribute " a " value " v
+                 " failed pred " pred
+                 {:error                :transact/attr-pred
+                  :entity               e
+                  :attribute            a
+                  :value                v
+                  :predicate            pred
+                  :db.error/pred-return pred-return}))))))
+
+(defn attr-pred-validator
+  "Prepare an ordered validator for normalized values of one attribute."
+  [a props registry resolve-udf]
+  (let [preds  (normalize-attr-preds (:db.attr/preds props))
+        checks (mapv #(attr-pred-check a % registry resolve-udf) preds)]
+    (if (= 1 (count checks))
+      (first checks)
+      (fn [e v] (doseq [check checks] (check e v))))))
+
 (defn validate-attr-preds
   "Validate a normalized attribute value against :db.attr/preds."
   ([e a v props]
    (validate-attr-preds e a v props nil))
   ([e a v props resolve-udf]
-   (doseq [pred (normalize-attr-preds (:db.attr/preds props))]
-     (let [pred-return ((resolve-attr-pred pred resolve-udf) v)]
-       (when-not (true? pred-return)
-         (raise "Entity " e " attribute " a " value " v
-                  " failed pred " pred
-                  {:error                :transact/attr-pred
-                   :entity               e
-                   :attribute            a
-                   :value                v
-                   :predicate            pred
-                   :db.error/pred-return pred-return}))))))
+   ((attr-pred-validator a props nil resolve-udf) e v)))
 
 ;; ---- Transaction form validators ----
 

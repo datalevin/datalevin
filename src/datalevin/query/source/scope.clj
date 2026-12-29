@@ -10,13 +10,12 @@
    [datalevin.query.source.contract :refer [by-variable columns!]]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]])
+   [datalevin.query.source.value :as value :refer [ensure! fail! unsupported!]]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl QueryKey]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
 
 (defn- clean [columns] (mapv #(select-keys % [:variable :type :nullable?])
                              columns))
@@ -468,7 +467,7 @@
               scratch (control/reserve!
                         ctl {:retained-bytes (value/indexed-row-charge width)})]
           (try
-            (ensure! (and (instance? object-array-class tuple)
+            (ensure! (and (instance? u/object-array-class tuple)
                            (value/at-most? max-index
                                            (dec (alength ^objects tuple))))
                      :planning)

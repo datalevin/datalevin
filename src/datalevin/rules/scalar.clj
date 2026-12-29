@@ -248,9 +248,9 @@
     (fn [^long slot ^long id]
       (if (< id (alength values))
         (aget values (int id))
-        (:v (db/-first source [id (attrs slot)]))))
+        (:v (db/probe-first source [id (attrs slot)]))))
     (fn [^long slot ^long id]
-      (:v (db/-first source [id (attrs slot)])))))
+      (:v (db/probe-first source [id (attrs slot)])))))
 
 (defn- completed? [^BiPredicate run lookup emit]
   (try (.test run lookup emit)

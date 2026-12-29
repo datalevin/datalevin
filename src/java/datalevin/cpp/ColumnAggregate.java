@@ -25,6 +25,7 @@ public final class ColumnAggregate {
     private final ColumnLookupJoin lookup;
     private final Group[] groups;
     private final Object[] keys;
+    private double[] totals;
     private final int first, second, stride, a, b;
 
     private ColumnAggregate(GroupedAggregate output, int[] keyColumns,
@@ -51,16 +52,61 @@ public final class ColumnAggregate {
 
     /** Decode group keys only on first use. Codes are local to this input. */
     public Group begin(Block block, int row) {
+        int id = index(block, row);
+        Group group = groups[id];
+        if (group == null) return start(block, row, id);
+        group.countRow();
+        return group;
+    }
+
+    private int index(Block block, int row) {
         int id = first < 0 ? 0 : block.code(first, row);
         if (second >= 0) id = id * stride + block.code(second, row);
-        Group group = groups[id];
-        if (group != null) {
-            group.countRow();
-            return group;
-        }
+        return id;
+    }
+
+    private Group start(Block block, int row, int id) {
         if (first >= 0) keys[a] = block.value(first, row);
         if (second >= 0) keys[b] = block.value(second, row);
         return groups[id] = output.beginRow(keys);
+    }
+
+    /** One count followed by one sum per distinct double slot. */
+    public double[] totals() { return totals; }
+
+    /** Register groups in input order and count each qualifying row. */
+    public int offset(Block block, int row, int width) {
+        int id = index(block, row);
+        if (groups[id] == null) start(block, row, id);
+        int base = id * width;
+        totals[base]++;
+        return base;
+    }
+
+    /** Limit per-partition accumulator scratch to 32 KiB. */
+    public static boolean fits(ColumnInput part, int[] slots, int width) {
+        long size = width;
+        for (int slot : slots) size *= part.kind(slot);
+        return size <= 4096;
+    }
+
+    public static void scanFlat(Loop loop, ColumnInput part, int[] slots,
+            ColumnFilter[] tests, int[] keyColumns, int[] keySlots,
+            GroupedAggregate output, IFn check, int[] positions, int width) {
+        var state = partition(part, keyColumns, keySlots, output, null);
+        double[] sums = new double[state.groups.length * width];
+        state.totals = sums;
+        state.run(loop, part, slots, tests, check);
+        for (int id = 0; id < state.groups.length; id++) {
+            Group group = state.groups[id];
+            if (group == null) continue;
+            int base = id * width;
+            group.countMatches((long) sums[base]);
+            for (int i = 0; i < positions.length; i++) {
+                if (positions[i] != 0)
+                    group.addDouble(i, sums[base + positions[i]]);
+            }
+        }
     }
 
     /** Check the dictionary workspace before generating the loop. */

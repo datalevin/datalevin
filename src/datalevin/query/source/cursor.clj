@@ -26,14 +26,13 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value
     :refer [ensure! fail! nonnegative-long? unsupported!]]
-   [datalevin.relation :as relation])
+   [datalevin.relation :as relation]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl QueryKey]
    [java.io Closeable]
    [java.util BitSet Iterator List]
    [org.eclipse.collections.impl.list.mutable FastList]))
-
-(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
 
 (defn- matching-column? [column supplied]
   (when (and (value/plain-map? column)
@@ -280,7 +279,7 @@
       (while (.hasNext iterator)
         (let [tuple (.next iterator)]
           (control/check-active! ctl)
-          (let [array? (instance? object-array-class tuple)
+          (let [array? (instance? u/object-array-class tuple)
                 n      (if array?
                          (alength ^objects tuple)
                          (when (vector? tuple) (count tuple)))]
@@ -338,10 +337,12 @@
             _               (when unit-input?
                               (let [tuple (.get ^List tuples 0)]
                                 (ensure!
-                                  (or (and (instance? object-array-class tuple)
-                                           (zero? (alength ^objects tuple)))
-                                      (and (vector? tuple)
-                                           (empty? tuple))) :execution)))
+                                  (or
+                                    (and (instance? u/object-array-class tuple)
+                                         (zero? (alength ^objects tuple)))
+                                    (and (vector? tuple)
+                                         (empty? tuple)))
+                                  :execution)))
 
             input-positions (zipmap input-cols (range))
             returned-positions
@@ -425,7 +426,7 @@
                 (while (.hasNext iterator)
                   (check!)
                   (let [tuple  (.next iterator)
-                        array? (instance? object-array-class tuple)
+                        array? (instance? u/object-array-class tuple)
                         size   (.size left-rows)]
                     (ensure! (= width (if array?
                                         (alength ^objects tuple)

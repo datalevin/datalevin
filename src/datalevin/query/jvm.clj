@@ -9,6 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.query.jvm
   "Shared class construction for query-local JVM programs."
+  (:require
+   [datalevin.util :as u])
   (:import
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
@@ -17,7 +19,7 @@
    [java.util List]))
 
 (def object-type (Type/getType Object))
-(def array-type (Type/getType (class (object-array 0))))
+(def array-type (Type/getType u/object-array-class))
 (def fn-type (Type/getType IFn))
 (def list-type (Type/getType List))
 

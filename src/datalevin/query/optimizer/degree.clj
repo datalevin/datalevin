@@ -36,7 +36,7 @@
     (loop [i 0 hits 0 total 0]
       (if (< i n)
         (let [value (aget ^objects (.get rows i) index)
-              d     (long (db/-count db [nil attr value]))]
+              d     (long (db/probe-count db [nil attr value]))]
           (recur (inc i) (if (pos? d) (inc hits) hits) (+ total d)))
         {:n n :hits hits :sum total}))))
 

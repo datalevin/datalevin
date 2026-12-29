@@ -1396,8 +1396,6 @@
 
 (defrecord CommitRowGroup [bodies header-size body-size row-count major])
 
-(def ^:private ^Class object-array-class (Class/forName "[Ljava.lang.Object;"))
-
 (defn prepare-commit-row-group
   "Validate prepared payload headers and describe their ordered row regions.
   Retain owned inputs without allocating or copying a combined payload. Equal
@@ -1406,7 +1404,7 @@
   [bodies]
   (let [;; Retain indexed carriers. Normalize linked/sequential inputs once so
         ;; header validation and later gathering keep constant-time indexing.
-        bodies     (if (or (.isInstance object-array-class bodies)
+        bodies     (if (or (instance? u/object-array-class bodies)
                            (instance? clojure.lang.Indexed bodies)
                            (and (instance? List bodies)
                                 (instance? RandomAccess bodies)))

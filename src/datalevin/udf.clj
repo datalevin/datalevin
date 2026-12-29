@@ -203,6 +203,22 @@
     (raise "Expected a UDF descriptor map or registered id keyword"
            {:error :udf/descriptor :value value :allowed allowed})))
 
+(defn- resolve-callable
+  [state context udf-desc]
+  (or (get-in state [:bindings (binding-key udf-desc)])
+      (let [resolver (get-in state [:resolvers (:udf/lang udf-desc)])]
+        (when-not resolver
+          (raise "No UDF resolver found for descriptor " udf-desc
+                 {:error :udf/not-found
+                  :descriptor udf-desc
+                  :context context}))
+        (if-some [callable (resolver context udf-desc)]
+          callable
+          (raise "UDF descriptor could not be resolved " udf-desc
+                 {:error :udf/not-found
+                  :descriptor udf-desc
+                  :context context})))))
+
 (defn materialize
   "Resolve a callable. Set cache? to false when the caller caches by a more
   specific runtime context, such as a custom type's KV environment."
@@ -210,33 +226,22 @@
    (materialize registry context udf-desc true))
   ([registry context udf-desc cache?]
    (let [udf-desc (descriptor udf-desc)]
-     (if-not registry
+     (when-not registry
        (raise "No UDF registry is configured for descriptor " udf-desc
-              {:error :udf/not-found :descriptor udf-desc :context context})
-       (let [registry  (ensure-registry registry)
-             cache-key udf-desc
-             bind-key  (binding-key udf-desc)]
-         (if-some [callable (or (when cache?
-                                  (get-in @registry [:cache cache-key]))
-                                (get-in @registry [:bindings bind-key]))]
-           (do
-             (when cache? (swap! registry assoc-in [:cache cache-key] callable))
-             callable)
-           (let [resolver (get-in @registry [:resolvers (:udf/lang udf-desc)])]
-             (if-not resolver
-               (raise "No UDF resolver found for descriptor " udf-desc
-                      {:error :udf/not-found
-                       :descriptor udf-desc
-                       :context context})
-               (if-some [callable (resolver context udf-desc)]
-                 (do
-                   (when cache?
-                     (swap! registry assoc-in [:cache cache-key] callable))
-                   callable)
-                 (raise "UDF descriptor could not be resolved " udf-desc
-                        {:error :udf/not-found
-                         :descriptor udf-desc
-                         :context context}))))))))))
+              {:error :udf/not-found :descriptor udf-desc :context context}))
+     (let [registry (ensure-registry registry)
+           state    @registry]
+       (if-some [cached (when cache? (get-in state [:cache udf-desc]))]
+         cached
+         (let [callable (resolve-callable state context udf-desc)]
+           (when cache?
+             ;; A resolver may have changed a binding while it ran.
+             (swap! registry
+                    (fn [current]
+                      (if (= (:generation state) (:generation current))
+                        (assoc-in current [:cache udf-desc] callable)
+                        current))))
+           callable))))))
 
 (defn bind-native-type!
   "Bind a native type name to its receiver deserializer in this runtime only."

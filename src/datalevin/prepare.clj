@@ -147,6 +147,9 @@
   [store ^Datom datom]
   (correct-datom* datom (correct-value store (.-a datom) (.-v datom))))
 
+(def ^:private parse-idoc-value
+  (delay (requiring-resolve 'datalevin.idoc/parse-value)))
+
 (defn ^:no-doc correct-value-with-props
   "Validate and coerce a value using already-fetched store options and
   attribute properties."
@@ -162,8 +165,7 @@
                 :value      v
                 :tuple-type (:db/tupleType props)}))
     (if (identical? vt :db.type/idoc)
-      ((requiring-resolve 'datalevin.idoc/parse-value)
-       a props store-opts v)
+      (@parse-idoc-value a props store-opts v)
       (do
         (or (not (store-opts :validate-data?))
             (cd/custom-type? vt)

@@ -246,18 +246,19 @@
                                          (.addSuppressed error))
                            error)))))))))))
 
+(defn- check-limit! [limits usage category charge]
+  (let [maximum (long (get limits category))
+        used    (long (get usage category))]
+    (when-not (value/at-most? charge (- maximum used))
+      (value/fail! :query-source/limit :reserve
+                   {:category  category
+                    :maximum   maximum
+                    :attempted (value/add-charge used charge)}))))
+
 (defn- charge-value! [runtime x size! overhead multiplier result?]
-  (let [control      (:control runtime)
-        limits       (control/limits control)
-        bytes        (volatile! overhead)
-        check-limit! (fn [usage category charge]
-                       (let [maximum (long (get limits category))
-                             used    (long (get usage category))]
-                         (when-not (value/at-most? charge (- maximum used))
-                           (value/fail! :query-source/limit :reserve
-                                        {:category category :maximum maximum
-                                         :attempted (value/add-charge
-                                                      used charge)}))))
+  (let [control  (:control runtime)
+        limits   (control/limits control)
+        bytes    (volatile! overhead)
         check!
         (fn []
           (source/check-active! control)
@@ -265,18 +266,19 @@
           ;; walk. Check current headroom before visiting another value.
           (let [usage  (control/usage control)
                 charge @bytes]
-            (check-limit! usage :retained-bytes charge)
-            (when result? (check-limit! usage :result-bytes charge))))
-        observe!     (fn [increment]
-                       (when-not (zero? (long increment))
-                         (vreset! bytes (value/add-charge (long @bytes)
-                                          (if (= 1 multiplier) increment
-                                            (value/multiply-charge
-                                              multiplier increment)))))
-                       (check!))]
+            (check-limit! limits usage :retained-bytes charge)
+            (when result? (check-limit! limits usage :result-bytes charge))
+            usage))
+        observe! (fn [increment]
+                   (when-not (zero? (long increment))
+                     (vreset! bytes (value/add-charge (long @bytes)
+                                      (if (= 1 multiplier) increment
+                                        (value/multiply-charge
+                                          multiplier increment)))))
+                   (check!))]
     ;; Fixed overhead and row limits can reject without visiting any values.
-    (check!)
-    (when result? (check-limit! (control/usage control) :result-rows 1))
+    (let [usage (check!)]
+      (when result? (check-limit! limits usage :result-rows 1)))
     (size! x observe!)
     ;; Preflight does not mutate the shared ledger. A provider or nested query
     ;; can reserve concurrently; the final atomic reservation checks it again.
@@ -399,7 +401,6 @@
   [runtime retain!]
   (let [control      (:control runtime)
         limits       (control/limits control)
-        usage        (volatile! nil)
         retained     (volatile! 0)
         rows         (volatile! 0)
         result-bytes (volatile! 0)
@@ -407,31 +408,23 @@
         ;; Rows of an :intermediate? runtime feed another query: they are
         ;; copied and retained like results but not counted as results.
         final?       (not (:intermediate? runtime))
-        maxima       {:retained-bytes (long (:retained-bytes limits))
-                      :result-bytes   (long (:result-bytes limits))
-                      :result-rows    (long (:result-rows limits))}
-        check-limit! (fn [category charge]
-                       (let [m    (long (maxima category))
-                             used (long (get @usage category))]
-                         (when-not (value/at-most? charge (- m used))
-                           (value/fail! :query-source/limit :reserve
-                                        {:category category :maximum m
-                                         :attempted (value/add-charge
-                                                      used charge)}))))
-        flush!       (fn []
-                       (let [r @retained n @rows b @result-bytes]
-                         (vreset! retained 0)
-                         (vreset! rows 0)
-                         (vreset! result-bytes 0)
-                         (aset charges 0 0)
-                         (when-not (and (= 0 r) (= 0 n))
-                           (retain! (source/reserve!
-                                      control
-                                      (cond-> {:retained-bytes r}
-                                        (pos? (long n))
-                                        (assoc :result-rows n
-                                               :result-bytes b)))))
-                         (vreset! usage (control/usage control))))]
+        flush!
+        (fn []
+          (let [r @retained
+                n @rows
+                b @result-bytes]
+            (vreset! retained 0)
+            (vreset! rows 0)
+            (vreset! result-bytes 0)
+            (aset charges 0 0)
+            ;; Pending rows must be charged even if another owner reserved
+            ;; space after the last preflight.
+            (when (or (pos? (long r)) (pos? (long n)))
+              (retain! (control/reserve!
+                         control
+                         (cond-> {:retained-bytes r}
+                           (pos? (long n))
+                           (assoc :result-rows n :result-bytes b)))))))]
     (fn charge!
       ([] (flush!) nil)
       ([x] (charge! x false))
@@ -443,14 +436,16 @@
              held     #(if result? (value/multiply-charge 2 @bytes) @bytes)
              ;; The same live checks as charge-value!, with the pending
              ;; charges added: size hooks may reserve during the walk.
-             check!   (fn []
-                        (source/check-active! control)
-                        (vreset! usage (control/usage control))
-                        (check-limit! :retained-bytes
-                                      (value/add-charge base (held)))
-                        (when (and result? final?)
-                          (check-limit! :result-bytes
-                                        (value/add-charge base-out @bytes))))
+             check!
+             (fn []
+               (source/check-active! control)
+               (let [usage (control/usage control)]
+                 (check-limit! limits usage :retained-bytes
+                               (value/add-charge base (held)))
+                 (when (and result? final?)
+                   (check-limit! limits usage :result-bytes
+                                 (value/add-charge base-out @bytes)))
+                 usage))
              ;; A zero increment adds no bytes. A size hook that reserves
              ;; is charged next, and that nonzero increment rereads the
              ;; ledger before any child is visited.
@@ -460,9 +455,10 @@
                           (do (vreset! bytes (value/add-charge (long @bytes)
                                                                increment))
                               (check!))))]
-         (check!)
-         (when (and result? final?)
-           (check-limit! :result-rows (value/add-charge @rows 1)))
+         (let [usage (check!)]
+           (when (and result? final?)
+             (check-limit! limits usage :result-rows
+                           (value/add-charge @rows 1))))
          (value/copy-charge x observe!)
          (let [copy (when result?
                       (value/owned-copy x #(source/check-active! control)))]

@@ -1,4 +1,7 @@
 ;; clojure -M:test script/release_queries.clj BASELINE [CANDIDATE-JAR]
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (require '[clojure.edn :as edn]
          '[clojure.java.io :as io]
          '[datalevin.query.corpus :as corpus]
@@ -26,8 +29,11 @@
               "-J--add-opens=java.base/java.lang=ALL-UNNAMED"
               "-J--add-opens=java.base/java.util=ALL-UNNAMED"
               "-J--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-              "-M" "-i" (.getCanonicalPath
-                          (io/file "test/datalevin/query/replay.clj"))
+              "-M"
+              "-e" "(set! *warn-on-reflection* true)"
+              "-e" "(set! *unchecked-math* :warn-on-boxed)"
+              "-i" (.getCanonicalPath
+                     (io/file "test/datalevin/query/replay.clj"))
               "-e" (pr-str (list 'datalevin.query.replay/jar!
                                  version role))]
         proc (-> (ProcessBuilder. ^java.util.List cmd)

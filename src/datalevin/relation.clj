@@ -149,14 +149,12 @@
     (aset row i (aget tuple (aget indexes i))))
   row)
 
-(def ^:private objects-class (class (object-array 0)))
-
 (defn project-tuple
   "Project an array or collection into a fresh row in the requested order."
   ^objects [tuple ^ints indexes]
   (let [n   (alength indexes)
         row (object-array n)]
-    (if (instance? objects-class tuple)
+    (if (instance? u/object-array-class tuple)
       (project-into! tuple indexes row)
       (do
         (dotimes [i n]

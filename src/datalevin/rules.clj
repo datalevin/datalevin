@@ -500,7 +500,7 @@
                 pattern (if (= bound-side :e)
                           [node attr nil]
                           [nil attr node])
-                datoms  ^List (db/-search db pattern)]
+                datoms  ^List (db/probe-search db pattern)]
             (when datoms
               (dotimes [i (.size datoms)]
                 (let [datom ^Datom (.get datoms i)]
@@ -524,7 +524,7 @@
                       pattern   (if (= bound-side :e)
                                   [node attr nil]
                                   [nil attr node])
-                      neighbors ^List (db/-search-tuples db pattern)
+                      neighbors ^List (db/probe-tuples db pattern)
                       n         (long (if neighbors (.size neighbors) 0))]
                   (when neighbors
                     (dotimes [i n]

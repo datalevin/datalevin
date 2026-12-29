@@ -603,12 +603,10 @@
             :else
             (recur (rest elems) (inc idx))))))))
 
-(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
-
 (defn- having-column [^long idx]
   ;; Ordered aggregation lends its array directly to HAVING.
   (fn [row]
-    (if (instance? object-array-class row)
+    (if (instance? u/object-array-class row)
       (aget ^objects row idx)
       (nth row idx))))
 

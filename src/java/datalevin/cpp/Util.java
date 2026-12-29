@@ -20,6 +20,12 @@ public class Util {
         }
     }
 
+    static RuntimeException nativeFailure(Throwable error, String message) {
+        if (error instanceof Error fatal) throw fatal;
+        return error instanceof RuntimeException runtime ? runtime
+            : new IllegalStateException(message, error);
+    }
+
     public static class DTLVException extends RuntimeException {
         public DTLVException(String msg) {
             super(msg);

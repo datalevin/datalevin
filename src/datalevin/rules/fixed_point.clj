@@ -12,8 +12,6 @@
    [java.util HashSet IdentityHashMap List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:private objects-class (class (object-array 0)))
-
 (defn- initial-allocation-bytes
   "Estimate table/schema storage exactly. Scaling the sum of all head widths
   may overflow a long even though each collection count fits in an int."
@@ -143,7 +141,7 @@
                 (dotimes [i (.size input)]
                   (active!)
                   (let [tuple (.get input i)]
-                    (when-not (and (instance? objects-class tuple)
+                    (when-not (and (instance? u/object-array-class tuple)
                                    (< max-index (alength ^objects tuple)))
                       (invalid!))
                     (dotimes [j width]
@@ -158,7 +156,7 @@
                       (reserve! (inc (.size keys)) (+ 512 (* 64 width)))
                       (let [^objects owned (own-row! scratch)]
                         (active!)
-                        (when-not (and (instance? objects-class owned)
+                        (when-not (and (instance? u/object-array-class owned)
                                        (not (identical? owned scratch))
                                        (= width (alength owned))) (invalid!))
                         (when (.add keys (relation/wrap-array owned))

@@ -219,28 +219,61 @@
     (locking state (swap! state update :registrations disj registration)))
   nil)
 
-(defn reserve!
-  [^Control control charges]
-  (when-not (and (map? charges)
-                 (every? ledger-keys (keys charges))
-                 (every? #(and (integer? %) (<= 0 % Long/MAX_VALUE))
-                         (vals charges)))
-    (fail! :query-source/invalid :reserve))
-  (let [state (.-state control)
-        token (Reservation. control charges (atom :owned))]
-    (locking state
-      (check-active! control)
-      (let [usage (merge-with +' (:usage @state) charges)]
-        (doseq [[category attempted] usage]
-          (when-not (value/at-most?
-                      attempted (long (get (.-limits control) category)))
+(defn- valid-charge? [_ category amount]
+  (if (and (ledger-keys category)
+           (value/nonnegative-long? amount))
+    true
+    (reduced false)))
+
+(defn- charged-usage
+  [usage limits charges required?]
+  ;; A child can have a tighter limit on a resource already held by its
+  ;; parent. Check the whole shared ledger, including unchanged categories.
+  (reduce-kv
+    (fn [updated category used]
+      (let [amount  (long (get charges category 0))
+            maximum (long (get limits category))
+            used    (long used)]
+        (cond
+          (> amount (- maximum used))
+          (if required?
             (fail! :query-source/limit :reserve
                    {:category  category
-                    :maximum   (get (.-limits control) category)
-                    :attempted attempted})))
-        (swap! state assoc :usage usage
-               :reservations (conj (:reservations @state) token))))
-    token))
+                    :maximum   maximum
+                    :attempted (+' used amount)})
+            (reduced nil))
+
+          (zero? amount) updated
+          :else (assoc updated category (+ used amount)))))
+    usage usage))
+
+(defn- reserve* [^Control control charges required?]
+  (when-not (and (map? charges)
+                 (reduce-kv valid-charge? true charges))
+    (fail! :query-source/invalid :reserve))
+  (let [state (.-state control)]
+    (locking state
+      (check-active! control)
+      (let [current @state
+            usage   (charged-usage (:usage current) (.-limits control)
+                                   charges required?)]
+        (when usage
+          (let [token (Reservation. control charges (atom :owned))]
+            (reset! state (assoc current :usage usage
+                                  :reservations (conj (:reservations current)
+                                                      token)))
+            token))))))
+
+(defn try-reserve!
+  "Reserve all charges atomically, returning nil only for insufficient quota.
+  Invalid charges, cancellation, timeout and closed controls still throw."
+  [control charges]
+  (reserve* control charges false))
+
+(defn reserve!
+  "Reserve all charges atomically or throw with the failing limit."
+  [control charges]
+  (reserve* control charges true))
 
 (defn release!
   [^Reservation token]

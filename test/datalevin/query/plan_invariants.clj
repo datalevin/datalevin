@@ -343,16 +343,16 @@
       (check (<= (long n) (long (get reads a 0)))
              :missing-scan {:attribute a :required n :observed reads}))))
 
-(defn- bound-projection? [report]
-  (= :bound-projection
-     (get-in report [:selected-plan-alternative :physical-ir :input :op])))
+(defn- point-projection? [report]
+  (#{:bound-projection :entity-lookup}
+   (get-in report [:selected-plan-alternative :physical-ir :input :op])))
 
 (defn check-schedule!
   "Validate the clauses in this report against its own input relations.
   Replayed plans may have already materialized some source patterns."
   ([report] (check-schedule! report {} []))
   ([{:keys [clause-schedule late-clauses] :as report} query args]
-   (when-not (and (bound-projection? report)
+   (when-not (and (point-projection? report)
                   (empty? late-clauses))
      (let [{:keys [relations components where]} clause-schedule
            inputs (zipmap (next (:in (query-map query))) args)
@@ -413,15 +413,20 @@
   "Check the complete plan-only explain report against its input query."
   [query args schema report]
   (let [query (query-map query)]
-    (if (bound-projection? report)
-      (let [ir      (get-in report [:selected-plan-alternative :physical-ir])
-            clauses (:where query)
-            scans   (filter shape/eav-pattern? clauses)
-            checks  (filter shape/predicate-clause? clauses)]
+    (if (point-projection? report)
+      (let [ir       (get-in report [:selected-plan-alternative :physical-ir])
+            clauses  (:where query)
+            scans    (filter shape/eav-pattern? clauses)
+            checks   (filter shape/predicate-clause? clauses)
+            ;; Simple entity lookups attach comparisons to the field read.
+            physical (if (= :entity-lookup (get-in ir [:input :op]))
+                       (filter :comparison (:operators ir))
+                       (get-in ir [:sink :checks]))]
+        (same-clauses :point-clauses clauses (concat scans checks))
         (same-clauses :point-patterns (map next scans)
                       (map (juxt :attr :v) (:operators ir)))
         (same-clauses :point-checks (map #(take 2 (first %)) checks)
-                      (map (juxt :comparison :v) (get-in ir [:sink :checks])))
+                      (map (juxt :comparison :v) physical))
         (require-bound (variables [scans (:in query)])
                        (variables checks) checks)
         true)

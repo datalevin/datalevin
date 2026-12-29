@@ -31,7 +31,8 @@
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
    [datalevin.storage.scan :as scan]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [java.util List Map]
    [datalevin.storage Store]
@@ -47,8 +48,6 @@
        (not (db/writing? database))
        (not (db/pending-tx-cache? database))
        (nil? (:delta-bound-values context))))
-
-(def ^:private objects-class (class (object-array 0)))
 
 (defn- entity-id? [v]
   (and (int? v)
@@ -69,7 +68,7 @@
                (loop [i 0]
                  (or (= i (.size tuples))
                      (let [row (.get tuples i)]
-                       (and (instance? objects-class row)
+                       (and (instance? u/object-array-class row)
                             (entity-id? (aget ^objects row (int idx)))
                             (recur (inc i)))))))
       (lookup/literal-witness database attr value (.size tuples)))))
@@ -140,8 +139,8 @@
                       (when (case index
                               :eav (db/-ea-populated? database key attr)
                               :ave (some? (i/av-first-e store attr key))
-                              :probe (db/-populated? database :eav key attr
-                                                     value))
+                              :probe (db/probe-populated?
+                                       database :eav key attr value))
                         (.add matches tuple))))
                   (when qe/*explain*
                     (vswap! qe/*explain* update

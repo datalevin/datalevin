@@ -50,7 +50,9 @@
   (when-let [ctx @context]
     (let [store (:store (:db-after report))]
       (when-not (plan/current? ctx (i/schema store) (opts store))
-        (vreset! context (coreprep/make-prepare-ctx (:db-after report))))))
+        (vreset! context
+                 (txprep/predicate-context
+                   (coreprep/make-prepare-ctx (:db-after report)) ctx)))))
   report)
 
 (defn- after-value-callbacks
@@ -199,6 +201,8 @@
                      (cond-> (not (identical? db db')) (assoc :db-after db'))
                      (append-tx-datom! datom)
                      (track-retraction datom))]
+     (when (identical? :db/ident a)
+       (txprep/invalidate-predicates! @context))
      (if-let [tuples (when-let [sources (:db/attrTuples rschema)]
                        (get sources a))]
        (let [e      (.-e datom)
@@ -381,7 +385,7 @@
          preds     (:db.attr/preds props)
          report    (if preds
                      (do
-                       (txprep/validate-attr-preds! db e a value props)
+                       (txprep/validate-attr-preds! db e a value props ctx)
                        (after-value-callbacks report props v context))
                      report)
          props     (if (and preds
@@ -416,7 +420,7 @@
                     (get (:schema @context) a))
         report    (if (:db.attr/preds props)
                     (do
-                      (txprep/validate-attr-preds! db e a nv' props)
+                      (txprep/validate-attr-preds! db e a nv' props @context)
                       (after-value-callbacks report props nv context))
                     report)
         meta*     (meta entity)
@@ -1822,7 +1826,8 @@
                  (:db-before initial-report)
                  (execute-tx-loop*
                    initial-report initial-es tx-time
-                   ordinary (volatile! ctx) program
+                   ordinary (volatile! (txprep/predicate-context ctx nil))
+                   program
                    (boolean overlay-source))))]
          (if (instance? TxRetry result)
            (recur (.-report ^TxRetry result)

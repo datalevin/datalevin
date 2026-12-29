@@ -102,9 +102,7 @@ public final class EavProjection implements AutoCloseable {
     }
 
     private static RuntimeException failure(Throwable error) {
-        if (error instanceof Error fatal) throw fatal;
-        return error instanceof RuntimeException runtime ? runtime
-            : new IllegalStateException("Native projection failed", error);
+        return Util.nativeFailure(error, "Native projection failed");
     }
 
     private final Cursor cursor;

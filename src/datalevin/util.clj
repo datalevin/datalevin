@@ -537,7 +537,11 @@
          (file-step! :file/sync)
          (force-parent-directory! (str target)))))))
 
-(defn graal? [] (System/getProperty "org.graalvm.nativeimage.kind"))
+;; This namespace can load during native-image generation.
+(def ^:private native-image-kind
+  (delay (System/getProperty "org.graalvm.nativeimage.kind")))
+
+(defn graal? [] @native-image-kind)
 
 ;; ----------------------------------------------------------------------------
 ;; macros and funcs to support writing defrecords and updating
@@ -586,6 +590,8 @@
                            (not= method impl)))))
           form))
       body)))
+
+(def ^Class object-array-class (Class/forName "[Ljava.lang.Object;"))
 
 (defn array? [^Object x] (some-> x .getClass .isArray))
 

@@ -43,8 +43,6 @@
                  (if array? (vec value) value) " to bind tuple " source data)
           (raise "Cannot bind value " value " to tuple " source data))))))
 
-(def ^:private objects-class (class (object-array 0)))
-
 (defn- reusable-rows?
   "Only a list of full-width object arrays can back a relation directly."
   [binding ^List tuples ^long width]
@@ -53,7 +51,7 @@
       (if (== i size)
         true
         (let [row (.get tuples i)]
-          (when (instance? objects-class row)
+          (when (instance? u/object-array-class row)
             (check-tuple-value! binding row width)
             (recur (inc i))))))))
 

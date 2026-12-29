@@ -97,7 +97,9 @@ public class LRUCache {
     }
 
     final int capacity;
-    Map<Object, Object> map;
+    // Access order mutates on get. The cache monitor also guards the
+    // dependency index and eviction, so the map needs no second monitor.
+    private final Map<Object, Object> map;
 
     long target;
 
@@ -105,7 +107,7 @@ public class LRUCache {
     // and conditional publication remain serialized by that monitor.
     volatile long generation;
 
-    boolean disabled;
+    private volatile boolean disabled;
     private boolean committing;
     private final Object publicationLock = new Object();
 
@@ -133,17 +135,15 @@ public class LRUCache {
         dependencyKeys = dependencies == null ? null : dependencyMap();
         dependencyGroups = dependencies == null ? null : dependencyMap();
         disabled = false;
-        map = Collections.synchronizedMap(new LinkedHashMap<Object, Object>(capacity,
-                                                                            0.75f,
-                                                                            true) {
-                protected boolean	removeEldestEntry(Map.Entry<Object, Object> oldest) {
-                    if (size() > capacity) {
-                        removeDependencies(oldest.getKey());
-                        return true;
-                    }
-                    return false;
-                }
-            });
+        map = new LinkedHashMap<>(capacity, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(
+                    Map.Entry<Object, Object> oldest) {
+                if (size() <= capacity) return false;
+                removeDependencies(oldest.getKey());
+                return true;
+            }
+        };
     }
 
     /** Immutable entry limit, available without acquiring the cache monitor. */
@@ -212,7 +212,7 @@ public class LRUCache {
         map.put(key, value);
     }
 
-    public synchronized boolean isDisabled() {
+    public boolean isDisabled() {
         return disabled;
     }
 

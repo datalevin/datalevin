@@ -218,8 +218,8 @@
                               (not (neg? (long input))))))
             (let [limit  (inc (min max-domain-size (- budget rows)))
                   datoms (if (= direction :ave)
-                           (db/-datoms source :ave attr input nil limit)
-                           (db/-datoms source :eav input attr nil limit))
+                           (db/probe-datoms source :ave attr input nil limit)
+                           (db/probe-datoms source :eav input attr nil limit))
                   n      (count datoms)
                   result
                   (into values (map (if (= direction :ave) :e :v)) datoms)]

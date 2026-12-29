@@ -75,6 +75,9 @@ public interface ColumnInput {
             this.size = size;
         }
 
+        // Package-only access for synchronous, read-only block operations.
+        Object vector(int slot) { return vectors[slot]; }
+
         public int width() { return layout.length; }
 
         /** Append a newly owned vector without copying the input columns. */

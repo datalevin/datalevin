@@ -21,7 +21,7 @@
    [datalevin.validate :as vld])
   (:import
    [java.io Writer]
-   [java.util ArrayList SortedSet]))
+   [java.util ArrayList HashMap SortedSet]))
 
 (defn- sf [^SortedSet s] (some #(when (d/datom-added %) %) s))
 
@@ -156,11 +156,40 @@
         [] (map vector types v))
       v)))
 
+(defn invalidate-predicates!
+  "A schema change or a pending ident change can redirect a predicate."
+  [ctx]
+  (when-let [checks (::checks ctx)]
+    (when (realized? checks)
+      (.clear ^HashMap @checks))))
+
+(defn predicate-context
+  "Keep validators on the execution attempt, never on a reusable plan.
+  Refreshing the schema discards validators but preserves the first flush."
+  [ctx previous]
+  (if-let [checks (::checks previous)]
+    (do (invalidate-predicates! previous)
+        (assoc ctx ::checks checks))
+    (if (:db.attr/preds (:rschema ctx))
+      (assoc ctx ::checks (delay
+                            (txcommon/flush-batch-prepare!)
+                            (HashMap.)))
+      ctx)))
+
 (defn validate-attr-preds!
-  [db e a value props]
-  (txcommon/flush-batch-prepare!)
-  (vld/validate-attr-preds e a value props
-                           #(resolve-predicate-udf db % :db.attr/preds)))
+  [db e a value props ctx]
+  (if-let [checks (::checks ctx)]
+    (let [^HashMap cache @checks
+          validate
+          (u/get-or-put! cache a
+            (vld/attr-pred-validator
+              a props (txcommon/udf-registry db)
+              #(resolve-predicate-udf db % :db.attr/preds)))]
+      (validate e value))
+    ;; Standalone upsert resolution can run outside the transaction loop.
+    (do (txcommon/flush-batch-prepare!)
+        (vld/validate-attr-preds
+          e a value props #(resolve-predicate-udf db % :db.attr/preds)))))
 
 (defn- resolve-upsert-value
   [db entity ctx a v]
@@ -175,7 +204,7 @@
     (when (some? value)
       (when-some [eid (txcommon/av-first-e db a value)]
         (when (:db.attr/preds props)
-          (validate-attr-preds! db (:db/id entity) a value props))
+          (validate-attr-preds! db (:db/id entity) a value props ctx))
         eid))))
 
 (defn- remaining-identity-values

@@ -149,7 +149,7 @@
               (.add acc (inl/array (aget tuple 0)))))))
 
       (and v-is-var?
-           (<= merged-eav-lookup-threshold (count entity-pairs)))
+           (<= lookup/plain-eav-scan-threshold (count entity-pairs)))
       (let [input (FastList. (count entity-pairs))]
         ;; Keep the original value beside its resolved eid. EAV appends the
         ;; attribute value, after which the resolved eid is projected away.
@@ -165,7 +165,7 @@
 
       :else
       (doseq [[e eid] entity-pairs]
-        (let [tuples (db/-search-tuples db [eid a' v'])]
+        (let [tuples (db/probe-tuples db [eid a' v'])]
           (when tuples
             (let [^List ts tuples
                   n        (.size ts)]
@@ -213,11 +213,11 @@
       (and (keyword? a)
            (int? v)
            (= :data vt))
-      (distinct (mapcat #(db/-search database (assoc pattern 2 %))
+      (distinct (mapcat #(db/probe-search database (assoc pattern 2 %))
                         (integer-representations v)))
 
       (scan/content-scan? vt v)
-      (db/-search database (assoc pattern 2 nil))
+      (db/probe-search database (assoc pattern 2 nil))
 
       (and (nil? e)
            a
@@ -226,10 +226,10 @@
         (vld/validate-indexed-attr schema a)
         ;; AV entity probes echo the requested value. Decode the candidate
         ;; range so key checks see the stored value, including normalization.
-        (db/-range-datoms database :ave
-                          (datom/datom c/e0 a v) (datom/datom c/emax a v)))
+        (db/probe-range database :ave
+                        (datom/datom c/e0 a v) (datom/datom c/emax a v)))
 
-      :else (db/-search database pattern))))
+      :else (db/probe-search database pattern))))
 
 (defn- lookup-pattern-multi-value
   "Perform multiple AV lookups for bound value variable.
@@ -248,7 +248,7 @@
                        (value-key value-type v))]
         (if (and native?
                  (lookup/exact-index-key? value-type v'))
-          (let [^List tuples (db/-search-tuples db [nil a v'])]
+          (let [^List tuples (db/probe-tuples db [nil a v'])]
             (dotimes [i (.size tuples)]
               (.add acc (if e-is-var?
                           (inl/array (aget ^objects (.get tuples i) 0) v)
@@ -332,7 +332,7 @@
               (doseq [original (get values value)]
                 (.add acc (inl/array entity original)))))))
       (doseq [[entity eid] entity-pairs]
-        (when-let [^List tuples (db/-search-tuples db [eid attr nil])]
+        (when-let [^List tuples (db/probe-tuples db [eid attr nil])]
           (dotimes [i (.size tuples)]
             (let [value (aget ^objects (.get tuples i) 0)]
               (doseq [original (get values value)]
@@ -453,7 +453,7 @@
       (doseq [[original eid] entities]
         (if exact?
           (when-let [^List tuples
-                     (db/-search-tuples database (assoc search-pattern 0 eid))]
+                     (db/probe-tuples database (assoc search-pattern 0 eid))]
             (dotimes [i (.size tuples)]
               (.add rows (inl/array
                            (if (some? original) original

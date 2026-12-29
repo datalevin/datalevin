@@ -11,7 +11,8 @@
   tests for query bug fixes.
 - [Test] reproducible failures and replay.
 - [Test] systematic fault injection and resource leak detection.
-- [Test] TLA+ validation of WAL group commit, crash recovery and publication.
+- [Test] TLA+ validation of WAL group commit, crash recovery, publication,
+  snapshot and cache-consistency.
 
 ### Fixed
 - [CLI] broken dtlv binary.

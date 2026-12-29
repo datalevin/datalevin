@@ -20,7 +20,6 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private unsupported (Object.))
-(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
 
 (defn- immutable-leaf?
   [x]
@@ -91,7 +90,7 @@
         copy
         (let [row  (.get xs i)
               item (if (and (< d 128)
-                            (identical? object-array-class (class row)))
+                            (identical? u/object-array-class (class row)))
                      (copy-array row d)
                      (copy-value row d))]
           (if (identical? unsupported item)
@@ -102,12 +101,12 @@
   [x ^long depth]
   (cond
     ;; Cyclic mutable containers and excessive nesting bypass retention.
-    (> depth 128)                    unsupported
+    (> depth 128)                      unsupported
     ;; Most tuple cells are immutable scalars. Check them before testing
     ;; container layouts; mutable arrays and lists still receive owned copies.
-    (immutable-leaf? x)              x
-    (instance? object-array-class x) (copy-array x depth)
-    (identical? FastList (class x))  (copy-tuple-list x depth)
+    (immutable-leaf? x)                x
+    (instance? u/object-array-class x) (copy-array x depth)
+    (identical? FastList (class x))    (copy-tuple-list x depth)
     (remote-cache/immutable-data? x)
     x
     :else

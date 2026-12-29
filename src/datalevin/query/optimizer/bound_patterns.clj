@@ -679,7 +679,7 @@
           [source attr] (qu/relation-distinct-values e-rel e)
           (fn [entity]
             (if-let [entity (resolved-bound-entity source entity)]
-              (db/-count source [entity attr nil])
+              (db/probe-count source [entity attr nil])
               0))
           cap))
 
@@ -692,7 +692,7 @@
               (if (shape/binding-var? e)
                 (av-size (.-store ^DB source) attr value)
                 (if-let [entity (resolved-bound-entity source e)]
-                  (db/-count source [entity attr value])
+                  (db/probe-count source [entity attr value])
                   0))))
           cap))
 

@@ -18,7 +18,7 @@
    [datalevin.constants :as c :refer [e0 emax v0 vmax]]
    [datalevin.datom :as d :refer [datom]]
    [datalevin.custom-datalog :as cd]
-   [datalevin.db.read-cache :as cache :refer [wrap-cache]]
+   [datalevin.db.read-cache :as cache :refer [wrap-cache wrap-cache-when]]
    [datalevin.db.store :as store]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.execute :as-alias txexec]
@@ -53,7 +53,7 @@
    [datalevin.interface IStore]
    [datalevin.storage Store WriteGroup]
    [datalevin.utl LRUCache QueryKey]
-   [java.util Comparator SortedSet]
+   [java.util Comparator HashMap SortedSet]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
 
@@ -256,8 +256,8 @@
     (s/av-tuples store attr value)))
 
 (defn- stored-datoms
-  [db store index c1 c2 c3]
-  (wrap-cache
+  [db store index c1 c2 c3 cache?]
+  (wrap-cache-when cache?
     store [:datoms index c1 c2 c3]
     (let [value  (case index :eav c3 :ave c2)
           low    (components->pattern db index c1 c2 c3 e0 v0)
@@ -335,12 +335,12 @@
      (validate-search-attr store attr))))
 
 (defn- search-pattern
-  [db ^IStore store pattern]
+  [db ^IStore store pattern cache?]
   (let [[e a v _] pattern]
     (validate-search-attr store e a)
     (overlay/with-tx-cache-search
       db pattern
-      (wrap-cache
+      (wrap-cache-when cache?
         store [:search e a v]
         (case-tree
           [e a (some? v)]
@@ -370,10 +370,10 @@
                   (datom emax nil nil))]))))) ; _ _ _
 
 (defn- search-tuples
-  [^IStore store pattern]
+  [^IStore store pattern cache?]
   (let [[e a v _] pattern]
     (validate-search-attr store e a)
-    (wrap-cache
+    (wrap-cache-when cache?
       store [:search-tuples e a v]
       (if (content-search? store a v)
         (content-search-tuples store e a v)
@@ -392,12 +392,12 @@
            (s/all-tuples store)]))))) ; _ _ _
 
 (defn- first-match
-  [db ^IStore store pattern]
+  [db ^IStore store pattern cache?]
   (if (overlay/tx-cache-active? db)
-    (first (-search db pattern))
+    (first (search-pattern db store pattern cache?))
     (let [[e a v _] pattern]
       (validate-search-attr store e a)
-      (wrap-cache
+      (wrap-cache-when cache?
         store [:first e a v]
         (case-tree
           [e a (some? v)]
@@ -418,14 +418,14 @@
                  (datom emax nil nil))]))))) ; _ _ _
 
 (defn- count-matches
-  [db ^IStore store pattern cap]
+  [db ^IStore store pattern cap cache?]
   (if (overlay/tx-cache-active? db)
     (if cap
-      (bounded-count cap (-search db pattern))
-      (count (-search db pattern)))
+      (bounded-count cap (search-pattern db store pattern cache?))
+      (count (search-pattern db store pattern cache?)))
     (let [[e a v] pattern]
       (validate-search-attr store e a)
-      (wrap-cache
+      (wrap-cache-when cache?
         store [:count e a v cap]
         (if (content-search? store a v)
           (count (content-search-tuples store e a v))
@@ -444,36 +444,36 @@
              (v-size store v) ; _ _ v, for ref only
              (datom-count store :eav)])))))) ; _ _ _
 
-(defn- populated-index?
-  [db ^IStore store index c1 c2 c3]
-  (if (overlay/tx-cache-active? db)
-    (boolean (seq (-datoms db index c1 c2 c3)))
-    (wrap-cache
-      store [:populated? index c1 c2 c3]
-      (populated? store index
-                  (components->pattern db index c1 c2 c3 e0 v0)
-                  (components->pattern db index c1 c2 c3 emax vmax)))))
-
 (defn- index-datoms
-  [db ^IStore store index c1 c2 c3]
-  (let [native (stored-datoms db store index c1 c2 c3)]
+  [db ^IStore store index c1 c2 c3 cache?]
+  (let [native (stored-datoms db store index c1 c2 c3 cache?)]
     (if (overlay/tx-cache-active? db)
       (overlay/with-tx-cache-range db index
         (components->pattern db index c1 c2 c3 e0 v0)
         (components->pattern db index c1 c2 c3 emax vmax) native)
       native)))
 
-(defn- limited-index-datoms
-  [db ^IStore store index c1 c2 c3 n]
+(defn- populated-index?
+  [db ^IStore store index c1 c2 c3 cache?]
   (if (overlay/tx-cache-active? db)
-    (take n (-datoms db index c1 c2 c3))
-    (wrap-cache
+    (boolean (seq (index-datoms db store index c1 c2 c3 cache?)))
+    (wrap-cache-when cache?
+      store [:populated? index c1 c2 c3]
+      (populated? store index
+                  (components->pattern db index c1 c2 c3 e0 v0)
+                  (components->pattern db index c1 c2 c3 emax vmax)))))
+
+(defn- limited-index-datoms
+  [db ^IStore store index c1 c2 c3 n cache?]
+  (if (overlay/tx-cache-active? db)
+    (take n (index-datoms db store index c1 c2 c3 cache?))
+    (wrap-cache-when cache?
       store [:datoms index c1 c2 c3 n]
       (let [v   (case index :eav c3 :ave c2)
             low (components->pattern db index c1 c2 c3 e0 v0)]
         (if (and (some? v)
                  (full-index-value-match? db low))
-          (take n (-datoms db index c1 c2 c3))
+          (take n (index-datoms db store index c1 c2 c3 cache?))
           (slice store index low
                  (components->pattern db index c1 c2 c3 emax vmax)
                  n))))))
@@ -491,9 +491,9 @@
     (wrap-cache store [:av-datoms attr v] (av-datoms store attr v))))
 
 (defn- range-datoms
-  [db ^IStore store index start-datom end-datom]
+  [db ^IStore store index start-datom end-datom cache?]
   (if (overlay/tx-cache-empty? db)
-    (wrap-cache
+    (wrap-cache-when cache?
       store [:range-datoms index start-datom end-datom]
       (slice store index start-datom end-datom))
     (overlay/with-tx-cache-range
@@ -641,24 +641,25 @@
     (val-eq-filter-e-list store in v-idx attr f-idx))
 
   ISearch
-  (-search [db pattern] (search-pattern db store pattern))
-  (-search-tuples [_ pattern] (search-tuples store pattern))
-  (-first [db pattern] (first-match db store pattern))
+  (-search [db pattern] (search-pattern db store pattern true))
+  (-search-tuples [_ pattern] (search-tuples store pattern true))
+  (-first [db pattern] (first-match db store pattern true))
   (-count [db pattern] (.-count db pattern nil))
-  (-count [db pattern cap] (count-matches db store pattern cap))
+  (-count [db pattern cap] (count-matches db store pattern cap true))
 
   IIndexAccess
-  (-populated? [db index c1 c2 c3] (populated-index? db store index c1 c2 c3))
+  (-populated? [db index c1 c2 c3]
+    (populated-index? db store index c1 c2 c3 true))
   (-datoms [db index] (-datoms db index nil nil nil))
   (-datoms [db index c1] (-datoms db index c1 nil nil))
   (-datoms [db index c1 c2] (-datoms db index c1 c2 nil))
-  (-datoms [db index c1 c2 c3] (index-datoms db store index c1 c2 c3))
+  (-datoms [db index c1 c2 c3] (index-datoms db store index c1 c2 c3 true))
   (-datoms [db index c1 c2 c3 n]
-    (limited-index-datoms db store index c1 c2 c3 n))
+    (limited-index-datoms db store index c1 c2 c3 n true))
   (-e-datoms [db e] (entity-datoms db store e))
   (-av-datoms [db attr v] (attr-value-datoms db store attr v))
   (-range-datoms [db index start-datom end-datom]
-    (range-datoms db store index start-datom end-datom))
+    (range-datoms db store index start-datom end-datom true))
   (-seek-datoms [db index c1 c2 c3] (seek-index db store index c1 c2 c3))
   (-seek-datoms [db index c1 c2 c3 n]
     (limited-seek-index db store index c1 c2 c3 n))
@@ -695,6 +696,52 @@
   [db]
   (and (local-db? db)
        (not (pending-tx-cache? db))))
+
+;; Executor loops already own a read view. Use the same validation, codecs
+;; and transaction overlays as statement reads without retaining each key.
+;; Other searchable sources keep their protocol implementations.
+(defn ^:no-doc probe-tuples
+  "Read native tuples for one probe. As with -search-tuples, callers with
+  pending datoms must use probe-search to merge them."
+  [db pattern]
+  (if (local-db? db)
+    (search-tuples (.-store ^DB db) pattern false)
+    (-search-tuples db pattern)))
+
+(defn ^:no-doc probe-search [db pattern]
+  (if (local-db? db)
+    (search-pattern db (.-store ^DB db) pattern false)
+    (-search db pattern)))
+
+(defn ^:no-doc probe-first [db pattern]
+  (if (local-db? db)
+    (first-match db (.-store ^DB db) pattern false)
+    (-first db pattern)))
+
+(defn ^:no-doc probe-count
+  ([db pattern]
+   (if (local-db? db)
+     (count-matches db (.-store ^DB db) pattern nil false)
+     (-count db pattern)))
+  ([db pattern cap]
+   (if (local-db? db)
+     (count-matches db (.-store ^DB db) pattern cap false)
+     (-count db pattern cap))))
+
+(defn ^:no-doc probe-populated? [db index c1 c2 c3]
+  (if (local-db? db)
+    (populated-index? db (.-store ^DB db) index c1 c2 c3 false)
+    (-populated? db index c1 c2 c3)))
+
+(defn ^:no-doc probe-range [db index start end]
+  (if (local-db? db)
+    (range-datoms db (.-store ^DB db) index start end false)
+    (-range-datoms db index start end)))
+
+(defn ^:no-doc probe-datoms [db index c1 c2 c3 n]
+  (if (local-db? db)
+    (limited-index-datoms db (.-store ^DB db) index c1 c2 c3 n false)
+    (-datoms db index c1 c2 c3 n)))
 
 (defn ^:no-doc indexed-attr?
   "Allow index lookups on searchable sources unless explicitly disabled."
@@ -1158,13 +1205,15 @@
   (or (udf/descriptor? pred) (keyword? pred)))
 
 (defn- resolve-ensure-pred
-  [db pred entity]
+  [db pred entity ^HashMap pred-vars]
   (vld/validate-ensure-predicate pred entity)
   (if (ensure-udf-reference? pred)
     (txprep/resolve-predicate-udf db pred nil)
-    (let [callable (if (symbol? pred)
-                     (requiring-resolve pred)
-                     pred)
+    (let [callable (cond
+                     (not (symbol? pred)) pred
+                     pred-vars (u/get-or-put! pred-vars pred
+                                              (requiring-resolve pred))
+                     :else (requiring-resolve pred))
           callable (if (var? callable) @callable callable)]
       (if (ifn? callable)
         callable
@@ -1186,12 +1235,15 @@
 
 (defn- run-report-ensures!
   [db report]
-  (doseq [[pred args entity] (report-ensures report)]
-    (let [tempids       (:tempids report)
-          resolved-args (mapv #(resolve-ensure-arg tempids % entity) args)
-          callable      (resolve-ensure-pred db pred entity)
-          result        (apply callable db resolved-args)]
-      (vld/validate-ensure-result result pred resolved-args entity))))
+  (let [ensures   (report-ensures report)
+        tempids   (:tempids report)
+        ;; Share Vars only within this report. Each check reads its binding.
+        pred-vars (when (next ensures) (HashMap.))]
+    (doseq [[pred args entity] ensures]
+      (let [resolved-args (mapv #(resolve-ensure-arg tempids % entity) args)
+            callable      (resolve-ensure-pred db pred entity pred-vars)
+            result        (apply callable db resolved-args)]
+        (vld/validate-ensure-result result pred resolved-args entity)))))
 
 (defn installed-udf-descriptor
   ([db target]

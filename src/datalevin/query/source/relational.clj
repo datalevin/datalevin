@@ -1050,15 +1050,7 @@
        (pos? (compare (:fetch-rows hint) 0))
        (pos? (compare (:request-ns hint) 0))))
 
-(defn- reserve-estimate-scratch!
-  "Skip an optional estimate only if its scratch space does not fit."
-  [ctl]
-  (try
-    (control/reserve! ctl {:retained-bytes 1048576})
-    (catch clojure.lang.ExceptionInfo e
-      (control/check-active! ctl)
-      (when-not (= :query-source/limit (:error (ex-data e)))
-        (throw e)))))
+(def ^:private estimate-scratch {:retained-bytes 1048576})
 
 (defn- request-estimate!
   [runtime group {:keys [request response]} sample? budget]
@@ -1108,7 +1100,7 @@
            (let [start (System/nanoTime)]
              (vreset! requests (- (long @requests) needed))
              (try
-               (when-let [scratch (reserve-estimate-scratch! ctl)]
+               (when-let [scratch (control/try-reserve! ctl estimate-scratch)]
                  (try
                    (request-estimate! runtime group plan sample? budget)
                    (finally (control/release! scratch))))

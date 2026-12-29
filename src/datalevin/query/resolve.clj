@@ -1070,7 +1070,7 @@
                              fanout         (if cached
                                               (long cached)
                                               (let [n (long
-                                                        (db/-count
+                                                        (db/probe-count
                                                           db [nil tgt-attr fv]
                                                           Long/MAX_VALUE))]
                                                 (.put fanouts fv n)

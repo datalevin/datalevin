@@ -23,6 +23,9 @@
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
 
+;; Plain value reads amortize cursor setup even on small batches. Filtered
+;; domains and bound projections have separate setup and planning costs.
+(def ^:const ^long plain-eav-scan-threshold 16)
 (def ^:const ^long merged-eav-lookup-threshold 256)
 
 (defn exact-index-key?
@@ -147,7 +150,7 @@
         attrs
 
         (and (admission/positions? database :value-lookup {:attribute attr} 1)
-             (not (db/-populated? database :ave attr nil nil)))
+             (not (db/probe-populated? database :ave attr nil nil)))
         attrs
 
         :else (reduced nil)))
@@ -203,7 +206,7 @@
         Double/POSITIVE_INFINITY
 
         :else
-        (let [n (long (db/-count database (first remaining)))]
+        (let [n (long (db/probe-count database (first remaining)))]
           (allowance/record! :bound-lookup :degree-read)
           (recur (next remaining) (inc i) (u/saturating-add total n)))))))
 
