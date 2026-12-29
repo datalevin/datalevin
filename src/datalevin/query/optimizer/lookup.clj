@@ -16,7 +16,9 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.timeout :as timeout]
-   [datalevin.util :as u]))
+   [datalevin.util :as u])
+  (:import
+   [java.nio.charset StandardCharsets]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -98,22 +100,49 @@
     (allowance/record! :bound-lookup (if use? :probe :full))
     use?))
 
+(defn inline-string-bound?
+  [^String s]
+  ;; Giant keys truncate their value and append an allocated ID, so they
+  ;; cannot serve as exact logical range endpoints.
+  (< (alength (.getBytes s StandardCharsets/UTF_8)) c/+val-bytes-wo-hdr+))
+
+(defn inline-key-type
+  "Scalar type whose AVE key preserves the supplied value exactly.
+  A long can also match a reference when the attribute is unknown."
+  [value]
+  (cond
+    (int? value)                        :db.type/long
+    (boolean? value)                    :db.type/boolean
+    (uuid? value)                       :db.type/uuid
+    (= java.util.Date (class value))    :db.type/instant
+    (and (string? value)
+         (inline-string-bound? value)
+         (.canEncode (.newEncoder StandardCharsets/UTF_8) ^String value))
+    :db.type/string
+    (and (keyword? value)
+         (not (#{c/v0 c/vmax} value))
+         (inline-string-bound? (str value)))
+    :db.type/keyword))
+
 (defn- covering-attributes
   "Return nil unless AVE can supply every match for this scalar. A generic
   or custom attribute can contain the same value under another encoding.
   Empty attributes (including the implicit function slots) are harmless."
-  [database schema value]
+  [database schema key-type]
   (reduce-kv
     (fn [attrs attr {vt :db/valueType noindex? :db/noindex}]
       (cond
         noindex? (reduced nil)
-        (exact-index-key? vt value) (conj attrs attr)
+        (or (= vt key-type)
+            (and (= key-type :db.type/long)
+                 (= vt :db.type/ref)))
+        (conj attrs attr)
 
         ;; A bigint can equal a long. Documents and user codecs may also
         ;; decode to scalars. Other built-in types are disjoint here.
         (and (c/datalog-value-types vt)
              (not= vt :db.type/idoc)
-             (not (and (int? value)
+             (not (and (= key-type :db.type/long)
                        (= vt :db.type/bigint))))
         attrs
 
@@ -124,20 +153,13 @@
         :else (reduced nil)))
     [] schema))
 
-(defn value-attributes
-  "Price a fixed value with unknown entity and attribute. The alternative
-  to probing each compatible AVE posting reads the entire EAV index."
-  [database [e a value]]
-  (when (and (nil? e)
-             (nil? a)
-             (or (int? value) (boolean? value))
-             (db/native-tuples? database))
-    (let [schema (db/-schema database)
-          n      (count schema)
-          size   (when (<= n multi-lookup-safety-limit)
-                   (scan-size database :value-lookup [nil nil nil] n))]
-      (when size
-        (if-let [attrs (covering-attributes database schema value)]
+(defn- price-value-probes [database schema key-type domain]
+  (let [n    (count (or domain schema))
+        size (when (<= n multi-lookup-safety-limit)
+               (scan-size database :value-lookup [nil nil nil] n))]
+    (when size
+      (let [scope (if domain (select-keys schema domain) schema)]
+        (if-let [attrs (covering-attributes database scope key-type)]
           (let [k      (count attrs)
                 rows   (long size)
                 winner (cost/choose
@@ -146,6 +168,18 @@
                          {:kind :probe :cost (estimated-probe-cost k rows)})]
             (when (= :probe (:kind winner)) attrs))
           (do (allowance/record! :value-lookup :uncovered) nil))))))
+
+(defn value-attributes
+  "Price AVE probes for a fixed value against a full EAV scan. Only the
+  attributes allowed by the input binding need to cover the lookup."
+  ([database pattern] (value-attributes database pattern nil))
+  ([database [e a value] domain]
+   (when (and (nil? e)
+              (nil? a)
+              (or domain (int? value) (boolean? value))
+              (db/native-tuples? database))
+     (when-let [key-type (inline-key-type value)]
+       (price-value-probes database (db/-schema database) key-type domain)))))
 
 (defn bounded-side-cost
   "Stop when even the lower bound loses. A partially priced alternative

@@ -119,6 +119,16 @@
                      {:predicate clause :pending available})))
           (recur (connect-clause groups clause) (next todo)))))))
 
+(defn- prepared-ground? [[call binding :as clause] bound]
+  (and (shape/function-clause? clause)
+       (= 'ground (first call))
+       (= 2 (count call))
+       (or (vector? (second call)) (set? (second call)))
+       (vector? binding)
+       (= 2 (count binding))
+       (= '... (second binding))
+       (contains? bound (first binding))))
+
 (defn- prepared-clauses
   "The preparation passes consume bound patterns and can derive a value
   from another occurrence on a cardinality-one attribute."
@@ -127,8 +137,14 @@
     (loop [todo (seq before)
            rest (seq after)]
       (if-let [[e a v :as clause] (first todo)]
-        (if (= clause (first rest))
+        (cond
+          (= clause (first rest))
           (recur (next todo) (next rest))
+
+          (prepared-ground? clause bound)
+          (recur (next todo) rest)
+
+          :else
           (do
             (check (and (shape/eav-pattern? clause)
                         ;; An empty materialized input ends the join before

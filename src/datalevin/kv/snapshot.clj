@@ -28,6 +28,7 @@
    [datalevin.kv.txlog.watermarks
     :refer [txlog-watermarks-map]]
    [datalevin.lmdb :as l]
+   [datalevin.tx-group.phase :as phase]
    [datalevin.txlog :as txlog]
    [datalevin.txlog.sync :as sync]
    [datalevin.util :as u :refer [raise]]))
@@ -433,12 +434,17 @@
                                            0))
              :snapshot-compact?  compact?}]
         (write-snapshot-meta! tmp-path meta)
-        (when (u/file-exists previous-path)
-          (u/delete-files previous-path))
+        (phase/phase! :snapshot-staged applied-lsn)
         (when (u/file-exists current-path)
+          ;; A crash between the two moves can leave previous as the only
+          ;; published snapshot. Keep it until current can replace it.
+          (when (u/file-exists previous-path)
+            (u/delete-files previous-path))
           (move-dir! current-path previous-path)
           (update-snapshot-slot-meta! previous-path :previous))
+        (phase/phase! :before-snapshot-install applied-lsn)
         (move-dir! tmp-path current-path)
+        (phase/phase! :snapshot-installed applied-lsn)
         (let [snapshot-floor (txlog-update-snapshot-floor-state!
                                lmdb applied-lsn nil)
               snapshots      (list-snapshot-entries lmdb)]

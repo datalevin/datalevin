@@ -540,8 +540,12 @@
                   (db/-schema db) (nth tuple ((:attrs rel) a)))))
             (vld/validate-indexed-attr (db/-schema db) a)))
 
-        value-attrs       (when-not (keyword? a)
-                            (lookup/value-attributes db @search-pattern))
+        value-attrs       (when (and (not (keyword? a))
+                                     (nil? (first @search-pattern))
+                                     (nil? (second @search-pattern))
+                                     (some? (nth @search-pattern 2 nil)))
+                            (lookup/value-attributes db @search-pattern
+                                                     (bound-values context a)))
         use-bounded-both? (and entity-values
                                value-values)
         range-first       (:range-first-bound-pattern context)

@@ -39,6 +39,9 @@
   [#409](https://github.com/datalevin/datalevin/issues/409).
 - [Server] exponential backoff transport failure, capped at 200ms
   [#410](https://github.com/datalevin/datalevin/issues/410).
+- [Datalog] avoid unnecessary scans when `ground` binds a literal collection
+  or when a query looks up a known value across several attributes supplied
+  through `:in` [#411](https://github.com/datalevin/datalevin/issues/411).
 
 ### Changed
 - [Datalog] removed background sampler, collecting during txn instead.

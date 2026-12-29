@@ -33,7 +33,8 @@
    [datalevin.query.optimizer.producer-trace :as trace]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.optimizer.rewrite
-    :refer [collection-input-plugin-threshold pattern-var-symbol]]
+    :refer [collection-input-plugin-threshold pattern-var-symbol
+            scalar-coll-bind-var]]
    [datalevin.query.explain :as qe]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
@@ -42,7 +43,7 @@
   (:import
    [java.util List]
    [datalevin.db DB]
-   [datalevin.parser Constant Pattern]
+   [datalevin.parser Constant Function Pattern]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
@@ -146,6 +147,21 @@
                        (connected-vars clause-vars entity-sym)))))
       candidates)))
 
+(defn- remove-materialized-clauses [context idxs]
+  (if (empty? idxs)
+    context
+    (-> context
+        (update-in [:parsed-q :qwhere] #(u/remove-idxs idxs %))
+        (update-in [:parsed-q :qorig-where] #(u/remove-idxs idxs %)))))
+
+(defn remove-materialized-clause [context ^long clause-idx]
+  (remove-materialized-clauses context #{clause-idx}))
+
+(defn- bind-pattern [context {:keys [source pattern]}]
+  (let [rel (qresolve/lookup-pattern
+              (assoc context :rels-bound-cache (volatile! {})) source pattern)]
+    (update context :rels qresolve/collapse-rels rel)))
+
 (defn- materialize-protected-unique-anchors
   [context]
   (let [candidates (->> (protected-unique-constant-patterns context)
@@ -156,19 +172,9 @@
     ;; same join component, as in two-endpoint path queries.
     (if (empty? candidates)
       context
-      (let [context (reduce
-                      (fn [context {:keys [source pattern]}]
-                        (let [rel (qresolve/lookup-pattern
-                                    (assoc context :rels-bound-cache
-                                           (volatile! {}))
-                                    source pattern)]
-                          (update context :rels qresolve/collapse-rels rel)))
-                      context candidates)
-            idxs    (into #{} (map :clause-idx) candidates)]
-        (-> context
-            (update-in [:parsed-q :qwhere] #(u/remove-idxs idxs %))
-            (update-in [:parsed-q :qorig-where]
-                       #(u/remove-idxs idxs %)))))))
+      (remove-materialized-clauses
+        (reduce bind-pattern context candidates)
+        (into #{} (map :clause-idx) candidates)))))
 
 (defn- materializable-bound-patterns
   [context bound?]
@@ -317,8 +323,7 @@
     (-> context
         (update :rels (fn [rels] (mapv #(if (identical? % input) output %)
                                        rels)))
-        (update-in [:parsed-q :qwhere] #(u/remove-idxs clause-idxs %))
-        (update-in [:parsed-q :qorig-where] #(u/remove-idxs clause-idxs %)))))
+        (remove-materialized-clauses clause-idxs))))
 
 (defn- bound-scan-strategy
   [candidates]
@@ -535,6 +540,32 @@
          (:kernel (late/cheaper-late-producer
                     context clauses #{:indexed-range}))))))
 
+(defn- ground-relation [clause]
+  (when (and (instance? Function clause)
+             (= 'ground (get-in clause [:fn :symbol]))
+             (= 1 (count (:args clause)))
+             (scalar-coll-bind-var (:binding clause)))
+    (let [arg (first (:args clause))]
+      ;; Lists are nested calls and must go through the function resolver.
+      (when (and (instance? Constant arg)
+                 (or (vector? (:value arg)) (set? (:value arg))))
+        (qresolve/in->rel (:binding clause) (:value arg))))))
+
+(defn- bind-ground-collections
+  "Seed bound lookups with literal collections using the :in binding rules.
+  Stop at a call or logical clause to preserve guards and local scope."
+  [{:keys [parsed-q] :as context}]
+  (loop [i       0
+         context context
+         removed #{}]
+    (let [clause (get (:qwhere parsed-q) i)]
+      (if (instance? Pattern clause)
+        (recur (inc i) context removed)
+        (if-let [rel (ground-relation clause)]
+          (recur (inc i) (update context :rels qresolve/collapse-rels rel)
+                 (conj removed i))
+          (remove-materialized-clauses context removed))))))
+
 (defn materialize-input-bound-patterns
   "Materialize patterns constrained by small input-bound relations before
    planning, extending their tuples with shared EAV and reverse-ref AVE scans
@@ -542,7 +573,9 @@
    apply several bound keys together. Seed connected protected unique anchors
    so they constrain the same join component."
   [context]
-  (loop [context (materialize-protected-unique-anchors context)]
+  (loop [context (-> context
+                     bind-ground-collections
+                     materialize-protected-unique-anchors)]
     (let [candidates (vec (materializable-bound-patterns
                             context small-bound-relation?))
           group      (input-bound-scan-group context candidates)
@@ -563,16 +596,10 @@
                      (when group (materialize-input-bound-scan-group
                                    context group)))]
             (do (record-input-bound-eav-group! stage) (recur context))
-            (if-let [{:keys [^long clause-idx source pattern]} anchor]
-              (let [rel (qresolve/lookup-pattern
-                          (assoc context :rels-bound-cache (volatile! {}))
-                          source pattern)]
-                (recur (-> context
-                           (update :rels qresolve/collapse-rels rel)
-                           (update-in [:parsed-q :qwhere]
-                                      #(u/remove-idxs #{clause-idx} %))
-                           (update-in [:parsed-q :qorig-where]
-                                      #(u/remove-idxs #{clause-idx} %)))))
+            (if anchor
+              (recur (-> context
+                         (bind-pattern anchor)
+                         (remove-materialized-clause (:clause-idx anchor))))
               context)))))))
 
 (defn- bound-pattern-probe-count
@@ -670,14 +697,6 @@
           cap))
 
       :else 0)))
-
-(defn remove-materialized-clause
-  [context ^long clause-idx]
-  (-> context
-      (update-in [:parsed-q :qwhere]
-                 #(u/remove-idxs #{clause-idx} %))
-      (update-in [:parsed-q :qorig-where]
-                 #(u/remove-idxs #{clause-idx} %))))
 
 (defn- affordable-output-cap
   "Return the largest one-column output that could fit in the remaining cost

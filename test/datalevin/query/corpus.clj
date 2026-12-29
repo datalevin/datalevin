@@ -326,6 +326,15 @@
            ["408/single" '[:find ?e :in $ % :where (kind ?e "A")]
             [[(first rules)]]]]))
       (examples
+        {:n number-attr :to reference :kind {:db/valueType :db.type/string}}
+        [{:n 3 :to 2} {:n 2 :kind "user"} {:n 7 :to 2}]
+        [["411/ground" '[:find ?e :where
+                         [(ground [3 7]) [?n ...]] [?e :n ?n]]
+          [] {:answer #{[1] [3]}}]
+         ["411/attributes" '[:find ?e ?a :in $ ?w [?a ...]
+                             :where [?e ?a ?w]]
+          [2 [:to :kind]] {:answer #{[1 :to] [3 :to]}}]])
+      (examples
         {:n {:db/valueType :db.type/bigint}}
         [{:n 1} {:n 5} {:n 9223372036854775808N}]
         [["409/literal" '[:find ?e :where [?e :n 5]] [] {:answer #{[2]}}]

@@ -123,6 +123,19 @@
     (compare-query! db expected (restrict bound [(list 'ground x) '?x]))
     (compare-query! db expected (assoc bound :in '[$ [?x ...]]) [x])))
 
+(defn- check-collection-bindings! [db]
+  (let [values   [-2 0 3]
+        expected (rows db (assoc base :in '[$ [?v ...]]) values)
+        ground   [(list 'ground values) '[?v ...]]]
+    (compare-query! db expected (restrict base ground))
+    (compare-query! db expected (update base :where #(into [ground] %))))
+  (doseq [v [-2 0 3]]
+    (let [by-attr #(rows db (restrict base ['?e % v]))]
+      (compare-query! db (set/union (by-attr :group) (by-attr :tag))
+                      (assoc (restrict base '[?e ?a ?x])
+                             :in '[$ [?a ...] ?x])
+                      [:group :tag] v))))
+
 (defn- check-logic! [db]
   (let [by-group (rows db (restrict base '[?e :group ?v]))
         by-tag   (rows db (restrict base '[?e :tag ?v]))
@@ -148,6 +161,7 @@
 (defn check-rewrites! [db seed]
   (testing (str "seed " seed)
     (check-order! db seed)
+    (check-collection-bindings! db)
     (check-logic! db)
     (check-redundancy! db)
     (doseq [x [-3 0 2]]

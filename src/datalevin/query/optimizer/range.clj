@@ -15,6 +15,7 @@
    [datalevin.constants :as c]
    [datalevin.parser]
    [datalevin.query.optimizer.evidence :as evidence]
+   [datalevin.query.optimizer.lookup :as lookup :refer [inline-string-bound?]]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.shape :as shape]
@@ -172,12 +173,6 @@
           (str (.substring prefix 0 start)
                (String. (Character/toChars
                           (if (= cp 0xD7FF) 0xE000 (inc cp))))))))))
-
-(defn- inline-string-bound?
-  [^String s]
-  ;; Giant keys truncate their value and append an allocated ID, so they
-  ;; cannot serve as exact logical range endpoints.
-  (< (alength (.getBytes s StandardCharsets/UTF_8)) c/+val-bytes-wo-hdr+))
 
 (defn disjoint-scan-ranges?
   "Prove that native scans cannot visit a value twice. Compare encoded index
@@ -534,19 +529,10 @@
 
 (defn exact-equality-value?
   [value-type value]
-  (case value-type
-    (:db.type/long :db.type/ref) (exact-inequality-bound? value-type value)
-    :db.type/string (and (string? value)
-                         (inline-string-bound? value)
-                         (.canEncode (.newEncoder StandardCharsets/UTF_8)
-                                     ^String value))
-    :db.type/keyword (and (keyword? value)
-                          (not (#{c/v0 c/vmax} value))
-                          (inline-string-bound? (str value)))
-    :db.type/boolean (boolean? value)
-    :db.type/uuid (uuid? value)
-    :db.type/instant (= java.util.Date (class value))
-    false))
+  (if (= value-type :db.type/ref)
+    (exact-inequality-bound? value-type value)
+    (and (some? value-type)
+         (= value-type (lookup/inline-key-type value)))))
 
 (defn- point-ranges
   "Each point must preserve equality. Its complement also needs the same

@@ -35,7 +35,8 @@
 (def ^:const ^long collection-input-plugin-threshold
   128)
 
-(defn- scalar-coll-bind-var
+(defn scalar-coll-bind-var
+  "Return the parsed variable of a flat collection binding."
   [qin]
   (when (instance? BindColl qin)
     (let [binding (:binding qin)]

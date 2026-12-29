@@ -774,7 +774,9 @@
   [^String tmp-path ^String final-path]
   (let [^Path src (.toPath (io/file tmp-path))
         ^Path dst (.toPath (io/file final-path))]
+    (phase/phase! :before-segment-activation final-path)
     (u/atomic-move-or-fallback! src dst {:replace-existing? true})
+    (phase/phase! :segment-activated final-path)
     (force-parent-directory! final-path)
     final-path))
 
