@@ -96,6 +96,9 @@ public record ColumnFilter(int position, String op, Object bound) {
                 ColumnFilter test = tests[j];
                 int slot = slots[j] = sources[test.position];
                 int capacity = input.kind(slot);
+                if (test.bound instanceof Double && capacity != DOUBLE)
+                    throw new IllegalArgumentException(
+                        "Double predicate requires a double column");
                 if (capacity <= 0) continue;
                 boolean reuse = ranges && j > 0 && slot == slots[j - 1];
                 masks[j] = test.dictionaryMask(
@@ -132,14 +135,13 @@ public record ColumnFilter(int position, String op, Object bound) {
                 int fail = 1 - pass;
                 boolean lt = test.op.equals("<") || test.op.equals(">=");
                 if (test.bound instanceof Double v) {
+                    double[] values = (double[]) block.vector(slot);
                     if (lt) {
                         for (int i = 0; i < n; i++)
-                            keep[i] &= block.doubleValue(slot, i) < v
-                                ? pass : fail;
+                            keep[i] &= values[i] < v ? pass : fail;
                     } else {
                         for (int i = 0; i < n; i++)
-                            keep[i] &= block.doubleValue(slot, i) > v
-                                ? pass : fail;
+                            keep[i] &= values[i] > v ? pass : fail;
                     }
                 } else {
                     long v = (long) test.bound;

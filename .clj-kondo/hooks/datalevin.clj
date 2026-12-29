@@ -63,8 +63,8 @@
                       ;; The macro releases the cursor even when the scan
                       ;; body only needs the transaction or the DBI.
                       (token '_) (api/list-node
-                                   [(token 'datalevin.lmdb/return-cursor)
-                                    (token 'dbi) (token 'cur)])]
+                                   [(token 'datalevin.scan/release-cursor)
+                                    (token 'dbi) (token 'rtx) (token 'cur)])]
                      body)}))
 
 (defn- node-sexpr

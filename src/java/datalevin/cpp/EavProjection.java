@@ -261,12 +261,17 @@ public final class EavProjection implements AutoCloseable {
      * Continue after the first complete row, using its numeric types as
      * hints. Native code verifies every tag. On a miss, advance() returns
      * the still-borrowed exceptional row before moving the cursor again.
-     * Return true only when the range is exhausted.
+     * Return true only when the range is exhausted. The native batch may
+     * have consumed the first entity outside the range, so reuse is invalid.
+     * @throws IllegalStateException if the projection is closed or exhausted
      */
     public boolean foldNumeric(int[] columns, Object[] row, boolean ids,
                                IFn consume, IFn check) {
         if (closed) throw new IllegalStateException("Projection is closed");
-        if (!canBatch() || exhausted || pending != -2) return false;
+        if (exhausted) {
+            throw new IllegalStateException("Projection is exhausted");
+        }
+        if (!canBatch() || pending != -2) return false;
         long doubles = 0;
         for (int j = 0; j < count; j++) {
             Object v = row[columns[j]];

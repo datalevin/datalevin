@@ -186,7 +186,7 @@
                   [?tag :tag/name ?tag-name]
 
                   ;; Exclude tags that ANY friend used before start-date
-                  (not-join [?tag-name]
+                  (not-join [?tag-name ?person-id ?start-date]
                             [?inner-start :person/id ?person-id]
                               [?k2 :knows/person1 ?inner-start]
                               [?k2 :knows/person2 ?any-friend]

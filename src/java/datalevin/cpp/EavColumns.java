@@ -166,6 +166,8 @@ public final class EavColumns implements ColumnInput {
                 HashMap<String, Integer> codes = writers[c].codes;
                 Integer id = codes.get(s);
                 if (id == null) {
+                    // Filter masks have exactly kind entries. Reject the
+                    // build before assigning an out-of-range code.
                     if (codes.size() >= kind) return false;
                     id = codes.size();
                     codes.put(s, id);

@@ -615,6 +615,23 @@
            :build-slots (zipmap (map :slot build) (range))
            :use-payload? (and probe (contains? live (:slot probe)))})))))
 
+(defn scalar-sum-inputs
+  "Lower a single ungrouped double accumulator to a sum or dot product.
+  Selection runs upstream. Any residual work needs the full row program."
+  [{:keys [groups steps flat]}]
+  (when (and (empty? groups)
+             (= 1 (count flat)))
+    (if (empty? steps)
+      flat
+      (let [{:keys [op slot expr]} (first steps)
+            [_ f a b] expr]
+        (when (and (= 1 (count steps))
+                   (= :compute op)
+                   (= slot (first flat))
+                   (= '* f)
+                   (= [:double :slot] (take 2 a) (take 2 b)))
+          [(nth a 2) (nth b 2)])))))
+
 (defn- hash-sink
   [columns types {:keys [key left build outputs]}]
   (when (and (= :tuple-input (:op left))

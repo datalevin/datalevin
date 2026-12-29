@@ -495,6 +495,15 @@ would let orders from other customers match too.
 Queries over external sources have a
 [separate explain report](query-source-spi.md#errors-caching-and-explanation).
 
+### Comparing native column kernels with the JVM
+
+Start a fresh JVM with `-Ddatalevin.disableNativeColumnKernels=true` to
+use the JVM fallbacks for bitmap membership and intersection. The switch
+takes effect when the kernel class loads. It leaves native storage and EAV
+projection enabled. Both modes use the same JVM range filters and sums.
+Omit the flag to use available native kernels. When comparing runs, use
+the same build and data, disable result caching and warm the columns first.
+
 ## Setting a deadline
 
 Add `:timeout` to the query to limit how long it can run, in milliseconds.

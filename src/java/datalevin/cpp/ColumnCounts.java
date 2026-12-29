@@ -100,14 +100,6 @@ public final class ColumnCounts {
         return true;
     }
 
-    /** A scalar count needs neither offsets nor a per-row group update. */
-    public static ColumnCounts count(ColumnInput part,
-            ColumnKernels.Reduction kernel, IFn check) {
-        var state = new ColumnCounts(part, -1, -1, -1, 1, 1);
-        state.matched = state.counts[0] = kernel.scan(part, null, check);
-        return state;
-    }
-
     public long matched() { return matched; }
 
     private static final class Total {

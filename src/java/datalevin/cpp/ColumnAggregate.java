@@ -21,6 +21,30 @@ public final class ColumnAggregate {
         void reduce(Batch batch, ColumnAggregate output);
     }
 
+    /** Sum selected rows in input order, continuing across block boundaries. */
+    public static Loop sum(int slot, int factor) {
+        return (batch, out) -> {
+            Block block = batch.block();
+            int[] rows = batch.rows();
+            int n = batch.size();
+            if (n == 0) return;
+            if (out.groups[0] == null) out.start(block, rows[0], 0);
+            double[] x = (double[]) block.vector(slot);
+            double total = out.totals[1];
+            if (factor < 0) {
+                for (int i = 0; i < n; i++) total += x[rows[i]];
+            } else {
+                double[] y = (double[]) block.vector(factor);
+                for (int i = 0; i < n; i++) {
+                    int j = rows[i];
+                    total += x[j] * y[j];
+                }
+            }
+            out.totals[0] += n;
+            out.totals[1] = total;
+        };
+    }
+
     private final GroupedAggregate output;
     private final ColumnLookupJoin lookup;
     private final Group[] groups;
