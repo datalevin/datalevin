@@ -10,6 +10,10 @@ public class Util {
 
     /** Look up an optional entry point in the loaded dtlvnative release. */
     static MethodHandle find(String name, Class<?> result, Class<?>... args) {
+        // Resolve once at class initialization. Keep storage calls enabled.
+        if (name.startsWith("dtlv_column_") &&
+            Boolean.getBoolean("datalevin.disableNativeColumnKernels"))
+            return null;
         try {
             return MethodHandles.publicLookup().findStatic(
                 DTLV.class, name, MethodType.methodType(result, args));

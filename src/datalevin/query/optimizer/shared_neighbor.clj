@@ -18,10 +18,11 @@
   (:import
    [datalevin.parser FindRel]))
 
-(defn- memory-fit? [^long entries]
-  ;; Limit the primitive maps to a fraction of the heap. The conventional
-  ;; path remains available for relations that need spillable collections.
-  (<= (* 48.0 entries) (/ (.maxMemory (Runtime/getRuntime)) 8.0)))
+(defn- memory-fit?
+  ;; Charge the primitive maps and any temporary bitmaps to the same limit.
+  ([entries] (memory-fit? entries 0))
+  ([^long entries ^long scratch]
+   (<= (+ (* 48.0 entries) scratch) (/ (.maxMemory (Runtime/getRuntime)) 8.0))))
 
 (defn- profitable? [^long edges ^long wedges]
   ;; One counter update per unordered witness replaces two materialized
@@ -141,3 +142,16 @@
                    :else :reduce)]
     (allowance/record! :shared-neighbor decision)
     (= :reduce decision)))
+
+(defn bitmap-width
+  "Return the word count when building one bitmap per person amortizes
+  across enough shared witnesses. The sparse path only visits actual pairs."
+  [^long edges ^long wedges ^long people ^long neighbors]
+  (let [words (quot (+ neighbors 63) 64)
+        pairs (quot (* people (dec people)) 2)]
+    ;; Charge two edge passes for the transpose and four counter updates
+    ;; plus one per cache line for every possible pair, including misses.
+    (when (and (<= 1 words 4096)
+               (< (+ (* 2.0 edges) (* pairs (+ 4.0 (/ words 8.0)))) wedges)
+               (memory-fit? (+ edges pairs) (* people (+ 32 (* 8 words)))))
+      words)))

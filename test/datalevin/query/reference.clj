@@ -324,6 +324,13 @@
              row (conjunction ctx [env] body)]
          (mapv #(value row %) args))))
 
+(defn contains-rule-call?
+  "Check a clause and its subclauses against the supplied rule names."
+  [names clause]
+  (some #(and (seq? %)
+              (contains? names (first %)))
+        (tree-seq sequential? seq clause)))
+
 (defn- fixpoint [{:keys [rules envs] :as ctx} where]
   (let [defs (group-by :op (map definition rules))
         ctx  (assoc ctx :definitions defs :inputs (rule-inputs defs)
@@ -332,9 +339,7 @@
             form (tree-seq sequential? seq body)
             :when (and (seq? form)
                        (#{'not 'not-join} (first form)))]
-      (when (some #(and (seq? %)
-                        (contains? defs (first %)))
-                  (tree-seq sequential? seq form))
+      (when (contains-rule-call? defs form)
         (invalid "Negated rule dependency" form)))
     ;; Calls discover input tuples. Each round reads only the previous
     ;; tables, including both calls in non-linear recursion.

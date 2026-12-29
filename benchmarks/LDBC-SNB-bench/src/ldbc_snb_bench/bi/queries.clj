@@ -2,6 +2,7 @@
   (:require
    [datalevin.core :as d]
    [datalevin.db :as db]
+   [datalevin.query.explain :as explain]
    [datalevin.query.plan :as plan]
    [ldbc-snb-bench.bi.dialogue :as dialogue])
   (:import
@@ -24,9 +25,9 @@
     (if *metrics*
       (let [trace (volatile! {})
             start (System/nanoTime)
-            rows  (binding [plan/*explain* trace
+            rows  (binding [explain/*explain* trace
                             plan/*start-time* start
-                            plan/*intermediate-counts?* true]
+                            explain/*intermediate-counts?* true]
                     (apply d/q query db inputs))]
         (vswap! *metrics* conj
                 (select-keys @trace [:planning-time :prepare-time

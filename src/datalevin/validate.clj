@@ -1464,16 +1464,18 @@
 
 (defn- resolve-attr-pred
   [pred resolve-udf]
-  (let [callable (if (attr-pred-udf-ref? pred)
-                   (if resolve-udf
-                     (resolve-udf pred)
-                     (raise "Attribute predicate UDF " pred
-                              " requires a UDF resolver"
-                              {:error     :schema/validation
-                               :key       :db.attr/preds
-                               :predicate pred}))
-                   (let [resolved (requiring-resolve pred)]
-                     (if (var? resolved) @resolved resolved)))]
+  (if (attr-pred-udf-ref? pred)
+    (if resolve-udf
+      (resolve-udf pred)
+      (raise "Attribute predicate UDF " pred " requires a UDF resolver"
+             {:error     :schema/validation
+              :key       :db.attr/preds
+              :predicate pred}))
+    (requiring-resolve pred)))
+
+(defn- attr-pred-callable [pred binding]
+  ;; Cache the Var, but read its current binding after earlier checks run.
+  (let [callable (if (var? binding) @binding binding)]
     (when-not (ifn? callable)
       (raise "Attribute predicate " pred " does not resolve to a callable value"
                {:error     :schema/validation
@@ -1490,14 +1492,14 @@
     (fn [e v]
       (let [generation (when registry (udf/generation registry))
             cached     @resolved
-            callable
+            binding
             (if (and cached
                      (= generation (:generation cached)))
-              (:callable cached)
+              (:binding cached)
               (let [f (resolve-attr-pred pred resolve-udf)]
-                (vreset! resolved {:generation generation :callable f})
+                (vreset! resolved {:generation generation :binding f})
                 f))
-            pred-return (callable v)]
+            pred-return ((attr-pred-callable pred binding) v)]
         (when-not (true? pred-return)
           (raise "Entity " e " attribute " a " value " v
                  " failed pred " pred

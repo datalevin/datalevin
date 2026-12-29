@@ -213,18 +213,7 @@
                                        (not ((variables before) k)))))
                      inputs)
         source (walk/postwalk-replace plug (distinct (:where query)))
-        needs  (dependencies (variables (:in query)) source rules)
-        counts (frequencies (tree-seq coll? seq after))
-        used   (variables [(:find query) (:with query) (:in query)])
-        unused (fn [v] (and (shape/binding-var? v)
-                            (= 1 (counts v))
-                            (not (used v))))
-        canon  (fn [x]
-                 (cond
-                   (and (symbol? x)
-                        (.startsWith (name x) "?placeholder__")) '_
-                   (unused x) '_
-                   :else x))]
+        needs  (dependencies (variables (:in query)) source rules)]
     (same-clauses :input (map #(keyed needs %) source)
                   (map #(keyed needs %) before))
     (prepared-clauses schema schedule)
@@ -238,9 +227,22 @@
                 (and (rules (first clause))
                      (= 'or-join (first form)))
                 (do (check-union rules clause form) [form])
-                :else (inline-call rules clause))))]
+                :else (inline-call rules clause))))
+          ;; A private variable can become a wildcard in an inlined rule.
+          forms  (mapcat expand (range) after)
+          counts (frequencies (tree-seq coll? seq forms))
+          used   (variables [(:find query) (:with query) (:in query)])
+          unused (fn [v] (and (shape/binding-var? v)
+                              (= 1 (counts v))
+                              (not (used v))))
+          canon  (fn [x]
+                   (cond
+                     (and (symbol? x)
+                          (.startsWith (name x) "?placeholder__")) '_
+                     (unused x) '_
+                     :else x))]
       (same-clauses :rewrite
-                    (walk/postwalk canon (mapcat expand (range) after))
+                    (walk/postwalk canon forms)
                     (walk/postwalk canon (concat consumed where))))))
 
 (defn- component-steps [components]

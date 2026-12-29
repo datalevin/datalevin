@@ -15,6 +15,7 @@
    [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
+   [datalevin.cpp ColumnKernels]
    [org.eclipse.collections.api.tuple.primitive LongLongPair]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap
@@ -90,6 +91,35 @@
                   (recur (inc j)))))))))
     counts))
 
+(defn- bitmap-counts
+  ^LongLongHashMap [^LongObjectHashMap by-neighbor ^long people ^long words]
+  ;; Assign the same bit to a neighbor in every row. The existing sets
+  ;; already deduplicate edges, and the original IDs need not be dense.
+  (let [^objects rows (make-array Long/TYPE (int people) (int words))
+        groups        (.iterator (.values by-neighbor))
+        counts        (LongLongHashMap.)]
+    (loop [bit 0]
+      (when (.hasNext groups)
+        (timeout/check-every! bit (parallel/check!))
+        (let [^IntHashSet group (.next groups)
+              members           (.toArray group)
+              word              (unsigned-bit-shift-right bit 6)
+              mask              (bit-shift-left 1 bit)]
+          (dotimes [i (alength members)]
+            (let [^longs row (aget rows (aget members i))]
+              (aset row word (bit-or (aget row word) mask)))))
+        (recur (inc bit))))
+    (dotimes [a people]
+      (parallel/check!)
+      (let [^longs row (aget rows a)]
+        (loop [b (inc a)]
+          (when (< b people)
+            (timeout/check-every! b timeout/short-mask (parallel/check!))
+            (let [n (ColumnKernels/intersectionCount row (aget rows b))]
+              (when (pos? n) (.put counts (pair-key a b) n)))
+            (recur (inc b))))))
+    counts))
+
 (defn- directed-rows
   [^LongLongHashMap counts ^LongArrayList ids ^LongHashSet direct]
   (mapcat
@@ -119,11 +149,16 @@
                             0 (.values by-neighbor)))
               pair-cap (min wedges (pairs (.size ids)))]
           (when (neighbor/count-pairs? edge-count wedges pair-cap)
-            (let [counts (pair-counts by-neighbor)]
+            (let [words  (neighbor/bitmap-width edge-count wedges (.size ids)
+                                                (.size by-neighbor))
+                  counts (if words
+                           (bitmap-counts by-neighbor (.size ids) words)
+                           (pair-counts by-neighbor))]
               (assoc context :rels [] :late-clauses []
                      :fused-aggregation
                      {:input-tuples (* 2 wedges)
                       :rows (directed-rows counts ids direct)}
                      :fused-aggregation-plan
                      (assoc summary :people (.size ids) :wedges wedges
+                            :method (if words :bitmap :wedges)
                             :pair-count (.size counts))))))))))

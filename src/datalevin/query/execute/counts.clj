@@ -157,7 +157,9 @@
   (columns/with-input
     (.-column-pool store) store lmdb attrs false
     (fn [parts slots n snapshot]
-      (when (and (view/current? stamp lmdb)
+      ;; Even a scalar count needs one accumulator per partition.
+      (when (and (<= 1 (count parts) (long *max-entries*))
+                 (view/current? stamp lmdb)
                  (cols/broad-scan? n (:estimated-input summary)))
         (when-let [{:keys [first-key second-key distinct filters report
                            native-reduction]}

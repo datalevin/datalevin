@@ -355,7 +355,7 @@
                            [:query-result deps :exact-window-v1
                             qresolve/*resolver-mode* parsed-q' udf-token
                             (mapv cache-input-token inputs)])]
-           (if-let [cached (cache/cache-get store k)]
+           (if-some [cached (cache/cache-get store k)]
              cached
              (let [res (run parsed-q inputs execute)]
                (cache/cache-result store token k res))))

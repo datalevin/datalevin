@@ -342,4 +342,8 @@
           [9223372036854775808N] {:answer #{[3]}}]
          ["409/predicates" '[:find ?e :where [?e :n ?v]
                              [(> ?v 2N)] [(in ?v [1 5 6])]]
-          [] {:answer #{[2]}}]]))))
+          [] {:answer #{[2]}}]])
+      (examples
+        {:open {:db/valueType :db.type/boolean}} [{:open false}]
+        [["cache/false" '[:find ?v . :where [1 :open ?v]]
+          [] {:answer false}]]))))

@@ -211,11 +211,16 @@
                           '[[[?x ?y] (path ?x ?y)]
                             [[?x] (path ?x _)]
                             [[?y] (path 1 ?y)]
-                            [[?x] (linked ?x)]])]
-    (example {:edge (attr :db.type/ref true)}
-             {:find find :in '[$ %] :where [call]}
-             [['[(path ?x ?y) [?x :edge ?y]] recursive
-               '[(linked ?x) (path ?x _)]]])))
+                            [[?x] (linked ?x)]])
+            filtered? gen/boolean]
+    ;; Keep single calls and also exercise clause permutations around them.
+    (let [v     (first find)
+          where (cond-> [call]
+                  filtered? (conj [(list 'not= v 2)] [(list '<= v 5)]))]
+      (example {:edge (attr :db.type/ref true)}
+               {:find find :in '[$ %] :where where}
+               [['[(path ?x ?y) [?x :edge ?y]] recursive
+                 '[(linked ?x) (path ?x _)]]]))))
 
 (def aggregates
   (gen/let [group? gen/boolean
