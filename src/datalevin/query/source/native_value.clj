@@ -12,7 +12,7 @@
   (:require
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
-   [datalevin.query.source.value :refer [fail!]]
+   [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.timeout :as timeout]
    [datalevin.util :refer [saturating-add]]
    [taoensso.nippy :as nippy]
@@ -402,20 +402,9 @@
 
 (defn- scalar-header
   [^long header]
-  (case header
-    (-64 -63 -8) :long
-    -15          :bigint
-    -14          :bigdec
-    -11          :float
-    -10          :double
-    -9           :instant
-    -7           :uuid
-    -6           :string
-    -5           :keyword
-    -4           :symbol
-    -3           :boolean
-    -2           :bytes
-    (fail! :query-source/unsupported :native-value)))
+  ;; Storage also recognizes :int, which has no query-source scalar type.
+  (or (value/scalar-types (bits/header->type-or-nil header))
+      (fail! :query-source/unsupported :native-value)))
 
 (defn- inline-tuple!
   [^ByteBuffer buffer elements]

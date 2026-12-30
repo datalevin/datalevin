@@ -24,10 +24,12 @@
    [datalevin.query.optimizer.bound-patterns
     :refer [resolved-bound-entity resolved-bound-value]]
    [datalevin.query.optimizer.estimates
-    :refer [access-variable-domain-estimates capped-tuple-count-sum
-            count-only-output-cap estimate-link-cost estimate-round
+    :refer [access-source-cost access-variable-domain-estimates
+            capped-tuple-count-sum count-only-output-cap
+            estimate-link-cost estimate-round
             estimate-row-evaluation-cost materialized-output-cost
-            over-count-cap relation-size scaled-row-estimate]]
+            over-count-cap relation-size remaining-access-source-cost
+            scaled-row-estimate]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [adjusted-scan-ratio]]
    [datalevin.query.optimizer.requirements :as req]
@@ -418,12 +420,49 @@
       :else
       (min (long (.size tuples)) (over-count-cap cap)))))
 
+(defn- sample-result
+  ([] (sample-result (FastList.) nil 0 0.0 []))
+  ([^List sample batch output cost stages]
+   {:sample        sample
+    :sample-batch  batch
+    :sample-rows   (long (.size sample))
+    :sample-output output
+    :sample-cost   cost
+    :stages        stages}))
+
+(defn- projected-join-stage
+  [{:keys [clause-idx attr]} input output cost sampling]
+  {:clause-idx       clause-idx
+   :attr             attr
+   :operation        :indexed-join
+   :input            input
+   :output           output
+   :projected-output output
+   :projected-cost   cost
+   :sampling         sampling})
+
+(defn- reject-sample
+  "A nil sample means preflight. Its projected spend belongs only in the
+  diagnostic. After opening the cursor, retain the rows and charge actual work
+  but discard the batch so execution cannot resume from a rejected sample."
+  [sample stages budget spent projection]
+  (let [abort (into {:reason :sample-work-budget :budget budget :cost spent}
+                    (select-keys projection [:clause-idx :attr
+                                             :projected-cost
+                                             :projected-output]))]
+    (if (nil? sample)
+      (assoc (sample-result)
+             :stages stages
+             :aborted? true
+             :abort (assoc abort :phase :access-propagation-preflight))
+      (assoc (sample-result sample nil 0 spent stages)
+             :aborted? true :abort abort))))
+
 (defn- terminal-access-count-sample
   [db parsed-q context step planned-joins joins join access-var sample
-   sample-batch sample-rows stages spent budget]
-  (let [sample-rows (long sample-rows)
-        spent       (double spent)
-        budget      (double budget)]
+   sample-batch stages spent budget]
+  (let [spent  (double spent)
+        budget (double budget)]
     (when (terminal-access-join-countable?
             parsed-q context step planned-joins (next joins) join)
       (let [[context stages]
@@ -458,20 +497,16 @@
                     sample-output
                     (estimate-round (* (double output)
                                        (double other-output)))]
-                {:sample        sample
-                 :sample-batch  sample-batch
-                 :sample-rows   sample-rows
-                 :sample-output sample-output
-                 :sample-cost   total-cost
-                 :stages
-                 (conj stages
-                       {:clause-idx (:clause-idx join)
-                        :attr       (:attr join)
-                        :operation  :indexed-join
-                        :input      before
-                        :output     output
-                        :cost       count-cost
-                        :sampling   :counted})}))))))))
+                (sample-result
+                  sample sample-batch sample-output total-cost
+                  (conj stages
+                        {:clause-idx (:clause-idx join)
+                         :attr       (:attr join)
+                         :operation  :indexed-join
+                         :input      before
+                         :output     output
+                         :cost       count-cost
+                         :sampling   :counted}))))))))))
 
 (defn- preflight-access-join-output
   ^long [^long input-size domains
@@ -486,11 +521,9 @@
                         (/ (double rows) value-domain)
                         1.0)
         ratio         (cond
-                        (and entity-bound?
-                             value-bound?) entity-ratio
-                        entity-bound?                    entity-ratio
-                        value-bound?                     value-ratio
-                        :else                            1.0)]
+                        entity-bound? entity-ratio
+                        value-bound?  value-ratio
+                        :else         1.0)]
     (scaled-row-estimate input-size ratio)))
 
 (defn- access-sample-preflight
@@ -506,52 +539,31 @@
         range-rows  (long range-rows)
         domains     (access-variable-domain-estimates
                       step join-candidates range-rows)
-        source-cost (+ (double (or (:startup estimate) 0.0))
-                       (* (double sample-size)
-                          (double (or (:per-row estimate) 0.0))))]
+        source-cost (access-source-cost estimate sample-size)]
     (if (> source-cost budget)
-      {:aborted? true
-       :stages []
-       :abort {:reason :sample-work-budget
-               :phase :access-propagation-preflight
-               :budget budget
-               :cost 0.0
-               :projected-cost source-cost
-               :projected-output sample-size}}
+      (reject-sample nil [] budget 0.0
+                     {:projected-cost source-cost
+                      :projected-output sample-size})
       (loop [input-size   sample-size
              output-width (count (:cols step))
              spent        source-cost
              joins        joins
              stages       []]
-        (if-let [{:keys [clause-idx attr produces-cols] :as join}
-                 (first joins)]
+        (if-let [join (first joins)]
           (let [output-size  (preflight-access-join-output
                                input-size domains join)
-                output-width (+ output-width (count produces-cols))
+                output-width (+ output-width (count (:produces-cols join)))
                 projected-cost
                 (estimated-access-sample-stage-cost
                   input-size output-size output-width)
-                stage        {:clause-idx clause-idx
-                              :attr attr
-                              :operation :indexed-join
-                              :input input-size
-                              :output output-size
-                              :projected-output output-size
-                              :projected-cost projected-cost
-                              :sampling :preflight}]
-            (if (> (+ spent projected-cost) budget)
-              {:aborted? true
-               :stages (conj stages stage)
-               :abort {:reason :sample-work-budget
-                       :phase :access-propagation-preflight
-                       :clause-idx clause-idx
-                       :attr attr
-                       :budget budget
-                       :cost spent
-                       :projected-cost projected-cost
-                       :projected-output output-size}}
-              (recur output-size output-width (+ spent projected-cost)
-                     (next joins) (conj stages stage))))
+                stage        (projected-join-stage
+                               join input-size output-size projected-cost
+                               :preflight)
+                stages       (conj stages stage)
+                total        (+ spent projected-cost)]
+            (if (> total budget)
+              (reject-sample nil stages budget spent stage)
+              (recur output-size output-width total (next joins) stages)))
           {:aborted? false :stages stages :cost spent})))))
 
 (defn- sample-access-joins
@@ -569,10 +581,7 @@
                            (qresolve/resolve-ins inputs)
                            (update :rels qresolve/collapse-rels initial))
           access-var   (first (:cols step))
-          sample-rows  (long (.size sample))
-          source-cost  (+ (double (or (:startup estimate) 0.0))
-                          (* (double sample-rows)
-                             (double (or (:per-row estimate) 0.0))))
+          source-cost  (access-source-cost estimate (.size sample))
           bounded?     (and (number? sample-cost-budget)
                             (Double/isFinite
                               (double sample-cost-budget)))
@@ -588,27 +597,15 @@
           (cond
             (and bounded?
                  (> spent budget))
-            {:sample        sample
-             :sample-batch  nil
-             :sample-rows   sample-rows
-             :sample-output 0
-             :sample-cost   spent
-             :stages        stages
-             :aborted?      true
-             :abort         {:reason :sample-work-budget
-                             :budget budget
-                             :cost spent}}
+            (reject-sample sample stages budget spent nil)
 
             (or (zero? before) (empty? joins))
             (let [[context stages]
                   (sample-access-residuals
                     parsed-q context step planned-joins stages)]
-              {:sample        sample
-               :sample-batch  sample-batch
-               :sample-rows   sample-rows
-               :sample-output (sampled-access-output parsed-q (:rels context))
-               :sample-cost   spent
-               :stages        stages})
+              (sample-result sample sample-batch
+                             (sampled-access-output parsed-q (:rels context))
+                             spent stages))
 
             :else
             (let [{:keys [clause-idx attr produces-cols] :as join}
@@ -632,30 +629,11 @@
                 (or
                   (terminal-access-count-sample
                     db parsed-q context step planned-joins joins join access-var
-                    sample sample-batch sample-rows stages spent budget)
-                  {:sample        sample
-                   :sample-batch  nil
-                   :sample-rows   sample-rows
-                   :sample-output 0
-                   :sample-cost   spent
-                   :stages
-                   (conj stages
-                         {:clause-idx clause-idx
-                          :attr       attr
-                          :operation  :indexed-join
-                          :input      before
-                          :output     projected
-                          :projected-output projected
-                          :projected-cost projected-cost
-                          :sampling   :aborted})
-                   :aborted?      true
-                   :abort         {:reason :sample-work-budget
-                                   :clause-idx clause-idx
-                                   :attr attr
-                                   :budget budget
-                                   :cost spent
-                                   :projected-cost projected-cost
-                                   :projected-output projected}})
+                    sample sample-batch stages spent budget)
+                  (let [stage (projected-join-stage
+                                join before projected projected-cost :aborted)]
+                    (reject-sample sample (conj stages stage) budget spent
+                                   stage)))
                 (let [pattern  (shape/pattern-form (nth (:qorig-where parsed-q)
                                                         clause-idx))
                       new-rel  (qresolve/lookup-pattern
@@ -683,12 +661,7 @@
                                 :output     after
                                 :cost       actual-cost})
                          (+ spent actual-cost)))))))))
-    {:sample        (FastList.)
-     :sample-batch  nil
-     :sample-rows   0
-     :sample-output 0
-     :sample-cost   0.0
-     :stages        []}))
+    (sample-result)))
 
 (defn- adjusted-access-yield
   ^double [^long sample-rows ^long sample-output]
@@ -740,11 +713,7 @@
 
 (defn- adjusted-access-cost
   [estimate scan-rows input-rows stages]
-  (let [base-cost (if (pos? (long scan-rows))
-                    (+ (double (:startup estimate))
-                       (* (double scan-rows)
-                          (double (:per-row estimate))))
-                    0.0)]
+  (let [base-cost (remaining-access-source-cost estimate scan-rows)]
     (first
       (reduce
         (fn [[cost input-size] {:keys [operation input output]}]
@@ -769,28 +738,14 @@
                       (max 0.0 (double sample-cost-budget)) estimate
                       range-rows))]
     (cond
-      (:aborted? preflight)
-      {:sample        (FastList.)
-       :sample-batch  nil
-       :sample-rows   0
-       :sample-output 0
-       :sample-cost   0.0
-       :stages        (:stages preflight)
-       :aborted?      true
-       :abort         (:abort preflight)}
+      (:aborted? preflight) preflight
 
       sample?
       (sample-access-joins
         db parsed-q inputs step (:joins plan) sample-size
         sample-cost-budget estimate)
 
-      :else
-      {:sample        (FastList.)
-       :sample-batch  nil
-       :sample-rows   0
-       :sample-output 0
-       :sample-cost   0.0
-       :stages        []})))
+      :else (sample-result))))
 
 (defn- access-remaining-budget
   [sample-rows candidate-budget range-rows point-scan-rows scan-rows reusable?]

@@ -563,31 +563,6 @@
                 observer flags-observer)
               (recur end))))))))
 
-(defn add-only-datom-batch?
-  ^Boolean [^java.util.List txs]
-  (if (instance? RowRegions txs)
-    ;; Region lookup is logarithmic. Traverse its owned lists sequentially.
-    (let [iterator (.iterator txs)]
-      (loop [saw-datom? false]
-        (if (.hasNext iterator)
-          (let [tx (.next iterator)]
-            (if (instance? DatomKVTxData tx)
-              (if (.-added? ^DatomKVTxData tx)
-                (recur true)
-                false)
-              (recur saw-datom?)))
-          saw-datom?)))
-    (loop [i          0
-           saw-datom? false]
-      (if (< i (.size txs))
-        (let [tx (.get txs i)]
-          (if (instance? DatomKVTxData tx)
-            (if (.-added? ^DatomKVTxData tx)
-              (recur (unchecked-inc i) true)
-              false)
-            (recur (unchecked-inc i) saw-datom?)))
-        saw-datom?))))
-
 (defn transact1*
   [txs ^DBI dbi txn kt vt]
   (doseq [row txs]

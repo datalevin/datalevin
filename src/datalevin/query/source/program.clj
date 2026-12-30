@@ -1790,11 +1790,6 @@
                                         parser/parse-where where))
                :rules [])))))
 
-(def ^:private semijoin-key
-  "Key values a pre-aggregation driver found for the query it runs: only
-  rows with these values can join the rest of the original query."
-  :datalevin.query.source/semijoin-values)
-
 (defn- prepare-query!
   [runtime query options explain-options check!]
   (rt/retain! runtime (rt/charge-metadata! runtime options :context))
@@ -1961,15 +1956,15 @@
   [runtime {:keys [input compilation diagnostics] :as captured}
    {:keys [explain-options reduction] :as mode}]
   (let [runtime  (assoc runtime :diagnostics diagnostics)
+        values   (rt/semijoin-key runtime)
         execute? (or (nil? explain-options) (:run? explain-options))]
     (binding [rt/*runtime* runtime]
       (if-let [delegation
                (relational/plan!
                  runtime compilation
                  (cond-> input
-                   reduction              (assoc :reduce? true)
-                   (semijoin-key runtime) (assoc semijoin-key
-                                                 (semijoin-key runtime))))]
+                   reduction (assoc :reduce? true)
+                   values    (assoc rt/semijoin-key values)))]
         (run-delegated! runtime delegation mode)
         (with-program-views runtime compilation
           #(execute-placed! runtime captured mode % execute?))))))

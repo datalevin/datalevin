@@ -37,14 +37,6 @@
    [java.util UUID]
    [java.util.concurrent ConcurrentHashMap]))
 
-(defn- raw-header-type
-  "Like `b/header->type`, but returns nil for unrecognized headers so the
-   kv-info decoder can fall back to `:data`."
-  [header]
-  (try
-    (b/header->type header)
-    (catch Exception _ nil)))
-
 (defn- decode-kv-info-buffer
   [^ByteBuffer bf fallback-type]
   (try
@@ -70,7 +62,7 @@
                           (= :dbis (nth k 0)))]
         (when-not dbi-key?
           (try
-            [k (decode-kv-info-buffer vb (raw-header-type val-type))]
+            [k (decode-kv-info-buffer vb (b/header->type-or-nil val-type))]
             (catch Exception e
               (raise "Fail to decode kv-info entry"
                        e

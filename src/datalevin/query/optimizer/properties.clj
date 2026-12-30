@@ -21,7 +21,8 @@
    [datalevin.query.optimizer.estimates
     :refer [conventional-access-cost estimate-hash-join-cost
             estimate-link-cost estimate-round estimated-fragment-join-cost
-            estimated-plan-size top-k-enforcer-cost]]
+            estimated-plan-size remaining-access-source-cost
+            top-k-enforcer-cost]]
    [datalevin.query.optimizer.memo :as memo]
    [datalevin.query.optimizer.plan-cost
     :refer [estimated-late-cost estimated-plan-cost]]
@@ -312,13 +313,7 @@
                 (:point-scan-rows estimate)
                 source-size)
             (qaccess/estimate-scan-rows estimate)))
-        source-cost
-        (double
-          (if (pos? source-scan-rows)
-            (+ (double (or (:startup estimate) 0.0))
-               (* (double source-scan-rows)
-                  (double (or (:per-row estimate) 0.0))))
-            0.0))
+        source-cost (remaining-access-source-cost estimate source-scan-rows)
         source
         (qplan/->PlanAlternative
           :access-fragment source-key properties

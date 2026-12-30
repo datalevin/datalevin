@@ -36,6 +36,15 @@
   [attrs1 attrs2]
   (u/intersection (set (keys attrs1)) (set (keys attrs2))))
 
+(defn shared-key?
+  "Return true as soon as a key occurs in both attribute maps."
+  [attrs1 attrs2]
+  (if (> (count attrs1) (count attrs2))
+    (recur attrs2 attrs1)
+    (reduce-kv (fn [_ k _]
+                 (if (contains? attrs2 k) (reduced true) false))
+               false attrs1)))
+
 (defn placeholder-sym
   [sym]
   (let [raw  (str sym)

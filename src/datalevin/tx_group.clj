@@ -26,7 +26,32 @@
   (current-requests [this])
   (initial-request [this]))
 
-(declare execute)
+(defn- invoke-body
+  [op context]
+  (try
+    (op context)
+    (catch Throwable t
+      (throw (ex-info "Grouped transaction body failed"
+                      (assoc (ex-data t) ::body-failure true) t)))))
+
+(defn- execute-from
+  [^FastList requests context collect start ^FastList results]
+  (loop [idx (long start)]
+    (if (< idx (.size requests))
+      (let [^Request request (.get requests (int idx))
+            next-idx         (inc idx)]
+        (.add results (invoke-body (.-op request) context))
+        ;; A follower arriving during the last body can share this commit.
+        (when (= next-idx (.size requests)) (collect false))
+        (recur next-idx))
+      (.toArray results))))
+
+(defn execute
+  "Evaluate a group's requests against a private writing context. Only body
+  failures allow isolation after abort. Never replay commit or flush errors."
+  ([requests context] (execute requests context identity))
+  ([^FastList requests context collect]
+   (execute-from requests context collect 0 (FastList. (.size requests)))))
 
 (deftype Execution [^FastList batch observer collect sealed?]
   IExecution
@@ -78,32 +103,12 @@
     (try
       (if batch
         (execute batch ctx #(collect! this %))
-        (let [value (try (op ctx)
-                         (catch Throwable t
-                           (throw (ex-info "Grouped transaction body failed"
-                                           (assoc (ex-data t) ::body-failure
-                                                  true)
-                                           t))))]
-          ;; Preserve collect-during-execution: a follower may join while the
-          ;; first body runs. Only then materialize the normal batch objects.
+        (let [value (invoke-body op ctx)]
+          ;; Defer the batch and its collector until a follower arrives.
           (collect! this false)
           (if batch
-            (let [results (FastList. (.size batch))]
-              (.add results value)
-              (loop [idx 1]
-                (if (< idx (.size batch))
-                  (let [^Request request (.get batch idx)]
-                    (.add results
-                          (try ((.-op request) ctx)
-                               (catch Throwable t
-                                 (throw
-                                   (ex-info "Grouped transaction body failed"
-                                            (assoc (ex-data t) ::body-failure
-                                                   true)
-                                            t)))))
-                    (when (= (inc idx) (.size batch)) (collect! this false))
-                    (recur (inc idx)))
-                  (.toArray results))))
+            (execute-from batch ctx #(collect! this %) 1
+                          (doto (FastList. (.size batch)) (.add value)))
             (inl/array value))))
       (finally (set! sealed? true)))))
 
@@ -128,27 +133,6 @@
   (Group. (ReentrantLock. true) (ConcurrentLinkedQueue.) (max 1 (long limit))
           (AtomicBoolean. false)))
 
-(defn execute
-  "Evaluate a group's requests against a private writing context. Tag only
-  body failures as retryable: commit/flush failures must never retry the group."
-  ([requests context] (execute requests context identity))
-  ([^FastList requests context collect]
-   (let [results (FastList. (.size requests))]
-     (loop [idx 0]
-       (if (< idx (.size requests))
-         (let [^Request request (.get requests idx)]
-           (.add results
-                 (try ((.-op request) context)
-                      (catch Throwable t
-                        (throw (ex-info "Grouped transaction body failed"
-                                        (assoc (ex-data t) ::body-failure true)
-                                        t)))))
-           ;; Requests arriving while this writer was working can share its
-           ;; commit. An empty queue or the batch limit ends collection.
-           (when (= (inc idx) (.size requests)) (collect false))
-           (recur (inc idx)))
-         (.toArray results))))))
-
 (defn- complete!
   [^FastList requests results error]
   (let [confirmation (when (instance? Committed results)
@@ -167,6 +151,24 @@
     (dotimes [idx (.size requests)]
       (let [^Request request (.get requests idx)]
         (when-let [ready (.-ready request)] (.release ^Semaphore ready))))))
+
+(declare run!)
+
+(defn- isolate-failure!
+  [run-transaction ^FastList requests t]
+  (let [body? (::body-failure (ex-data t))]
+    (if (and body?
+             requests
+             (> (.size requests) 1))
+      ;; The containing transaction has aborted. Retry each request alone
+      ;; without collecting new arrivals into the isolated transactions.
+      (dotimes [idx (.size requests)]
+        (run! run-transaction (doto (FastList. 1) (.add (.get requests idx)))
+              nil))
+      (let [error (if body? (ex-cause t) t)]
+        (if requests
+          (complete! requests nil error)
+          (throw error))))))
 
 (defn- run!
   [run-transaction ^FastList requests group]
@@ -191,17 +193,7 @@
           execute  (Execution. requests observer collect sealed?)]
       (complete! requests (run-transaction execute) nil))
     (catch Throwable t
-      (if (::body-failure (ex-data t))
-        (if (= 1 (.size requests))
-          (complete! requests nil (ex-cause t))
-          ;; The outer transaction has aborted. Isolate an invalid request so
-          ;; it cannot fail unrelated callers. User update functions already
-          ;; have the same side-effect-free requirement as map-resize retries.
-          (dotimes [idx (.size requests)]
-            (run! run-transaction (doto (FastList. 1)
-                                    (.add (.get requests idx)))
-                  nil)))
-        (complete! requests nil t)))))
+      (isolate-failure! run-transaction requests t))))
 
 (defn- handoff!
   [^Group group]
@@ -227,41 +219,31 @@
     (when successor (.release ^Semaphore (.-ready ^Request successor)))))
 
 (defn- lead!
-  [^Group group run-transaction result initial]
+  [^Group group run-transaction result]
   (let [^ConcurrentLinkedQueue queue (.-queue group)
         ^ReentrantLock lock          (.-lock group)
-        completed                    (FastList.)]
+        completed                    (volatile! nil)]
     (.lock lock)
     (try
-      ;; A reserved leader must not execute a request already completed by
-      ;; another collected turn; it still owes leadership handoff.
-      (when-not @result
-        (when initial
-          (let [requests (doto (FastList. 1) (.add initial))]
-            (.add completed requests)
-            (run! run-transaction requests group)))
-        (loop []
+      ;; Another leader may already have completed this request. We still
+      ;; owe leadership handoff even when there is nothing left to run.
+      (while (not @result)
+        (let [requests (doto (FastList.) (.add (.poll queue)))]
+          (vreset! completed requests)
+          (run! run-transaction requests group)
+          ;; An enqueue/CAS race can elect a leader behind an older request.
+          ;; Publish each finished prefix outside the lock while retaining
+          ;; leadership until this caller's own request has completed.
           (when-not @result
-            (let [requests (doto (FastList.) (.add (.poll queue)))]
-              (.add completed requests)
-              (run! run-transaction requests group)
-              ;; An enqueue/CAS race can elect a leader behind an older
-              ;; request. Publish each finished prefix before this leader
-              ;; prepares another group to reach its own request. Retain
-              ;; leadership across the unlock, but never readiness waiters.
-              (when-not @result
-                (.unlock lock)
-                (try
-                  (notify-ready! requests)
-                  (finally
-                    (.clear completed)
-                    (.lock lock))))
-              (recur)))))
+            (.unlock lock)
+            (try
+              (notify-ready! requests)
+              (finally
+                (vreset! completed nil)
+                (.lock lock))))))
       (finally
         (try (release-leadership! group)
-             (finally
-               (dotimes [idx (.size completed)]
-                 (notify-ready! (.get completed idx)))))))))
+             (finally (notify-ready! @completed)))))))
 
 (defn- collect-idle-batch!
   [^Group group ^long delay-nanos]
@@ -297,33 +279,18 @@
     (await-commit (aget ^objects values 0))))
 
 (defn- lead-single!
-  [^Group group run-transaction op before-execute!]
-  ;; Run caller-side preparation before taking the group lock. A two-phase
-  ;; caller has already published its token; this produces its payload.
-  (when before-execute! (before-execute!))
+  [^Group group run-transaction op]
   (let [execution           (SingleExecution. op group nil nil nil false)
         ^ReentrantLock lock (.-lock group)]
     (.lock lock)
     (let [result
           (try
-            (try
-              (let [result (run-transaction execution)]
-                (when-let [batch (current-requests execution)]
-                  (complete! batch result nil))
-                result)
-              (catch Throwable t
-                (if-let [^FastList batch (current-requests execution)]
-                  (do
-                    (if (::body-failure (ex-data t))
-                      (if (= 1 (.size batch))
-                        (complete! batch nil (ex-cause t))
-                        (dotimes [idx (.size batch)]
-                          (run! run-transaction
-                                (doto (FastList. 1) (.add (.get batch idx)))
-                                nil)))
-                      (complete! batch nil t))
-                    nil)
-                  (throw (if (::body-failure (ex-data t)) (ex-cause t) t)))))
+            (let [result (run-transaction execution)]
+              (when-let [batch (current-requests execution)]
+                (complete! batch result nil))
+              result)
+            (catch Throwable t
+              (isolate-failure! run-transaction (current-requests execution) t))
             (finally
               (try (release-leadership! group)
                    (finally
@@ -333,85 +300,59 @@
         (single-result! result)))))
 
 (defn- submit-queued!
-  ([^Group group run-transaction op leader? delay-nanos]
-   (submit-queued! group run-transaction op leader? delay-nanos nil))
-  ([^Group group run-transaction op leader? delay-nanos before-execute!]
-   (let [result  (volatile! nil)
-         ready   (Semaphore. 0)
-         request (Request. op result ready (volatile! false))]
-     (.add ^ConcurrentLinkedQueue (.-queue group) request)
-     ;; The token is visible before caller-side preparation runs, so a foreign
-     ;; leader can collect it and wait for the payload while this caller
-     ;; encodes.
-     (when before-execute! (before-execute!))
-     (if (or leader? (.compareAndSet ^AtomicBoolean (.-active group) false
-                                     true))
-       (do
-         (when (pos? (long delay-nanos))
-           (collect-idle-batch! group (long delay-nanos)))
-         (lead! group run-transaction result nil))
-       (do
-         ;; Like ReentrantLock.lock, waiting does not cancel an enqueued write
-         ;; on interruption, and preserves the caller's interrupted status.
-         (.acquireUninterruptibly ready)
-         ;; A reserved leader still owes leadership handoff after waking.
-         (when @(.-leadership request)
-           (lead! group run-transaction result nil))))
-     (result! result))))
-
-(defn submit!
-  "Run op in a transaction under its durability policy, batching waiting
-  callers.
-  run-transaction receives a function of the private writing context, returns
-  its result, and owns commit and state publication.
-  Every caller enters once; an idle caller skips the queue and ready semaphore.
-  The backend chooses its collection point. Contending callers
-  wait for completion or leadership handoff. The optional delay-nanos adds a
-  bounded idle collection window before backend execution."
-  ([^Group group run-transaction op]
-   (submit! group run-transaction op 0 nil))
-  ([^Group group run-transaction op delay-nanos]
-   (submit! group run-transaction op delay-nanos nil))
-  ([^Group group run-transaction op delay-nanos before-execute!]
-   (if (and (pos? (long delay-nanos))
-            (> (.-limit group) 1))
-     (let [leader? (.compareAndSet ^AtomicBoolean (.-active group) false true)]
-       (submit-queued! group run-transaction op leader?
-                       (if leader? delay-nanos 0) before-execute!))
-     (if (and (not (.isLocked ^ReentrantLock (.-lock group)))
-              (.isEmpty ^ConcurrentLinkedQueue (.-queue group))
-              (.compareAndSet ^AtomicBoolean (.-active group) false true))
-       (lead-single! group run-transaction op before-execute!)
-       (submit-queued! group run-transaction op false 0 before-execute!)))))
+  [^Group group run-transaction op leader? delay-nanos]
+  (let [result  (volatile! nil)
+        ready   (Semaphore. 0)
+        request (Request. op result ready (volatile! false))]
+    (.add ^ConcurrentLinkedQueue (.-queue group) request)
+    ;; A leader can finish between the admission check and publication.
+    ;; Recheck after enqueue so a request can never wait on an idle group.
+    (if (or leader? (.compareAndSet ^AtomicBoolean (.-active group) false true))
+      (do
+        (when (pos? (long delay-nanos))
+          (collect-idle-batch! group (long delay-nanos)))
+        (lead! group run-transaction result))
+      (do
+        ;; Interruption cannot cancel a published write. Preserve the flag.
+        (.acquireUninterruptibly ready)
+        (when @(.-leadership request)
+          (lead! group run-transaction result))))
+    (result! result)))
 
 (defn submit-adaptive!
-  "Use the supplied operation and runner when this caller can execute its own
-  request. Build the queued pair only after admission chooses the queue and this
-  caller loses the leadership race, so adapters defer expensive cross-thread
-  context capture until execution is actually foreign. queued-pair returns
-  [run-transaction op] on the submitting thread."
-  ([^Group group run-transaction op queued-pair delay-nanos]
-   (submit-adaptive! group run-transaction op queued-pair delay-nanos nil))
-  ([^Group group run-transaction op queued-pair delay-nanos before-execute!]
-   (if (and (pos? (long delay-nanos))
-            (> (.-limit group) 1))
-     ;; This caller intends to collect an idle window, so it leads directly
-     ;; unless another leader already owns the group.
-     (if (.compareAndSet ^AtomicBoolean (.-active group) false true)
-       (submit-queued! group run-transaction op true delay-nanos
-                       before-execute!)
-       (let [[queued-runner queued-op] (queued-pair)]
-         (submit-queued! group queued-runner queued-op false 0
-                         before-execute!)))
-     (if (and (not (.isLocked ^ReentrantLock (.-lock group)))
-              (.isEmpty ^ConcurrentLinkedQueue (.-queue group))
-              (.compareAndSet ^AtomicBoolean (.-active group) false true))
-       (lead-single! group run-transaction op before-execute!)
-       ;; The idle fast path lost. If no leader is active after all (a drained
-       ;; queue with no handoff, or a just-released leader), lead here without
-       ;; capturing; otherwise the request may run on a foreign leader.
-       (if (.compareAndSet ^AtomicBoolean (.-active group) false true)
-         (submit-queued! group run-transaction op true 0 before-execute!)
-         (let [[queued-runner queued-op] (queued-pair)]
-           (submit-queued! group queued-runner queued-op false 0
-                           before-execute!)))))))
+  "Admit a write, collecting an idle window only for its elected leader.
+  When a foreign leader may run the request, call queued-pair on the
+  submitting thread before publication to capture [run-transaction op].
+  A nil queued-pair means the original pair is safe on any thread."
+  [^Group group run-transaction op queued-pair delay-nanos]
+  (let [^AtomicBoolean active (.-active group)
+        window?               (and (pos? (long delay-nanos))
+                                   (> (.-limit group) 1))]
+    (cond
+      (and (not window?)
+           (not (.isLocked ^ReentrantLock (.-lock group)))
+           (.isEmpty ^ConcurrentLinkedQueue (.-queue group))
+           (.compareAndSet active false true))
+      (lead-single! group run-transaction op)
+
+      ;; Claim queued leadership before publishing to start an idle window
+      ;; or avoid capturing cross-thread context when the group just drained.
+      (and (or window? queued-pair)
+           (.compareAndSet active false true))
+      (submit-queued! group run-transaction op true (if window? delay-nanos 0))
+
+      queued-pair
+      (let [[runner body] (queued-pair)]
+        (submit-queued! group runner body false 0))
+
+      :else
+      (submit-queued! group run-transaction op false 0))))
+
+(defn submit!
+  "Batch a thread-independent operation under the backend's commit policy.
+  run-transaction invokes its argument with the private writing context and
+  owns commit and state publication."
+  ([group run-transaction op]
+   (submit! group run-transaction op 0))
+  ([group run-transaction op delay-nanos]
+   (submit-adaptive! group run-transaction op nil delay-nanos)))

@@ -26,18 +26,21 @@
   (some #(when ((:attrs %) sym) %) (:rels context)))
 
 (defn collapse-rels
-  [rels new-rel]
-  (persistent!
-    (loop [rels          rels
-           new-rel       new-rel
-           new-rel-attrs (:attrs new-rel)
-           acc           (transient [])]
-      (if-some [rel (first rels)]
-        (if (not-empty (qu/intersect-keys new-rel-attrs (:attrs rel)))
-          (let [joined (j/hash-join rel new-rel)]
-            (recur (next rels) joined (:attrs joined) acc))
-          (recur (next rels) new-rel new-rel-attrs (conj! acc rel)))
-        (conj! acc new-rel)))))
+  "Join overlapping relations into new-rel, keeping independent ones in order.
+  Each completed join calls observe-join! with its inputs and result, if set."
+  ([rels new-rel] (collapse-rels rels new-rel nil))
+  ([rels new-rel observe-join!]
+   (loop [rels          rels
+          new-rel       new-rel
+          new-rel-attrs (:attrs new-rel)
+          acc           (transient [])]
+     (if-some [rel (first rels)]
+       (if (qu/shared-key? new-rel-attrs (:attrs rel))
+         (let [joined (j/hash-join rel new-rel)]
+           (when observe-join! (observe-join! rel new-rel joined))
+           (recur (next rels) joined (:attrs joined) acc))
+         (recur (next rels) new-rel new-rel-attrs (conj! acc rel)))
+       (persistent! (conj! acc new-rel))))))
 
 (defn add-resolved-relation
   "Add a normally resolved relation, or stream a terminal rule-body join into

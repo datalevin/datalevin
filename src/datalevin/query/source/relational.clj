@@ -8,14 +8,13 @@
    [datalevin.query.aggregate :as aggregate]
    [datalevin.query.execute :as execute]
    [datalevin.query.source :as source]
-   [datalevin.query.source.batch :as batch]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
+   [datalevin.query.source.cursor :as cursor]
    [datalevin.query.source.diagnostics :as diagnostics]
    [datalevin.query.source.estimation :as estimation]
    [datalevin.query.source.expression :as expression]
    [datalevin.query.source.extrema :as extrema]
-   [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.region :as region]
    [datalevin.query.source.result-window :as window]
    [datalevin.query.source.runtime :as rt]
@@ -25,7 +24,6 @@
   (:import
    [datalevin.parser Aggregate Constant FindColl FindRel FindScalar
     FindTuple Pattern Predicate Variable]
-   [java.io Closeable]
    [java.util List]
    [java.util.concurrent TimeUnit]))
 
@@ -350,7 +348,7 @@
         ;; Key values outside which no row joins the rest of the query.
         values
         (when-let [{:keys [variables tuples]}
-                   (:datalevin.query.source/semijoin-values input)]
+                   (rt/semijoin-key input)]
           (when (and (set/subset? (set variables) root-vars)
                      (every? supports-values? entries))
             [{:kind :values :variables variables :tuples tuples}]))
@@ -775,12 +773,53 @@
             :plan (:plan response)
             :columns (:columns response)})))
 
+(defn read-cursor!
+  "Read a delegated query or, when bindings are supplied, a keyed fragment."
+  [runtime group {:keys [request response]} bindings consume! done?]
+  (let [id          (if bindings "relational-fragment" "relational")
+        open        (cond-> (assoc (relational-open group request response)
+                                   :alternative-id id)
+                      bindings (assoc :bindings bindings))
+        alternative {:id         id
+                     :scope-id   (:scope-id open)
+                     :columns    (:columns response)
+                     :properties {:replay :identical :ordering []
+                                  :blocking-state :none}}]
+    (cursor/run-cursor!
+      runtime group alternative open
+      {:open!         (if bindings
+                        source/-open-relational-fragment-cursor
+                        source/-open-relational-cursor)
+       :invalid-phase :planning
+       :consume!      consume!
+       :done?         done?})))
+
+(defn- retain-batch!
+  "Charge and copy the surviving rows of an unwindowed internal read together."
+  [runtime collected rows retain-row? keep! check!]
+  (let [ctl     (:control runtime)
+        scratch (control/reserve!
+                  ctl {:retained-bytes (+ 64 (* 16 (count rows)))})]
+    (try
+      (let [kept (if retain-row?
+                   (filterv #(do (check!) (retain-row? %)) rows)
+                   rows)]
+        (when (seq kept)
+          (keep! (rt/charge-copy! runtime kept))
+          (keep! (control/reserve!
+                   ctl {:retained-bytes
+                        (value/multiply-charge
+                          (count kept) (value/row-charge 0))}))
+          (doseq [row kept]
+            (.cons ^clojure.lang.IPersistentCollection collected
+                   (value/owned-copy row check!)))))
+      (finally (control/release! scratch)))))
+
 (defn- consume!
-  "Consume an exact relational cursor, enforce batch/result quotas, and use
-  the shared result processor for public shapes, maps, and result windows.
-  With a reduction, hand each row to it instead and retain no row."
+  "Collect exact relational rows for result shaping or stream owned copies
+  directly into a reduction."
   [runtime {:keys [group response request parsed retain-row? abandon?
-                   row-releases]} internal? reduction]
+                   row-releases] :as delegation} internal? reduction]
   (let [ctl         (:control runtime)
         check!      #(control/check-active! ctl)
         columns     (:columns response)
@@ -791,118 +830,57 @@
                       (aggregate/compile-having
                         having (parser/find-elements (:qfind parsed))
                         {:check! check! :prepare-call
-                           (partial expression/prepare-call runtime)}))
-        open        (assoc (relational-open group request response)
-                           :alternative-id "relational")
-        alternative {:id "relational" :scope-id (:scope-id open)
-                     :properties {:replay :identical :ordering []
-                                  :blocking-state :none}}
-        trace       (diagnostics/cursor! runtime open false)
-        permission  (permissions/reserve-open! (:consumption group) alternative
-                                               open)
-        close-permission
-        (rt/own! runtime #(.close ^Closeable permission))
-        primary     (volatile! nil)
-        close-cursor
-        (volatile! nil)]
-    (try
-      (let [cursor (rt/invoke runtime :open #(source/-open-relational-cursor
-                                              (:session group) open))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
-                 :planning)
-        (vreset! close-cursor (rt/own! runtime #(source/-close-cursor! cursor)))
-        (let [bounded   (window/collector! runtime query)
-              collected (when-not bounded (spill/new-spillable-set
-                                            nil
-                                            {:spill-threshold Long/MAX_VALUE}))
-              seen      (volatile! 0)
-              abandoned (volatile! false)
-              keep!
-              (fn [token]
-                (let [release (rt/retain! runtime token)]
-                  (when row-releases (vswap! row-releases conj release))))
-              fetch     {:control ctl
-                         :max-rows (get-in request [:limits :batch-rows])
-                         :max-bytes (get-in request [:limits :batch-bytes])}]
-          (keep! (control/reserve! ctl {:retained-bytes 4096}))
-          (loop []
-            (let [batch (batch/accept! runtime columns false fetch
-                          (rt/invoke runtime :fetch #(source/-next-batch!
-                                                      cursor fetch)) identity)]
-              (try
-                (if (and internal?
-                         (nil? bounded)
-                         (nil? keep-group?)
-                         (not= :relational-window (:mode request)))
-                  (let [rows    (:rows batch)
-                        scratch (control/reserve!
-                                  ctl
-                                  {:retained-bytes (+ 64 (* 16 (count rows)))})]
-                    (try
-                      (let [kept (if retain-row?
-                                   (filterv #(do (check!) (retain-row? %)) rows)
-                                   rows)]
-                        (when (seq kept)
-                          (keep! (rt/charge-copy! runtime kept))
-                          (keep! (control/reserve!
-                                   ctl {:retained-bytes
-                                        (value/multiply-charge
-                                          (count kept) (value/row-charge 0))}))
-                          (doseq [row kept]
-                            (.cons ^clojure.lang.IPersistentCollection collected
-                                   (value/owned-copy row check!)))))
-                      (finally (control/release! scratch))))
-                  (doseq [row (:rows batch)
-                          :while (not (and reduction
-                                           (reduced? @(:acc reduction))))]
-                    (check!)
-                    (when (= :relational-window (:mode request))
-                      (let [n (inc (long @seen))]
-                        (vreset! seen n)
-                        (when (> n (long (get-in request [:window :limit])))
-                          (fail! :query-source/invalid :fetch))))
-                    (when (and (or (nil? retain-row?) (retain-row? row))
-                               (or (nil? keep-group?) (keep-group? row)))
-                      (cond
-                        reduction ((:step reduction)
-                                   (value/owned-copy row check!))
-                        bounded ((:add! bounded) row)
-                        :else
-                        (do (rt/retain-copy! runtime row)
-                            (rt/retain-bytes! runtime (value/row-charge 0))
-                            (.cons ^clojure.lang.IPersistentCollection collected
-                                   (value/owned-copy row check!)))))))
-                (diagnostics/batch! runtime trace (:row-count batch)
-                                    (:byte-count batch))
-                ;; An empty batch charging no bytes carries no reservation.
-                (finally (some-> (:reservation batch) control/release!)))
-              (cond
-                (and abandon?
-                     (not (:exhausted? batch))
-                     (abandon? (count collected))) (vreset! abandoned true)
-                ;; A reduced reduction stops fetching; close abandons the rest.
-                (and reduction (reduced? @(:acc reduction))) nil
-                (not (:exhausted? batch)) (recur))))
-          (diagnostics/cursor-metrics! runtime trace cursor)
-          (let [collected (if bounded ((:rows bounded)) collected)]
-            (when (and internal?
-                       (= :relational-window (:mode request))
-                       (not= @seen (count collected)))
-              ;; Exact final windows have already applied find distinctness.
-              ;; Duplicate keys cannot certify that a source domain exhausted.
-              (fail! :query-source/invalid :fetch))
-            (cond
-              reduction (unreduced @(:acc reduction))
-              internal? (when-not @abandoned collected)
-              :else     (shape-result! runtime query vars collected
-                                        false)))))
-      (catch Throwable e (vreset! primary e) (throw e))
-      (finally
-        (try
-          (when-let [close @close-cursor] (close))
-          (catch Throwable e (if-let [error @primary]
-                               (.addSuppressed ^Throwable error e) (throw e)))
-          (finally (close-permission)))))))
+                         (partial expression/prepare-call runtime)}))
+        bounded     (window/collector! runtime query)
+        collected   (when-not (or bounded reduction)
+                      (spill/new-spillable-set
+                        nil {:spill-threshold Long/MAX_VALUE}))
+        window?     (= :relational-window (:mode request))
+        seen        (volatile! 0)
+        keep!       (fn [token]
+                      (let [release (rt/retain! runtime token)]
+                        (when row-releases (vswap! row-releases conj release))))
+        done?       (cond
+                      reduction #(reduced? @(:acc reduction))
+                      abandon?  #(abandon? (count collected)))
+        consume!
+        (if (and internal?
+                 (nil? bounded)
+                 (nil? keep-group?)
+                 (not window?))
+          #(retain-batch! runtime collected (:rows %) retain-row? keep! check!)
+          (fn [batch]
+            (doseq [row (:rows batch)
+                    :while (not (and reduction
+                                     (reduced? @(:acc reduction))))]
+              (check!)
+              (when window?
+                (let [n (inc (long @seen))]
+                  (vreset! seen n)
+                  (when (> n (long (get-in request [:window :limit])))
+                    (fail! :query-source/invalid :fetch))))
+              (when (and (or (nil? retain-row?) (retain-row? row))
+                         (or (nil? keep-group?) (keep-group? row)))
+                (cond
+                  reduction ((:step reduction) (value/owned-copy row check!))
+                  bounded   ((:add! bounded) row)
+                  :else
+                  (do (rt/retain-copy! runtime row)
+                      (rt/retain-bytes! runtime (value/row-charge 0))
+                      (.cons ^clojure.lang.IPersistentCollection collected
+                             (value/owned-copy row check!))))))))]
+    (keep! (control/reserve! ctl {:retained-bytes 4096}))
+    (let [exhausted? (read-cursor! runtime group delegation nil consume! done?)
+          collected  (if bounded ((:rows bounded)) collected)]
+      (when (and internal?
+                 window?
+                 (not= @seen (count collected)))
+        ;; Duplicate keys cannot certify that a source domain exhausted.
+        (fail! :query-source/invalid :fetch))
+      (cond
+        reduction (unreduced @(:acc reduction))
+        internal? (when exhausted? collected)
+        :else     (shape-result! runtime query vars collected false)))))
 
 (defn run!
   "Finish a delegated query through ordinary public result shaping."

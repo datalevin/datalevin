@@ -12,14 +12,12 @@
   (:require
    [clojure.walk :as w]
    [datalevin.constants :as c]
-   [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.producer-trace :as trace]
-   [datalevin.query.resolve :as qresolve]
-   [datalevin.query-util :as qu])
+   [datalevin.query.resolve :as qresolve])
   (:import
    [java.util List]
    [datalevin.parser Variable ]))
@@ -63,49 +61,38 @@
         (* (double c/magic-cost-hash-join-output-cell)
            (double width)))))
 
-(defn- collapse-rels-with-cost
-  [rels new-rel]
-  (loop [rels          rels
-         new-rel       new-rel
-         new-rel-attrs (:attrs new-rel)
-         cost          0.0
-         acc           (transient [])]
-    (if-some [rel (first rels)]
-      (if (not-empty (qu/intersect-keys new-rel-attrs (:attrs rel)))
-        (let [joined    (j/hash-join rel new-rel)
-              join-cost (estimate-hash-join-cost
-                          (relation-size rel)
-                          (relation-size new-rel)
-                          (relation-size joined)
-                          (count (:attrs joined)))]
-          (when trace/*trial*
-            (trace/charge! (+ (relation-size rel) (relation-size new-rel))
-                           (relation-size joined)))
-          (recur (next rels) joined (:attrs joined)
-                 (+ cost (double join-cost)) acc))
-        (recur (next rels) new-rel new-rel-attrs cost (conj! acc rel)))
-      [(persistent! (conj! acc new-rel)) cost])))
+(defn- charge-join!
+  [cost left right joined]
+  (let [left-size  (relation-size left)
+        right-size (relation-size right)
+        rows       (relation-size joined)
+        work       (estimate-hash-join-cost left-size right-size rows
+                                            (count (:attrs joined)))]
+    (vreset! cost (+ (double @cost) (double work)))
+    (when trace/*trial*
+      (trace/charge! (+ left-size right-size) rows))))
 
 (defn materialize-pattern-with-cost
   [context source pattern ^long probe-count]
-  (let [rel              (qresolve/lookup-pattern
-                           (assoc context :rels-bound-cache (volatile! {}))
-                           source pattern)
-        tuple-count      (relation-size rel)
-        lookup-cost      (estimate-link-cost probe-count tuple-count)
-        output-cost      (materialized-output-cost
-                           tuple-count (count (:attrs rel)))
-        [rels join-cost] (collapse-rels-with-cost (:rels context) rel)]
+  (let [rel         (qresolve/lookup-pattern
+                      (assoc context :rels-bound-cache (volatile! {}))
+                      source pattern)
+        tuple-count (relation-size rel)
+        lookup-cost (estimate-link-cost probe-count tuple-count)
+        output-cost (materialized-output-cost tuple-count (count (:attrs rel)))
+        join-cost   (volatile! 0.0)
+        rels        (qresolve/collapse-rels
+                      (:rels context) rel #(charge-join! join-cost %1 %2 %3))]
     (when trace/*trial*
       (trace/charge! tuple-count tuple-count))
     {:context (assoc context :rels rels)
-     :cost    (+ (double lookup-cost) (double output-cost) (double join-cost))
+     :cost    (+ (double lookup-cost) (double output-cost) (double @join-cost))
      :stage   {:pattern      pattern
                :probes       probe-count
                :lookup-rows  tuple-count
                :lookup-cost  lookup-cost
                :output-cost  output-cost
-               :join-cost    join-cost}}))
+               :join-cost    @join-cost}}))
 
 (defn bound-scan-cost
   "Price the scan once when comparing several probe output estimates."
@@ -177,6 +164,17 @@
         (min (double (dec Long/MAX_VALUE))
              (Math/floor
                (/ available (double c/magic-cost-link-retrieval))))))))
+
+(defn access-source-cost
+  "Opening a sample cursor incurs startup even if it yields no rows."
+  ^double [estimate ^long rows]
+  (+ (double (or (:startup estimate) 0.0))
+     (* (double rows) (double (or (:per-row estimate) 0.0)))))
+
+(defn remaining-access-source-cost
+  "A scan with no remaining rows needs no cursor."
+  ^double [estimate ^long rows]
+  (if (pos? rows) (access-source-cost estimate rows) 0.0))
 
 (defn access-variable-domain-estimates
   [step join-candidates ^long range-rows]

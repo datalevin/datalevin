@@ -336,12 +336,15 @@
       (fn [admit!]
         (if (and (some? (:tuples left))
                  (some? (:tuples right))
-                 (seq (qu/intersect-keys (:attrs left) (:attrs right))))
+                 (qu/shared-key? (:attrs left) (:attrs right)))
           (hash-join* left right nil timeout/*deadline* check! admit!)
-          (let [left  (r/checked-relation left check!)
-                right (r/checked-relation right check!)]
-            (admit! (hash-join-row-count left right check!))
-            (hash-join left right)))))))
+          (do
+            ;; Disjoint inputs form a Cartesian product. Nil inputs have
+            ;; size zero, and the product of two List sizes fits in a long.
+            (check!)
+            (admit! (* n m))
+            (hash-join (r/checked-relation left check!)
+                       (r/checked-relation right check!))))))))
 
 (defn- projection-key-fn
   [attrs vars]

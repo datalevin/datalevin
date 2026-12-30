@@ -36,14 +36,13 @@
    [java.util.concurrent.locks ReentrantLock]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defn- control
-  "Active WAL runtime control supplies I/O lifetime, append-admission checks
-  and terminal failure notification."
+(defn runtime-control
+  "Return the bound WAL runtime control, or nil if none is active."
   [state]
   (some-> (:runtime-control state) deref))
 
 (defmacro ^:private with-wal-use [state & body]
-  `(if-let [guard# (:io-lifetime (control ~state))]
+  `(if-let [guard# (:io-lifetime (runtime-control ~state))]
      (lifetime/with-use guard# ~@body)
      (do ~@body)))
 
@@ -608,19 +607,14 @@
     (vreset! slot control)
     previous))
 
-(defn runtime-control
-  "The currently bound WAL-only runtime-control reference, or nil."
-  [state]
-  (some-> (:runtime-control state) deref))
-
 (defn- notify-runtime-failure! [state error]
-  (when-let [failed (:on-failure! (control state))]
+  (when-let [failed (:on-failure! (runtime-control state))]
     (failed error)))
 
 (defn- append-record-under-lock!
   [state ^ByteBuffer body
    {:keys [throw-if-fatal! before-append! mark-fatal! replay-tx-time]}]
-  (when-let [check (:check-admission! (control state))]
+  (when-let [check (:check-admission! (runtime-control state))]
     (check))
   (when-let [failure (some-> (:fatal-error state) deref)]
     (throw (ex-info "Txn-log runtime is in fatal state" {:type :txlog/fatal}
@@ -715,7 +709,7 @@
           (tcodec/release-commit-row-payload-buffer! body))))))
 
 (defn- before-sync-round! [state round hook]
-  (let [f (:before-sync! (control state))]
+  (let [f (:before-sync! (runtime-control state))]
     (when f (f state round))
     ;; Standalone admin writes share these hooks with the batch runtime.
     (when (and hook
@@ -724,14 +718,13 @@
 (defn- after-sync-round! [state round hook]
   (when (:writer-lock state)
     (tmeta/publish-meta-durable! state (:target-lsn round)))
-  (when-let [f (:after-sync! (control state))]
+  (when-let [f (:after-sync! (runtime-control state))]
     (f state round))
   (when hook (hook state round)))
 
 (defn- capture-sync-round-prefix
   [state ch round]
-  (if-let [capture (:capture-sync-prefix!
-                    (control state))]
+  (if-let [capture (:capture-sync-prefix! (runtime-control state))]
     (let [target (long (capture state round ch))]
       (when (or (< target (long (:target-lsn round)))
                 (> target (long @(:last-appended-lsn (:sync-manager state)))))
@@ -804,7 +797,7 @@
   ;; durability owner only flushes the appended prefix; it never runs arbitrary
   ;; later request bodies or waits for a collector leader to finish them.
   (try
-    (when-let [check (:check-admission! (control state))]
+    (when-let [check (:check-admission! (runtime-control state))]
       (check))
     (catch Throwable e
       (fail-sync-round! state sync-manager (:mark-fatal! hooks) e)))
@@ -814,7 +807,7 @@
   "Engine hook: true while the collector still has queued or in-flight work.
   Nil when the engine has not opted into adaptive collection."
   [state]
-  (:sync-more-work? (control state)))
+  (:sync-more-work? (runtime-control state)))
 
 (defn- wait-strict-durable!
   ([state ^FileChannel ch sync-manager lsn timeout-ms hooks]
@@ -1182,7 +1175,7 @@
             now          (System/currentTimeMillis)]
         (maybe-roll-segment! state now)
         (locking (or (:append-lock state) state)
-          (when-let [check (:check-admission! (control state))]
+          (when-let [check (:check-admission! (runtime-control state))]
             (check))
           (when-let [error (some-> (:fatal-error state) deref)]
             (throw (ex-info "Txn-log runtime is in fatal state"
@@ -1243,6 +1236,14 @@
   (append-prepared-batch-pending!
    state expected-lsn (mapv #(prepare-append-body % hooks) rows) hooks))
 
+(defn- require-runtime-control
+  [state operation]
+  (let [ctl (runtime-control state)]
+    (when (nil? ctl)
+      (raise (str "WAL-only " operation " requires a bound runtime control")
+             {:type :txlog/no-runtime-control}))
+    ctl))
+
 (defn append-prepared-group!
   "WAL-only insertion for the new write protocol.
 
@@ -1252,10 +1253,7 @@
   logical request, in dispatch order. Returns the shared append descriptor; pass
   it to `complete-policy!`. Requires a private WAL and a bound runtime control."
   [state expected-lsn bodies]
-  (when-not (some? @(:runtime-control state))
-    (raise "WAL-only insertion requires a bound runtime control"
-           {:type :txlog/no-runtime-control}))
-  (let [ctl   (runtime-control state)
+  (let [ctl   (require-runtime-control state "insertion")
         token (claim-wal-ownership! state 0)]
     (try
       (append-prepared-batch-pending!
@@ -1293,10 +1291,7 @@
    (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context
                           request-count nil))
   ([state expected-lsn bodies deadline-ns phase-context request-count position]
-   (when-not (some? @(:runtime-control state))
-     (raise "WAL-only insertion requires a bound runtime control"
-            {:type :txlog/no-runtime-control}))
-   (let [ctl   (runtime-control state)
+   (let [ctl   (require-runtime-control state "insertion")
          token (try
                  (claim-wal-ownership! state deadline-ns)
                  (catch Throwable t
@@ -1469,9 +1464,7 @@
   ([state target-lsn deadline-ns]
    (force-through! state target-lsn deadline-ns true))
   ([state target-lsn deadline-ns force-meta?]
-   (when-not (some? @(:runtime-control state))
-     (raise "WAL-only force requires a bound runtime control"
-            {:type :txlog/no-runtime-control}))
+   (require-runtime-control state "force")
    (let [token (claim-wal-ownership! state deadline-ns)]
      (try
        (with-wal-use state

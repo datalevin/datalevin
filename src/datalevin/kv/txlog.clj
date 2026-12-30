@@ -407,46 +407,26 @@
        (.add rows* (payload-lsn-row lsn)))
      rows*)))
 
-(defn persisted-payload-floor-lsn
-  [lmdb]
-  (long
-   (max
-    (long (or (try
-                (i/get-value lmdb
-                             c/kv-info
-                             c/wal-local-payload-lsn
-                             :keyword
-                             :data)
-                (catch Throwable _
-                  nil))
-              0))
-    (long (or (try
-                (i/get-value lmdb
-                             c/kv-info
-                             c/wal-snapshot-current-lsn
-                             :keyword
-                             :data)
-                (catch Throwable _
-                  nil))
-              0)))))
+(defn- persisted-lsn
+  "Missing or unreadable markers yield zero. Invalid values still fail."
+  ^long [lmdb key]
+  (long (or (try
+              (i/get-value lmdb c/kv-info key :keyword :data)
+              (catch Throwable _ nil))
+            0)))
 
 (defn persisted-local-payload-lsn
-  [lmdb]
-  (long
-   (or (try
-         (i/get-value lmdb
-                      c/kv-info
-                      c/wal-local-payload-lsn
-                      :keyword
-                      :data)
-         (catch Throwable _
-           nil))
-       0)))
+  ^long [lmdb]
+  (persisted-lsn lmdb c/wal-local-payload-lsn))
+
+(defn persisted-payload-floor-lsn
+  ^long [lmdb]
+  (max (persisted-local-payload-lsn lmdb)
+       (persisted-lsn lmdb c/wal-snapshot-current-lsn)))
 
 (defn- payload-marker-lsn
   [lmdb lsn]
-  (long (max (long lsn)
-             (long (persisted-local-payload-lsn lmdb)))))
+  (max (long lsn) (persisted-local-payload-lsn lmdb)))
 
 (defn append-monotonic-payload-lsn-row
   [lmdb rows lsn]
@@ -763,7 +743,7 @@
   [lmdb]
   (let [state    (txlog/state lmdb)
         last     (:last-record-summary state)
-        floor    (long (or (persisted-payload-floor-lsn lmdb) 0))
+        floor    (persisted-payload-floor-lsn lmdb)
         record?  (and last
                       (>= (long (:lsn last)) floor))
         marker   {:revision (inc (long @(:marker-revision state)))

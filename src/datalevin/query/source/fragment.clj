@@ -16,14 +16,12 @@
    [datalevin.parser :as parser]
    [datalevin.query.shape :refer [fresh-var]]
    [datalevin.query.source :as source]
-   [datalevin.query.source.batch :as batch]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.diagnostics :as diagnostics]
    [datalevin.query.source.expression :as expression]
    [datalevin.query.source.input-program :as input-program]
    [datalevin.query.source.native-plan :as native-plan]
-   [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.region :as region]
    [datalevin.query.source.relational :as relational]
    [datalevin.query.source.result-window :as window]
@@ -36,8 +34,7 @@
   (:import
    [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
     Predicate Variable]
-   [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
-   [java.io Closeable]))
+   [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]))
 
 (defn- staged!
   "Reserve the copy of a staged row in stage, a volatile vector of tokens.
@@ -660,74 +657,19 @@
   "Fetch one keyed statement's rows into emit! until it is exhausted or
   done? holds."
   [runtime shape group bindings emit! done?]
-  (let [request          (:request shape)
-        response         (:response shape)
-        descriptor       (get-in request [:sources 0 :descriptor])
-        open
-        (merge
-          (:context group)
-          {:source-symbol          (get-in request [:sources 0 :symbol])
-           :region-id              0
-           :scope-id               (get-in descriptor [:scope :id])
-           :definition-fingerprint (:definition-fingerprint descriptor)
-           :alternative-id         "relational-fragment"
-           :plan                   (:plan response)
-           :columns                (:columns response)
-           :bindings               bindings})
-        permission
-        (permissions/reserve-open! (:consumption group)
-                                   {:id         "relational-fragment"
-                                    :scope-id   (:scope-id open)
-                                    :properties {:replay   :identical
-                                                 :ordering []}}
-                                   open)
-        close-permission (rt/own! runtime #(.close ^Closeable permission))
-        trace            (diagnostics/cursor! runtime open true)
-        group-index      (.indexOf
-                           ^java.util.List (mapv :variable (:inputs request))
-                           (:group-var shape))
-        allowed          (set (map #(nth (:values %) group-index) bindings))
-        primary          (volatile! nil)]
-    (try
-      (let [cursor (rt/invoke
-                     runtime :open #(source/-open-relational-fragment-cursor
-                                      (:session group) open))]
-        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
-                 :planning)
-        (let [close (rt/own! runtime #(source/-close-cursor! cursor))
-              fetch {:control   (:control runtime)
-                     :max-rows  (get-in request [:limits :batch-rows])
-                     :max-bytes (get-in request [:limits :batch-bytes])}]
-          (try
-            (loop []
-              (let [b (batch/accept!
-                        runtime (:columns response) false fetch
-                        (rt/invoke
-                          runtime :fetch #(source/-next-batch! cursor fetch))
-                        identity)]
-                (try
-                  (doseq [row (:rows b)
-                          :while (not (done?))]
-                    (control/check-active! (:control runtime))
-                    (ensure! (contains? allowed (first row)) :planning)
-                    (emit! row))
-                  (diagnostics/batch!
-                    runtime trace (:row-count b) (:byte-count b))
-                  (finally
-                    (some-> (:reservation b) control/release!)))
-                (when-not (or (:exhausted? b) (done?))
-                  (recur))))
-            (diagnostics/cursor-metrics! runtime trace cursor)
-            (catch Throwable e
-              (vreset! primary e)
-              (throw e))
-            (finally
-              (close-after! @primary close)))))
-      (catch Throwable e
-        (vreset! primary e)
-        (throw e))
-      (finally
-        (close-after! @primary close-permission)))))
+  (let [inputs      (get-in shape [:request :inputs])
+        group-index (.indexOf ^java.util.List (mapv :variable inputs)
+                              (:group-var shape))
+        allowed     (set (map #(nth (:values %) group-index) bindings))]
+    (relational/read-cursor!
+      runtime group shape bindings
+      (fn [batch]
+        (doseq [row (:rows batch)
+                :while (not (done?))]
+          (control/check-active! (:control runtime))
+          (ensure! (contains? allowed (first row)) :planning)
+          (emit! row)))
+      done?)))
 
 (defn- close-all!
   "Run every action in order, preserving the first failure."

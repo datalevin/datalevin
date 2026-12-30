@@ -95,11 +95,20 @@
          execute-query execute-planned-query)
 
 (defn prepare-query [parsed]
-  (-> parsed
-      point-lookup/prepare-query
-      minimum-plan/prepare-query
-      or-branches/prepare-query
-      rewrite/prepare-query))
+  (let [query (-> parsed
+                  point-lookup/prepare-query
+                  minimum-plan/prepare-query
+                  or-branches/prepare-query
+                  rewrite/prepare-query)]
+    ;; Share the same direct plan as prepared reads. Delay the decision so
+    ;; explain and replay can still enumerate ordinary access alternatives.
+    (if (and (:qlimit query)
+             (seq (:qorder query)))
+      (vary-meta query assoc
+                 ::ordered-query query
+                 ::ordered-reader
+                 (delay (ordered-range/prepared-executor query)))
+      query)))
 
 (def ^:private function-access-method
   (qfunction/access-method {:fulltext qfulltext/access-method
@@ -1888,14 +1897,32 @@
                 (result/result-explain
                   (access-query-plan parsed-q inputs plans))))))))
 
+(defn- cached-range-reader [parsed inputs]
+  (let [m        (meta parsed)
+        original (::ordered-query m)]
+    (when (and original
+               (nil? mc/*select-plan*)
+               (nil? pricing/*profile*)
+               (not (allowance/constrained?))
+               (= (count inputs) (count (:qin original)))
+               ;; Only window substitution may change the parsed query.
+               ;; Other rewrites can also carry the original metadata.
+               (or (= original parsed)
+                   (= (resolve-window original inputs) parsed)))
+      @(::ordered-reader m))))
+
 (defn- run-root [parsed-q inputs point-reader range-reader processor]
   (let [parsed-q (resolve-window parsed-q inputs)
         result   (cond
                    point-reader (point-reader inputs)
-                   (and range-reader
+                   (and (:qlimit parsed-q)
+                        (seq (:qorder parsed-q))
                         (not qe/*explain*)
                         (= default-access-methods *access-methods*))
-                   (range-reader parsed-q inputs)
+                   (if-let [reader (or range-reader
+                                       (cached-range-reader parsed-q inputs))]
+                     (reader parsed-q inputs)
+                     point-lookup/unsupported)
                    :else point-lookup/unsupported)]
     (if (identical? result point-lookup/unsupported)
       ;; Only general planning needs speculative work and join budgets.
@@ -1905,7 +1932,8 @@
                 *result-processor* processor]
         (join-columns/execute inputs #(resolve-root parsed-q inputs true)))
       (do
-        (when point-reader (allowance/record! :point-lookup :proved))
+        (allowance/record! (if point-reader :point-lookup :ordered-range)
+                           :proved)
         result))))
 
 (defn q*
@@ -1926,7 +1954,10 @@
   [parsed-q]
   (let [point-reader (point-lookup/reader parsed-q)
         range-reader (when-not point-reader
-                       (ordered-range/prepared-executor parsed-q))
+                       (let [m (meta parsed-q)]
+                         (if (= parsed-q (::ordered-query m))
+                           @(::ordered-reader m)
+                           (ordered-range/prepared-executor parsed-q))))
         processor    [parsed-q (result-processor parsed-q)]]
     (fn [inputs]
       (q* parsed-q inputs point-reader range-reader processor))))

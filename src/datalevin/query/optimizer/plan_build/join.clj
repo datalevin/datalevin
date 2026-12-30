@@ -734,12 +734,16 @@
               (.put ratios k f)
               f)))))))
 
-(defn- point-union-size [^long input ^long size ^double rate]
-  (let [rows (estimate-round (* size rate))]
-    ;; Avoid choosing a broad hash build on a speculative reduction.
+(defn- point-union-size [^long input ^long size ^double rate first-range?]
+  (let [rows  (estimate-round (* size rate))
+        limit (long c/hash-join-min-input-size)]
     (cond
       (> rows input) rows
-      (< input (long c/hash-join-min-input-size)) (min size input)
+      (< input limit) (min size input)
+      ;; Credit a selective first join when it opens up small indexed
+      ;; probes downstream. Earlier expansions can bias the key population.
+      (and first-range?
+           (< rows limit)) rows
       :else size)))
 
 (defn- reverse-range-size
@@ -748,16 +752,16 @@
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
     (cond
-      ;; Pay for every posting visited. A separate point filter reduces
-      ;; downstream fanout, but its global frequency can badly understate
-      ;; matches for correlated keys. Without a conditional sample, do
-      ;; not assume it reduces the prefix itself.
+      ;; Charge every posting visit separately from the surviving rows.
       (and (::point-union fact)
            (not= (:attr init)
                  (or (:attr link) (get-in link [:attrs (:tgt link)])))
            (scalar-string? (db/-schema db) (:attr init)))
       (point-union-size (:size prev-plan) size
-                        (range-fraction db ratios ledger init))
+                        (range-fraction db ratios ledger init)
+                        (and (= :val-eq (:type link))
+                             (vector? (:range root))
+                             (= :init (qplan/step-type root))))
 
       (not= :_ref (:type link)) size
 

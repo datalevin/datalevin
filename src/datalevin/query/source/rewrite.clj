@@ -85,8 +85,6 @@
       where  (assoc :where (mapv clause-shape where clauses))
       having (assoc :having (mapv #(vector (call-shape %)) preds)))))
 
-(def ^:private semijoin-key :datalevin.query.source/semijoin-values)
-
 (def ^:private max-key-values
   "Most key rows a key pass returns; with more, the part runs unnarrowed."
   65536)
@@ -163,7 +161,7 @@
                        (not values))
                 (:execute price)
                 #(program/stage! (cond-> runtime
-                                   values (assoc semijoin-key values))
+                                   values (assoc rt/semijoin-key values))
                                  inner inner-args
                                  {:explain-options explain-options
                                   :with-result? true}))

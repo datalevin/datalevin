@@ -834,11 +834,10 @@
       (put-byte bf c/truncator)
       (doseq [s sizes] (put-byte bf (unchecked-byte s))))))
 
-(defn header->type
-  "Return the logical type of a serialized value header. Throws when the
-   header does not name a recognized scalar type."
-  [header]
-  (case (short header)
+(defn ^:no-doc header->type-or-nil
+  "Return the logical scalar type for a signed header byte, or nil."
+  [^long header]
+  (case header
     (-64 -63 -8) :long
     -62          :int
     -15          :bigint
@@ -851,7 +850,17 @@
     -5           :keyword
     -4           :symbol
     -3           :boolean
-    -2           :bytes))
+    -2           :bytes
+    nil))
+
+(defn header->type
+  "Return the logical type of a serialized value header. Throws when the
+   header does not name a recognized scalar type."
+  [header]
+  (let [header (short header)]
+    (or (header->type-or-nil header)
+        (throw (IllegalArgumentException.
+                 (str "No matching clause: " header))))))
 
 (declare get-value*)
 

@@ -15,6 +15,11 @@
 (def ^:dynamic ^:private *context-control* nil)
 (def ^:dynamic ^:private *workspace-cleanups* {})
 
+(def semijoin-key
+  "Keys found by the pre-aggregation driver. Only rows with these values
+  can join the rest of the query."
+  :datalevin.query.source/semijoin-values)
+
 (def categories
   #{:query-source/version :query-source/unsupported :query-source/invalid
     :query-source/unauthorized :query-source/stale-definition

@@ -610,10 +610,6 @@
                  (add-charges n row-bytes)))
              0 rows))))))
 
-(defn- binding-id? [x]
-  (and (integer? x)
-       (<= 0 x Long/MAX_VALUE)))
-
 (defn dependent-batch-charge-bytes
   "Charge the dependent batch shape, including IDs on an empty final batch.
   The input-free helper above deliberately never allocates or charges IDs."
@@ -632,7 +628,7 @@
                             (value-charge binding-ids observe!))]
      (doseq [id binding-ids]
        (when observe! (observe! 0))
-       (when-not (binding-id? id) (fail! :query-source/invalid :batch)))
+       (when-not (nonnegative-long? id) (fail! :query-source/invalid :batch)))
      bytes)))
 
 (defn binding-charge-bytes
@@ -664,7 +660,7 @@
                         (contains? binding :values)
                         (every? #(or (#{:binding-id :values} %)
                                      (qualified-keyword? %)) (keys binding))
-                        (binding-id? binding-id)
+                        (nonnegative-long? binding-id)
                         (vector? values)
                         (= (count requires) (count values)))
            (fail! :query-source/invalid :batch))

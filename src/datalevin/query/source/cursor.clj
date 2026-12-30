@@ -8,8 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.cursor
-  "Exhaustive execution of captured v2 access plans. Provider batches are
-  borrowed only during delivery; a retaining operator must own its output."
+  "Provider cursor execution and captured v2 access plans. Batches are
+  borrowed only during delivery. A retaining operator must own its output."
   (:require
    [datalevin.inline :as inl]
    [datalevin.join :as join]
@@ -108,17 +108,36 @@
                          (get-in alternative
                                  [:properties :consumption-group])))})))
 
-(defn- deliver-batch!
-  [runtime columns dependent? request batch deliver!]
-  (batch/accept!
-    runtime columns dependent? request batch
-    (fn [batch]
-      (try
-        (deliver! batch)
-        (control/check-active! (:control runtime))
-        (finally
-          (when-let [token (:reservation batch)]
-            (control/release! token)))))))
+(defn- fetch-batches!
+  [runtime cursor trace alternative consume! done?]
+  (let [ctl          (:control runtime)
+        limits       (control/limits ctl)
+        fetch        {:control   ctl
+                      :max-rows  (:batch-rows limits)
+                      :max-bytes (:batch-bytes limits)}
+        next!        #(source/-next-batch! cursor fetch)
+        ;; Fragments take bindings but return group keys. Only dependent
+        ;; access alternatives require binding IDs in the returned batch.
+        binding-ids? (boolean (seq (:requires alternative)))
+        deliver!
+        (fn [batch]
+          (try
+            (consume! batch)
+            (control/check-active! ctl)
+            (finally
+              (when-let [token (:reservation batch)]
+                (control/release! token)))))]
+    (loop []
+      (let [batch (rt/invoke runtime :fetch next!)]
+        (batch/accept! runtime (:columns alternative) binding-ids?
+                       fetch batch deliver!)
+        (diagnostics/batch! runtime trace (:row-count batch)
+                            (:byte-count batch))
+        (cond
+          (:exhausted? batch) true
+          (and done?
+               (done?))       false
+          :else               (recur))))))
 
 (defn- finish!
   [runtime primary close]
@@ -126,7 +145,7 @@
     (close)
     (catch Throwable e
       (if primary
-        (.addSuppressed ^Throwable primary (rt/redacted-error runtime :close e))
+        (u/suppress! primary (rt/redacted-error runtime :close e))
         (let [error (rt/redacted-error runtime :close e)
               cancelled
               (try
@@ -146,21 +165,25 @@
             (control/reason (ex-data error)))
           (throw error))))))
 
-(defn- read-open!
-  [runtime group alternative request dependent? deliver!]
+(defn run-cursor!
+  "Open and close one provider cursor under its consumption permission.
+  consume! borrows each validated batch until it returns. Check done? between
+  batches and return true on exhaustion or false on an early stop."
+  [runtime group alternative request
+   {:keys [open! consume! done? invalid-phase]
+    :or   {open! source/-open-cursor invalid-phase :open}}]
   (let [ctl              (:control runtime)
-        trace            (diagnostics/cursor! runtime request dependent?)
+        trace            (diagnostics/cursor!
+                           runtime request (contains? request :bindings))
         permission       (permissions/reserve-open!
                            (:consumption group) alternative request)
         close-permission (rt/own! runtime #(.close ^Closeable permission))
         close            (volatile! close-permission)
         primary          (volatile! nil)]
     (try
-      (let [cursor (rt/invoke
-                     runtime :open
-                     #(source/-open-cursor (:session group) request))]
+      (let [cursor (rt/invoke runtime :open #(open! (:session group) request))]
         (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor)
-                 :open)
+                 invalid-phase)
         ;; Own the returned resource before checking a cancellation that won
         ;; the handoff race. Keep concurrency reserved through provider close.
         (vreset! close
@@ -170,21 +193,13 @@
                       (source/-close-cursor! cursor)
                       (finally (close-permission)))))
         (control/check-active! ctl)
-        (let [limits (control/limits ctl)
-              fetch  {:control   ctl
-                      :max-rows  (:batch-rows limits)
-                      :max-bytes (:batch-bytes limits)}]
-          (loop []
-            (let [batch (rt/invoke
-                          runtime :fetch #(source/-next-batch! cursor fetch))]
-              (deliver-batch!
-                runtime (:columns alternative) dependent? fetch batch deliver!)
-              (diagnostics/batch!
-                runtime trace (:row-count batch) (:byte-count batch))
-              (when-not (:exhausted? batch) (recur))))
-          (diagnostics/cursor-metrics! runtime trace cursor)))
+        (let [exhausted? (fetch-batches! runtime cursor trace alternative
+                                         consume! done?)]
+          (diagnostics/cursor-metrics! runtime trace cursor)
+          exhausted?))
       (catch Throwable e
-        (let [error (rt/redacted-error
+        (let [e     (rt/active-error runtime e)
+              error (rt/redacted-error
                       runtime (or (:phase (ex-data e)) :execution) e)]
           (vreset! primary error)
           (control/cancel!
@@ -204,11 +219,12 @@
   (rt/with-context
     runtime request
     (fn [runtime]
-      (read-open!
-        runtime group alternative request false
-        (fn [batch]
-          (doseq [row (:rows batch)]
-            (emit-all! runtime emit! row)))))))
+      (run-cursor!
+        runtime group alternative request
+        {:consume! (fn [batch]
+                     (doseq [row (:rows batch)]
+                       (emit-all! runtime emit! row)))})
+      nil)))
 
 (defn scan!
   "Exhaust one input-free access. emit! borrows one row until it returns.
@@ -229,16 +245,16 @@
                               (:consumption group) alternative))
               n     (binding/seal! keys (:constraints alternative) opens)]
           (dotimes [i n]
-            (read-open!
+            (run-cursor!
               runtime group alternative
               (assoc request :bindings (binding/batch-inputs keys i))
-              true
-              (fn [batch]
-                (binding/consume!
-                  keys i (:columns alternative) (:rows batch)
-                  (:binding-ids batch)
-                  (:exhausted? batch)
-                  #(emit-all! runtime emit! %1 %2)))))
+              {:consume!
+               (fn [batch]
+                 (binding/consume!
+                   keys i (:columns alternative) (:rows batch)
+                   (:binding-ids batch)
+                   (:exhausted? batch)
+                   #(emit-all! runtime emit! %1 %2)))}))
           (when-not (binding/complete? keys)
             (fail! :query-source/incomplete :execution)))))))
 

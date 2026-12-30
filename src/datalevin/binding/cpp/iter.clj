@@ -113,35 +113,47 @@
         AutoCloseable
         (close [_] (DTLV/dtlv_key_iter_destroy iter))))))
 
-(deftype KeySampleIterable [db
-                            ^longs indices
-                            ^Cursor cur
-                            rtx
-                            ^RangeContext ctx
-                            ^BufVal k
-                            ^BufVal v]
-  Iterable
-  (iterator
-    [_]
-    (let [sk               (dtlv-val (.-start-bf ctx))
-          ek               (dtlv-val (.-stop-bf ctx))
-          value-compressor (dbi-value-codec db)
-          iter             (DTLV$dtlv_key_rank_sample_iter.)
-          samples          (alength indices)]
-      ;; Native creation copies the indices; this buffer is not iterator-owned.
-      (with-open [sizets (SizeTPointer. samples)]
-        (dotimes [i samples] (.put sizets i (aget indices i)))
-        (Util/checkRc
-          (DTLV/dtlv_key_rank_sample_iter_create
-            ^DTLV$dtlv_key_rank_sample_iter iter
-            sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
-      (reify
-        Iterator
-        (hasNext [_] (dtlv-rc (DTLV/dtlv_key_rank_sample_iter_has_next iter)))
-        (next [_] (->KV k v (dbi-key-codec db) value-compressor rtx))
+(defmacro ^:private sample-iterator
+  "Keep the native handle type and calls static for both rank iterators."
+  [[db indices cur rtx ctx k v] handle create advance destroy]
+  `(let [start# (dtlv-val (.-start-bf ~ctx))
+         stop#  (dtlv-val (.-stop-bf ~ctx))
+         codec# (dbi-value-codec ~db)
+         iter#  ~handle
+         n#     (alength ~indices)]
+     ;; Native creation copies the indices before returning.
+     (with-open [ranks# (SizeTPointer. n#)]
+       (dotimes [i# n#] (.put ranks# i# (aget ~indices i#)))
+       (Util/checkRc
+         (~create iter# ranks# n# (.ptr ~cur) (.ptr ~k) (.ptr ~v)
+                  start# stop#)))
+     (reify
+       Iterator
+       (hasNext [_#] (dtlv-rc (~advance iter#)))
+       (next [_#] (->KV ~k ~v (dbi-key-codec ~db) codec# ~rtx))
 
-        AutoCloseable
-        (close [_] (DTLV/dtlv_key_rank_sample_iter_destroy iter))))))
+       AutoCloseable
+       (close [_#] (~destroy iter#)))))
+
+(deftype KeySampleIterable
+    [db ^longs indices ^Cursor cur rtx ^RangeContext ctx ^BufVal k ^BufVal v]
+  Iterable
+  (iterator [_]
+    (sample-iterator [db indices cur rtx ctx k v]
+                     (DTLV$dtlv_key_rank_sample_iter.)
+                     DTLV/dtlv_key_rank_sample_iter_create
+                     DTLV/dtlv_key_rank_sample_iter_has_next
+                     DTLV/dtlv_key_rank_sample_iter_destroy)))
+
+(deftype ListSampleIterable
+    [db ^longs indices ^Cursor cur rtx ^RangeContext ctx ^BufVal k ^BufVal v]
+  Iterable
+  (iterator [_]
+    (sample-iterator [db indices cur rtx ctx k v]
+                     (DTLV$dtlv_list_rank_sample_iter.)
+                     DTLV/dtlv_list_rank_sample_iter_create
+                     DTLV/dtlv_list_rank_sample_iter_has_next
+                     DTLV/dtlv_list_rank_sample_iter_destroy)))
 
 (deftype ListIterable [lmdb
                        db
@@ -181,36 +193,6 @@
 
         AutoCloseable
         (close [_] (DTLV/dtlv_list_iter_destroy iter))))))
-
-(deftype ListSampleIterable [db
-                             ^longs indices
-                             ^Cursor cur
-                             rtx
-                             ^RangeContext ctx
-                             ^BufVal k
-                             ^BufVal v]
-  Iterable
-  (iterator
-    [_]
-    (let [sk               (dtlv-val (.-start-bf ctx))
-          ek               (dtlv-val (.-stop-bf ctx))
-          value-compressor (dbi-value-codec db)
-          iter             (DTLV$dtlv_list_rank_sample_iter.)
-          samples          (alength indices)]
-      ;; Native creation copies the indices; this buffer is not iterator-owned.
-      (with-open [sizets (SizeTPointer. samples)]
-        (dotimes [i samples] (.put sizets i (aget indices i)))
-        (Util/checkRc
-          (DTLV/dtlv_list_rank_sample_iter_create
-            ^DTLV$dtlv_list_rank_sample_iter iter
-            sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
-      (reify
-        Iterator
-        (hasNext [_] (dtlv-rc (DTLV/dtlv_list_rank_sample_iter_has_next iter)))
-        (next [_] (->KV k v (dbi-key-codec db) value-compressor rtx))
-
-        AutoCloseable
-        (close [_] (DTLV/dtlv_list_rank_sample_iter_destroy iter))))))
 
 (deftype AveIterable [db ^Cursor cur rtx ^RangeContext ctx]
   Iterable

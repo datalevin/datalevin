@@ -150,6 +150,17 @@
           (raise "Idoc patch :dec requires an integer" {:value current}))
         (dec ^long n)))))
 
+(defn- checked-vector-index
+  ^long [node path seg]
+  (when-not (vector? node)
+    (raise "Idoc patch path expects vector" {:path path :segment seg}))
+  (let [idx  (long seg)
+        size (count node)]
+    (when (or (neg? idx) (>= idx size))
+      (raise "Idoc patch index out of bounds"
+             {:path path :segment seg :size size}))
+    idx))
+
 (defn- update-in-idoc
   [doc path f]
   (letfn [(step [node segs]
@@ -159,15 +170,8 @@
                     rest (rest segs)]
                 (cond
                   (integer? seg)
-                  (let [v   (if (vector? node)
-                              node
-                              (raise "Idoc patch path expects vector"
-                                     {:path path :segment seg}))
-                        idx (long seg)]
-                    (when (or (neg? idx) (>= idx (count v)))
-                      (raise "Idoc patch index out of bounds"
-                             {:path path :segment seg :size (count v)}))
-                    (assoc v idx (step (nth v idx) rest)))
+                  (let [idx (checked-vector-index node path seg)]
+                    (assoc node idx (step (nth node idx) rest)))
 
                   (or (keyword? seg) (string? seg))
                   (let [m (cond
@@ -190,7 +194,7 @@
 
 (defn- unset-in-idoc
   [doc path]
-  (letfn [(step [node segs ctx]
+  (letfn [(step [node segs]
             (cond
               (nil? node)   nil
               (empty? segs) node
@@ -199,30 +203,21 @@
                     rest (rest segs)]
                 (cond
                   (integer? seg)
-                  (let [v   (cond
-                              (vector? node) node
-                              (nil? node)    nil
-                              :else
-                              (raise "Idoc patch path expects vector"
-                                     {:path path :segment seg}))
-                        idx (long seg)]
-                    (when (or (neg? idx) (>= idx (count v)))
-                      (raise "Idoc patch index out of bounds"
-                             {:path path :segment seg :size (count v)}))
+                  (let [idx (checked-vector-index node path seg)]
                     (if (seq rest)
-                      (assoc v idx (step (nth v idx) rest (conj ctx seg)))
-                      (into [] cat [(subvec v 0 idx) (subvec v (inc idx))])))
+                      (assoc node idx (step (nth node idx) rest))
+                      (into [] cat [(subvec node 0 idx)
+                                    (subvec node (inc idx))])))
 
                   (or (keyword? seg) (string? seg))
-                  (let [m (cond
-                            (map? node) node
-                            (nil? node) nil
-                            :else       (raise "Idoc patch path expects map"
-                                               {:path path :segment seg}))]
+                  (let [m (if (map? node)
+                            node
+                            (raise "Idoc patch path expects map"
+                                   {:path path :segment seg}))]
                     (if (seq rest)
                       (if (contains? m seg)
                         (let [child  (get m seg)
-                              child' (step child rest (conj ctx seg))]
+                              child' (step child rest)]
                           (if (= child child') m (assoc m seg child')))
                         m)
                       (dissoc m seg)))
@@ -232,7 +227,7 @@
                     "Idoc patch path segment must be keyword, string, or "
                     "integer"
                     {:path path :segment seg})))))]
-    (step doc path [])))
+    (step doc path)))
 
 (defn apply-patch
   [doc ops]
