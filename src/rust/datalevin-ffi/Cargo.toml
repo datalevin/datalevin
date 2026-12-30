@@ -14,8 +14,12 @@ name = "datalevin_ffi"
 path = "src/lib.rs"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+graal = ["datalevin/graal"]
+
 [dependencies]
 datalevin = { path = "../datalevin" }
 
 [dev-dependencies]
 datalevin = { path = "../datalevin" }
+tempfile = "3.27"

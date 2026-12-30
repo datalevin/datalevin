@@ -277,9 +277,7 @@
                     (contains? (req/basis (:parsed-q context)) output))]
             ;; Preserve projected bindings; a bound used only for planning
             ;; need not be cross-joined back onto every candidate tuple.
-            (cond-> (-> context
-                        (assoc-in [:parsed-q :qorig-where] forms)
-                        (assoc-in [:parsed-q :qwhere] (dp/parse-where forms)))
+            (cond-> (update context :parsed-q dp/with-where forms)
               (not needed?)
               (update :rels #(filterv (fn [r] (not (identical? r rel))) %))))
           context))
@@ -348,8 +346,7 @@
                                           :consumers (count group)}))
                 (-> ctx
                     (assoc-in [:sources source] rows)
-                    (assoc-in [:parsed-q :qorig-where] where)
-                    (assoc-in [:parsed-q :qwhere] (dp/parse-where where))))
+                    (update :parsed-q dp/with-where where)))
               ctx)))
         context groups))
     context))

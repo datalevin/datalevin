@@ -635,29 +635,12 @@
                                  (:session group))
                      :planning)
             (when (:diagnostics runtime)
-              (diagnostics/sources! runtime
-                (mapv (fn [description]
-                        (let [descriptor (:descriptor
-                                           (first
-                                             (filter #(= (:symbol %)
-                                                         (:source description))
-                                                     (:entries compilation))))]
-                          (assoc description :definition-id
-                                 (:definition-id descriptor)
-                                             :definition-fingerprint
-                                 (:definition-fingerprint descriptor)
-                                             :scope-id
-                                 (get-in descriptor [:scope :id]))))
-                      (session/explain! runtime groups)))
+              (diagnostics/session-sources!
+                runtime groups (:entries compilation))
               (diagnostics/region! runtime
                 {:program-id 0 :region-id 0 :policy :relational-v1
                  :selection :provider
-                 :steps [{:source-symbol (get-in compilation
-                                                 [:entries 0 :symbol])
-                          :alternative-id "relational"
-                          :covers (set (map :id (:clauses request)))
-                          :access {:kind :relational}
-                          :columns (:columns request)}]
+                 :steps [(diagnostics/provider-step request "relational")]
                  :operators [] :result-window (when bounded window)}))
             {:group group :response response :request request
              :parsed (cond-> parsed bounded (assoc :qoffset 0))})))))))

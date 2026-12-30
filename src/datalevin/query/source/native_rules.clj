@@ -871,8 +871,7 @@
                               (map #(nth head %) (nth id 2)))
                             query
                             (parser/map->Query
-                              {:qfind  (parser/->FindRel
-                                         (mapv parser/->Variable head))
+                              {:qfind  (parser/find-rel head)
                                :qin    []
                                :qwhere (:clauses branch)})]
                         {:head-vars head

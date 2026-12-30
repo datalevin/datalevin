@@ -1647,5 +1647,4 @@
         (not (and (get-in context [:parsed-q :qwhere])
                   (= (count old-where) (count new-where))
                   (every? true? (map identical? old-where new-where))))
-        (update :parsed-q assoc :qorig-where new-where
-                :qwhere (dp/parse-where new-where))))))
+        (update :parsed-q dp/with-where new-where)))))

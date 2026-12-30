@@ -7,6 +7,9 @@
   consistent snapshot, used across read calls.
 - [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
   optimizer framework that considers the cost of evidence acquisition.
+- [Lib] Datalevin embedded/client as a shared library with a C API, via GraalVM
+  native image for now, will switch to rust core when it is ready
+  [#37](https://github.com/datalevin/datalevin/issues/37).
 - [Test] invariants and property based test suites to generalize regression
   tests for query bug fixes.
 - [Test] reproducible failures and replay.
@@ -54,6 +57,7 @@
 - [Datalog] faster EAV projected scan for scattered attributes.
 - [Datalog] push some EAV and AVE paths down to C and operate in batches, where
   compiler may automatically use SIMD instructions.
+- [Lib] remove Java dependency from Python and Node bindings.
 - [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)

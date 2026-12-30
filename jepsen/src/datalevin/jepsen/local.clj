@@ -2,6 +2,8 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.ha.replication :as repl]
+   [datalevin.ha.replication.remote :as repl-remote]
+   [datalevin.ha.replication.replica-floor :as floor]
    [datalevin.jepsen.init-cache :as init-cache]
    [datalevin.jepsen.local.cluster :as lcluster]
    [datalevin.jepsen.local.faults :as lfaults]
@@ -145,8 +147,8 @@
                                  (wait-for-authority-leader! cluster-id
                                                              timeout-ms))
    :cluster-state cluster-state
-   :base-fetch-ha-leader-txlog-batch repl/fetch-ha-leader-txlog-batch
-   :base-report-ha-replica-floor! repl/report-ha-replica-floor!
+   :base-fetch-ha-leader-txlog-batch repl-remote/fetch-ha-leader-txlog-batch
+   :base-report-ha-replica-floor! floor/report-ha-replica-floor!
    :base-fetch-ha-endpoint-snapshot-copy!
    repl/fetch-ha-endpoint-snapshot-copy!})
 

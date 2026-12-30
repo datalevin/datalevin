@@ -14,6 +14,7 @@
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value :refer [fail!]]))
 
 (def metric-keys
@@ -72,12 +73,38 @@
       (swap! (:state diagnostics) update :next-program inc)
       id)))
 
-(defn sources!
-  "Retain copied, allowlisted session descriptions."
-  [runtime sources]
-  (when-let [diagnostics (:diagnostics runtime)]
-    (let [sources (own! runtime sources)]
-      (swap! (:state diagnostics) update :sources into sources))))
+(defn- with-definitions
+  [descriptions entries]
+  (let [descriptors (into {} (map (juxt :symbol :descriptor)) entries)]
+    (mapv (fn [{:keys [source] :as description}]
+            (let [descriptor (descriptors source)]
+              (assoc description
+                     :definition-id (:definition-id descriptor)
+                     :definition-fingerprint
+                     (:definition-fingerprint descriptor)
+                     :scope-id (get-in descriptor [:scope :id]))))
+          descriptions)))
+
+(defn session-sources!
+  "Record per-alias guarantees and, when supplied, captured definition IDs."
+  ([runtime groups] (session-sources! runtime groups nil))
+  ([runtime groups entries]
+   (when-let [diagnostics (:diagnostics runtime)]
+     (let [descriptions (cond-> (session/explain! runtime groups)
+                          entries (with-definitions entries))
+           sources      (own! runtime descriptions)]
+       (swap! (:state diagnostics) update :sources into sources)))))
+
+(defn provider-step
+  "Describe a provider request using only its structural fields."
+  ([request id]
+   (provider-step request id :relational (get-in request [:sources 0 :symbol])))
+  ([request id kind alias]
+   {:source-symbol  alias
+    :alternative-id id
+    :covers         (into #{} (map :id) (:clauses request))
+    :access         {:kind kind}
+    :columns        (:columns request)}))
 
 (defn region!
   "Retain one selected region and its shared operator placement."

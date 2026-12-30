@@ -239,9 +239,7 @@
                            :branch-count (count (nnext clause))
                            :strategy     :independent-subqueries})
                         (sort-by key choices))))
-        (assoc context :parsed-q
-               (assoc parsed-q :qorig-where forms
-                      :qwhere (dp/parse-where forms)))))))
+        (assoc context :parsed-q (dp/with-where parsed-q forms))))))
 
 (defn rewrite
   [{:keys [parsed-q sources rels access-plans] :as context}]

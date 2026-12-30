@@ -548,6 +548,28 @@ cd jepsen
 lein run test --workload fencing --control-backend sofa-jraft --nemesis failover --time-limit 30 --rate 5
 ```
 
+The fencing workload writes once before the first fault. After the nemesis
+finishes recovery, a final probe reads back every acknowledged ID, node and
+value. The checker reports missing rows and multiple surviving writers in
+`:workload :audit`. Missing initial confirmation or an incomplete final read
+makes the result inconclusive.
+
+For a local run with a single leader change, replay the saved history from
+the `jepsen` directory. Keep the timestamped run directory for later replay.
+The `latest` link changes on the next run.
+
+```bash
+lein trampoline run -m datalevin.jepsen.fencing-replay \
+  'store/fencing sofa-jraft/latest/history.edn'
+```
+
+Replay requires a confirmed leader change, a higher authority term, a
+different lease owner, and rejection by the restarted node. It checks
+probes begun after the confirmed change separately from overlapping writes.
+It also reruns the fencing checker against the final rows. Use this command
+only for a single kill and restart, for example after running
+`script/jepsen/failover-workloads fencing` from the repository root.
+
 Run the internal semantics workload:
 
 ```bash

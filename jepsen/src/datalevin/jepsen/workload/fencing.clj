@@ -302,6 +302,19 @@
                     (.getName (class e)))
        :class (.getName (class e))})))
 
+(defn- final-rows
+  [test]
+  (local/with-leader-conn
+    test schema
+    (fn [conn]
+      (vec (d/q '[:find ?probe ?id ?node ?value
+                  :where
+                  [?e :fencing/probe ?probe]
+                  [?e :fencing/id ?id]
+                  [?e :fencing/node ?node]
+                  [?e :fencing/value ?value]]
+                @conn)))))
+
 (defn- probe-snapshot
   [test]
   (let [cluster-id    (:datalevin/cluster-id test)
@@ -314,6 +327,11 @@
                         leader-wait-timeout-ms)]
     {:probe-id probe-id
      :authoritative-leader (:leader authoritative)
+     :authority
+     (when-let [leader (:leader authoritative)]
+       (select-keys (local/node-diagnostics cluster-id leader)
+                    [:ha-authority-term :ha-authority-owner-node-id
+                     :ha-lease-until-ms :ha-role]))
      :writes writes
      :survivors survivors
      :nodes (into {}
@@ -381,6 +399,32 @@
   [xs]
   (vec (take sample-limit xs)))
 
+(defn- audit-writes
+  [probes]
+  (let [initial  (first probes)
+        final    (peek probes)
+        baseline (write-result-nodes initial :written)
+        expected (set (for [{:keys [probe-id] :as probe} probes
+                            node (write-result-nodes probe :written)]
+                        [probe-id (write-id probe-id node)
+                         node (write-value probe-id node)]))
+        rows     (:final-rows final)
+        missing  (when (vector? rows)
+                   (set/difference expected (set rows)))
+        multiple (when (vector? rows)
+                   (filter (fn [[_ n]] (< 1 (long n)))
+                           (frequencies (map first rows))))]
+    {:complete? (and (= :initial (:phase initial))
+                     (= 1 (count baseline))
+                     (= :final (:phase final))
+                     (vector? rows))
+     :initial-writer (first baseline)
+     :acknowledged (count expected)
+     :missing-count (count missing)
+     :missing-samples (take-sample missing)
+     :multiple-writer-count (count multiple)
+     :multiple-writer-samples (take-sample multiple)}))
+
 (defn- fencing-checker
   []
   (reify checker/Checker
@@ -392,6 +436,7 @@
                                                      (map? value))))
                                       (map :value)
                                       vec)
+            audit                (audit-writes probes)
             admitted-snapshots   (mapv (fn [snapshot]
                                          {:snapshot snapshot
                                           :admitted (admitted-nodes snapshot)})
@@ -482,12 +527,16 @@
                                      (seq write-split-brain)
                                      (seq survivor-split-brain)
                                      (seq lost-writes)
+                                     (pos? (long (:missing-count audit)))
+                                     (seq (:multiple-writer-samples audit))
                                      (seq unexpected-write-errors))
             valid?               (cond
                                    failed? false
+                                   (not (:complete? audit)) :unknown
                                    (pos? write-survivor-verified-count) true
                                    :else :unknown)]
         {:valid? valid?
+         :audit audit
          :probe-count (count probes)
          :single-leader-count single-leader-count
          :zero-leader-count zero-leader-count
@@ -545,9 +594,12 @@
       (assoc op
              :type :fail
              :error [:unsupported-client-op (:f op)])
-      (assoc op
-             :type :ok
-             :value (probe-snapshot test))))
+      (let [phase (:value op)
+            probe (assoc (probe-snapshot test) :phase phase)]
+        (assoc op :type :ok
+               :value (cond-> probe
+                        (= :final phase) (assoc :final-rows
+                                               (final-rows test)))))))
 
   (teardown! [this _test]
     this)
@@ -558,7 +610,8 @@
 (defn workload
   [_opts]
   {:client (->Client nil)
+   :initial-generator (assoc (fencing-op) :value :initial)
    :generator (repeatedly fencing-op)
-   :final-generator {:type :invoke :f :probe}
+   :final-generator (assoc (fencing-op) :value :final)
    :checker (fencing-checker)
    :schema schema})

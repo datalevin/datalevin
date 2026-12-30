@@ -5,6 +5,7 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
    [datalevin.jepsen.core :as core]
+   [datalevin.jepsen.fencing-replay :as replay]
    [datalevin.jepsen.integration-harness :as harness]
    [datalevin.jepsen.local :as local]
    [datalevin.jepsen.nemesis :as nemesis]
@@ -1848,6 +1849,56 @@
       (finally
         (doseq [node (:nodes test-map)]
           (jdb/teardown! db test-map node))))))
+
+(deftest fencing-checker-verifies-acknowledgements-after-recovery
+  (let [check    (:checker (fencing/workload {}))
+        probe    (fn [phase id node term]
+                   {:type :ok
+                    :process 0
+                    :f :probe
+                    :value {:probe-id id
+                            :phase phase
+                            :authoritative-leader node
+                            :authority {:ha-role :leader
+                                        :ha-authority-owner-node-id term
+                                        :ha-authority-term term
+                                        :ha-lease-until-ms 12345}
+                            :nodes {node {:status :admitted}}
+                            :writes {node {:status :written}}
+                            :survivors {:status :ok :nodes [node]}}})
+        first-op (probe :initial "old" "n1" 1)
+        last-op  (-> (probe :final "new" "n2" 2)
+                     (assoc-in [:value :nodes "n1"] {:status :rejected})
+                     (assoc-in [:value :writes "n1"] {:status :rejected}))
+        before   ["old" "old/n1" "n1" (hash "old/n1")]
+        after    ["new" "new/n2" "n2" (hash "new/n2")]
+        run      (fn [rows]
+                   (let [op (assoc-in last-op [:value :final-rows] rows)]
+                     (checker/check check {}
+                                    (history/history [first-op op]) nil)))
+        invoke   {:type :invoke :process 0 :f :probe}
+        kill     {:type :info :process :nemesis :f :kill-leader}
+        restart  (assoc kill :f :restart-node)
+        events   (mapv (fn [i op] (assoc op :index i :time i))
+                       (range)
+                       [(assoc invoke :value :initial) first-op
+                        kill (assoc kill :value {:stopped "n1" :leader "n2"})
+                        restart (assoc restart :value {:restarted "n1"})
+                        (assoc invoke :value :final)
+                        (assoc-in last-op [:value :final-rows]
+                                  [before after])])]
+    (is (true? (:valid? (run [before after]))))
+    (is (= :unknown (:valid? (run nil))))
+    (is (false? (:valid? (run [after]))))
+    (is (false? (:valid? (run [(assoc before 3 0) after]))))
+    (is (false? (:valid? (run [before after ["old" "old/n2" "n2" 1]]))))
+    (is (= 1 (get-in (run [after]) [:audit :missing-count])))
+    (is (= 2 (get-in (replay/replay events) [:audit :acknowledged])))
+    (doseq [broken [(pop events)
+                    (assoc-in events [7 :value :final-rows] [after])
+                    (assoc-in events [7 :value :authority :ha-authority-term] 1)
+                    (assoc-in events [7 :value :writes "n1" :status] :written)]]
+      (is (thrown? Exception (replay/replay broken))))))
 
 (deftest fencing-checker-handles-indeterminate-confirmation-smoke-test
   (let [err-data  {:error :ha/write-indeterminate

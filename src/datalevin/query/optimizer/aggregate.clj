@@ -30,6 +30,19 @@
   #{:db.type/long :db.type/ref :db.type/string :db.type/keyword
     :db.type/symbol :db.type/uuid :db.type/boolean :db.type/instant})
 
+(defn scalar-group-demand
+  "A terminal scalar run can feed groups when it produces the complete
+  find/with basis. Leave deferred consumers their ordinary relation."
+  [{:keys [parsed-q post-top-k-enrichment result-set]} columns]
+  (when (and parsed-q
+             (nil? post-top-k-enrichment)
+             (nil? result-set))
+    (let [elements (dp/find-elements (:qfind parsed-q))]
+      (when (some dp/aggregate? elements)
+        (let [basis (req/basis parsed-q)]
+          (when (every? #(contains? columns %) basis)
+            {:elements elements :basis basis}))))))
+
 (defn distinct-count-plan
   "Find built-in counts whose group and value cover the complete find/with
   identity. Defer native type checks until the current sources are available;

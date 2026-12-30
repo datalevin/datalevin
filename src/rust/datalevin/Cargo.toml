@@ -3,7 +3,7 @@ name = "datalevin"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Datalevin embedded after R2; remote client in R1a"
+description = "Datalevin remote client and optional embedded Datalog engine"
 repository = "https://github.com/datalevin/datalevin"
 documentation = "https://github.com/datalevin/datalevin/blob/master/doc/rust-api.md"
 license.workspace = true
@@ -16,8 +16,10 @@ path = "src/lib.rs"
 default = ["client"]
 client = ["dep:datalevin-client"]
 embedded = []
+graal = ["embedded", "dep:libloading"]
 
 [dependencies]
+libloading = { version = "0.8.9", optional = true }
 datalevin-codec = { path = "..", version = "0.1.0" }
 datalevin-client = { path = "../datalevin-client", version = "0.1.0", optional = true }
 sha2 = "0.10.9"

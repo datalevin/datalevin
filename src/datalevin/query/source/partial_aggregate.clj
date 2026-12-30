@@ -142,21 +142,16 @@
             (finish! (assoc parsed :qwith [(parser/->Variable tag)])
                      (relation/relation! (zipmap vars (range)) rows))))]
     (when (:diagnostics runtime)
-      (diagnostics/sources! runtime (session/explain! runtime sessions))
+      (diagnostics/session-sources! runtime sessions)
       (diagnostics/region!
         runtime
         {:program-id (diagnostics/program! runtime)
          :region-id  0
          :policy     :distributed-sum
          :selection  :planner
-         :steps
-         (mapv
-           (fn [plan]
-             {:source-symbol  (get-in plan [:request :sources 0 :symbol])
-              :alternative-id "grouped-sum"
-              :covers         (set (map :id (get-in plan [:request :clauses])))
-              :access         {:kind :relational}
-              :columns        (get-in plan [:request :columns])}) plans)
+         :steps      (mapv #(diagnostics/provider-step (:request %)
+                                                       "grouped-sum")
+                           plans)
          :operators  []}))
     {:result result}))
 
@@ -185,8 +180,7 @@
                                :find              elements
                                :with              (vec (sort with))}
                 branch-query  (parser/map->Query
-                                {:qfind (parser/->FindRel
-                                          (mapv parser/->Variable outputs))})
+                                {:qfind (parser/find-rel outputs)})
                 plans
                 (reduce
                   (fn [plans [branch value]]

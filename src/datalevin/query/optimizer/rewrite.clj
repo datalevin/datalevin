@@ -177,7 +177,7 @@
           forms       (mapv #(clause/substitute-parsed-vars
                                replace-var replacements %1 %2)
                             (:qorig-where parsed-q) (:qwhere parsed-q))]
-      (assoc parsed-q :qorig-where forms :qwhere (dp/parse-where forms)))))
+      (dp/with-where parsed-q forms))))
 
 (defn- plugin-scalar-inputs
   [parsed-q inputs]
@@ -214,9 +214,7 @@
                                (expand-collection-input-pattern
                                  (nth (:qorig-where parsed-q) clause-idx)
                                  values))]
-        (recur (assoc parsed-q
-                      :qorig-where qorig-where
-                      :qwhere (dp/parse-where qorig-where)
+        (recur (assoc (dp/with-where parsed-q qorig-where)
                       :qin (u/remove-idxs #{input-idx} (:qin parsed-q)))
                (u/remove-idxs #{input-idx} inputs)))
       [parsed-q inputs])))
@@ -472,9 +470,7 @@
                             #{pattern-idx}
                             (assoc (:qorig-where parsed-q)
                                    or-idx or-clause))]
-          (recur (assoc parsed-q
-                        :qorig-where qorig-where
-                        :qwhere (dp/parse-where qorig-where))))
+          (recur (dp/with-where parsed-q qorig-where)))
         (assoc context :parsed-q parsed-q)))))
 
 (defn- var-symbol

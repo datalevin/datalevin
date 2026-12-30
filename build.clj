@@ -244,14 +244,14 @@
    "[datalevin.server"])
 
 (defn- relative-path
-  [root ^File file]
+  [^String root ^File file]
   (str (.relativize (.toPath (File. root)) (.toPath file))))
 
 (defn- assert-trimmed-artifact!
-  [target-dir]
+  [^String target-dir]
   (doseq [path (distinct (concat release-runtime-source-excludes
                                  release-runtime-class-excludes))
-          :let [trimmed-path (File. target-dir path)]
+          :let [trimmed-path (File. target-dir ^String path)]
           :when (.exists trimmed-path)]
     (throw (ex-info "Trimmed artifact still contains an excluded path."
                     {:target-dir target-dir
@@ -373,6 +373,56 @@
        distinct
        (str/join File/pathSeparator)))
 
+(defn- run-process!
+  ([cmd] (run-process! cmd {:out :capture :err :capture}))
+  ([cmd opts]
+   (let [{:keys [exit out err]} (b/process (assoc opts :command-args cmd))]
+     (when-not (zero? (long exit))
+       (throw (ex-info "External command failed."
+                       {:command cmd :exit exit :out out :err err})))
+     {:out out :err err})))
+
+(defn native-library
+  "Build the embedded shared library with GRAALVM_HOME. Use :quick true
+  for a development build. The normal JVM and CLI builds omit this bridge."
+  [{:keys [quick]}]
+  (let [home    (or (System/getenv "GRAALVM_HOME")
+                    (throw (ex-info "Set GRAALVM_HOME" {})))
+        out     "target/native-library"
+        classes (str out "/classes")
+        src     "native/library"
+        cp      (str/join File/pathSeparator [classes src (java-classpath)])
+        modules ["org.graalvm.nativeimage" "org.graalvm.word"]
+        run!
+        (fn [tool & args]
+          (let [script (io/file home "bin" (str tool ".cmd"))
+                exe    (if (.isFile script) script (io/file home "bin" tool))
+                cmd    (into [(str exe)] args)]
+            (run-process! cmd {})))]
+    (compile-java nil)
+    (b/delete {:path out})
+    (.mkdirs (io/file classes))
+    (apply run! "java"
+           (into (get-in deps-config [:aliases :dev :jvm-opts])
+                 ["-cp" cp "clojure.main" "-e"
+                  (str "(set! *warn-on-reflection* true) "
+                       "(set! *unchecked-math* :warn-on-boxed) "
+                       "(binding [*compile-path* " (pr-str classes) "] "
+                       "(compile 'datalevin.embedded))")]))
+    (doseq [m modules]
+      ;; Use the installed SDK with --release, which hides JDK modules.
+      (run! "jmod" "extract" "--dir" (str out "/" m)
+            (str (io/file home "jmods" (str m ".jmod")))))
+    (run! "javac" "--release" "17" "-d" classes "-cp"
+          (str/join File/pathSeparator
+                    (cons cp (map #(str out "/" % "/classes") modules)))
+          (str src "/datalevin/EmbeddedEntry.java"))
+    (apply run! "native-image" "--shared"
+           (str "--initialize-at-build-time="
+                "datalevin.Embedded,datalevin.embedded__init")
+           "-cp" cp "-o" (str out "/libdatalevin")
+           (when quick ["-Ob"]))))
+
 (defn- java-api-source-files []
   (->> (.listFiles (File. "src/java/datalevin"))
        (filter #(.isFile ^File %))
@@ -381,18 +431,6 @@
        (map #(.getPath ^File %))
        sort
        vec))
-
-(defn- run-process! [command-args]
-  (let [{:keys [exit out err]} (b/process {:command-args command-args
-                                           :out          :capture
-                                           :err          :capture})]
-    (when-not (zero? exit)
-      (throw (ex-info "External command failed."
-                      {:command command-args
-                       :exit    exit
-                       :out     out
-                       :err     err})))
-    {:out out :err err}))
 
 (defn javadoc [_]
   (compile-java nil)
@@ -546,9 +584,9 @@
        sort))
 
 (defn- copy-jar-prefix!
-  [jar-path prefix target-dir]
+  [^String jar-path prefix ^String target-dir]
   (with-open [jar (JarFile. jar-path)]
-    (doseq [entry (enumeration-seq (.entries jar))
+    (doseq [^ZipEntry entry (enumeration-seq (.entries jar))
             :let [entry-name (.getName entry)]
             :when (and (not (.isDirectory entry))
                        (str/starts-with? entry-name prefix))]
@@ -817,7 +855,7 @@
 
 (defn- write-runtime-deps!
   [native-platform]
-  (.mkdirs (File. runtime-dir))
+  (.mkdirs (File. ^String runtime-dir))
   (spit runtime-deps-file
         (pr-str {:paths []
                  :deps  (runtime-deps-for native-platform)})))
@@ -840,8 +878,8 @@
 
 (defn- delete-vendored-runtime-jars!
   [jar-dir]
-  (when (.exists (File. jar-dir))
-    (doseq [existing (file-seq (File. jar-dir))
+  (when (.exists (File. ^String jar-dir))
+    (doseq [existing (file-seq (File. ^String jar-dir))
             :when (and (.isFile ^File existing)
                        (or (str/starts-with? (.getName ^File existing)
                                              "datalevin-java-")
@@ -856,7 +894,7 @@
   [{:keys [native-platform] :as opts}]
   (runtime-jar opts)
   (doseq [jar-dir binding-jar-dirs]
-    (.mkdirs (File. jar-dir))
+    (.mkdirs (File. ^String jar-dir))
     (delete-vendored-runtime-jars! jar-dir)
     (let [target (format "%s/datalevin-runtime-%s.jar" jar-dir version)]
       (b/copy-file {:src runtime-jar-file
@@ -883,7 +921,7 @@
           (when (pos? read)
             (.update digest buffer 0 read)
             (recur)))))
-    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest digest)))))
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest digest)))))
 
 (defn- sign-artifact!
   [artifact]
@@ -964,7 +1002,7 @@
                            (mapcat
                              (fn [{:keys [lib artifacts]}]
                                (let [artifact-dir (central-artifact-dir lib)]
-                                 (.mkdirs (File. artifact-dir))
+                                 (.mkdirs (File. ^String artifact-dir))
                                  (doseq [{:keys [src name]} artifacts]
                                    (b/copy-file {:src    src
                                                  :target (str artifact-dir "/"
@@ -982,7 +1020,7 @@
        :artifacts    artifact-paths})))
 
 (defn- zip-directory!
-  [source-dir zip-file]
+  [^String source-dir ^String zip-file]
   (.mkdirs (.getParentFile (File. zip-file)))
   (with-open [out (ZipOutputStream. (io/output-stream zip-file))]
     (let [root-path (.toPath (File. source-dir))]

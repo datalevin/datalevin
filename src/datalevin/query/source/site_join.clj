@@ -203,8 +203,7 @@
                                  :else ((:types p) variable))
                          :nullable? false}) (:find p))
         parsed  (parser/map->Query
-                  {:qfind (parser/->FindRel (mapv parser/->Variable
-                                                  (:exports p)))})
+                  {:qfind (parser/find-rel (:exports p))})
         request (merge (:request group)
                   {:mode :relational :semantics-version 1 :bindings {}
                    :find (:find p) :with (:with p)
@@ -550,20 +549,18 @@
               (join! (tuple-relation runtime (:exports driver) rows)
                      receiver))))
         ;; The aggregate is already final for this visible equality key.
-        query         (if sum?
-                        (assoc parsed :qwith [] :qfind
-                               (parser/->FindRel
-                                 (mapv #(parser/->Variable
-                                         (:variable (relational/projection %)))
-                                       (parser/find-elements (:qfind parsed)))))
-                        parsed)]
+        query
+        (if sum?
+          (let [elements (parser/find-elements (:qfind parsed))
+                vars     (map (comp :variable relational/projection) elements)]
+            (assoc parsed :qwith [] :qfind (parser/find-rel vars)))
+          parsed)]
     (cond-> (dissoc target-result :rows)
       rel (assoc :result (if native? (finish! query rel ordering)
                            (finish! query rel))))))
 
 (defn- describe! [runtime parts driver target result]
-  (diagnostics/sources! runtime (session/explain! runtime
-                                                  (mapv :session parts)))
+  (diagnostics/session-sources! runtime (mapv :session parts))
   (diagnostics/region! runtime
     {:program-id (diagnostics/program! runtime) :region-id 0
      :policy :costed-site-join :selection :planner
@@ -574,12 +571,9 @@
                        (if result (dissoc result :result)
                          {:mode :after-driver}))
      :steps (mapv (fn [part id]
-                    {:source-symbol (get-in part [:group :aliases 0])
-                     :alternative-id id
-                     :covers
-                       (set (map :id (get-in part [:plain :request :clauses])))
-                     :access {:kind :relational}
-                     :columns (get-in part [:plain :request :columns])})
+                    (diagnostics/provider-step
+                      (get-in part [:plain :request]) id :relational
+                      (get-in part [:group :aliases 0])))
                   (cond (= :filtered-receiver-transfer (:reason result)) []
                         (= :ordinary (:mode result)) [driver]
                         :else [driver target])

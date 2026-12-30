@@ -366,8 +366,7 @@
                                  :with    (:with grouped)
                                  :columns (:columns grouped)})))
        :prefix-query   (parser/map->Query
-                         {:qfind  (parser/->FindRel
-                                    (mapv parser/->Variable prefix-vars))
+                         {:qfind  (parser/find-rel prefix-vars)
                           :qin    []
                           :qwhere (:native clauses)})
        :provider       (:source (first external))
@@ -448,10 +447,9 @@
                                   runtime nil (:provider shape)
                                   (:request grouped)
                                   (parser/map->Query
-                                    {:qfind (parser/->FindRel
-                                              (mapv #(parser/->Variable
-                                                       (:variable %))
-                                                    (:columns grouped)))})))]
+                                    {:qfind (parser/find-rel
+                                              (map :variable
+                                                   (:columns grouped)))})))]
                   (assoc shape
                          :response (value/owned-copy response)
                          :grouped (when plan (assoc grouped :plan plan)))))
@@ -459,12 +457,35 @@
             (catch Throwable e (control/release! token) (throw e)))))
       (finally (control/release! workspace)))))
 
+(defn- fragment-context?
+  [{:keys [compiled prepared]}]
+  (and (nil? *math-context*)
+       (empty? (:rules compiled))
+       (= 1 (count (:groups prepared)))))
+
+(defn- relational-parts?
+  "Each part must be capturable on its own, even if it has no native prefix."
+  [compilation]
+  (and (fragment-context? compilation)
+       (every? #(or (:native %)
+                    (inl/implements-protocol?
+                      source/IRelationalQuerySource (:source %)))
+               (:entries compilation))))
+
+(defn- plain-relation?
+  [parsed]
+  (and (instance? FindRel (:qfind parsed))
+       (empty? (:qwith parsed))
+       (nil? (:qlimit parsed))
+       (nil? (:qoffset parsed))
+       (nil? (:qreturn-map parsed))))
+
 (defn- plan!
   [runtime {:keys [compiled prepared entries] :as compilation} input]
   (let [groups  (:groups prepared)
         regions (:regions compiled)
         parsed  (:parsed compiled)]
-    (when (and (= 1 (count groups))
+    (when (and (fragment-context? compilation)
                ;; Each external negation is a site with one body region; the
                ;; shape turns it into an :absence clause or declines.
                (every? #(and (= :negation (:kind %))
@@ -472,10 +493,8 @@
                                 (:parent-region %)))
                        (:sites compiled))
                (= (inc (count (:sites compiled))) (count regions))
-               (empty? (:rules compiled))
                (empty? (:qhaving parsed))
-               (empty? (:qorder parsed))
-               (nil? *math-context*))
+               (empty? (:qorder parsed)))
       (let [external (:entries (first groups))]
         (when (and (seq external)
                    (or (seq (:columns input))
@@ -616,18 +635,9 @@
   "Describe a shape with a :request as one region of its own program."
   [runtime compilation shape groups policy kind]
   (when (:diagnostics runtime)
-    (let [descriptors (into {}
-                            (map (juxt :symbol :descriptor))
-                            (:entries compilation))]
-      (diagnostics/sources!
-        runtime
-        (mapv
-          #(assoc
-             % :definition-id (:definition-id (descriptors (:source %)))
-             :definition-fingerprint
-             (:definition-fingerprint (descriptors (:source %)))
-             :scope-id (get-in (descriptors (:source %)) [:scope :id]))
-          (session/explain! runtime groups)))
+    (let [request (:request shape)
+          alias   (get-in request [:sources 0 :symbol])]
+      (diagnostics/session-sources! runtime groups (:entries compilation))
       (diagnostics/region!
         runtime
         {:program-id         (diagnostics/program! runtime)
@@ -635,12 +645,8 @@
          :policy             policy
          :selection          :provider
          :conditional-inputs true
-         :steps
-         [{:source-symbol  (get-in shape [:request :sources 0 :symbol])
-           :alternative-id (name kind)
-           :covers         (set (map :id (get-in shape [:request :clauses])))
-           :access         {:kind kind}
-           :columns        (get-in shape [:request :columns])}]
+         :steps              [(diagnostics/provider-step
+                                request (name kind) kind alias)]
          :operators          []}))))
 
 (defn- consume!
@@ -990,9 +996,7 @@
                (apply distinct? elements)
                (empty? (:qhaving parsed))
                (empty? (:qorder parsed))
-               (nil? *math-context*)
-               (empty? (get-in compilation [:compiled :rules]))
-               (= 1 (count (get-in compilation [:prepared :groups])))
+               (fragment-context? compilation)
                (set/subset? witnesses (:vars union))
                (every? #(or (= :variable (:kind %)) (= :count (:operator %)))
                        elements)
@@ -1017,6 +1021,19 @@
                          (into (vec found) (map parser/->Variable) with)))
               :qwith (when aggregate? (:qwith parsed))
               :qlimit nil :qoffset nil :qreturn-map nil)})))
+
+(defn- plan-branches!
+  "Plan all fragments before negotiating whole relational alternatives.
+  Partial aggregates require fragments. A nil branch runs natively."
+  [runtime compilations inputs aggregate?]
+  (let [shapes (mapv #(when %1 (plan! runtime %1 %2)) compilations inputs)
+        plans  (mapv (fn [shape branch input]
+                       (cond
+                         (nil? branch) ::native
+                         (or shape aggregate?) nil
+                         :else (relational/branch-plan! runtime branch input)))
+                     shapes compilations inputs)]
+    {:compilations compilations :inputs inputs :shapes shapes :plans plans}))
 
 (defn- with-branches!
   "Prepare all prefixes before acquisition, declining if any cannot run.
@@ -1086,35 +1103,17 @@
   [runtime compilation input execute? compile-prefix compile-branch]
   (when-let [{:keys [elements aggregate? branches query]}
              (union-shape compilation input)]
-    (let [compilations
-          (mapv #(assoc compilation :compiled
-                        (:compiled
-                          (compile-branch
-                            (assoc query
-                                   :qorig-where %
-                                   :qwhere (parser/parse-where %))
-                            input)))
-                branches)
-          shapes (mapv #(plan! runtime % input) compilations)
-          ;; Partial aggregates come from fragments only.
-          plans  (mapv (fn [shape branch]
-                         (when (and (nil? shape) (not aggregate?))
-                           (relational/branch-plan! runtime branch input)))
-                       shapes compilations)]
+    (let [compilations (mapv #(compile-branch (parser/with-where query %) input)
+                             branches)]
       (with-branches!
         runtime compilation execute? compile-prefix
-        {:compilations compilations :inputs (repeat input)
-         :shapes shapes :plans plans}
+        (plan-branches! runtime compilations (repeat input) aggregate?)
         (fn [run-branch! release!]
           (let [results (mapv run-branch! (range (count branches)))]
             (when execute?
               (let [parsed    (get-in compilation [:compiled :parsed])
                     direct?   (and (not aggregate?)
-                                   (instance? FindRel (:qfind parsed))
-                                   (empty? (:qwith parsed))
-                                   (nil? (:qlimit parsed))
-                                   (nil? (:qoffset parsed))
-                                   (nil? (:qreturn-map parsed)))
+                                   (plain-relation? parsed))
                     collected (spill/new-spillable-set
                                 nil {:spill-threshold Long/MAX_VALUE})
                     taken     (into (set (:qwith query))
@@ -1155,87 +1154,68 @@
                     (relational/finish! runtime parsed nil collected false))
                   (finally (release-stage! merged)))))))))))
 
+(defn- fact-form?
+  [form]
+  (and (vector? form)
+       (not (seq? (first form)))))
+
+(defn- native-body?
+  "Check explicit sources and the default source of unprefixed patterns."
+  [entries body]
+  (let [native (into #{} (comp (filter :native) (map :symbol)) entries)]
+    (and (seq native)
+         (every? (fn [form]
+                   (cond
+                     (shape/source? form) (native form)
+                     (fact-form? form)    (native (shape/clause-source form '$))
+                     :else               true))
+                 (tree-seq sequential? seq body)))))
+
 (defn- anti-shape
-  "For a relation whose `where` holds one top-level `not`, the negated body
-  as a query of the variables it shares with the rest, and the rest as a
-  query of the result and those variables, else nil. Shared single-valued
-  inputs are the same in both and need no join; every other shared
-  variable must be bound by a fact of the body. Then a row of the rest
-  survives exactly when its shared values are not a row of the body."
+  "Split one top-level negation from a relation. Each shared variable other
+  than a scalar input must be bound by a fact in the negated body. Project
+  those keys on both sides so matching rows can be excluded."
   [compilation input]
-  (let [parsed   (get-in compilation [:compiled :parsed])
-        where    (:qorig-where parsed)
-        negated? #(and (seq? %) (#{'not 'not-join} (first %)))
-        [clause] (filter negated? where)
-        others   (vec (remove #(identical? clause %) where))
-        found    (parser/find-elements (:qfind parsed))
-        elements (mapv relational/projection found)
-        join?    (= 'not-join (first clause))
-        body     (vec (if join? (drop 2 clause) (rest clause)))
-        facts    (form-vars (filter #(and (vector? %)
-                                          (not (seq? (first %))))
-                                    body))
-        outer    (into (input-vars input) (form-vars others))
-        scalars  (set (keys (:bindings input)))
-        shared   (if join?
-                   (set (second clause))
-                   (set/intersection (form-vars body) outer))
-        keys     (vec (sort (set/difference shared scalars)))
-        native   (into #{} (comp (filter :native) (map :symbol))
-                       (:entries compilation))
-        ;; Patterns without a source read the default one.
-        reads    (into (into #{} (filter shape/source?) (flatten (seq body)))
-                       (keep #(when (and (vector? %)
-                                         (not (seq? (first %)))
-                                         (not (shape/source? (first %))))
-                                '$))
-                       (tree-seq sequential? seq body))]
+  (let [parsed (get-in compilation [:compiled :parsed])
+        where  (:qorig-where parsed)
+        [clause & more]
+        (filter #(and (seq? %)
+                      (#{'not 'not-join} (first %))) where)
+        found  (parser/find-elements (:qfind parsed))
+        join?  (= 'not-join (first clause))]
     (when (and clause
-               (= 1 (count (filter negated? where)))
-               ;; Each part runs as a fragment or a relational query; other
-               ;; sources may not even capture a part alone.
-               (every? #(or (:native %)
-                            (inl/implements-protocol?
-                              source/IRelationalQuerySource (:source %)))
-                       (:entries compilation))
-               (seq others)
+               (nil? more)
                (or (not join?) (vector? (second clause)))
-               (seq keys)
-               (set/subset? (set keys) facts)
-               ;; A join variable the rest leaves unbound is not shared.
-               (set/subset? (set keys) outer)
-               (instance? FindRel (:qfind parsed))
-               (every? #(= :variable (:kind %)) elements)
-               (empty? (:qwith parsed))
+               (plain-relation? parsed)
+               (every? #(instance? Variable %) found)
                (empty? (:qhaving parsed))
                (empty? (:qorder parsed))
-               (nil? (:qlimit parsed))
-               (nil? (:qoffset parsed))
-               (nil? (:qreturn-map parsed))
-               (nil? *math-context*)
-               (empty? (get-in compilation [:compiled :rules]))
-               (= 1 (count (get-in compilation [:prepared :groups]))))
-      (let [result (mapv :variable elements)
-            extra  (vec (remove (set result) keys))
-            query  (assoc parsed :qwith nil :qlimit nil :qoffset nil
-                          :qreturn-map nil)]
-        {:keys  keys
-         ;; Declared scalar inputs correlate even though they need no key.
-         :join-vars (when join? shared)
-         ;; A body over native data alone runs as a native query.
-         :native-body? (boolean (and (seq native) (every? native reads)))
-         :width (count result)
-         :key-positions
-         (mapv #(.indexOf ^java.util.List (into result extra) %) keys)
-         :body  (assoc query
-                       :qfind (parser/->FindRel (mapv parser/->Variable keys))
-                       :qorig-where body
-                       :qwhere (parser/parse-where body))
-         :rest  (assoc query
-                       :qfind (parser/->FindRel
-                                (mapv parser/->Variable (into result extra)))
-                       :qorig-where others
-                       :qwhere (parser/parse-where others))}))))
+               (relational-parts? compilation))
+      (let [others (vec (remove #(identical? clause %) where))
+            body   (vec (if join? (drop 2 clause) (rest clause)))
+            outer  (into (input-vars input) (form-vars others))
+            shared (if join?
+                     (set (second clause))
+                     (set/intersection (form-vars body) outer))
+            keys   (set/difference shared (set (keys (:bindings input))))]
+        (when (and (seq others)
+                   (seq keys)
+                   (set/subset? keys outer)
+                   (set/subset? keys (form-vars (filter fact-form? body))))
+          (let [keys    (vec (sort keys))
+                result  (mapv :symbol found)
+                columns (into result (remove (set result)) keys)
+                query   (assoc parsed :qwith nil)]
+            {:keys          keys
+             ;; Scalar inputs correlate even though they need no key.
+             :join-vars     (when join? shared)
+             :native-body?  (native-body? (:entries compilation) body)
+             :width         (count result)
+             :key-positions (mapv #(.indexOf ^java.util.List columns %) keys)
+             :body          (assoc (parser/with-where query body)
+                                   :qfind (parser/find-rel keys))
+             :rest          (assoc (parser/with-where query others)
+                                   :qfind (parser/find-rel columns))}))))))
 
 (def ^:private ^:const max-anti-values
   "Body rows sent to a provider to exclude; more are filtered in core."
@@ -1243,9 +1223,8 @@
 
 (defn- native-rows!
   "Run an anti-join's body over native data alone, once, and return its
-  rows of the shared variables. Its scope closes with the releases, or
-  with the runtime."
-  [runtime compilation {:keys [keys body]} input compile-prefix releases]
+  rows of the shared variables. The runtime owns its scope."
+  [runtime compilation {:keys [keys body]} input compile-prefix]
   (let [scope (assoc runtime :cleanup (atom []))
         close (rt/own! runtime #(rt/drain! scope))]
     (try
@@ -1259,9 +1238,8 @@
                                            :qwhere (:qwhere body)})}
                        input true)
             indices  (mapv (:attrs relation) keys)]
-        (vswap! releases conj close)
-        (map (fn [^objects tuple] (mapv #(aget tuple (long %)) indices))
-             (:tuples relation)))
+        (mapv (fn [^objects tuple] (mapv #(aget tuple (long %)) indices))
+              (:tuples relation)))
       (catch Throwable e
         (u/close-on-failure e close)))))
 
@@ -1281,29 +1259,20 @@
           ;; A native body needs no session: run it first, and let the
           ;; provider exclude its values, else core filters the rows.
           body-rows    (when (and native-body? execute?)
-                         (vec (native-rows! runtime compilation anti body-input
-                                            compile-prefix (volatile! []))))
+                         (native-rows! runtime compilation anti body-input
+                                       compile-prefix))
           rest-input   (cond-> input
                          (and body-rows
                               (<= (count body-rows) max-anti-values))
                          (assoc :datalevin.query.source/anti-values
                                 {:variables keys :tuples body-rows}))
           inputs       [body-input rest-input]
-          compilations (mapv #(when-not (and native-body? (identical? %1 body))
-                                (assoc compilation :compiled
-                                       (:compiled (compile-branch %1 %2))))
-                             [body rest] inputs)
-          shapes       (mapv #(when %1 (plan! runtime %1 %2))
-                             compilations inputs)
-          plans        (mapv (fn [shape branch in]
-                               (cond
-                                 (nil? branch) ::native
-                                 (nil? shape)
-                                 (relational/branch-plan! runtime branch in)))
-                             shapes compilations inputs)]
+          compilations [(when-not native-body?
+                          (compile-branch body body-input))
+                        (compile-branch rest rest-input)]]
       (with-branches!
         runtime compilation execute? compile-prefix
-        {:compilations compilations :inputs inputs :shapes shapes :plans plans}
+        (plan-branches! runtime compilations inputs false)
         (fn [run-branch! release!]
           (let [ctl   (:control runtime)
                 seen  (QueryKey$KeySet.)
@@ -1329,9 +1298,6 @@
                   (relational/finish!
                     runtime parsed nil collected false))))))))))
 
-(defn- projection [variables]
-  (parser/->FindRel (mapv parser/->Variable variables)))
-
 (defn- local-shape
   "For a relation whose `where` binds values with scalar functions, the rest
   as one query of the variables the functions, the find and `:with` need,
@@ -1345,10 +1311,9 @@
         outputs   (into #{} (map second) functions)
         local?    #(and (call? %)
                         (or (= 2 (count %))
-                            (seq (set/intersection outputs (form-vars %)))))
-        locals    (filterv local? where)
-        others    (vec (remove local? where))
-        patterns  (remove call? others)
+                            (boolean (some outputs (form-vars %)))))
+        {locals true others false} (group-by local? where)
+        patterns  (filter fact-form? others)
         bound     (form-vars patterns)
         needed    (into (set (parser/find-vars (:qfind parsed)))
                         (map :symbol) (:qwith parsed))
@@ -1362,39 +1327,27 @@
                         patterns)
         fetched   (vec (sort keyed))]
     (when (and (seq functions)
-               (every? #(or (vector? %) (call? %)) where)
+               (every? vector? where)
                (every? #(and (shape/free-var? (second %))
                              (expression/scalar-functions (ffirst %))
-                             (every? (fn [arg]
-                                       (or (shape/free-var? arg)
-                                           (not (seq? arg))))
-                                     (rest (first %))))
+                             (not-any? seq? (rest (first %))))
                        functions)
                ;; Each output is new, bound once, and read only locally.
                (= (count functions) (count outputs))
-               (empty? (set/intersection outputs (form-vars others)))
+               (not-any? outputs (form-vars others))
                (not-any? outputs (input-vars input))
                (every? bound fetched)
                (seq others)
-               (every? #(or (:native %)
-                            (inl/implements-protocol?
-                              source/IRelationalQuerySource (:source %)))
-                       (:entries compilation))
-               (nil? *math-context*)
-               (empty? (get-in compilation [:compiled :rules]))
-               (= 1 (count (get-in compilation [:prepared :groups]))))
+               (relational-parts? compilation))
       {:fetched fetched
        :inputs  (when (and (seq inputs)
                            (not= inputs keyed))
                   (vec (sort inputs)))
-       :locals  (assoc parsed :qin [] :qorig-where locals
-                       :qwhere (parser/parse-where locals))
-       :query   (assoc parsed
-                       :qfind (projection fetched)
+       :locals  (assoc (parser/with-where parsed locals) :qin [])
+       :query   (assoc (parser/with-where parsed others)
+                       :qfind (parser/find-rel fetched)
                        :qwith nil :qhaving nil :qorder nil :qlimit nil
-                       :qoffset nil :qreturn-map nil
-                       :qorig-where others
-                       :qwhere (parser/parse-where others))})))
+                       :qoffset nil :qreturn-map nil)})))
 
 (defn- projection-time ^double [planning hint scale]
   (let [link (double (site-join/transfer-cost hint (:rows hint) 1 0 planning))]
@@ -1428,7 +1381,7 @@
                     (relational/branch-plan!
                       runtime
                       (assoc-in branch [:compiled :parsed :qfind]
-                                (projection inputs))
+                                (parser/find-rel inputs))
                       input))]
     (cond
       (nil? projected) [keyed fetched]
@@ -1452,8 +1405,7 @@
    compile-locals]
   (when-let [{:keys [fetched inputs locals query]}
              (local-shape compilation input)]
-    (let [branch (assoc compilation :compiled
-                        (:compiled (compile-branch query input)))
+    (let [branch (compile-branch query input)
           shape  (plan! runtime branch input)
           [plan columns acquired]
           (when-not shape

@@ -258,22 +258,17 @@
         after    (subvec clauses (unchecked-inc clause-idx))
         clauses  (into before (concat expansion after))]
     (-> context
-        (assoc :parsed-q
-               (assoc parsed-q
-                      :qorig-where clauses
-                      :qwhere (dp/parse-where clauses)))
+        (assoc :parsed-q (dp/with-where parsed-q clauses))
         (reset-cost-planning))))
 
 (defn- isolate-rule-expansion
   [context {:keys [rule-vars expansion]}]
   (let [parsed-q (:parsed-q context)
-        parsed-q (assoc parsed-q
+        parsed-q (assoc (dp/with-where parsed-q expansion)
                         :qfind (dp/parse-find rule-vars)
                         :qorig-find rule-vars
                         :qwith nil
                         :qreturn-map nil
-                        :qwhere (dp/parse-where expansion)
-                        :qorig-where expansion
                         :qhaving nil
                         :qorder nil
                         :qlimit nil

@@ -119,13 +119,19 @@
              :control-backend control-backend}))))
 
 (defn- compose-generator-phases
-  [timed-gen workload-final-generator nemesis-final-generator]
-  (cond-> [timed-gen]
+  [timed-gen {:keys [initial-generator final-generator]}
+   nemesis-final-generator]
+  (cond-> []
+    initial-generator
+    (conj (gen/clients initial-generator))
+
+    true (conj timed-gen)
+
     nemesis-final-generator
     (conj (gen/nemesis nemesis-final-generator))
 
-    workload-final-generator
-    (conj (gen/clients workload-final-generator))))
+    final-generator
+    (conj (gen/clients final-generator))))
 
 (def ^:private remote-unsupported-workloads
   #{})
@@ -197,8 +203,6 @@
                                                 topology)
         {:keys [nemesis generator final-generator]}
         (datalevin.nemesis/nemesis-package nemesis-opts)
-        workload-final-generator
-        (:final-generator workload)
         client-gen      (->> (:generator workload)
                              (gen/stagger (/ rate)))
         combined-gen    (if generator
@@ -206,9 +210,8 @@
                           (gen/clients client-gen))
         timed-gen       (->> combined-gen
                              (gen/time-limit time-limit))
-        phases          (compose-generator-phases timed-gen
-                                                 workload-final-generator
-                                                 final-generator)
+        phases          (compose-generator-phases timed-gen workload
+                                                  final-generator)
         ssh-opts        (merge default-ssh-opts
                                (:ssh config)
                                (explicit-ssh-overrides (:ssh opts)))]
@@ -273,7 +276,7 @@
   [test]
   (let [db    (:db test)
         nodes (vec (:nodes test))]
-    (loop [tries jdb/cycle-tries]
+    (loop [tries (long jdb/cycle-tries)]
       (info "Tearing down DB")
       (if (remote-runner-test? test)
         (invoke-db-on-nodes! test nodes #(jdb/teardown! db test %))
@@ -310,7 +313,7 @@
 (defn- log-test-start!
   [test]
   (let [git-head (sh "git" "rev-parse" "HEAD")]
-    (when (zero? (:exit git-head))
+    (when (zero? (long (:exit git-head)))
       (let [head   (str/trim-newline (:out git-head))
             clean? (-> (sh "git" "status" "--porcelain=v1")
                        :out
@@ -432,8 +435,6 @@
                             :faults nemesis-faults)
           {:keys [nemesis generator final-generator]}
           (datalevin.nemesis/nemesis-package nemesis-opts)
-          workload-final-generator
-          (:final-generator workload)
           client-gen      (->> (:generator workload)
                                (gen/stagger (/ rate)))
           combined-gen    (if generator
@@ -441,9 +442,8 @@
                             (gen/clients client-gen))
           timed-gen       (->> combined-gen
                                (gen/time-limit time-limit))
-          phases          (compose-generator-phases timed-gen
-                                                   workload-final-generator
-                                                   final-generator)
+          phases          (compose-generator-phases timed-gen workload
+                                                    final-generator)
           ssh-opts        (assoc (merge default-ssh-opts
                                         (:ssh opts))
                             :dummy? true)]

@@ -1118,8 +1118,7 @@
   (let [variables (canonical check! (::region/negation-inputs (meta node)))
         columns   (mapv #(column % :data true) variables)
         parsed    (parser/map->Query
-                    {:qfind  (parser/->FindRel
-                               (mapv parser/->Variable variables))
+                    {:qfind  (parser/find-rel variables)
                      :qin    []
                      :qwhere (:clauses node)})
         context   {:default-source source
@@ -1339,24 +1338,6 @@
           (vreset! tables @interfaces)
           @interfaces)))))
 
-(defn- explain-sources!
-  [runtime compilation planned]
-  (when (:diagnostics runtime)
-    (let [groups       (:groups planned)
-          descriptions (session/explain! runtime groups)
-          entries      (into {} (map (juxt :symbol identity))
-                             (:entries compilation))]
-      (diagnostics/sources! runtime
-        (mapv (fn [description]
-                (let [descriptor (:descriptor
-                                   (entries (:source description)))]
-                  (assoc description :definition-id
-                         (:definition-id descriptor)
-                    :definition-fingerprint
-                         (:definition-fingerprint descriptor)
-                    :scope-id (get-in descriptor [:scope :id]))))
-              descriptions)))))
-
 (defn- reserve-operators! [runtime operators]
   (let [size (fn [{:keys [kind value]}]
                (let [o (if (= :access kind) (get-in value [:path :options])
@@ -1525,7 +1506,8 @@
                    root-columns (caller-bindings? compiled)
                    run-region tables))
         schedules    (planning/schedules runtime planned)
-        _            (explain-sources! runtime compilation planned)
+        _            (diagnostics/session-sources!
+                       runtime (:groups planned) (:entries compilation))
         demand       (some :key-demand schedules)
         executable
         (build-executable! runtime compiled native-specs @tables
@@ -1745,7 +1727,9 @@
                   (planning/capture! rt entries query [] (:bindings in)
                                      (set (map :variable (:columns in))) nil))
                 compile-branch
-                (fn [query in] (capture runtime (:entries in) query in))
+                (fn [query in]
+                  (let [branch (capture runtime (:entries in) query in)]
+                    (assoc compilation :compiled (:compiled branch))))
                 compile-prefix
                 (fn [prefix-runtime shape in run?]
                   (let [prefix  (capture prefix-runtime (:native-entries shape)
@@ -1785,9 +1769,8 @@
             where (:where (normalize/normalize runtime {:where inlined}
                                                check!))]
         (assoc input
-               :parsed (assoc parsed :qorig-where where
-                              :qwhere (input-program/parse!
-                                        parser/parse-where where))
+               :parsed (input-program/parse! #(parser/with-where parsed %)
+                                             where)
                :rules [])))))
 
 (defn- prepare-query!

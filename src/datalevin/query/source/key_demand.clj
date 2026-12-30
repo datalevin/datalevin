@@ -79,7 +79,7 @@
   [runtime {:keys [group clauses]} columns size]
   (let [vars   (mapv :variable columns)
         parsed (parser/map->Query
-                 {:qfind   (parser/->FindRel (mapv parser/->Variable vars))
+                 {:qfind   (parser/find-rel vars)
                   :qwith   []
                   :qlimit  size
                   :qoffset 0})

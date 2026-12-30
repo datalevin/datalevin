@@ -380,6 +380,20 @@
 
 (def ^:private ^:const ^long min-primitive-count-rows 32768)
 
+(defn- input-witness
+  [context {:keys [attrs ^List tuples]} symbols]
+  (when (and tuples
+             (<= min-witness-check-rows (.size tuples)))
+    (let [var (get-in context [:parsed-q :qwith 0 :symbol])]
+      (when (and (some #{var} symbols)
+                 (contains? attrs var))
+        var))))
+
+(defn- accumulator
+  ^GroupedAggregate [plans]
+  (GroupedAggregate. (int-array (map first plans))
+                     (int-array (map second plans))))
+
 (defn- reduce-groups
   ^GroupedAggregate$Result [^List tuples plans deadline]
   (let [checkpoint #(timeout/assert-time-left deadline)
@@ -397,9 +411,7 @@
                                    (int key-column))))
       (GroupedAggregate/countLongKeys
         tuples (int key-column) (= op0 GroupedAggregate/KEY) checkpoint)
-      (.addRows (GroupedAggregate. (int-array (map first plans))
-                                   (int-array (map second plans)))
-                tuples checkpoint))))
+      (.addRows (accumulator plans) tuples checkpoint))))
 
 (defn- eval-find-expr
   [expr context aggregate-value]
@@ -434,6 +446,21 @@
       (when op
         [(attrs (:symbol (first (:args element)))) op]))))
 
+(defn scalar-groups
+  "Build a private accumulator only for built-ins. Prove distinctness
+  on the original rows, before borrowing the scalar output buffer."
+  [context rel columns {:keys [elements basis]}]
+  (let [known?  (r/unique-on? rel basis)
+        witness (when-not known? (input-witness context rel basis))]
+    (when (or known? witness)
+      (let [plans (mapv #(grouped-column columns context false %) elements)
+            slot  (get (:attrs rel) witness)]
+        (when (and (every? #(some? (first %)) plans)
+                   (or known?
+                       (group/distinct-witness? (:tuples rel) (long slot)
+                                                timeout/*deadline*)))
+          {:groups (accumulator plans) :witness witness})))))
+
 (defn aggregate-relation
   "Reduce a relation directly when a retained unique key proves the complete
   find/with input distinct. Verify an explicit integer witness on large
@@ -446,12 +473,7 @@
           known-distinct?
           (r/unique-on? rel symbols)
           witness
-          (when (and (not known-distinct?)
-                     tuples
-                     (<= min-witness-check-rows (.size tuples)))
-            (let [var (get-in context [:parsed-q :qwith 0 :symbol])]
-              (when (and (some #{var} symbols)
-                         (contains? attrs var)) var)))
+          (when-not known-distinct? (input-witness context rel symbols))
           expressions? (and (or known-distinct? witness)
                             (some dp/find-expr? find-elements))
           reduced-elements

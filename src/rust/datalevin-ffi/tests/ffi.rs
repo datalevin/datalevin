@@ -95,7 +95,7 @@ fn last_error() -> (u32, String, String) {
 
 #[test]
 fn abi_version_and_error_slot_basics() {
-    assert_eq!(datalevin_abi_version(), 1 << 16);
+    assert_eq!(datalevin_abi_version(), (1 << 16) | 1);
     let (code, kind, _) = last_error();
     assert_eq!(code, 0);
     assert_eq!(kind, "");
@@ -456,4 +456,144 @@ fn lost_reply_recovery_through_c_abi() {
 
     database_free(db);
     connection_free(conn);
+}
+
+#[test]
+fn embedded_arguments() {
+    let mut conn = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            datalevin_open_embedded(std::ptr::null(), &mut conn),
+            DatalevinStatus::InvalidArgument
+        );
+        assert_eq!(
+            datalevin_open_embedded(c".".as_ptr(), std::ptr::null_mut()),
+            DatalevinStatus::InvalidArgument
+        );
+        #[cfg(not(feature = "graal"))]
+        assert_eq!(
+            datalevin_open_embedded(c".".as_ptr(), &mut conn),
+            DatalevinStatus::Unsupported
+        );
+    }
+    assert!(conn.is_null());
+}
+
+#[cfg(feature = "graal")]
+fn person_tx() -> Value {
+    Value::Vector(vec![Value::Map(vec![
+        (Value::Keyword("db/id".into()), Value::Long(1)),
+        (Value::Keyword("name".into()), Value::String("Mira".into())),
+    ])])
+}
+
+#[cfg(feature = "graal")]
+#[test]
+#[ignore = "requires DATALEVIN_GRAAL_LIBRARY"]
+fn embedded_ffi_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = CString::new(root.path().to_str().unwrap()).unwrap();
+    let kw = |s: &str| Value::Keyword(s.into());
+    let name = Value::String("Mira".into());
+    let tx = datalevin::fast_freeze(&person_tx()).unwrap();
+    let schema = Value::Map(vec![(
+        kw("name"),
+        Value::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+    )]);
+    let schema = datalevin::fast_freeze(&schema).unwrap();
+    let pattern = Value::Vector(vec![kw("name")]);
+    let pattern = datalevin::fast_freeze(&pattern).unwrap();
+    let ok =
+        |status| assert_eq!(status, DatalevinStatus::Ok, "{:?}", last_error());
+    let query = c"[:find ?n . :where [1 :name ?n]]";
+
+    for i in 0..3 {
+        let mut conn = std::ptr::null_mut();
+        let mut db = std::ptr::null_mut();
+        let mut out = DatalevinBytes {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        };
+        ok(unsafe { datalevin_open_embedded(path.as_ptr(), &mut conn) });
+        ok(database_open(
+            conn,
+            c".".as_ptr(),
+            schema.as_ptr(),
+            schema.len(),
+            &mut db,
+        ));
+        if i == 0 {
+            ok(db_transact(db, tx.as_ptr(), tx.len(), &mut out));
+            assert!(matches!(thaw_out(&out), Value::Map(_)));
+            free_bytes(out.ptr, out.len);
+        }
+        let bad = c"[:find ?missing :where [1 :name ?n]]";
+        assert_eq!(
+            db_query(db, bad.as_ptr(), &mut out),
+            DatalevinStatus::Error
+        );
+        assert!(last_error().2.contains("?missing"));
+        ok(db_query(db, query.as_ptr(), &mut out));
+        assert_eq!(thaw_out(&out), name);
+        free_bytes(out.ptr, out.len);
+        ok(unsafe {
+            datalevin_db_pull(db, pattern.as_ptr(), pattern.len(), 1, &mut out)
+        });
+        assert_eq!(
+            thaw_out(&out),
+            Value::Map(vec![(kw("name"), name.clone())])
+        );
+        free_bytes(out.ptr, out.len);
+        ok(db_entity(db, 999, &mut out));
+        assert_eq!(thaw_out(&out), Value::Nil);
+        free_bytes(out.ptr, out.len);
+        connection_free(conn);
+        assert_eq!(
+            db_query(db, query.as_ptr(), &mut out),
+            DatalevinStatus::Error
+        );
+        assert_eq!(last_error().1, "client/closed");
+        database_free(db);
+    }
+}
+
+#[cfg(feature = "graal")]
+#[test]
+#[ignore = "requires DATALEVIN_GRAAL_LIBRARY"]
+fn embedded_facade_threads() {
+    use datalevin::{Connection, ErrorKind};
+    let root = tempfile::tempdir().unwrap();
+    let conn =
+        Connection::open_embedded(root.path().to_str().unwrap()).unwrap();
+    assert!(conn.database("../other").is_err());
+    let db = conn.database("people").unwrap();
+    let name = Value::String("Mira".into());
+    db.transact_ack(&person_tx()).unwrap();
+    assert!(matches!(
+        db.open_transaction().err().unwrap().kind,
+        ErrorKind::UnsupportedFeature { .. }
+    ));
+    let query = "[:find ?e . :in $ ?n :where [?e :name ?n]]";
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..8 {
+                    let inputs = std::slice::from_ref(&name);
+                    assert_eq!(
+                        db.query_with_inputs(query, inputs).unwrap(),
+                        Value::Long(1)
+                    );
+                }
+            });
+        }
+    });
+    let other = conn.database("other").unwrap();
+    assert_eq!(other.entity(1).unwrap(), Value::Nil);
+    drop(other);
+    conn.clone().close();
+    assert!(conn.is_closed());
+    assert_eq!(db.entity(1).unwrap_err().kind, ErrorKind::Closed);
+    assert_eq!(conn.database("other").unwrap_err().kind, ErrorKind::Closed);
 }

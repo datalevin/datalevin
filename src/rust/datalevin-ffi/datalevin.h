@@ -44,6 +44,12 @@ datalevin_status datalevin_connect_remote(
     const char *password_or_null, uint64_t timeout_ms,
     datalevin_connection **out);
 
+/* ABI 1.1. Requires the graal feature and DATALEVIN_GRAAL_LIBRARY.
+ * Open "." for dir itself or a single child name with database_open.
+ * Without graal this returns DATALEVIN_UNSUPPORTED. */
+datalevin_status datalevin_open_embedded(
+    const char *dir, datalevin_connection **out);
+
 void datalevin_connection_free(datalevin_connection *conn);
 
 datalevin_status datalevin_database_open(
@@ -73,6 +79,11 @@ datalevin_status datalevin_last_error_client_op_id(uint8_t *out);
 
 datalevin_status datalevin_db_query(
     datalevin_database *db, const char *query, datalevin_bytes *out_result);
+
+/* ABI 1.1. The pattern and owned result use headerless Nippy. */
+datalevin_status datalevin_db_pull(
+    datalevin_database *db, const uint8_t *pattern, size_t len,
+    int64_t entity, datalevin_bytes *out_result);
 
 datalevin_status datalevin_db_entity(
     datalevin_database *db, int64_t entity, datalevin_bytes *out_result);

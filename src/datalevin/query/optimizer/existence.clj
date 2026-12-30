@@ -74,12 +74,6 @@
                  :body body :comparison comparison
                  :minimum? (= left-local? (boolean (#{'< '<=} op)))}))))))))
 
-(defn- replace-where
-  [context forms]
-  (-> context
-      (assoc-in [:parsed-q :qorig-where] forms)
-      (assoc-in [:parsed-q :qwhere] (dp/parse-where forms))))
-
 (defn- pattern-source [pattern] (or (get-in pattern [:source :symbol]) '$))
 
 (defn- indexed-pattern?
@@ -148,7 +142,9 @@
                                      (map :symbol)) parsed)
             bound    (qu/rels-vars rels)
             keyed    (scoped-forms context bound forms patterns simple?)]
-        (if (= forms keyed) context (replace-where context keyed)))
+        (if (= forms keyed)
+          context
+          (update context :parsed-q dp/with-where keyed)))
       context)))
 
 (defn- witness-group [forms sources available? locals predicates patterns]
@@ -208,9 +204,9 @@
                                                   predicates patterns))))
                              (sort-by (comp str key) candidates))]
         (if-let [{:keys [idxs form]} candidate]
-          (replace-where context
-                         (conj (into [] (keep-indexed #(when-not (idxs %1) %2))
-                                     forms) form))
+          (update context :parsed-q dp/with-where
+                  (conj (into [] (keep-indexed #(when-not (idxs %1) %2))
+                              forms) form))
           context))
       context)))
 

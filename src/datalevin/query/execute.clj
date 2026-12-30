@@ -87,6 +87,7 @@
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [concatv raise]])
   (:import
+   [datalevin.utl GroupedAggregate]
    [java.util Collection HashSet List]
    [datalevin.parser BindScalar FindColl FindRel FindScalar FindTuple Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -689,23 +690,66 @@
        (#{'+ '- '* 'inc 'dec '< '<= '> '>= 'subs} (ffirst form))))
 
 (defn- scalar-rows
-  "Run only pure expressions. A type miss discards this private result
-  and lets ordinary clause evaluation handle the original relation."
-  [^List tuples width size ^java.util.function.ToIntFunction program]
-  (let [out     (FastList.)
+  "Return materialized rows or the count fed to a private accumulator.
+  On a type miss discard both and replay the original relation."
+  [^List tuples width size ^java.util.function.ToIntFunction program
+   ^GroupedAggregate groups]
+  (let [out     (when-not groups (FastList.))
         scratch (object-array size)
         n       (.size tuples)]
-    (loop [i 0]
+    (loop [i        0
+           rejected 0]
       (if (= i n)
-        out
+        (if groups (- n rejected) out)
         (let [^objects row (.get tuples i)]
           (timeout/check-every! i (parallel/check!))
           (System/arraycopy row 0 scratch 0 width)
           (case (.applyAsInt program scratch)
-            0 (recur (inc i))
-            1 (do (.add out (if (= width size) row (aclone scratch)))
-                  (recur (inc i)))
+            0 (recur (inc i) (inc rejected))
+            1 (do (if groups
+                    (.add groups scratch)
+                    (.add ^FastList out
+                          (if (= width size) row (aclone scratch))))
+                  (recur (inc i) rejected))
             nil))))))
+
+(defn- scalar-result
+  [context rel cols program forms terminal?]
+  (let [demand (when (and terminal?
+                          *specialize?*
+                          (nil? (::result-policy context))
+                          (o/enabled? :unique-group-aggregation?))
+                 (aggregate-plan/scalar-group-demand context cols))
+        {:keys [^GroupedAggregate groups witness]}
+        (when demand (qagg/scalar-groups context rel cols demand))
+        ;; Replay partial operations in clause order on a guard miss or
+        ;; error. A later row may fail an earlier clause first.
+        output
+        (try
+          (scalar-rows (:tuples rel) (count (:attrs rel)) (count cols)
+                       program groups)
+          (catch StringIndexOutOfBoundsException _ nil)
+          (catch ArithmeticException _ nil)
+          (catch ClassCastException e (when-not groups (throw e)))
+          (catch NullPointerException e (when-not groups (throw e))))]
+    (when output
+      (when qe/*explain*
+        (vswap! qe/*explain* update :late-clause-decisions
+                (fnil conj []) {:strategy :compiled-scalar :clauses forms}))
+      {:idxs (range (count forms))
+       :context
+       (if groups
+         (assoc context :rels []
+                :fused-aggregation
+                (cond-> {:input-tuples output
+                         :group-count  (.groupCount groups)
+                         :aggregation  :compiled-scalar
+                         :rows         (map vec (.results groups))}
+                  witness (assoc :verified-witness witness)))
+         (assoc context
+                :rels-bound-cache (volatile! {})
+                :rels [(r/with-unique-keys-from
+                         (r/relation! cols output) rel)]))})))
 
 (defn- scalar-run
   [{:keys [rels prepare-call] :as context} pending]
@@ -736,23 +780,8 @@
                   ops
                   (mapv (fn [[call out]] [out (cols out) call]) forms)]
               (when-let [program (@scalar-compiler attrs types ops)]
-                ;; Replay partial operations in clause order on error. A
-                ;; later row may fail an earlier clause first.
-                (when-let [rows
-                           (try
-                             (scalar-rows tuples width (count cols) program)
-                             (catch StringIndexOutOfBoundsException _ nil)
-                             (catch ArithmeticException _ nil))]
-                  (when qe/*explain*
-                    (vswap! qe/*explain* update :late-clause-decisions
-                            (fnil conj []) {:strategy :compiled-scalar
-                                            :clauses forms}))
-                  {:idxs (range (count forms))
-                   :context
-                   (assoc context
-                          :rels-bound-cache (volatile! {})
-                          :rels [(r/with-unique-keys-from
-                                   (r/relation! cols rows) rel)])})))))))))
+                (scalar-result context rel cols program forms
+                               (= (count forms) (count pending)))))))))))
 
 (defn- resolve-late-clauses
   [context clauses]

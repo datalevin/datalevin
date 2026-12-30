@@ -327,6 +327,11 @@
 
 (defn find-vars [find] (mapcat -find-vars (find-elements find)))
 
+(defn find-rel
+  "Build a relation projection from variable symbols in column order."
+  [variables]
+  (->FindRel (mapv ->Variable variables)))
+
 (defn aggregate? [element] (instance? Aggregate element))
 
 (defn pull? [element] (instance? Pull element))
@@ -941,6 +946,11 @@
 (deftrecord Query
   [qfind qorig-find qwith qreturn-map qin qwhere qorig-where qhaving
    qtimeout qorder qlimit qoffset])
+
+(defn with-where
+  "Replace a query's raw clauses and parse the same forms for execution."
+  [parsed forms]
+  (assoc parsed :qorig-where forms :qwhere (parse-where forms)))
 
 (defn query->map
   [query]

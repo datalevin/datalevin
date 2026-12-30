@@ -161,10 +161,9 @@
                       form))
                   (:qorig-where parsed-q))
                 inner
-                (assoc parsed-q
+                (assoc (dp/with-where parsed-q forms)
                        :qfind (dp/->FindRel inner-elements)
                        :qorig-find (mapv (vec (:qorig-find parsed-q)) indices)
-                       :qwhere (dp/parse-where forms) :qorig-where forms
                        :qreturn-map nil
                        :qorder
                        (into []
@@ -180,16 +179,14 @@
                 source-vars    (vec (sort (keys sources)))
                 outer-forms    (dependency-frontier closure deferred)
                 outer
-                (assoc parsed-q
-                       :qfind (dp/->FindRel (mapv dp/->Variable output-vars))
+                (assoc (dp/with-where parsed-q outer-forms)
+                       :qfind (dp/find-rel output-vars)
                        :qorig-find output-vars
                        :qwith nil
                        :qhaving nil
                        :qorder (vec (mapcat identity order-indices))
                        :qoffset 0
-                       :qin (dp/parse-in (conj source-vars [binding-vars]))
-                       :qwhere (dp/parse-where outer-forms)
-                       :qorig-where outer-forms)
+                       :qin (dp/parse-in (conj source-vars [binding-vars])))
                 summary
                 {:deferred-vars (vec (sort deferred))
                  :group-vars

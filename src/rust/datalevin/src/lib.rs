@@ -1,9 +1,7 @@
 //! Datalevin facade: one `Connection` over embedded or remote storage.
 //!
-//! R1a implements the **client** surface (server-executed operations
-//! against a JVM server). Embedded opens arrive in R2; the embedded
-//! features are present as named refusals until then, never silent
-//! fallbacks (plan sections 3, 5).
+//! The default client runs operations on a server. The optional `graal`
+//! feature runs embedded Datalog through the native shared library.
 //!
 //! ```no_run
 //! use datalevin::Connection;
@@ -30,6 +28,8 @@ pub use datalevin_codec::value::{ValueError, fast_freeze, fast_thaw};
 
 #[cfg(feature = "client")]
 mod correct;
+#[cfg(feature = "graal")]
+mod graal;
 #[cfg(feature = "client")]
 mod kv_range;
 #[cfg(feature = "client")]
@@ -670,9 +670,11 @@ fn kv_transact(
     client.call(&req).map_err(Error::from)
 }
 
-/// A database handle: a named remote database on one connection.
+/// A named Datalog database on one connection.
 #[derive(Clone, Debug)]
 pub struct Database {
+    #[cfg(feature = "graal")]
+    local: Option<std::sync::Arc<graal::Database>>,
     conn: Connection,
     pub name: String,
 }
@@ -685,6 +687,7 @@ impl Database {
     /// Access application DBIs through this Datalog database's session.
     #[cfg(feature = "client")]
     pub fn datalog_kv(&self) -> Result<KvDatabase> {
+        self.conn.client()?;
         self.conn.check_open()?;
         Ok(KvDatabase {
             conn: self.conn.clone(),
@@ -714,28 +717,17 @@ impl Database {
     /// nonexistent entity — a map with only `:db/id` and no
     /// attributes — which is normalized to `Value::Nil` here.)
     pub fn entity(&self, entity: i64) -> Result<Value> {
-        #[cfg(feature = "client")]
-        {
-            let pattern = NippyValue::Vector(vec![NippyValue::Symbol("*".into())]);
-            let args =
-                NippyValue::Vector(vec![pattern, NippyValue::Long(entity), NippyValue::Null]);
-            let req = client_request("pull", &self.name, Some(args));
-            let pulled = self.conn.client()?.call(&req).map_err(Error::from)?;
-            Ok(match &pulled {
-                Value::Map(entries)
-                    if entries.len() == 1
-                        && entries[0].0 == Value::Keyword(Keyword::from("db/id")) =>
-                {
-                    Value::Nil
-                }
-                _ => pulled,
-            })
-        }
-        #[cfg(not(feature = "client"))]
-        {
-            let _ = entity;
-            Err(Error::unsupported_feature("client feature disabled"))
-        }
+        let pattern = Value::Vector(vec![Value::Symbol("*".into())]);
+        let pulled = self.pull(&pattern, entity)?;
+        Ok(match &pulled {
+            Value::Map(entries)
+                if entries.len() == 1
+                    && entries[0].0 == Value::Keyword(Keyword::from("db/id")) =>
+            {
+                Value::Nil
+            }
+            _ => pulled,
+        })
     }
 
     /// Datoms for one entity (`:e-datoms`).
@@ -823,44 +815,48 @@ impl Database {
         }
     }
 
-    /// Server-side query with this database as the only source.
-    /// Wire shape mirrors the JVM store: `:args [db-name query inputs]`
-    /// with the db input replaced by `:remote-db-placeholder`.
+    /// Run a query with this database as its only input.
     pub fn query(&self, query: &str) -> Result<Value> {
         self.query_with_inputs(query, &[])
     }
 
-    /// Server-side query with this database as the first input and
-    /// caller-supplied values for the remaining `:in` slots. The db
-    /// source is replaced by `:remote-db-placeholder`, as in `query`.
+    /// Use this database as the first source, followed by caller inputs.
     pub fn query_with_inputs(&self, query: &str, inputs: &[Value]) -> Result<Value> {
-        #[cfg(feature = "client")]
+        #[cfg(any(feature = "client", feature = "graal"))]
         {
-            let wire = self.query_wire(query, inputs)?;
-            Value::try_from(wire).map_err(Error::from)
+            Value::try_from(self.query_wire(query, inputs)?).map_err(Error::from)
         }
-        #[cfg(not(feature = "client"))]
+        #[cfg(not(any(feature = "client", feature = "graal")))]
         {
             let _ = (query, inputs);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
 
-    /// Query result as the server encoded it, before the public value
-    /// model normalizes wire integers to `Long`. Used by callers that
-    /// must preserve the JVM's numeric tags (the shared parity tests).
-    #[cfg(feature = "client")]
+    /// Query result before normalization of the JVM's numeric tags.
+    #[cfg(any(feature = "client", feature = "graal"))]
     pub fn query_wire(&self, query: &str, inputs: &[Value]) -> Result<NippyValue> {
-        let args = query_wire_args(query, inputs)?;
-        let req = client_request("q", &self.name, Some(args));
-        match self.conn.client()?.request(&req).map_err(Error::from)? {
-            datalevin_client::Response::Complete(value) => Ok(value),
-            datalevin_client::Response::Error(error) => Err(error.into()),
-            other => Err(Error::new(
-                ErrorKind::Protocol(format!("unexpected query response {other:?}")),
-                "Unexpected query response",
-            )),
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let values = inputs.iter().map(to_nippy).collect::<Result<Vec<_>>>()?;
+            let args = [query_form(query)?, NippyValue::Vector(values)];
+            return db.call("query", args);
         }
+        #[cfg(feature = "client")]
+        {
+            let args = query_wire_args(query, inputs)?;
+            let req = client_request("q", &self.name, Some(args));
+            match self.conn.client()?.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(value) => Ok(value),
+                datalevin_client::Response::Error(error) => Err(error.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected query response {other:?}")),
+                    "Unexpected query response",
+                )),
+            }
+        }
+        #[cfg(not(feature = "client"))]
+        Err(Error::unsupported_feature("client feature disabled"))
     }
 
     /// Server-side `explain`: `:args [db-name opts query inputs]`
@@ -902,27 +898,32 @@ impl Database {
         }
     }
 
-    /// Server-side pull of one entity.
+    /// Pull one entity by id.
     pub fn pull(&self, pattern: &Value, entity: i64) -> Result<Value> {
         self.pull_value(pattern, &Value::Long(entity))
     }
 
-    /// Server-side pull whose entity may be a lookup ref as well as a
-    /// number, matching the JVM `:pull` wire shape.
-    #[cfg(feature = "client")]
+    /// Pull one entity by id or lookup ref.
     pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
-        let args = pull_args(pattern, entity, None)?;
-        let req = client_request("pull", &self.name, Some(args));
-        self.conn.client()?.call(&req).map_err(Error::from)
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let result = db.call("pull", [to_nippy(pattern)?, to_nippy(entity)?])?;
+            return Value::try_from(result).map_err(Error::from);
+        }
+        #[cfg(feature = "client")]
+        {
+            let args = pull_args(pattern, entity, None)?;
+            let req = client_request("pull", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (pattern, entity);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 
-    #[cfg(not(feature = "client"))]
-    pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
-        let _ = (pattern, entity);
-        Err(Error::unsupported_feature("client feature disabled"))
-    }
-
-    /// Transact tx-data (server-executed), with a fresh client
+    /// Transact locally or, for a remote database, with a fresh client
     /// operation id. Wire shape mirrors the JVM store:
     /// `:tx-data+db-info` with `:args [db-name txs false]`,
     /// `:mode :request`, and client-op id/hash/kind metadata so the
@@ -934,6 +935,11 @@ impl Database {
     /// Retry with `error.client_op_id()` via `transact_with_op` and
     /// the same tx data instead.
     pub fn transact(&self, tx_data: &Value) -> Result<Value> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let result = db.call("transact", [to_nippy(tx_data)?])?;
+            return Value::try_from(result).map_err(Error::from);
+        }
         self.transact_with_op(tx_data, new_uuid_bytes())
     }
 
@@ -978,10 +984,21 @@ impl Database {
         }
     }
 
-    /// Commit a transaction and return after the server acknowledges it.
-    #[cfg(feature = "client")]
+    /// Commit a transaction without returning the report.
     pub fn transact_ack(&self, tx_data: &Value) -> Result<()> {
-        self.transact_ack_with_op(tx_data, new_uuid_bytes())
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return db.call("transact-ack", [to_nippy(tx_data)?]).map(|_| ());
+        }
+        #[cfg(feature = "client")]
+        {
+            self.transact_ack_with_op(tx_data, new_uuid_bytes())
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = tx_data;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 
     /// Retry an acknowledgement-only transaction with its original ID.
@@ -1317,13 +1334,18 @@ fn transaction_request(ty: &str, db: &str) -> datalevin_client::Request {
     client_request(ty, db, None)
 }
 
+#[cfg(any(feature = "client", feature = "graal"))]
+fn query_form(query: &str) -> Result<NippyValue> {
+    let parsed = datalevin_codec::edn::read_string(query)
+        .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+    to_nippy(&parsed)
+}
+
 /// Query arguments with the database source replaced by
 /// `:remote-db-placeholder`, matching the JVM store.
 #[cfg(feature = "client")]
 fn query_wire_args(query: &str, inputs: &[Value]) -> Result<NippyValue> {
-    let parsed = datalevin_codec::edn::read_string(query)
-        .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-    let nippy_q = to_nippy(&parsed)?;
+    let nippy_q = query_form(query)?;
     let mut bound = vec![NippyValue::Keyword(Keyword::from("remote-db-placeholder"))];
     for input in inputs {
         bound.push(to_nippy(input)?);
@@ -1486,6 +1508,8 @@ pub struct Connection {
 }
 
 struct ConnectionInner {
+    #[cfg(feature = "graal")]
+    local: Option<std::sync::Arc<graal::Session>>,
     #[cfg(feature = "client")]
     client: Option<datalevin_client::Client>,
     #[cfg(feature = "client")]
@@ -1579,6 +1603,8 @@ impl Connection {
         let client = datalevin_client::Client::connect(config.clone())?;
         Ok(Self {
             inner: std::sync::Arc::new(ConnectionInner {
+                #[cfg(feature = "graal")]
+                local: None,
                 client: Some(client),
                 addr: config.addr.clone(),
                 config,
@@ -1588,20 +1614,41 @@ impl Connection {
         })
     }
 
-    /// Remote connection is the only store in R1a; embedded opens
-    /// arrive in R2 and refuse by name until then.
-    pub fn open_embedded(_dir: &str) -> Result<Self> {
-        Err(Error::unsupported_feature(
-            "embedded databases (arrives with R2)",
-        ))
+    /// Initialize embedded access under a local directory. Open the
+    /// directory itself with `database(".")`, or a named child with
+    /// `database(name)`. The first open loads DATALEVIN_GRAAL_LIBRARY.
+    pub fn open_embedded(dir: &str) -> Result<Self> {
+        #[cfg(feature = "graal")]
+        {
+            Ok(Self {
+                inner: std::sync::Arc::new(ConnectionInner {
+                    local: Some(graal::Session::new(dir)?),
+                    addr: dir.to_owned(),
+                    #[cfg(feature = "client")]
+                    client: None,
+                    #[cfg(feature = "client")]
+                    config: ClientConfig::default(),
+                    #[cfg(feature = "client")]
+                    closed: AtomicBool::new(false),
+                    #[cfg(feature = "client")]
+                    idle_transaction_client: Mutex::new(None),
+                }),
+            })
+        }
+        #[cfg(not(feature = "graal"))]
+        {
+            let _ = dir;
+            Err(Error::unsupported_feature(
+                "embedded Datalog requires the graal feature",
+            ))
+        }
     }
 
     #[cfg(feature = "client")]
     fn client(&self) -> Result<&datalevin_client::Client> {
-        self.inner
-            .client
-            .as_ref()
-            .ok_or_else(|| Error::unsupported_feature("client feature disabled"))
+        self.inner.client.as_ref().ok_or_else(|| {
+            Error::unsupported_feature("remote operation on embedded connection")
+        })
     }
 
     /// Prepare a dedicated socket during store open, as the JVM does.
@@ -1646,6 +1693,7 @@ impl Connection {
     /// a closed connection must refuse to make one.
     #[cfg(feature = "client")]
     fn one_connection_client(&self, timeout: Duration) -> Result<datalevin_client::Client> {
+        self.client()?;
         let config = ClientConfig {
             pool_size: 1,
             timeout,
@@ -1666,14 +1714,13 @@ impl Connection {
         Ok(())
     }
 
-    /// Handle for one named remote database: sends `:open` with
-    /// `:opts {:db-name name}` and `:return-db-info? true` (the JVM
-    /// `open-database!` shape), creating the store when absent.
+    /// Open a database, creating it if absent. For embedded connections
+    /// use "." for the root directory or one child directory name.
     pub fn database(&self, name: &str) -> Result<Database> {
         self.database_with_schema(name, None, None)
     }
 
-    /// Open a remote datalog database with a schema (public-model
+    /// Open a Datalog database with a schema (public-model
     /// map) and optional extra open opts.
     pub fn database_with_schema(
         &self,
@@ -1681,6 +1728,14 @@ impl Connection {
         schema: Option<&Value>,
         opts: Option<&Value>,
     ) -> Result<Database> {
+        #[cfg(feature = "graal")]
+        if let Some(session) = &self.inner.local {
+            return Ok(Database {
+                local: Some(session.open(name, schema, opts)?),
+                conn: self.clone(),
+                name: name.to_owned(),
+            });
+        }
         #[cfg(feature = "client")]
         {
             let mut req = datalevin_client::Request::new("open")
@@ -1703,6 +1758,8 @@ impl Connection {
                 datalevin_client::Response::Complete(_) => {
                     self.prepare_transaction_client()?;
                     Ok(Database {
+                        #[cfg(feature = "graal")]
+                        local: None,
                         conn: self.clone(),
                         name: name.to_string(),
                     })
@@ -1759,6 +1816,10 @@ impl Connection {
     /// transactions or subscriptions. A transaction already open has a
     /// connection of its own, and can still commit or abort.
     pub fn close(&self) {
+        #[cfg(feature = "graal")]
+        if let Some(session) = &self.inner.local {
+            return session.close();
+        }
         #[cfg(feature = "client")]
         if let Some(client) = &self.inner.client {
             self.inner.closed.store(true, Ordering::SeqCst);
@@ -1773,6 +1834,10 @@ impl Connection {
     /// Whether [`close`](Self::close) was called on this connection or
     /// a clone of it.
     pub fn is_closed(&self) -> bool {
+        #[cfg(feature = "graal")]
+        if let Some(session) = &self.inner.local {
+            return session.is_closed();
+        }
         #[cfg(feature = "client")]
         {
             self.inner.closed.load(Ordering::SeqCst)
@@ -1983,6 +2048,7 @@ impl Database {
         pattern: &Value,
         opts: Option<&Value>,
     ) -> Result<PreparedPull> {
+        self.conn.client()?;
         to_nippy(pattern)?;
         if let Some(opts) = opts {
             to_nippy(opts)?;
@@ -1998,6 +2064,7 @@ impl Database {
     /// Prepare a structured query form for repeated execution.
     #[cfg(feature = "client")]
     pub fn prepare_query(&self, query: &Value) -> Result<PreparedQuery> {
+        self.conn.client()?;
         Ok(PreparedQuery {
             id: next_prepared_id(),
             db: self.clone(),

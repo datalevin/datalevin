@@ -115,7 +115,7 @@
         (vec (sort (set/intersection (:vars part) (into (:terminal shape)
                                                         (:keys shape)))))
         parsed  (parser/map->Query
-                  {:qfind (parser/->FindRel (mapv parser/->Variable vars))
+                  {:qfind (parser/find-rel vars)
                    :qwith []})
         request (merge (:request group)
                   {:mode :relational :semantics-version 1 :bindings {} :with []
@@ -252,22 +252,14 @@
                           fact    (rows! runtime acquired target)]
                       (finish! parsed (reduce join! fact dims))))]
               (when (:diagnostics runtime)
-                (diagnostics/sources! runtime
-                                      (session/explain! runtime sessions))
+                (diagnostics/session-sources! runtime sessions)
                 (diagnostics/region! runtime
                   {:program-id (diagnostics/program! runtime) :region-id 0
                    :policy :semijoin-reduction
                    :selection :planner :placement {:eligible-keys (:keys shape)
                                                    :applied-keys @applied}
                    :steps
-                   (mapv (fn [p id]
-                           {:source-symbol (get-in p [:request :sources 0
-                                                      :symbol])
-                            :alternative-id id
-                            :covers (set
-                                      (map :id (get-in p [:request :clauses])))
-                            :access {:kind :relational}
-                            :columns (get-in p [:request :columns])})
+                   (mapv #(diagnostics/provider-step (:request %1) %2)
                          (conj leaves plain)
                          (concat (repeat (count leaves) "dimension-keys")
                                  [(if (and execute?

@@ -1,0 +1,379 @@
+//! Optional embedded Datalog engine. The image owns connections and
+//! returns headerless Nippy. Only this module knows the private ABI.
+
+use super::{Error, ErrorKind, Result, Value, to_nippy};
+use datalevin_codec::nippy::{self, Value as N};
+use libloading::Library;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, OnceLock};
+
+// Engine release, independent of the facade crate's version.
+const VERSION: &str = "1.2.13";
+
+type Ptr = *mut c_void;
+type Create = unsafe extern "C" fn(Ptr, *mut Ptr, *mut Ptr) -> i32;
+type Attach = unsafe extern "C" fn(Ptr, *mut Ptr) -> i32;
+type Current = unsafe extern "C" fn(Ptr) -> Ptr;
+type Detach = unsafe extern "C" fn(Ptr) -> i32;
+type Call = unsafe extern "C" fn(Ptr, *const u8, i32, *mut *mut u8) -> i32;
+type Release = unsafe extern "C" fn(Ptr, *mut u8);
+
+struct Runtime {
+    isolate: Ptr,
+    current: Current,
+    attach: Attach,
+    detach: Detach,
+    call: Call,
+    release: Release,
+}
+
+// SAFETY: the process-lifetime isolate is shared by design. Only the
+// isolate pointer crosses threads. Each call obtains its own thread.
+unsafe impl Send for Runtime {}
+unsafe impl Sync for Runtime {}
+
+fn protocol(message: impl ToString) -> Error {
+    let message = message.to_string();
+    Error::new(ErrorKind::Protocol(message.clone()), message)
+}
+
+fn check(status: i32, op: &str) -> Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(protocol(format!("{op} failed with status {status}")))
+    }
+}
+
+fn check_version(version: N) -> Result<()> {
+    match version {
+        N::Text(v) if v == VERSION => Ok(()),
+        N::Text(v) => {
+            Err(protocol(format!("Expected Datalevin {VERSION}, got {v}")))
+        }
+        _ => Err(protocol("Missing Datalevin engine version")),
+    }
+}
+
+impl Runtime {
+    fn get() -> Result<&'static Self> {
+        static RUNTIME: OnceLock<Result<Runtime>> = OnceLock::new();
+        RUNTIME
+            .get_or_init(Self::load)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn load() -> Result<Self> {
+        let path = std::env::var_os("DATALEVIN_GRAAL_LIBRARY")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                protocol(
+                    "Set DATALEVIN_GRAAL_LIBRARY to an absolute library path",
+                )
+            })?;
+
+        // SAFETY: this is an explicitly configured, trusted engine library.
+        // Signatures match graal_isolate.h and EmbeddedEntry.java. Resolve
+        // every symbol before creating the process's only isolate.
+        unsafe {
+            let lib = Library::new(path).map_err(protocol)?;
+            let create = *lib
+                .get::<Create>(b"graal_create_isolate")
+                .map_err(protocol)?;
+            let mut runtime = Self {
+                isolate: null_mut(),
+                current: *lib
+                    .get(b"graal_get_current_thread")
+                    .map_err(protocol)?,
+                attach: *lib.get(b"graal_attach_thread").map_err(protocol)?,
+                detach: *lib.get(b"graal_detach_thread").map_err(protocol)?,
+                call: *lib.get(b"dtlv_graal_call_v1").map_err(protocol)?,
+                release: *lib
+                    .get(b"dtlv_graal_release_v1")
+                    .map_err(protocol)?,
+            };
+            let mut thread = null_mut();
+            check(
+                create(null_mut(), &mut runtime.isolate, &mut thread),
+                "graal_create_isolate",
+            )?;
+            // Unloading after isolate creation is unsafe, even on a
+            // version mismatch. JavaCPP initialization is process-wide.
+            std::mem::forget(lib);
+            let initial = Attachment {
+                runtime: &runtime,
+                thread,
+                owned: true,
+            };
+            let version = initial.invoke(vec![N::Keyword("version".into())])?;
+            drop(initial);
+            check_version(version)?;
+            Ok(runtime)
+        }
+    }
+
+    fn request(
+        &self,
+        op: &str,
+        args: impl IntoIterator<Item = N>,
+    ) -> Result<N> {
+        let mut request = vec![N::Keyword(op.into())];
+        request.extend(args);
+        // SAFETY: current/attach both operate on the calling thread. A
+        // nested call borrows the attachment owned by its outer caller.
+        let mut thread = unsafe { (self.current)(self.isolate) };
+        let owned = thread.is_null();
+        if owned {
+            check(
+                unsafe { (self.attach)(self.isolate, &mut thread) },
+                "graal_attach_thread",
+            )?;
+        }
+        Attachment {
+            runtime: self,
+            thread,
+            owned,
+        }
+        .invoke(request)
+    }
+}
+
+struct Attachment<'a> {
+    runtime: &'a Runtime,
+    thread: Ptr,
+    owned: bool,
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: we attached this thread and no call is still active.
+            unsafe { (self.runtime.detach)(self.thread) };
+        }
+    }
+}
+
+struct Response<'a> {
+    owner: &'a Attachment<'a>,
+    ptr: *mut u8,
+}
+
+impl Drop for Response<'_> {
+    fn drop(&mut self) {
+        // SAFETY: exactly one release before the thread detaches.
+        unsafe { (self.owner.runtime.release)(self.owner.thread, self.ptr) };
+    }
+}
+
+impl Attachment<'_> {
+    fn invoke(&self, request: Vec<N>) -> Result<N> {
+        let bytes =
+            nippy::fast_freeze(&N::Vector(request)).map_err(protocol)?;
+        let size = i32::try_from(bytes.len())
+            .map_err(|_| protocol("Embedded request too large"))?;
+        let mut ptr = null_mut();
+        // SAFETY: the entry point copies the input and writes one owned
+        // response pointer only on success. Both arguments live through it.
+        let len = unsafe {
+            (self.runtime.call)(self.thread, bytes.as_ptr(), size, &mut ptr)
+        };
+        if len <= 0 || ptr.is_null() {
+            return Err(protocol(format!(
+                "Embedded bridge failed with status {len}"
+            )));
+        }
+        let response = Response { owner: self, ptr };
+        // SAFETY: len is the size of the allocation owned by response.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(response.ptr, len as usize) };
+        decode(nippy::fast_thaw(bytes).map_err(protocol)?)
+    }
+}
+
+fn decode(response: N) -> Result<N> {
+    if let N::Vector(mut fields) = response {
+        match fields.as_slice() {
+            [N::Keyword(tag), _] if tag.as_ref() == "ok" => {
+                return Ok(fields.swap_remove(1));
+            }
+            [N::Keyword(tag), N::Keyword(kind), N::Text(message)]
+                if tag.as_ref() == "error" =>
+            {
+                return Err(Error::new(
+                    ErrorKind::Unknown(kind.clone()),
+                    message,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(protocol("Invalid embedded response"))
+}
+
+fn closed() -> Error {
+    Error::new(ErrorKind::Closed, "Embedded connection is closed")
+}
+
+pub(super) struct Session {
+    runtime: &'static Runtime,
+    root: PathBuf,
+    stores: Mutex<Option<HashMap<i64, Arc<Store>>>>,
+}
+
+impl Session {
+    pub(super) fn new(dir: &str) -> Result<Arc<Self>> {
+        if dir.is_empty() || dir.starts_with("dtlv://") || dir.contains('\0') {
+            return Err(protocol("Expected a local database directory"));
+        }
+        Ok(Arc::new(Self {
+            root: std::path::absolute(dir).map_err(protocol)?,
+            runtime: Runtime::get()?,
+            stores: Mutex::new(Some(HashMap::new())),
+        }))
+    }
+
+    pub(super) fn open(
+        self: &Arc<Self>,
+        name: &str,
+        schema: Option<&Value>,
+        opts: Option<&Value>,
+    ) -> Result<Arc<Database>> {
+        let path = if name == "." {
+            self.root.clone()
+        } else if Path::new(name).file_name() == Some(name.as_ref())
+            && !name.contains('\0')
+        {
+            self.root.join(name)
+        } else {
+            return Err(protocol("Expected a single database name or '.'"));
+        };
+        if self.is_closed() {
+            return Err(closed());
+        }
+        let arg = |v: Option<&Value>| to_nippy(v.unwrap_or(&Value::Nil));
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| protocol("Non-UTF8 database path"))?;
+        let result = self
+            .runtime
+            .request("open", [N::Text(path), arg(schema)?, arg(opts)?])?;
+        let N::Long(id) = result else {
+            return Err(protocol("Invalid embedded handle"));
+        };
+        let store = Arc::new(Store {
+            runtime: self.runtime,
+            id,
+        });
+        // Close may have raced the open. In that case drop the new store
+        // after releasing the registry lock.
+        let mut guard = self.stores.lock().unwrap();
+        guard.as_mut().ok_or_else(closed)?.insert(id, store);
+        Ok(Arc::new(Database {
+            session: self.clone(),
+            id,
+        }))
+    }
+
+    pub(super) fn close(&self) {
+        let stores = self.stores.lock().unwrap().take();
+        drop(stores);
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.stores.lock().unwrap().is_none()
+    }
+}
+
+// Removing a handle prevents new calls. Each in-flight call owns an Arc
+// until it returns, so close never races a read or waits on a callback.
+struct Store {
+    runtime: &'static Runtime,
+    id: i64,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.runtime.request("close", [N::Long(self.id)]);
+    }
+}
+
+pub(super) struct Database {
+    session: Arc<Session>,
+    id: i64,
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EmbeddedDatabase").field(&self.id).finish()
+    }
+}
+
+impl Database {
+    pub(super) fn call(
+        &self,
+        op: &str,
+        args: impl IntoIterator<Item = N>,
+    ) -> Result<N> {
+        let store = self
+            .session
+            .stores
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.get(&self.id))
+            .cloned()
+            .ok_or_else(closed)?;
+        store
+            .runtime
+            .request(op, std::iter::once(N::Long(self.id)).chain(args))
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let store = self
+            .session
+            .stores
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|s| s.remove(&self.id));
+        drop(store);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_must_match_the_engine_release() {
+        check_version(N::Text(VERSION.into())).unwrap();
+        assert!(check_version(N::Text("other".into())).is_err());
+        assert!(check_version(N::Null).is_err());
+    }
+
+    #[test]
+    fn preserves_engine_errors_and_rejects_bad_envelopes() {
+        let kind = "query-source/unsupported";
+        let error = decode(N::Vector(vec![
+            N::Keyword("error".into()),
+            N::Keyword(kind.into()),
+            N::Text("Unsupported input".into()),
+        ]))
+        .unwrap_err();
+        assert_eq!(error.kind.keyword(), Some(kind.into()));
+        assert_eq!(error.message, "Unsupported input");
+        let truncated = N::Vector(vec![N::Keyword("ok".into())]);
+        assert!(matches!(
+            decode(truncated).unwrap_err().kind,
+            ErrorKind::Protocol(_)
+        ));
+    }
+}

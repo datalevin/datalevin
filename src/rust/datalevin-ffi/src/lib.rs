@@ -265,7 +265,7 @@ fn thaw_input(ptr: *const u8, len: usize) -> Result<Value, DatalevinStatus> {
 /// do not support.
 #[unsafe(no_mangle)]
 pub extern "C" fn datalevin_abi_version() -> u32 {
-    1 << 16
+    (1 << 16) | 1
 }
 
 /// This thread's last error, valid until the next FFI call on the
@@ -369,30 +369,56 @@ pub unsafe extern "C" fn datalevin_connect_remote(
             Ok(v) => v,
             Err(s) => return s,
         };
-        match Connection::connect_remote_with(
+        let conn = Connection::connect_remote_with(
             &addr,
             username.as_deref(),
             password.as_deref(),
             Duration::from_millis(timeout_ms),
-        ) {
-            Ok(conn) => {
-                let boxed = Box::new(conn);
-                unsafe {
-                    *out = Box::into_raw(boxed).cast::<datalevin_connection>();
-                }
-                DatalevinStatus::Ok
-            }
-            Err(e) => fail(e),
-        }
+        );
+        write_connection(out, conn)
     })
 }
 
-/// Close the connection (sending `:disconnect` for its session) and
-/// release the handle. Null is a no-op.
+fn write_connection(
+    out: *mut *mut datalevin_connection,
+    result: datalevin::Result<Connection>,
+) -> DatalevinStatus {
+    match result {
+        Ok(conn) => {
+            unsafe { *out = Box::into_raw(Box::new(conn)).cast() };
+            DatalevinStatus::Ok
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// Create an embedded connection rooted at a local directory.
+/// Open "." or a named child with [`datalevin_database_open`].
+///
+/// # Safety
+/// `dir` must be a valid UTF-8 C string and `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datalevin_open_embedded(
+    dir: *const c_char,
+    out: *mut *mut datalevin_connection,
+) -> DatalevinStatus {
+    guard(|| {
+        if out.is_null() {
+            return invalid("output connection pointer must not be null");
+        }
+        let dir = match cstr_required(dir, "dir") {
+            Ok(dir) => dir,
+            Err(status) => return status,
+        };
+        write_connection(out, Connection::open_embedded(&dir))
+    })
+}
+
+/// Close the connection and release the handle. Null is a no-op.
 #[unsafe(no_mangle)]
 ///
 /// # Safety
-/// `conn` must be null or a live handle from `datalevin_connect_remote`, freed exactly once and never used afterwards.
+/// The connection must be null or live. Free each handle exactly once.
 pub unsafe extern "C" fn datalevin_connection_free(conn: *mut datalevin_connection) {
     let _ = guard(|| {
         if !conn.is_null() {
@@ -542,7 +568,7 @@ pub unsafe extern "C" fn datalevin_db_transact_with_op(
     })
 }
 
-/// Run a server-side Datalog query (text) whose only source is this
+/// Run a Datalog query (text) whose only source is this
 /// database; the result is written to `out` as owned bytes.
 #[unsafe(no_mangle)]
 ///
@@ -566,6 +592,34 @@ pub unsafe extern "C" fn datalevin_db_query(
         };
         let db_ref = unsafe { &*db.cast::<Database>() };
         match db_ref.query(&query) {
+            Ok(result) => write_bytes(out, &result),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Pull an entity using a headerless Nippy pattern.
+///
+/// # Safety
+/// `db` must be live, `pattern` readable for `len` bytes and `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datalevin_db_pull(
+    db: *mut datalevin_database,
+    pattern: *const u8,
+    len: usize,
+    entity: i64,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    guard(|| {
+        if db.is_null() || out.is_null() {
+            return invalid("database and output pointers must not be null");
+        }
+        let pattern = match thaw_input(pattern, len) {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let db = unsafe { &*db.cast::<Database>() };
+        match db.pull(&pattern, entity) {
             Ok(result) => write_bytes(out, &result),
             Err(e) => fail(e),
         }
