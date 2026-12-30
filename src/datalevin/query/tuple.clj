@@ -66,7 +66,7 @@
 (defn giant-doc-ref?
   [doc-ref]
   (and (vector? doc-ref)
-       (identical? :g (first doc-ref))))
+       (identical? :g (nth doc-ref 0 nil))))
 
 (defn rich-giant-doc-ref?
   [doc-ref]
@@ -81,56 +81,73 @@
       (inl/array (dd/datom-e d) (dd/datom-a d) (dd/datom-v d)))
     (inl/array (nth doc-ref 0) (aid->attr (nth doc-ref 1)) (peek doc-ref))))
 
+(defn- extra-column
+  "The result stores one document reference in place of three EAV columns."
+  [result ^long column]
+  (nth result (- column 2) nil))
+
+(defn- make-projected-emitter
+  "Write EAV and any search columns directly into one compact tuple.
+  Search results wrap the reference in column zero. Bare references can
+  also receive a value supplied by the caller."
+  [lmdb aid->attr ^ints needed ^long extra-n]
+  (let [^ints cols   (or needed (int-array (range (+ 3 extra-n))))
+        n            (alength cols)
+        needs-ref?   (some #(< (long %) 2) cols)
+        needs-value? (some #{2} cols)]
+    (letfn [(emit [doc-ref result value-provided? value]
+              (let [giant? (giant-doc-ref? doc-ref)
+                    rich?  (and giant?
+                                needed
+                                (rich-giant-doc-ref? doc-ref))
+                    datom  (when (and giant?
+                                      (or (and needs-ref? (not rich?))
+                                          (and needs-value?
+                                               (not value-provided?))))
+                             (idx/gt->datom lmdb (second doc-ref)))
+                    arr    (object-array n)]
+                (dotimes [j n]
+                  (let [i (aget cols j)]
+                    (aset arr j
+                          (case i
+                            0 (cond
+                                rich?  (nth doc-ref 2)
+                                giant? (dd/datom-e datom)
+                                :else  (nth doc-ref 0))
+                            1 (cond
+                                rich?  (aid->attr (nth doc-ref 3))
+                                giant? (dd/datom-a datom)
+                                :else  (aid->attr (nth doc-ref 1)))
+                            2 (cond
+                                value-provided? value
+                                giant?          (dd/datom-v datom)
+                                :else           (peek doc-ref))
+                            (extra-column result i)))))
+                arr))]
+      (cond
+        (zero? extra-n)
+        (fn
+          ([doc-ref] (emit doc-ref nil false nil))
+          ([doc-ref value] (emit doc-ref nil true value)))
+
+        (or needs-ref? needs-value?)
+        (fn [result] (emit (nth result 0) result false nil))
+
+        ;; Metadata alone never needs the document, even for giant values.
+        :else
+        (fn [result]
+          (let [arr (object-array n)]
+            (dotimes [j n]
+              (aset arr j (extra-column result (aget cols j))))
+            arr))))))
+
 (defn make-datom-emitter
   "Build an emitter for access-method document references. The optional
   `needed` array contains source tuple indices, allowing ignored bindings to be
   omitted without decoding unused giant values."
   [lmdb aid->attr ^ints needed]
   (if needed
-    (let [n            (alength needed)
-          needs-value? (loop [i 0]
-                         (cond
-                           (== i n) false
-                           (== 2 (aget needed i)) true
-                           :else (recur (inc i))))
-          needs-ref?   (loop [i 0]
-                         (cond
-                           (== i n) false
-                           (< (aget needed i) 2) true
-                           :else (recur (inc i))))]
-      (letfn [(emit [doc-ref value-provided? value]
-                (let [giant?       (giant-doc-ref? doc-ref)
-                      rich-giant?  (rich-giant-doc-ref? doc-ref)
-                      datom        (when (and
-                                           giant?
-                                           (or
-                                             (and
-                                               needs-ref?
-                                               (not rich-giant?))
-                                             (and
-                                               needs-value?
-                                               (not value-provided?))))
-                                     (idx/gt->datom lmdb (second doc-ref)))
-                      ^objects arr (object-array n)]
-                  (dotimes [j n]
-                    (aset arr j (case (aget needed j)
-                                  0 (cond
-                                      rich-giant? (nth doc-ref 2)
-                                      giant?      (dd/datom-e datom)
-                                      :else       (nth doc-ref 0))
-                                  1 (cond
-                                      rich-giant? (aid->attr (nth doc-ref 3))
-                                      giant?      (dd/datom-a datom)
-                                      :else       (aid->attr (nth doc-ref 1)))
-                                  2 (if value-provided?
-                                      value
-                                      (if giant?
-                                        (dd/datom-v datom)
-                                        (peek doc-ref))))))
-                  arr))]
-        (fn
-          ([doc-ref] (emit doc-ref false nil))
-          ([doc-ref value] (emit doc-ref true value)))))
+    (make-projected-emitter lmdb aid->attr needed 0)
     (fn
       ([doc-ref]
        (doc-ref->eav lmdb aid->attr doc-ref))
@@ -141,100 +158,19 @@
                     value)
          (doc-ref->eav lmdb aid->attr doc-ref))))))
 
-(defn- make-ref-emitter
-  "Emit the requested EAV columns in projection order. Results that need
-  only search metadata can skip decoding the document reference."
-  [lmdb aid->attr ^ints needed]
-  (let [n     (alength needed)
-        ref-n (loop [i   0
-                     cnt 0]
-                (if (< i n)
-                  (recur (inc i) (if (< (aget needed i) 3) (inc cnt) cnt))
-                  cnt))]
-    (when (pos? (long ref-n))
-      (let [ref-needed (int-array ref-n)]
-        (loop [i 0
-               j 0]
-          (when (< i n)
-            (let [idx (aget needed i)]
-              (if (< idx 3)
-                (do
-                  (aset-int ref-needed j idx)
-                  (recur (inc i) (inc j)))
-                (recur (inc i) j)))))
-        (make-datom-emitter lmdb aid->attr ref-needed)))))
-
 (defn make-fulltext-emitter
   "Build an emitter for full-text results, preserving optional score, text, or
   offsets columns while compacting ignored reference columns."
   [lmdb aid->attr display ^ints needed]
-  (if needed
-    (let [n          (alength needed)
-          refs-only? (= :refs display)
-          emit-ref   (make-ref-emitter lmdb aid->attr needed)]
-      (fn [result]
-        (let [doc-ref        (if refs-only? result (nth result 0))
-              ^objects tuple (when emit-ref (emit-ref doc-ref))
-              ^objects arr   (object-array n)]
-          (loop [j     0
-                 ref-j 0]
-            (when (< j n)
-              (let [idx (aget needed j)]
-                (if (< idx 3)
-                  (do
-                    (aset arr j (aget tuple ref-j))
-                    (recur (inc j) (inc ref-j)))
-                  (do
-                    (aset arr j
-                          (when-not refs-only?
-                            (nth result (- idx 2) nil)))
-                    (recur (inc j) ref-j))))))
-          arr)))
-    (let [refs-only? (= :refs display)
-          extra-n    (case display
-                       :texts+offsets 2
-                       :refs         0
-                       1)
-          emit-ref   (make-datom-emitter lmdb aid->attr nil)]
-      (fn [result]
-        (let [doc-ref        (if refs-only? result (nth result 0))
-              ^objects tuple (emit-ref doc-ref)
-              ^objects arr   (object-array (+ 3 extra-n))]
-          (dotimes [i 3]
-            (aset arr i (aget tuple i)))
-          (dotimes [i extra-n]
-            (aset arr (+ 3 i) (nth result (inc i))))
-          arr)))))
+  (if (= :refs display)
+    (make-datom-emitter lmdb aid->attr needed)
+    (make-projected-emitter lmdb aid->attr needed
+                            (if (= :texts+offsets display) 2 1))))
 
 (defn make-vector-emitter
   "Build an emitter for vector-search results, preserving the optional
   distance column while compacting ignored reference columns."
   [lmdb aid->attr display ^ints needed]
   (if (= :refs+dists display)
-    (if needed
-      (let [n        (alength needed)
-            emit-ref (make-ref-emitter lmdb aid->attr needed)]
-        (fn [result]
-          (let [doc-ref        (nth result 0)
-                dist           (nth result 1)
-                ^objects tuple (when emit-ref (emit-ref doc-ref))
-                ^objects arr   (object-array n)]
-            (loop [j     0
-                   ref-j 0]
-              (when (< j n)
-                (if (== 3 (aget needed j))
-                  (do
-                    (aset arr j dist)
-                    (recur (inc j) ref-j))
-                  (do
-                    (aset arr j (aget tuple ref-j))
-                    (recur (inc j) (inc ref-j))))))
-            arr)))
-      (let [emit-ref (make-datom-emitter lmdb aid->attr nil)]
-        (fn [result]
-          (let [^objects tuple (emit-ref (nth result 0))]
-            (inl/array (aget tuple 0)
-                       (aget tuple 1)
-                       (aget tuple 2)
-                       (nth result 1))))))
+    (make-projected-emitter lmdb aid->attr needed 1)
     (make-datom-emitter lmdb aid->attr needed)))

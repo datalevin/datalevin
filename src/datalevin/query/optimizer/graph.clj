@@ -252,6 +252,27 @@
                          (get-or-join-branches clause)))
         clause))))
 
+(defn- graph-closure
+  "Expand each vertex once. Seeds are always included and expanded, even
+  when allow? would exclude them as neighbors."
+  ([neighbors seeds] (graph-closure neighbors seeds nil))
+  ([neighbors seeds allow?]
+   (loop [pending  (seq seeds)
+          adjacent nil
+          visited  (set seeds)]
+     (cond
+       adjacent
+       (let [v (first adjacent)]
+         (if (and (not (contains? visited v))
+                  (or (nil? allow?) (allow? v)))
+           (recur (conj pending v) (next adjacent) (conj visited v))
+           (recur pending (next adjacent) visited)))
+
+       pending
+       (recur (next pending) (seq (neighbors (first pending))) visited)
+
+       :else visited))))
+
 (defn- find-rule-derived-vars
   [clauses rules input-bound-vars optimizable-or-joins]
   (let [patterns             (filter #(instance? Pattern %) clauses)
@@ -284,17 +305,7 @@
                     (update v-var (fnil conj #{}) e-var))
                 m)))
           {} patterns)
-        reachable
-        (loop [frontier constrained-entities
-               visited  #{}]
-          (if (empty? frontier)
-            visited
-            (let [next-frontier (into #{}
-                                      (comp
-                                        (mapcat ref-connected)
-                                        (remove visited))
-                                      frontier)]
-              (recur next-frontier (into visited frontier)))))
+        reachable (graph-closure ref-connected constrained-entities)
         all-pattern-vars
         (into #{}
               (comp
@@ -318,7 +329,7 @@
                                    patterns)
         unreachable-entities (set/difference all-entity-vars reachable)
         unreachable-vars     (set/difference all-pattern-vars reachable)
-        directly-rule-derived
+        rule-seeds
         (reduce
           (fn [derived clause]
             (if (or (parsed-rule-expr? clause) (rule-clause? rules clause))
@@ -333,7 +344,7 @@
               derived))
           #{} clauses)
         optimizable-set      (set optimizable-or-joins)
-        or-join-derived
+        all-seeds
         (reduce
           (fn [derived clause]
             (if (or-join-clause? clause)
@@ -347,33 +358,12 @@
                     (into derived unreachable-in-or)
                     derived)))
               derived))
-          directly-rule-derived clauses)
-        indirectly-derived
-        (loop [frontier or-join-derived
-               derived  or-join-derived]
-          (if (empty? frontier)
-            derived
-            (let [newly-derived (into #{}
-                                      (comp
-                                        (mapcat ref-connected)
-                                        (filter unreachable-entities)
-                                        (remove derived))
-                                      frontier)]
-              (recur newly-derived (into derived newly-derived)))))
-        rule-only-indirectly
-        (loop [frontier directly-rule-derived
-               derived  directly-rule-derived]
-          (if (empty? frontier)
-            derived
-            (let [newly-derived (into #{}
-                                      (comp
-                                        (mapcat ref-connected)
-                                        (filter unreachable-entities)
-                                        (remove derived))
-                                      frontier)]
-              (recur newly-derived (into derived newly-derived)))))]
-    {:rule-derived (when (seq rule-only-indirectly) rule-only-indirectly)
-     :all-derived  (when (seq indirectly-derived) indirectly-derived)}))
+          rule-seeds clauses)
+        derived (fn [seeds]
+                  (not-empty (graph-closure ref-connected seeds
+                                            unreachable-entities)))]
+    {:rule-derived (derived rule-seeds)
+     :all-derived  (derived all-seeds)}))
 
 (defn- depends-on-rule-output?
   [clause rule-derived-vars]
@@ -567,18 +557,6 @@
               m links))
     {} graph))
 
-(defn- dfs
-  [neighbors start]
-  (loop [stack   [start]
-         visited #{}]
-    (if (empty? stack)
-      visited
-      (let [v     (peek stack)
-            stack (pop stack)]
-        (if (visited v)
-          (recur stack visited)
-          (recur (into stack (neighbors v)) (conj visited v)))))))
-
 (defn connected-components
   "Components of the graph with links taken as undirected, so the result
   does not depend on which vertex the search starts from."
@@ -588,7 +566,7 @@
            components []]
       (if (empty? vertices)
         components
-        (let [component (dfs neighbors (first vertices))]
+        (let [component (graph-closure neighbors #{(first vertices)})]
           (recur (remove component vertices)
                  (conj components component)))))))
 
@@ -596,9 +574,10 @@
   "A directed join must enter a different component, and its target must
   reach that whole component. Two incoming links can leave no legal plan."
   [graph bound-var target]
-  (let [component (dfs (undirected-neighbors graph) target)]
+  (let [seeds     #{target}
+        component (graph-closure (undirected-neighbors graph) seeds)]
     (and (not (component bound-var))
-         (= component (dfs #(map :tgt (:links (graph %))) target)))))
+         (= component (graph-closure #(map :tgt (:links (graph %))) seeds)))))
 
 (defn- link-or-join
   [deps graph will-be-bound clause source]

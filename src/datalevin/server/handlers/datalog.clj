@@ -330,8 +330,8 @@
        (throw e)))))
 
 (defn- build-tx-response
-  [deps server skey db-name txs simulated? writing? tx-meta response-kind
-   prepared request-shape]
+  [deps server skey db-name {:keys [txs prepared request-shape]}
+   simulated? writing? tx-meta response-kind]
   (let [db-key     (if writing? :wdt-db :dt-db)
         db0        (get (db-state deps server db-name) db-key)
         report     (transact* deps db0 txs tx-meta simulated? server db-name
@@ -361,57 +361,92 @@
                  (let [store (dt-store deps server skey db-name writing?)]
                    (store-counters store eid (i/max-tx store))))))))
 
+(defn- preparation-db
+  [deps server {:keys [args writing?]}]
+  (get (db-state deps server (nth args 0)) (if writing? :wdt-db :dt-db)))
+
+(defn- prepare-tx-input
+  [deps server skey {:keys [mode args] :as message} simulated?]
+  (let [txs (case mode
+              :copy-in (scopy/copy-in skey)
+              :request (nth args 1)
+              (raise "Missing :mode when transact data" {}))]
+    (if simulated?
+      {:txs txs}
+      (let [shape (txcompile/stable-request-shape txs)
+            db    (preparation-db deps server message)]
+        {:txs           txs
+         :request-shape shape
+         :prepared      (prepare-server-tx db txs shape)}))))
+
+(defn- prepare-template-input
+  [deps server skey {:keys [args] :as message} _simulated?]
+  (let [{:keys [input tx-meta]}
+        (nth args 2)
+        db       (preparation-db deps server message)
+        compiled (prepared/write-template! skey message
+                                           (prepare/make-prepare-ctx db))
+        rows     (template/input-rows compiled input)
+        outcome  (template/bind-template compiled rows)
+        txs      (if outcome
+                   (template/request-input compiled rows)
+                   (template/materialize compiled rows))]
+    {:txs      txs
+     :prepared (when outcome [:compiled outcome txs])
+     :tx-meta  (when (map? tx-meta) tx-meta)}))
+
 (defn- client-op-metadata
-  [{:keys [client-op-id request-type request-hash response-kind] :as op}]
-  (when op
-    (cop/tx-meta client-op-id request-type request-hash response-kind)))
+  [tx-meta
+   {:keys [client-op-id request-type request-hash response-kind] :as op}]
+  (let [metadata (when op
+                   (cop/tx-meta client-op-id request-type request-hash
+                                response-kind))]
+    (if tx-meta (merge tx-meta metadata) metadata)))
 
 (defn- transact-response
-  [deps server skey {:keys [mode args writing?] :as message} response-kind]
+  [deps server skey {:keys [type args writing?] :as message}
+   response-kind prepare-input]
   (let [db-name (nth args 0)
         ack?    (= response-kind cop/tx-data-ack-response-kind)]
     (db-alter-permission!
       deps server skey db-name
       "Don't have permission to alter the database"
       (fn []
-        (let [simulated? (last args)
-              requested  (:client-op-response-kind message)]
+        (let [template?  (= type :tx-data-prepared)
+              simulated? (if template? false (last args))
+              requested  (:client-op-response-kind message)
+              mismatch?  (and requested
+                              (not= response-kind requested))]
           (when (and ack?
-                     (or simulated?
-                         (and requested
-                              (not= response-kind requested))))
+                     (or simulated? mismatch?))
             (raise "Invalid transaction acknowledgement request"
+                   {:error :ha/client-op-invalid-request}))
+          (when (and template?
+                     mismatch?)
+            (raise "Invalid prepared transaction response kind"
                    {:error :ha/client-op-invalid-request}))
           (let [{:keys [response replay?]}
                 (with-idempotent-client-op
                   deps server skey db-name writing? message
                   (fn [client-op]
-                    (let [txs (case mode
-                                :copy-in (scopy/copy-in skey)
-                                :request (nth args 1)
-                                (raise "Missing :mode when transact data" {}))
-                          request-shape
-                          (when-not simulated?
-                            (txcompile/stable-request-shape txs))
-                          prepared
-                          (when-not simulated?
-                            (prepare-server-tx
-                              (get (db-state deps server db-name)
-                                   (if writing? :wdt-db :dt-db))
-                              txs request-shape))]
+                    ;; Replays must neither consume copy-in nor bind templates.
+                    (let [input   (prepare-input deps server skey message
+                                                 simulated?)
+                          tx-meta (client-op-metadata (:tx-meta input)
+                                                      client-op)]
                       (with-datalog-transaction-slot
                         deps server skey db-name writing? simulated?
-                        #(build-tx-response
-                           deps server skey db-name txs simulated? writing?
-                           (client-op-metadata client-op)
-                           response-kind prepared request-shape)))))]
+                        #(build-tx-response deps server skey db-name input
+                                            simulated? writing? tx-meta
+                                            response-kind)))))]
             (if (or replay? ack?)
               (write-result! deps skey response)
               (write-tx-response! deps skey response))))))))
 
 (defn tx-data
   [deps server skey message]
-  (transact-response deps server skey message cop/tx-data-response-kind))
+  (transact-response deps server skey message cop/tx-data-response-kind
+                     prepare-tx-input))
 
 (defn db-info
   [deps server skey {:keys [args writing?] :as message}]
@@ -424,47 +459,15 @@
 
 (defn tx-data+db-info
   [deps server skey message]
-  (transact-response deps server skey message
-                     cop/tx-data+db-info-response-kind))
+  (transact-response deps server skey message cop/tx-data+db-info-response-kind
+                     prepare-tx-input))
 
 (defn tx-data-prepared
-  [deps server skey {:keys [args writing?] :as message}]
-  (let [db-name                 (nth args 0)
-        {:keys [input tx-meta]} (nth args 2)]
-    (db-alter-permission!
-      deps server skey db-name "Don't have permission to alter the database"
-      (fn []
-        (when (and (:client-op-response-kind message)
-                   (not= cop/tx-data+db-info-response-kind
-                         (:client-op-response-kind message)))
-          (raise "Invalid prepared transaction response kind"
-                 {:error :ha/client-op-invalid-request}))
-        (let [{:keys [response replay?]}
-              (with-idempotent-client-op
-                deps server skey db-name writing? message
-                (fn [client-op]
-                  (let [database (get (db-state deps server db-name)
-                                      (if writing? :wdt-db :dt-db))
-                        compiled (prepared/write-template!
-                                   skey message
-                                   (prepare/make-prepare-ctx database))
-                        rows     (template/input-rows compiled input)
-                        outcome  (template/bind-template compiled rows)
-                        forms
-                        (if outcome (template/request-input compiled rows)
-                          (template/materialize compiled rows))
-                        metadata (merge (when (map? tx-meta) tx-meta)
-                                        (client-op-metadata client-op))]
-                    (with-datalog-transaction-slot
-                      deps server skey db-name writing? false
-                      #(build-tx-response deps server skey db-name forms
-                                          false writing? metadata
-                                          cop/tx-data+db-info-response-kind
-                                          (when outcome
-                                            [:compiled outcome forms]) nil)))))]
-          (if replay? (write-result! deps skey response)
-            (write-tx-response! deps skey response)))))))
+  [deps server skey message]
+  (transact-response deps server skey message cop/tx-data+db-info-response-kind
+                     prepare-template-input))
 
 (defn tx-data-ack
   [deps server skey message]
-  (transact-response deps server skey message cop/tx-data-ack-response-kind))
+  (transact-response deps server skey message cop/tx-data-ack-response-kind
+                     prepare-tx-input))

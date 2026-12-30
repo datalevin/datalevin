@@ -11,6 +11,7 @@
   "Typed query-local programs and physical pipelines. Slot numbers are
   logical until the runtime borrows the input columns."
   (:require
+   [datalevin.query.plan.aggregate-ir :as agg]
    [datalevin.query.plan.alternative-ir :as alternative]
    [datalevin.query.plan.direct-ir :as direct]
    [datalevin.query.plan.index-ir :as index]
@@ -145,12 +146,6 @@
                        input)]
           {:ops ops :adds (when adds (vec adds)) :env env
            :double-inputs inputs :guards (vec guards)})))))
-
-(def ^:private output-ops
-  {GroupedAggregate/KEY :key
-   GroupedAggregate/SUM :sum
-   GroupedAggregate/AVG :avg
-   GroupedAggregate/COUNT :count})
 
 (defn- column-type [schema attr]
   (if attr
@@ -301,10 +296,9 @@
                         (take-while #(slots (:slot %))))
           selects  (vec (sort-by #(if (string? (:bound %)) 0 1) prefix))
           tail     (drop (count selects) ops)
-          outputs  (mapv (fn [op slot]
-                           (if (= op GroupedAggregate/COUNT)
-                             [:count]
-                             [(output-ops op) slot]))
+          outputs  (mapv (fn [code slot]
+                           (let [op (agg/opcode->op code)]
+                             (if (= op :count) [op] [op slot])))
                          aggregate-operations aggregate-columns)
           join-op  (probe-op plan)
           weighted (when (empty? tail) (count-probe join-op slots outputs))
@@ -596,7 +590,7 @@
                (or long-key
                    (and (<= (count groups) 2)
                         (every? #(= :string (types %)) groups)))
-               (every? #(#{:key :count :sum :avg} (first %)) outputs))
+               (every? #(agg/operation? (first %)) outputs))
       (let [adds (keep-indexed (fn [i [op slot]]
                                  (when (#{:sum :avg} op)
                                    [i slot (final slot)]))

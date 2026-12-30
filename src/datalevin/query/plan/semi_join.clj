@@ -26,8 +26,7 @@
   (:import
    [datalevin.storage Store]
    [datalevin.utl QueryKey$KeyAccumulator]
-   [java.util AbstractCollection Collection Collections List]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [java.util AbstractCollection Collection Collections List]))
 
 (defn- key-sink
   [^QueryKey$KeyAccumulator keys add-key!]
@@ -108,25 +107,28 @@
           false step-execute-pipe)))))
 
 (defn index-semi-join-execute-into
-  [db key-indices join-steps tuples sink step-type step-execute
-   step-execute-pipe]
+  "Probe one representative per key when requested. Always test the full
+  input for membership so outer multiplicity and payloads are preserved."
+  [db {:keys [in-cols key-indices join-steps distinct-probes?]}
+   ^List tuples sink step-type step-execute step-execute-pipe]
   (when (and tuples
-             (pos? (.size ^List tuples)))
-    (let [[key-sink contains-key?] (key-set-sink key-indices)]
+             (pos? (.size tuples)))
+    (let [indices                   (or key-indices (range (count in-cols)))
+          [key-sink contains-key?] (key-set-sink indices)
+          probes
+          (if (and distinct-probes?
+                   (= 1 (count indices)))
+            (let [seen  (QueryKey$KeyAccumulator.)
+                  index (int (first indices))]
+              (r/select-tuples #(.add seen (aget ^objects % index)) tuples))
+            tuples)]
       (execute-join-steps-into
-        db join-steps tuples key-sink step-type step-execute step-execute-pipe)
-      (dotimes [i (.size ^List tuples)]
-        (let [tuple (.get ^List tuples i)]
+        db join-steps probes key-sink step-type step-execute step-execute-pipe)
+      (dotimes [i (.size tuples)]
+        (let [tuple (.get tuples i)]
           (when (contains-key? tuple)
             (.add ^Collection sink tuple))))))
   sink)
-
-(defn index-semi-join-execute
-  [db key-indices join-steps tuples step-type step-execute step-execute-pipe]
-  (index-semi-join-execute-into
-    db key-indices join-steps tuples
-    (FastList. (int (if tuples (.size ^List tuples) 0)))
-    step-type step-execute step-execute-pipe))
 
 (defn- matching-keys [parts slots refs owner explain]
   (let [test {:op :select :slot 0 :comparison '= :bound (long owner)}

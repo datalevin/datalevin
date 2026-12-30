@@ -1,0 +1,26 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.plan.aggregate-ir
+  "Operations shared by grouped aggregate plans and their JVM execution."
+  (:require
+   [clojure.set :as set])
+  (:import
+   [datalevin.utl GroupedAggregate]))
+
+(def op->opcode
+  {:key   GroupedAggregate/KEY
+   :sum   GroupedAggregate/SUM
+   :avg   GroupedAggregate/AVG
+   :count GroupedAggregate/COUNT})
+
+(def opcode->op (set/map-invert op->opcode))
+
+(defn operation? [op]
+  (contains? op->opcode op))

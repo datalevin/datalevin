@@ -1067,14 +1067,65 @@
         (raise a " :db.embedding/domains entries must be non-blank strings"
                  (assoc ex-data :value domain))))))
 
-(defn- validate-embedding-domain-config*
-  [where domain config]
+;; Use symbols for labels because raise prints dynamic fragments with pr-str.
+(defn- validate-index-config-map
+  [label where domain config value-key]
   (when-not (map? config)
-    (raise "Embedding domain config must be a map"
-           {:error  :store/validation
-            :where  where
-            :domain domain
-            :value  config}))
+    (raise label " domain config must be a map"
+           {:error    :store/validation
+            :where    where
+            :domain   domain
+            value-key config})))
+
+(defn- validate-indexing-mode
+  [label where domain config]
+  (when-let [indexing-mode (:indexing-mode config)]
+    (when-not (si/supported-indexing-modes indexing-mode)
+      (raise label " indexing mode is not supported"
+             {:error         :store/validation
+              :where         where
+              :domain        domain
+              :indexing-mode indexing-mode
+              :expected      si/supported-indexing-modes}))))
+
+(defn- validate-index-domain-config
+  [label where domain config]
+  (validate-index-config-map label where domain config :config)
+  (validate-indexing-mode label where domain config))
+
+(defn- validate-index-options
+  [opts label opts-key domains-key validate-config]
+  (when-let [config (get opts opts-key)]
+    (validate-config label opts-key nil config))
+  (when-let [domains (get opts domains-key)]
+    (when-not (map? domains)
+      (raise "Option " domains-key " expects a map"
+             {:error  :store/validation
+              :option domains-key
+              :value  domains}))
+    (doseq [[domain config] domains]
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
+        (raise label " domain names must be non-blank strings"
+               {:error  :store/validation
+                :option domains-key
+                :domain domain}))
+      (validate-config label domains-key domain config)))
+  opts)
+
+(defn validate-search-options
+  [opts]
+  (validate-index-options opts 'Search :search-opts :search-domains
+                          validate-index-domain-config))
+
+(defn validate-vector-options
+  [opts]
+  (validate-index-options opts 'Vector :vector-opts :vector-domains
+                          validate-index-domain-config))
+
+(defn- validate-embedding-domain-config
+  [label where domain config]
+  (validate-index-config-map label where domain config :value)
   (when-let [provider (:provider config)]
     (when-not (keyword? provider)
       (raise "Embedding provider id must be a keyword"
@@ -1096,14 +1147,7 @@
               :where       where
               :domain      domain
               :metric-type metric-type})))
-  (when-let [indexing-mode (:indexing-mode config)]
-    (when-not (si/supported-indexing-modes indexing-mode)
-      (raise "Embedding indexing mode is not supported"
-             {:error         :store/validation
-              :where         where
-              :domain        domain
-              :indexing-mode indexing-mode
-              :expected      si/supported-indexing-modes})))
+  (validate-indexing-mode label where domain config)
   (when-let [metadata (:embedding-metadata config)]
     (when-not (map? metadata)
       (raise "Embedding metadata must be a map"
@@ -1114,89 +1158,19 @@
 
 (defn validate-embedding-options
   [opts]
-  (when-let [embedding-opts (:embedding-opts opts)]
-    (validate-embedding-domain-config* :embedding-opts nil embedding-opts))
-  (when-let [embedding-domains (:embedding-domains opts)]
-    (when-not (map? embedding-domains)
-      (raise "Option :embedding-domains expects a map"
-               {:error :store/validation
-                :option :embedding-domains
-                :value embedding-domains}))
-    (doseq [[domain config] embedding-domains]
-      (when-not (and (string? domain)
-                     (not (s/blank? domain)))
-        (raise "Embedding domain names must be non-blank strings"
-                 {:error :store/validation
-                  :option :embedding-domains
-                  :domain domain}))
-      (validate-embedding-domain-config* :embedding-domains domain config)))
+  (validate-index-options opts 'Embedding :embedding-opts :embedding-domains
+                          validate-embedding-domain-config)
   (when-let [embedding-providers (:embedding-providers opts)]
     (when-not (map? embedding-providers)
       (raise "Option :embedding-providers expects a map"
-               {:error :store/validation
-                :option :embedding-providers
-                :value embedding-providers})))
-  opts)
-
-;; Use symbols for labels because raise prints dynamic fragments with pr-str.
-(defn- validate-index-domain-config
-  [label where domain config]
-  (when-not (map? config)
-    (raise label " domain config must be a map"
-           {:error  :store/validation
-            :where  where
-            :domain domain
-            :config config}))
-  (when-let [indexing-mode (:indexing-mode config)]
-    (when-not (si/supported-indexing-modes indexing-mode)
-      (raise label " indexing mode is not supported"
-             {:error         :store/validation
-              :where         where
-              :domain        domain
-              :indexing-mode indexing-mode
-              :expected      si/supported-indexing-modes}))))
-
-(defn- validate-index-options
-  [opts label opts-key domains-key]
-  (when-let [config (get opts opts-key)]
-    (validate-index-domain-config label opts-key nil config))
-  (when-let [domains (get opts domains-key)]
-    (when-not (map? domains)
-      (raise "Option " domains-key " expects a map"
              {:error  :store/validation
-              :option domains-key
-              :value  domains}))
-    (doseq [[domain config] domains]
-      (when-not (and (string? domain)
-                     (not (s/blank? domain)))
-        (raise label " domain names must be non-blank strings"
-               {:error  :store/validation
-                :option domains-key
-                :domain domain}))
-      (validate-index-domain-config label domains-key domain config)))
+              :option :embedding-providers
+              :value  embedding-providers})))
   opts)
 
-(defn validate-search-options
-  [opts]
-  (validate-index-options opts 'Search :search-opts :search-domains))
-
-(defn validate-vector-options
-  [opts]
-  (validate-index-options opts 'Vector :vector-opts :vector-domains))
-
-(defn- validate-idoc-domain-config*
-  [where domain config]
-  (when-not (map? config)
-    (raise "Idoc domain config must be a map"
-             {:error :store/validation
-              :where where
-              :domain domain
-              :config config}))
-  (when-let [mode (:indexing-mode config)]
-    (when-not (si/supported-indexing-modes mode)
-      (raise "Idoc indexing mode is not supported"
-               {:error :store/validation :where where :domain domain
-                :indexing-mode mode :expected si/supported-indexing-modes})))
+(defn- validate-idoc-domain-config
+  [label where domain config]
+  (validate-index-domain-config label where domain config)
   (doseq [k [:indexed-paths :excluded-paths]]
     (when (contains? config k)
       (idoc-path/check-selectors
@@ -1204,23 +1178,8 @@
 
 (defn validate-idoc-options
   [opts]
-  (when-let [idoc-opts (:idoc-opts opts)]
-    (validate-idoc-domain-config* :idoc-opts nil idoc-opts))
-  (when-let [idoc-domains (:idoc-domains opts)]
-    (when-not (map? idoc-domains)
-      (raise "Option :idoc-domains expects a map"
-               {:error :store/validation
-                :option :idoc-domains
-                :value idoc-domains}))
-    (doseq [[domain config] idoc-domains]
-      (when-not (and (string? domain)
-                     (not (s/blank? domain)))
-        (raise "Idoc domain names must be non-blank strings"
-                 {:error :store/validation
-                  :option :idoc-domains
-                  :domain domain}))
-      (validate-idoc-domain-config* :idoc-domains domain config)))
-  opts)
+  (validate-index-options opts 'Idoc :idoc-opts :idoc-domains
+                          validate-idoc-domain-config))
 
 (defn validate-secondary-index-worker-options
   [opts]

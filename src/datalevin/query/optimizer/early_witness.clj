@@ -16,8 +16,10 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
+    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+            estimate-round]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.explain :as qe]
@@ -28,6 +30,7 @@
   (:import
    [datalevin.parser Pattern PlainSymbol Predicate Variable]
    [datalevin.storage Store]
+   [datalevin.utl QueryKey$KeyAccumulator]
    [java.util List]))
 
 (def ^:private ^:const min-sample-rows 16)
@@ -119,33 +122,56 @@
              (:seen-or-joins input) shifted)
            :key-indices [key-idx])))
 
+(defn- repeated-postings
+  "Sum the measured degrees of repeated keys without a second index pass."
+  ^long [^List rows ^long index ^longs degrees]
+  (let [seen (QueryKey$KeyAccumulator.)]
+    (loop [i 0
+           n 0]
+      (if (< i (.size rows))
+        (recur (inc i)
+               (if (.add seen (aget ^objects (.get rows i) index))
+                 n
+                 (+ n (aget degrees i))))
+        n))))
+
 (defn- indexed-work
   [store steps check-keys key-index [^List rows weight]]
   (when (and (some? key-index)
              (pos? (.size rows))
              (or (= 1.0 (double weight)) (<= min-sample-rows (.size rows))))
     (let [[link lookup check] steps
-          summary             (storage/long-key-fanout-summary
-                                store (:attr link) rows key-index)]
+          degrees             (when (= :_ref (:type link))
+                                (long-array (.size rows)))
+          summary             (storage/long-key-fanout-summary-into
+                                store (:attr link) rows key-index degrees)]
       (when summary
         (let [inputs   (estimate-round (* (.size rows) (double weight)))
-              postings (estimate-round
-                         (* (double (:sum summary)) (double weight)))
-              checks   (min postings (long check-keys))]
-          {:inputs   inputs :postings postings :sample-rows (.size rows)
-           :sampled? (< 1.0 (double weight))
-           :cost
-           (estimate-round
-             (+ (double (estimate-link-cost inputs postings))
-                ;; Exclude equality checks elided by scan fusion.
-                (double (estimate-scan-v-cost
-                          (dissoc lookup :cost-attrs-v :cost-var-count)
-                          postings))
-                (double (estimate-scan-v-cost
-                          (dissoc check :cost-attrs-v :cost-var-count)
-                          checks))
-                (* (+ inputs postings)
-                   (double c/magic-cost-link-retrieval))))})))))
+              postings (double (:sum summary))
+              avoided  (if degrees
+                         (repeated-postings rows key-index degrees)
+                         0)
+              ;; Exclude equality checks elided by scan fusion.
+              lookup   (dissoc lookup :cost-attrs-v :cost-var-count)
+              check    (dissoc check :cost-attrs-v :cost-var-count)
+              price
+              (fn [^double degree]
+                (let [visits (estimate-round (* degree (double weight)))
+                      checks (min visits (long check-keys))]
+                  {:inputs inputs :postings visits :sample-rows (.size rows)
+                   :sampled? (< 1.0 (double weight))
+                   :cost
+                   (estimate-round
+                     (+ (double (estimate-link-cost inputs visits))
+                        (double (estimate-scan-v-cost lookup visits))
+                        (double (estimate-scan-v-cost check checks))
+                        (* (+ (double inputs) visits)
+                           (double c/magic-cost-link-retrieval))))}))]
+          (cond-> (price postings)
+            (pos? avoided)
+            (assoc :distinct
+                   (update (price (- postings avoided)) :cost add-plan-cost
+                           (estimate-hash-join-cost inputs 0)))))))))
 
 (defn- sample-sites
   [database prefix sites {:keys [key steps]}]
@@ -235,6 +261,16 @@
                      (double (estimate-scan-v-cost (peek steps) postings))
                      (double (estimate-hash-join-cost inputs postings)))))
 
+(defn- site-options [scan [site work]]
+  (when work
+    (let [base (assoc (dissoc work :distinct) :site site)]
+      (cond-> [(assoc base :access :index)]
+        (:distinct work)
+        (conj (assoc (:distinct work) :site site :access :distinct-index))
+        scan
+        (conj (assoc base :access :scan :postings (:postings scan)
+                     :cost (scan-cost scan (:inputs work))))))))
+
 (defn- choose-witness
   [database prefix tail {:keys [key] :as chain}]
   (let [late     (dec (count prefix))
@@ -257,20 +293,9 @@
             late-work (get evidence late)
             scan      (when late-work (scan-witness database chain))
             alternatives
-            (into []
-                  (mapcat
-                    (fn [[site work]]
-                      (when work
-                        (cond-> [(assoc work :site site :access :index)]
-                          scan (conj
-                                 (assoc work :site site
-                                        :access :scan
-                                        :postings (:postings scan)
-                                        :cost
-                                        (scan-cost scan (:inputs work))))))))
-                  (sort-by first evidence))]
+            (into [] (mapcat #(site-options scan %)) (sort-by first evidence))]
         (if late-work
-          (let [baseline (merge baseline late-work)
+          (let [baseline (merge baseline (dissoc late-work :distinct))
                 demand   {:required-vars #{key} :quality :exact}
                 offer    (fn [option]
                            (let [stage (nth prefix (:site option))
@@ -279,6 +304,17 @@
                               :properties
                               {:bindings (set (keys (qplan/cols->attrs cols)))
                                :quality :exact :complete? true}}))
+                ranked   (map offer (sort-by :access alternatives))
+                ;; The distinct and ordinary probes share measured degrees.
+                ;; A change of site or scan has more sampling uncertainty.
+                baseline
+                (if-let [compact (:distinct late-work)]
+                  (let [alt (assoc compact :site late :access :distinct-index)
+                        fee (* min-cost-saving (double (:cost baseline)))
+                        pick (memo/choose-realized
+                               demand (offer baseline) [(offer alt)] fee)]
+                    (or (:plan pick) baseline))
+                  baseline)
                 ;; Sampled prefixes can be thin after selective filters.
                 ;; Require more headroom on top of the ordinary cost margin.
                 margin   (+ min-cost-saving
@@ -286,11 +322,20 @@
                               (/ 2.0
                                  (Math/sqrt (double (:sample-rows baseline))))
                               0.0))
-                ranked   (map offer (sort-by :access alternatives))
                 chosen   (memo/choose-realized
                            demand (offer baseline) ranked
                            (* margin (double (:cost baseline))))
-                choice   (or (:plan chosen) baseline)]
+                winner   (or (:plan chosen) baseline)
+                choice   (if mc/*select-plan*
+                           (mc/*select-plan*
+                             [:witness-semijoin key] winner
+                             (->> ranked
+                                  (filter #(memo/alternative-satisfies?
+                                             % demand))
+                                  (map :plan)
+                                  (remove #{winner})
+                                  (sort-by :cost)))
+                           winner)]
             (cond-> choice
               true                       (assoc :alternatives alternatives)
               (= :scan (:access choice)) (assoc :scan-steps (:steps scan))))
@@ -312,7 +357,8 @@
                       (and (not (:posting-guard link))
                            (not= ref-attr key-attr))
                       (assoc :column-refs [ref-attr key-attr])))
-                  indexed)]
+                  (cond-> indexed
+                    (= access :distinct-index) (assoc :distinct-probes? true)))]
     (when qe/*explain*
       (vswap! qe/*explain* update :witness-semijoin (fnil conj [])
               {:selected     (dissoc choice :scan-steps :alternatives)

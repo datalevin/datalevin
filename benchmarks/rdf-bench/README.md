@@ -215,7 +215,7 @@ well as the sum of medians since one large result can dominate the sum.
 
 The manifest records input digests, upstream IDs, split assignments,
 patterns and parameters. The default split is `dev`. Keep calibration and
-reserved cases separate under the [evaluation protocol][study]. Use
+reserved cases separate under the evaluation protocol. Use
 `--profile full --split calibration` or `--profile full --split reserved`
 only at the corresponding study stage. The WDBench split groups patterns
 by variable positions and repetition, ignoring names and constants.
@@ -260,5 +260,4 @@ WDBench uses the [MillenniumDB query corpus][wd].
 [paper]: https://doi.org/10.1007/978-3-319-11964-9_13
 [wd]: https://github.com/MillenniumDB/WDBench
 [archive]: https://figshare.com/ndownloader/files/34816081
-[study]: ../../doc/conference-submissions/optimizer-research.md
 [results]: ../../doc/measurements/rdf-2026-12-26/README.md

@@ -825,7 +825,7 @@
     (:attrs-v step) (assoc :attributes (mapv first (:attrs-v step)))
     (:tgt-steps step) (assoc :target (mapv schedule-step (:tgt-steps step)))
     (:join-steps step)
-    (assoc :access (if (:scan-key-index step) :scan :index)
+    (assoc :access (tuples/semi-join-access step)
            :target (mapv schedule-step (:join-steps step)))))
 
 (defn- explain-schedule! [{:keys [plan rels parsed-q result-set]}]

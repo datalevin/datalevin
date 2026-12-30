@@ -546,15 +546,10 @@
     db target-attr in-cols tgt-steps src sink bitmap -type execute-steps
     (column-hash-target db in-cols tgt-steps)))
 
-(defn index-semi-join-execute-into
-  [db key-indices join-steps tuples sink]
+(defn- index-semi-join-execute-into
+  [db step tuples sink]
   (semi-join/index-semi-join-execute-into
-    db key-indices join-steps tuples sink -type step-execute step-execute-pipe))
-
-(defn index-semi-join-execute
-  [db key-indices join-steps tuples]
-  (semi-join/index-semi-join-execute
-    db key-indices join-steps tuples -type step-execute step-execute-pipe))
+    db step tuples sink -type step-execute step-execute-pipe))
 
 (defrecord HashJoinStep [link link-e in out in-cols cols strata seen-or-joins
                          tgt-steps in-size tgt-size]
@@ -615,23 +610,21 @@
         db join-steps (first (:key-indices this)) target
         (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe
         (:column-refs this) qe/*explain*)
-      (index-semi-join-execute db (or (:key-indices this)
-                                      (range (count in-cols)))
-                              join-steps src)))
+      (index-semi-join-execute-into
+        db this src (FastList. (int (count src))))))
 
   (-execute-pipe [this db src sink]
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
         src sink step-execute-pipe (:column-refs this) qe/*explain*)
-      (index-semi-join-execute-into
-        db (or (:key-indices this) (range (count in-cols)))
-        join-steps (p/materialize src) sink)))
+      (index-semi-join-execute-into db this (p/materialize src) sink)))
 
   (-explain [this _]
-    (if (:scan-key-index this)
-      "Semi-join by filtered scan and hash membership."
-      "Semi-join by indexed link scan.")))
+    (cond
+      (:scan-key-index this) "Semi-join by filtered scan and hash membership."
+      (:distinct-probes? this) "Semi-join by distinct indexed probes."
+      :else "Semi-join by indexed link scan.")))
 
 (defrecord OrJoinStep [clause bound-var bound-idx free-vars tgt tgt-attr
                        sources rules in out cols strata seen-or-joins]

@@ -11,6 +11,7 @@
   "Bind a physical pipeline to a borrowed layout once per execution."
   (:require
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.aggregate-ir :as agg]
    [datalevin.query.plan.index-ir :as index]
    [datalevin.query.plan.physical-ir :as ir])
   (:import
@@ -134,10 +135,6 @@
                           (.addDouble group index v)
                           (.addValue group index v))))))))))))))
 
-(def ^:private operations
-  {:key GroupedAggregate/KEY :count GroupedAggregate/COUNT
-   :sum GroupedAggregate/SUM :avg GroupedAggregate/AVG})
-
 (defn- slot-type [^ColumnInput part slot]
   (let [kind (.kind part (int slot))]
     (cond
@@ -202,7 +199,7 @@
            :capacity (:capacity batch)
            :keys (int-array groups) :key-slots keys
            :columns (int-array (map #(or (second %) 0) outputs))
-           :operations (int-array (map (comp operations first) outputs))}
+           :operations (int-array (map (comp agg/op->opcode first) outputs))}
           flat
           (assoc :width (inc (count flat))
                  :positions

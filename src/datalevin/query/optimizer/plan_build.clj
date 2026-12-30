@@ -540,7 +540,8 @@
          rival (when try? (build-extension db other shrink?))]
      ;; Record attempted lowerings by identity. Rebinding can create
      ;; different predicate objects for the very same choice.
-     (when (and offers (seq @(:pending offers)))
+     (when (and offers
+                (seq @(:pending offers)))
        (let [^IdentityHashMap bound (:bound offers)]
          (.put bound (:choice entry) true)
          (when try? (.put bound (:choice other) true))))

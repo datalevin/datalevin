@@ -17,7 +17,9 @@
   Session, store lifecycle, and read commands do not require these write gates.
   Transport replay safety is separate: only read-only commands or writes with
   supported client operation metadata may be resent after an ambiguous
-  failure.")
+  failure."
+  (:require
+   [datalevin.constants :as c]))
 
 (def ^:private unguarded
   {:ha-write? false :replica-write? false :read-only? true})
@@ -41,25 +43,28 @@
 (def ^:private local-write
   {:ha-write? false :replica-write? true :read-only? false})
 
+(def ^:private datalog-read (assoc unguarded :db-type c/db-store-datalog))
+(def ^:private datalog-write (assoc db-write :db-type c/db-store-datalog))
+(def ^:private datalog-local-write
+  (assoc local-write :db-type c/db-store-datalog))
+(def ^:private datalog-unguarded-write
+  (assoc unguarded-write :db-type c/db-store-datalog))
+(def ^:private datalog-client-op-write
+  (assoc client-op-write :db-type c/db-store-datalog))
+
+(def ^:private kv-write (assoc db-write :db-type c/db-store-kv))
+(def ^:private kv-client-op-write
+  (assoc client-op-write :db-type c/db-store-kv))
+
 (def ^:private index-open
   ;; The handler first attempts an existing-only open. Creation and legacy
   ;; migration run through write admission before touching persistent state.
-  (assoc db-write :deferred-write? true :db-type "kv"))
+  (assoc kv-write :deferred-write? true))
 
 (def ^:private search-read (assoc unguarded :db-type "engine"))
 (def ^:private search-write (assoc db-write :db-type "engine"))
 (def ^:private vector-read (assoc unguarded :db-type "index"))
 (def ^:private vector-write (assoc db-write :db-type "index"))
-
-(def ^:private transaction-open
-  (assoc db-write :transaction :open))
-
-(def ^:private transaction-close
-  (assoc db-write :transaction :close))
-
-(def ^:private transaction-abort
-  ;; Aborts must remain available after demotion to release the transaction.
-  (assoc db-write :transaction :abort))
 
 (def dbi-open-in-transaction
   "A DBI open needs its own native writer, even for an existing DBI."
@@ -77,10 +82,11 @@
 
 (def properties
   "Command classifications. Keep entries in server handler-table order so
-  additions can be reviewed together; tests require the tables to agree."
+  additions can be reviewed together. Set :db-type when an HA retry needs
+  to open a specific store or index on the target endpoint."
   {:authentication unguarded-write
    ;; Long polling must release the runtime-store lock while it waits.
-   :db-changes (assoc runtime-managed :db-type "datalog")
+   :db-changes (assoc runtime-managed :db-type c/db-store-datalog)
    :disconnect unguarded-write
    :set-client-id unguarded-write
    :create-user unguarded-write
@@ -108,34 +114,35 @@
    :disconnect-client unguarded-write
    :open runtime-write
    :close unguarded-write
-   :closed? unguarded
-   :opts unguarded
-   :assoc-opt local-write
-   :assoc-opts local-write
-   :last-modified unguarded
-   :schema unguarded
-   :schema-snapshot unguarded
-   :rschema unguarded
-   :set-schema db-write
-   :index-attr db-write
-   :datalog-register-type db-write
-   :init-max-eid unguarded
-   :max-tx unguarded
+   :closed? datalog-read
+   :opts datalog-read
+   :assoc-opt datalog-local-write
+   :assoc-opts datalog-local-write
+   :last-modified datalog-read
+   :schema datalog-read
+   :schema-snapshot datalog-read
+   :rschema datalog-read
+   :set-schema datalog-write
+   :index-attr datalog-write
+   :datalog-register-type datalog-write
+   :init-max-eid datalog-read
+   :max-tx datalog-read
    :swap-attr db-write
-   :del-attr db-write
-   :rename-attr db-write
-   :datom-count unguarded
-   :load-datoms db-write
-   :tx-data client-op-write
-   :db-info unguarded
-   :tx-data+db-info client-op-write
-   :tx-data-prepared (assoc client-op-write :db-type "datalog")
-   :tx-data-ack client-op-write
+   :del-attr datalog-write
+   :rename-attr datalog-write
+   :datom-count datalog-read
+   :load-datoms datalog-write
+   :tx-data datalog-client-op-write
+   :db-info datalog-read
+   :tx-data+db-info datalog-client-op-write
+   :tx-data-prepared datalog-client-op-write
+   :tx-data-ack datalog-client-op-write
    :open-read-transaction unguarded-write
    :close-read-transaction unguarded-write
-   :open-transact transaction-open
-   :close-transact transaction-close
-   :abort-transact transaction-abort
+   :open-transact (assoc datalog-write :transaction :open)
+   :close-transact (assoc datalog-write :transaction :close)
+   ;; Aborts must remain available after demotion to release the transaction.
+   :abort-transact (assoc datalog-write :transaction :abort)
    :set-env-flags db-write
    :get-env-flags unguarded
    :sync local-write
@@ -144,7 +151,7 @@
    :txlog-watermarks live-read
    :open-tx-log live-read
    :open-tx-log-rows live-read
-   :open-tx-log-batch (assoc live-read :db-type "kv")
+   :open-tx-log-batch (assoc live-read :db-type c/db-store-kv)
    :read-commit-marker live-read
    :verify-commit-marker! live-read
    :force-txlog-sync! local-write
@@ -161,51 +168,51 @@
    :txlog-pin-backup-floor! local-write
    :txlog-unpin-backup-floor! local-write
    :replica-status live-read
-   :fetch unguarded
-   :populated? unguarded
-   :size unguarded
-   :a-size unguarded
-   :e-size unguarded
-   :av-size unguarded
-   :v-size unguarded
-   :head unguarded
-   :tail unguarded
-   :slice unguarded
-   :rslice unguarded
-   :start-sampling unguarded-write
-   :stop-sampling unguarded-write
+   :fetch datalog-read
+   :populated? datalog-read
+   :size datalog-read
+   :a-size datalog-read
+   :e-size datalog-read
+   :av-size datalog-read
+   :v-size datalog-read
+   :head datalog-read
+   :tail datalog-read
+   :slice datalog-read
+   :rslice datalog-read
+   :start-sampling datalog-unguarded-write
+   :stop-sampling datalog-unguarded-write
    ;; Keep the existing admission policy for explicit analysis.
-   :analyze db-write
-   :e-datoms unguarded
-   :e-first-datom unguarded
-   :av-datoms unguarded
-   :av-first-datom unguarded
-   :av-first-e unguarded
-   :ea-first-datom unguarded
-   :ea-first-v unguarded
-   :v-datoms unguarded
-   :size-filter unguarded
-   :head-filter unguarded
-   :tail-filter unguarded
-   :slice-filter unguarded
-   :rslice-filter unguarded
+   :analyze datalog-write
+   :e-datoms datalog-read
+   :e-first-datom datalog-read
+   :av-datoms datalog-read
+   :av-first-datom datalog-read
+   :av-first-e datalog-read
+   :ea-first-datom datalog-read
+   :ea-first-v datalog-read
+   :v-datoms datalog-read
+   :size-filter datalog-read
+   :head-filter datalog-read
+   :tail-filter datalog-read
+   :slice-filter datalog-read
+   :rslice-filter datalog-read
    :open-kv runtime-write
    :close-kv unguarded-write
    :closed-kv? unguarded
-   :open-dbi db-write
-   :register-type db-write
-   :clear-dbi db-write
-   :drop-dbi db-write
+   :open-dbi kv-write
+   :register-type kv-write
+   :clear-dbi kv-write
+   :drop-dbi kv-write
    :list-dbis unguarded
    :copy runtime-managed
    :stat unguarded
    :kv-read-cache-token unguarded
    :entries unguarded
-   :open-transact-kv transaction-open
-   :close-transact-kv transaction-close
-   :abort-transact-kv transaction-abort
-   :transact-kv client-op-write
-   :update-kv client-op-write
+   :open-transact-kv (assoc kv-write :transaction :open)
+   :close-transact-kv (assoc kv-write :transaction :close)
+   :abort-transact-kv (assoc kv-write :transaction :abort)
+   :transact-kv kv-client-op-write
+   :update-kv kv-client-op-write
    :batch-kv unguarded
    :visit-key-range unguarded
    :get-some unguarded
@@ -220,11 +227,11 @@
    :list-range-keep unguarded
    :list-range-filter-count unguarded
    :visit-list-range unguarded
-   :q unguarded
-   :pull unguarded
-   :pull-many unguarded
-   :explain unguarded
-   :fulltext-datoms unguarded
+   :q datalog-read
+   :pull datalog-read
+   :pull-many datalog-read
+   :explain datalog-read
+   :fulltext-datoms datalog-read
    :new-search-engine index-open
    :add-doc search-write
    :remove-doc search-write
@@ -244,8 +251,8 @@
    :vec-indexed? vector-read
    :search-vec vector-read
    :vec-re-index vector-write
-   :kv-re-index db-write
-   :datalog-re-index db-write
+   :kv-re-index kv-write
+   :datalog-re-index datalog-write
    :get-value unguarded
    :get-rank unguarded
    :get-by-rank unguarded

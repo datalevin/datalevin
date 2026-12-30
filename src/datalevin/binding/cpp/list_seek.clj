@@ -146,110 +146,80 @@
         (boolean
           (.get cur ^BufVal start-kp ^BufVal start-vp DTLV/MDB_GET_BOTH))))))
 
+(defmacro ^:private filter-avg-ids!
+  "Inline the ID source and hit action. Only tuple IDs need a previous ID
+  in the loop. A nil previous key marks the first probe."
+  [lmdb start-kp start-vp k-comp-bf v-comp-bf cur in value-idx aid value-type
+   out giant-lmdb giant-match? {:keys [bound-id entity-idx]}]
+  (let [tuple   (with-meta (gensym "tuple") {:tag 'objects})
+        id      (or bound-id (gensym "id"))
+        last-id (gensym "last-id")
+        result  (if entity-idx
+                  tuple
+                  `(let [size#   (alength ~tuple)
+                         joined# (Arrays/copyOf ~tuple (int (inc size#)))]
+                     (aset joined# size# (Long/valueOf ~id))
+                     joined#))]
+    `(let [n#     (.size ~in)
+           codec# (key-compressor ~lmdb)]
+       (loop [i#          (long 0)
+              last-value# nil
+              last-key#   nil
+              last-found# false
+              ~@(when entity-idx [last-id `(long 0)])]
+         (when (< i# n#)
+           (let [~tuple (.get ~in (int i#))
+                 ~@(when entity-idx [id `(long (aget ~tuple ~entity-idx))])
+                 value# (aget ~tuple ~value-idx)
+                 same-value?#
+                 (and (some? last-key#)
+                      (or (identical? value# last-value#)
+                          (= value# last-value#)))
+                 same-id?# ~(if entity-idx `(== ~id ~last-id) true)
+                 key# (if same-value?#
+                        last-key#
+                        (b/indexable nil ~aid value# ~value-type c/g0))
+                 found?#
+                 (cond
+                   (and same-value?#
+                        same-id?#) last-found#
+                   (b/giant? key#) (~giant-match? ~giant-lmdb key# ~id)
+                   :else
+                   (do
+                     (when-not same-value?#
+                       (buffer/put-bufval ~start-kp key# :avg codec#
+                                          ~k-comp-bf))
+                     ;; A giant lookup can reuse the ID buffer even if the
+                     ;; next inline probe has the same ID.
+                     (when (or (nil? last-key#)
+                               (not same-id?#)
+                               (b/giant? last-key#))
+                       (buffer/put-id-bufval ~start-vp ~id nil ~v-comp-bf))
+                     (.get ~cur ~start-kp ~start-vp DTLV/MDB_GET_BOTH)))]
+             (when found?# (.add ~out ~result))
+             (recur (u/long-inc i#) value# key# found?#
+                    ~@(when entity-idx [id]))))))))
+
 (defn filter-avg-bound-id!
   [lmdb ^BufVal start-kp ^BufVal start-vp k-comp-bf v-comp-bf
-   cur in value-idx aid value-type bound-id out giant-lmdb giant-match?]
-  (let [^Cursor cur      cur
-        ^List in         in
-        ^Collection out  out
-        value-idx        (int value-idx)
-        aid              (long aid)
-        bound-id         (long bound-id)
-        nt               (.size in)
-        key-compressor   (key-compressor lmdb)
-        value-compressor nil]
-    (buffer/put-id-bufval start-vp bound-id value-compressor v-comp-bf)
-    (loop [i           (long 0)
-           last-value  nil
-           last-key    nil
-           last-found? false
-           have-last?  false]
-      (when (< i nt)
-        (let [^objects tuple (.get in (int i))
-              value          (aget tuple value-idx)
-              same-value?    (and have-last?
-                                  (or (identical? value last-value)
-                                      (= value last-value)))
-              key            (if same-value? last-key
-                                 (b/indexable nil aid value value-type c/g0))
-              found?
-              (cond
-                same-value?    last-found?
-                (b/giant? key) (giant-match? giant-lmdb key bound-id)
-                :else
-                (do
-                  ;; A nested giant scan may reuse seek buffers.
-                  (when (and last-key
-                             (b/giant? last-key))
-                    (buffer/put-id-bufval
-                      start-vp bound-id value-compressor v-comp-bf))
-                  (buffer/put-bufval
-                    start-kp key
-                    :avg key-compressor k-comp-bf)
-                  (boolean
-                    (.get cur
-                          ^BufVal start-kp
-                          ^BufVal start-vp
-                          DTLV/MDB_GET_BOTH))))]
-          (when found?
-            (let [tuple-size      (alength tuple)
-                  ^objects joined (Arrays/copyOf
-                                    tuple (int (inc tuple-size)))]
-              (aset joined tuple-size (Long/valueOf bound-id))
-              (.add out joined)))
-          (recur (u/long-inc i) value key found? true))))
+   ^Cursor cur ^List in value-idx aid value-type bound-id ^Collection out
+   giant-lmdb giant-match?]
+  (let [value-idx (int value-idx)
+        aid       (long aid)
+        bound-id  (long bound-id)]
+    (filter-avg-ids!
+      lmdb start-kp start-vp k-comp-bf v-comp-bf cur in value-idx aid value-type
+      out giant-lmdb giant-match? {:bound-id bound-id})
     out))
 
 (defn filter-avg-tuple-id!
   [lmdb ^BufVal start-kp ^BufVal start-vp k-comp-bf v-comp-bf
-   cur in value-idx entity-idx aid value-type out giant-lmdb giant-match?]
-  (let [^Cursor cur      cur
-        ^List in         in
-        ^Collection out  out
-        value-idx        (int value-idx)
-        entity-idx       (int entity-idx)
-        aid              (long aid)
-        nt               (.size in)
-        key-compressor   (key-compressor lmdb)
-        value-compressor nil]
-    (loop [i           (long 0)
-           last-value  nil
-           last-key    nil
-           last-id     (long 0)
-           last-found? false
-           have-last?  false]
-      (when (< i nt)
-        (let [^objects tuple (.get in (int i))
-              value          (aget tuple value-idx)
-              id             (long (aget tuple entity-idx))
-              same-value?    (and have-last?
-                                  (or (identical? value last-value)
-                                      (= value last-value)))
-              same-id?       (and have-last?
-                                  (== id last-id))
-              same-probe?    (and same-value?
-                                  same-id?)
-              key            (if same-value? last-key
-                                 (b/indexable nil aid value value-type c/g0))
-              giant?         (b/giant? key)]
-          (when (and (not giant?)
-                     (not same-value?))
-            (buffer/put-bufval start-kp key :avg key-compressor k-comp-bf))
-          (when (and (not giant?)
-                     (or (not same-id?)
-                         (and last-key
-                              (b/giant? last-key))))
-            (buffer/put-id-bufval start-vp id value-compressor v-comp-bf))
-          (let [found? (cond
-                         same-probe? last-found?
-                         giant?      (giant-match? giant-lmdb key id)
-                         :else
-                         (boolean
-                           (.get cur
-                                 ^BufVal start-kp
-                                 ^BufVal start-vp
-                                 DTLV/MDB_GET_BOTH)))]
-            (when found?
-              (.add out tuple))
-            (recur (u/long-inc i) value key id found? true)))))
+   ^Cursor cur ^List in value-idx entity-idx aid value-type ^Collection out
+   giant-lmdb giant-match?]
+  (let [value-idx  (int value-idx)
+        entity-idx (int entity-idx)
+        aid        (long aid)]
+    (filter-avg-ids!
+      lmdb start-kp start-vp k-comp-bf v-comp-bf cur in value-idx aid value-type
+      out giant-lmdb giant-match? {:entity-idx entity-idx})
     out))

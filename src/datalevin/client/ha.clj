@@ -101,78 +101,6 @@
          (not (some #(= endpoint %) endpoints)))
     (conj endpoint)))
 
-(def ^:private ha-kv-retry-request-types
-  #{:transact-kv
-    :update-kv
-    :open-transact-kv
-    :close-transact-kv
-    :abort-transact-kv
-    :open-dbi
-    :register-type
-    :clear-dbi
-    :drop-dbi
-    :kv-re-index})
-
-(def ^:private ha-datalog-retry-request-types
-  #{:assoc-opt
-    :assoc-opts
-    :opts
-    :closed?
-    :last-modified
-    :schema
-    :schema-snapshot
-    :rschema
-    :set-schema
-    :index-attr
-    :datalog-register-type
-    :init-max-eid
-    :max-tx
-    :datom-count
-    :fetch
-    :populated?
-    :size
-    :a-size
-    :e-size
-    :av-size
-    :v-size
-    :head
-    :tail
-    :slice
-    :rslice
-    :start-sampling
-    :stop-sampling
-    :analyze
-    :e-datoms
-    :e-first-datom
-    :av-datoms
-    :av-first-datom
-    :av-first-e
-    :ea-first-datom
-    :ea-first-v
-    :v-datoms
-    :size-filter
-    :head-filter
-    :tail-filter
-    :slice-filter
-    :rslice-filter
-    :q
-    :pull
-    :pull-many
-    :explain
-    :fulltext-datoms
-    :del-attr
-    :rename-attr
-    :load-datoms
-    :db-info
-    :tx-data
-    :tx-data+db-info
-    :tx-data-prepared
-    :tx-data-ack
-    :open-transact
-    :close-transact
-    :abort-transact
-    :datalog-re-index})
-
 (defn request-db-name
   [req]
   (let [db-name (cr/db-name-arg req)]
@@ -182,16 +110,7 @@
 (defn request-db-type
   [req]
   (or (:db-type req)
-      (cmd/db-type (:type req))
-      (let [req-type (:type req)]
-        (cond
-          (contains? ha-kv-retry-request-types req-type)
-          c/db-store-kv
-
-          (contains? ha-datalog-retry-request-types req-type)
-          c/db-store-datalog
-
-          :else nil))))
+      (cmd/db-type (:type req))))
 
 (defn transport-replay-safe?
   [{:keys [type writing? client-op-id client-op-hash client-op-response-kind]}]

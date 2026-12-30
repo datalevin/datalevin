@@ -53,6 +53,12 @@
         (or posting-target sip-domain-id (= :_ref (:type link)))
         (assoc :fixed-input? true)))))
 
+(defn semi-join-access [step]
+  (cond
+    (:scan-key-index step) :scan
+    (:distinct-probes? step) :distinct-index
+    :else :index))
+
 (defn- instruction [step step-type]
   (case (step-type step)
     :init (index/initial step)
@@ -64,7 +70,7 @@
       (let [n (count (:in-cols step))]
         {:op :semi-join :input-width n
          :keys (vec (or (:key-indices step) (range n)))
-         :access (if (:scan-key-index step) :scan :index)}))
+         :access (semi-join-access step)}))
     :project-distinct
     (projection (cols/cols->attrs (:in-cols step)) (:variables step))
     :tuple-predicate

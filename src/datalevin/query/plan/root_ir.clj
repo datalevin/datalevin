@@ -11,9 +11,8 @@
   "Invocation-independent wiring for native query roots. Components,
   expressions and residuals refer to the current invocation by position."
   (:require
-   [datalevin.query.plan.index-ir :as index])
-  (:import
-   [datalevin.utl GroupedAggregate]))
+   [datalevin.query.plan.aggregate-ir :as agg]
+   [datalevin.query.plan.index-ir :as index]))
 
 (defn components [plan]
   (let [sources (mapv (fn [[src traces]] [src (count traces)]) plan)]
@@ -60,12 +59,6 @@
                     {:op :execute-component :source src :component i})))
       {:kernel :conventional :components operators})))
 
-(def ^:private aggregate-ops
-  {GroupedAggregate/KEY   :key
-   GroupedAggregate/SUM   :sum
-   GroupedAggregate/AVG   :avg
-   GroupedAggregate/COUNT :count})
-
 (defn fused
   [{:keys [program-columns operations aggregate-columns aggregate-operations]}]
   {:input     {:op :entity-rows :width (count program-columns)}
@@ -73,7 +66,7 @@
                       (if slot {:op :assign :slot slot} {:op :filter}))
                     operations)
    :sink      {:op :group-aggregate
-               :outputs (mapv (fn [op slot] [(aggregate-ops op) slot])
+               :outputs (mapv (fn [code slot] [(agg/opcode->op code) slot])
                               aggregate-operations aggregate-columns)}})
 
 (defn- slot? [width i]
@@ -96,7 +89,7 @@
                      (seq outputs)
                      (every? #(and (vector? %)
                                    (= 2 (count %))
-                                   (#{:key :sum :avg :count} (first %))
+                                   (agg/operation? (first %))
                                    (slot? width (second %))) outputs))
             {:kernel :fused-aggregate :outputs outputs}))))))
 
