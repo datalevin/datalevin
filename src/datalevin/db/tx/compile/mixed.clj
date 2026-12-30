@@ -11,7 +11,7 @@
   "Compile mixed insert and update streams under one metadata snapshot."
   (:require
    [datalevin.db.tx.compile.shared
-    :refer [apply-conversion attribute-info! ctx-attr-info
+    :refer [apply-conversion ctx-attr-info
             forget-component-props! literal-tempid-key mixed-tuple-ready?
             nonempty-attr? operand-decline ordinary-nonnegative-id?
             ordinary-unique-attrs-present? positive-literal-id?
@@ -22,79 +22,13 @@
    [java.util ArrayList HashMap HashSet]))
 
 (defn distinct-mixed-update?
-  "Prove canonical distinct E/A keys in request-owned scratch. Values are not
-  hashed; both compiled operands and legacy mixed preflight use this proof."
+  "Prove canonical distinct E/A keys in request-owned scratch. Values are
+  never hashed."
   [^HashSet updates e attr]
   (and (instance? Long e)
        (pos? (.longValue ^Long e))
        (keyword? attr)
        (.add updates [e attr])))
-
-(def ^:private ^:const unsupported-preflight
-  :datalevin.db.tx.compile/unsupported-mixed-preflight)
-
-(defn mixed-preflight-checker
-  "Build a shape/attribute checker over captured metadata and owned scratch.
-  Each call checks one already-demanded plain form, without correcting values
-  or proving writer eligibility. Opaque values are never inspected or hashed.
-  Unsupported containers, keys and numeric tempids return unsupported-preflight
-  before scratch mutation, preserving validation and callback order. No input
-  sequence is consumed."
-  [ctx ^HashMap infos ^HashSet updates]
-  (let [schema    (:schema ctx)
-        sources   (:db/attrTuples (:rschema ctx))
-        enabled?  (not (:auto-entity-time? (:opts ctx)))
-        safe-key? (fn [_ attr _]
-                    (if (nonempty-attr? attr)
-                      true (reduced false)))
-        insert?
-        (fn [_ attr _]
-          (if (identical? attr :db/id)
-            true
-            (if (.-insert? ^AttrInfo (attribute-info! infos schema sources
-                                                      attr))
-              true
-              (reduced false))))]
-    (fn [entity kind]
-      (if (identical? kind :insert)
-        (if (and (plan/plain-map? entity)
-                 (reduce-kv safe-key? true entity))
-          (let [explicit? (contains? entity :db/id)
-                tempid    (:db/id entity)]
-            (if (and (number? tempid)
-                     (not (instance? Long tempid)))
-              unsupported-preflight
-              (boolean
-                (and (nil? (meta entity))
-                     enabled?
-                     (or (not explicit?) (string? tempid)
-                         (and (instance? Long tempid)
-                              (neg? (.longValue ^Long tempid))))
-                     (> (count entity) (if explicit? 1 0))
-                     (reduce-kv insert? true entity)))))
-          unsupported-preflight)
-        (if (plan/plain-vector? entity)
-          (let [op   (nth entity 0 nil)
-                attr (nth entity 2 nil)]
-            (if (and (= 4 (count entity))
-                     (or (not (keyword? op))
-                         (and (keyword? attr)
-                              (zero? (count (name attr))))))
-              unsupported-preflight
-              (boolean
-                (and (nil? (meta entity))
-                     enabled?
-                     (= 4 (count entity))
-                     (identical? :db/add op)
-                     (let [[_ e attr value] entity]
-                       (and (instance? Long e)
-                            (pos? (.longValue ^Long e))
-                            (keyword? attr)
-                            (some? value)
-                            (.-update? ^AttrInfo (attribute-info!
-                                                   infos schema sources attr))
-                            (distinct-mixed-update? updates e attr)))))))
-          unsupported-preflight)))))
 
 (defn- mixed-scalar-ready?
   [validate? vt value corrections?]

@@ -895,32 +895,28 @@
             (let [[dbi tx] (kv-tx-target dbis row storage?)]
               (put-tx dbi txn tx))))))))
 
-(defn- prepared-add-only-datoms?
-  [^objects ops]
-  (let [n (alength ops)]
-    (loop [i 1]
-      (if (< i n)
-        (let [tx (aget ops i)]
-          (if (and (instance? DatomKVTxData tx)
-                   (not (.-added? ^DatomKVTxData tx)))
-            false
-            (recur (+ i 2))))
-        true))))
-
 (defn- prepared-datom-txs
-  [^objects ops]
-  (let [n            (alength ops)
-        ^objects out (object-array (quot n 2))]
-    (loop [i 0
-           j 0]
+  "Collect and classify datoms in DBI/tx pairs. Return nil on a retraction
+  requiring scalar order. The first KV offset is the array length when
+  every operation is a datom."
+  [^objects ops stop-on-retract?]
+  (let [n (alength ops)]
+    (loop [i            0
+           j            0
+           ^objects out nil
+           first-kv     n
+           retractions  0]
       (if (< i n)
         (let [tx (aget ops (unchecked-inc i))]
           (if (instance? DatomKVTxData tx)
-            (do
-              (aset out j tx)
-              (recur (+ i 2) (unchecked-inc j)))
-            (recur (+ i 2) j)))
-        [out j]))))
+            (let [added? (.-added? ^DatomKVTxData tx)]
+              (when (or added? (not stop-on-retract?))
+                (let [^objects out (or out (object-array (quot n 2)))]
+                  (aset out j tx)
+                  (recur (+ i 2) (unchecked-inc j) out first-kv
+                         (if added? retractions (unchecked-inc retractions))))))
+            (recur (+ i 2) j out (min first-kv i) retractions)))
+        [out j first-kv (zero? retractions)]))))
 
 (defn- put-prepared-kv!
   "Use the same hint for short EAV pairs outside a cursor run."
@@ -961,18 +957,16 @@
 
 (defn- transact-prepared-datom-ops*
   [^objects ops ^HashMap dbis txn]
-  ;; Scalar updates consume ops directly; only index passes need a datom array.
-  (let [add-only? (prepared-add-only-datoms? ops)]
-    (if (or c/*ordered-datom-writes?* add-only?)
-      (let [[^objects datoms n] (prepared-datom-txs ops)]
-        (transact-datom-index-passes* datoms n dbis txn add-only?)
-        (loop [i 0]
-          (when (< i (alength ops))
-            (let [tx (aget ops (unchecked-inc i))]
-              (when-not (instance? DatomKVTxData tx)
-                (put-prepared-kv! ops i txn))
-              (recur (+ i 2))))))
-      (transact-prepared-datom-ops-scalar!* ops dbis txn))))
+  (if-let [[^objects datoms n first-kv all-added?]
+           (prepared-datom-txs ops (not c/*ordered-datom-writes?*))]
+    (do
+      (transact-datom-index-passes* datoms n dbis txn all-added?)
+      (loop [i (long first-kv)]
+        (when (< i (alength ops))
+          (when-not (instance? DatomKVTxData (aget ops (inc i)))
+            (put-prepared-kv! ops i txn))
+          (recur (+ i 2)))))
+    (transact-prepared-datom-ops-scalar!* ops dbis txn)))
 
 (defn transact-prepared-ops*
   [^objects ops ^HashMap dbis txn]

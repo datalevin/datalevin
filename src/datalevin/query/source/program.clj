@@ -1990,13 +1990,7 @@
   (let [child   (assoc runtime :cleanup (atom []))
         primary (volatile! nil)
         active  (volatile! child)
-        close   (rt/own! runtime
-                  #(let [held (reverse @(:cleanup child)) error (volatile! nil)]
-                     (reset! (:cleanup child) [])
-                     (doseq [f held]
-                       (try (f) (catch Throwable e
-                                  (u/record-failure! error e))))
-                     (when-let [e @error] (throw e))))]
+        close   (rt/own! runtime #(rt/drain! child))]
     (try
       (let [{:keys [runtime options deadline]}
             (context/open! child query options)]
@@ -2016,20 +2010,11 @@
                            (control/reason (ex-data error)))
           (throw error)))
       (finally
-        (try (close)
-             (catch Throwable e
-               (if-let [error @primary]
-                 (u/suppress! error e)
-                 (let [error     (rt/redacted-error child :close e)
-                       cancelled (try (control/check-active! (:control child))
-                                   nil
-                                      (catch Throwable active
-                                        (rt/redacted-error
-                                          child (or (:phase (ex-data active))
-                                                    :execution) active)))]
-                   (throw (if cancelled (doto ^Throwable cancelled
-                                          (.addSuppressed error))
-                            error))))))))))
+        (if-let [error @primary]
+          (u/close-suppressing! error close)
+          (try (close)
+               (catch Throwable e
+                 (throw (rt/cleanup-error child e)))))))))
 
 (defn query!
   "Compile and execute one query through the ordinary placement pipeline."

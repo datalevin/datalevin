@@ -15,13 +15,4 @@
 (def close-suppressing! u/close-suppressing!)
 (def with-acquired u/with-acquired)
 
-(defn close-all!
-  "Attempt every cleanup and report the first failure with suppressed errors."
-  [cleanups]
-  (let [failure (volatile! nil)]
-    (doseq [close! cleanups]
-      (try
-        (close!)
-        (catch Throwable t
-          (u/record-failure! failure t))))
-    (when-let [t @failure] (throw t))))
+(def close-all! u/close-all!)

@@ -256,5 +256,5 @@
   (let [data    (or (ex-data e) {})
         details (public-tool-error-details data)]
     (cond-> {"error" (or (.getMessage e) (str (class e)))
-             "code"  (str (or (:code data) :tool-error))}
+             "code"  (or (:code data) :tool-error)}
       (seq details) (assoc "details" details))))

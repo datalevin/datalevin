@@ -42,6 +42,27 @@
     (.append ^RowRegions rows (:rows prepared))
     (.append ^RowRegions wal-rows (:wal-rows prepared))))
 
+(defn- row-regions [rows]
+  (if (instance? RowRegions rows) rows (RowRegions.)))
+
+(defn- storage-carriers!
+  "An eager drain can use the active writer. A frozen tail always belongs
+  to the retained member, as does an eager drain after its scope expires."
+  [[_ descriptor rows wal-rows ^WriterContext state] frozen?]
+  (let [active?  (and (not frozen?)
+                      state
+                      (identical? descriptor (.descriptor state)))
+        _        (when active? (member-carriers! state))
+        data     (when-not active? (batch/data descriptor))
+        rows     (row-regions (or rows (when active? (.rows state))
+                                  (:rows data)))
+        wal-rows (row-regions (or wal-rows (when active? (.walRows state))
+                                  (:wal-rows data)))]
+    (when (or frozen? (and state
+                           (not active?)))
+      (batch/set-data! descriptor (batch/with-data-rows! data rows wal-rows)))
+    [rows wal-rows]))
+
 (defn flush-storage!
   "Drain staged storage into its owning member, including an expired scope."
   [^Staging staging]
@@ -53,28 +74,9 @@
       (when-let [take-rows! (:storage-rows! opts)]
         (phase/phase! :storage-encode-start batch)
         (when-let [txs (take-rows! wdb)]
-          (let [[view descriptor rows wal-rows state context]
-                @storage-target
-                ^WriterContext state
-                state
-                ;; A trusted resolver can stage storage without
-                ;; allocating carriers. Materialize them at the drain,
-                ;; either in its active scope or its retained data.
-                active?  (and state
-                              (identical? descriptor (.descriptor state)))
-                _        (when active? (member-carriers! state))
-                rows     (or rows (when active? (.rows state))
-                             (:rows (batch/data descriptor)))
-                wal-rows (or wal-rows (when active? (.walRows state))
-                             (:wal-rows (batch/data descriptor)))
-                rows     (if (instance? RowRegions rows) rows (RowRegions.))
-                wal-rows (if (instance? RowRegions wal-rows) wal-rows
-                           (RowRegions.))]
-            (when (and state
-                       (not active?))
-              (batch/set-data! descriptor
-                               (batch/with-data-rows! (batch/data descriptor)
-                                 rows wal-rows)))
+          (let [[view descriptor _ _ _ context :as target] @storage-target
+                [rows wal-rows]
+                (storage-carriers! target false)]
             ;; The batch owns these carriers after the request view
             ;; expires. Validate its native writer, without borrowing
             ;; the expired request's writer or re-entering its capture.
@@ -119,31 +121,25 @@
   (let [{:keys [application wal opts apply-rows! storage-target
                 capture-options]}
         staging
-        {:keys [view batch]}                      application
-        wdb                                       view
-        [view descriptor rows wal-rows _ context] @storage-target]
+        {:keys [view batch]}              application
+        wdb                               view
+        [view _ _ _ _ context :as target] @storage-target]
     (if (and (:defer-storage-encoding? opts)
              wal
              (:shared-datalog-writer? opts)
              (:storage-tail! opts)
              (:datalog-prepare? context))
       (when-let [plan ((:storage-tail! opts) wdb)]
-        (let [region   (DeferredRows.
-                        (int (:row-count plan))
-                        (reify Supplier
-                          (get [_]
-                            (phase/phase! :storage-encode-start batch)
-                            (let [rows ((:encode plan))]
-                              (phase/phase! :storage-encode-complete batch)
-                              rows))))
-              rows     (or rows (:rows (batch/data descriptor)))
-              wal-rows (or wal-rows (:wal-rows (batch/data descriptor)))
-              rows     (if (instance? RowRegions rows) rows (RowRegions.))
-              wal-rows (if (instance? RowRegions wal-rows) wal-rows
-                         (RowRegions.))]
-          (batch/set-data! descriptor
-                           (batch/with-data-rows!
-                             (batch/data descriptor) rows wal-rows))
+        (let [region
+              (DeferredRows.
+                (int (:row-count plan))
+                (reify Supplier
+                  (get [_]
+                    (phase/phase! :storage-encode-start batch)
+                    (let [rows ((:encode plan))]
+                      (phase/phase! :storage-encode-complete batch)
+                      rows))))
+              [rows wal-rows] (storage-carriers! target true)]
           (capture-prepared!
            view apply-rows! rows wal-rows
            (assoc @capture-options :capture-context context)

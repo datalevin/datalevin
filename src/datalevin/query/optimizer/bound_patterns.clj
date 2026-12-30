@@ -619,9 +619,9 @@
     (or (shape/lookup-ref? entity) (keyword? entity)) (db/entid source entity)
     :else nil))
 
-(defn resolved-bound-value
-  [source attr value]
-  (if (and (db/ref? source attr)
+(defn resolve-sample-value
+  [source ref-attr? value]
+  (if (and ref-attr?
            (or (shape/lookup-ref? value) (keyword? value)))
     (db/entid source value)
     value))
@@ -664,6 +664,19 @@
       (not= :db.cardinality/many
             (get-in (db/-schema source) [attr :db/cardinality]))))
 
+(defn- bound-value-counter
+  [source e attr]
+  (let [ref-attr? (db/ref? source attr)]
+    (if (shape/binding-var? e)
+      (let [store (.-store ^DB source)]
+        (fn [value]
+          (av-size store attr (resolve-sample-value source ref-attr? value))))
+      (if-let [entity (resolved-bound-entity source e)]
+        (fn [value]
+          (let [v (resolve-sample-value source ref-attr? value)]
+            (db/probe-count source [entity attr v])))
+        (constantly 0)))))
+
 (defn- bounded-pattern-output-count
   ^long [context source pattern ^long cap]
   (let [pattern    (qresolve/resolve-pattern-lookup-refs source pattern)
@@ -684,17 +697,9 @@
           cap))
 
       v-rel
-      (let [values (qu/relation-distinct-values v-rel v)]
-        (capped-count-sum
-          [source attr] values
-          (fn [value]
-            (let [value (resolved-bound-value source attr value)]
-              (if (shape/binding-var? e)
-                (av-size (.-store ^DB source) attr value)
-                (if-let [entity (resolved-bound-entity source e)]
-                  (db/probe-count source [entity attr value])
-                  0))))
-          cap))
+      (capped-count-sum
+        [source attr] (qu/relation-distinct-values v-rel v)
+        (bound-value-counter source e attr) cap)
 
       :else 0)))
 

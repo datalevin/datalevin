@@ -607,49 +607,71 @@
          (.clear buffer)
          (vreset! buffer-v (bf/trim-buffer! buffer c/+buffer-size+)))))))
 
+(defn- frame-length
+  "Peek at a write-mode buffer. Return zero until the header is complete."
+  ^long [^ByteBuffer buffer wire-opts owned?]
+  (if (< (.position buffer) c/message-header-size)
+    0
+    (let [length (.getInt buffer 1)]
+      (check-frame-size! length wire-opts)
+      ;; Legacy raw readers may inspect compressed bytes without a policy.
+      (when (or owned? wire-opts)
+        (check-compression! (.get buffer 0) wire-opts))
+      length)))
+
 (defn grow-read-buffer
   "Validate a frame header before growing its owned write-mode buffer."
   (^ByteBuffer [buffer] (grow-read-buffer buffer nil))
   (^ByteBuffer [^ByteBuffer buffer wire-opts]
-   (if (>= (.position buffer) c/message-header-size)
-     (let [length (.getInt buffer 1)]
-       (check-frame-size! length wire-opts)
-       (check-compression! (.get buffer 0) wire-opts)
-       (if (> length (.capacity buffer))
+   (let [length (frame-length buffer wire-opts true)]
+     (if (> length (.capacity buffer))
+       (let [limit (+ (message-size-limit wire-opts) c/message-header-size)]
          (bf/resize-buffer!
-           buffer (min (+ (message-size-limit wire-opts) c/message-header-size)
-                       (bf/grown-capacity (.capacity buffer) length))
-           (+ (message-size-limit wire-opts) c/message-header-size))
-         buffer))
-     buffer)))
+           buffer (min limit (bf/grown-capacity (.capacity buffer) length))
+           limit))
+       buffer))))
+
+(defn- consume-frame!
+  "Consume one frame from a write-mode buffer. Only connections supply a
+  buffer holder for growth. Handlers may reuse the buffer after compaction."
+  [^ByteBuffer buffer buffer-v wire-opts msg-reader msg-handler]
+  (let [length    (frame-length buffer wire-opts (some? buffer-v))
+        available (.position buffer)]
+    (cond
+      (zero? length) nil
+
+      (< available length)
+      (do
+        (.limit buffer (.capacity buffer))
+        (when (and buffer-v
+                   (> length (.capacity buffer)))
+          (vreset! buffer-v (grow-read-buffer buffer wire-opts)))
+        (when-not buffer-v false))
+
+      :else
+      (let [fmt     (.get buffer 0)
+            message (try
+                      (.limit buffer (int length))
+                      (.position buffer c/message-header-size)
+                      (if buffer-v
+                        (read-value fmt buffer wire-opts)
+                        (msg-reader fmt buffer))
+                      (finally
+                        (if (= available length)
+                          (.clear buffer)
+                          (doto buffer
+                            (.limit available)
+                            (.position (int length))
+                            (.compact)))))]
+        (if buffer-v
+          message
+          (do (msg-handler fmt message) true))))))
 
 (defn receive-one-message!
   "Consume a frame using a connection-owned buffer volatile. Return the message
   or nil for an incomplete frame, and publish any buffer growth to buffer-v."
   [buffer-v wire-opts]
-  (let [^ByteBuffer read-bf (grow-read-buffer @buffer-v wire-opts)
-        _                   (vreset! buffer-v read-bf)
-        pos                 (.position read-bf)]
-    (when (>= pos c/message-header-size)
-      (.flip read-bf)
-      (let [available (.limit read-bf)
-            fmt       (.get read-bf)
-            length    ^int (.getInt read-bf)]
-        (if (< available length)
-          (do (doto read-bf
-                (.limit (.capacity read-bf))
-                (.position pos))
-              nil)
-          (try
-            ;; The decoder cannot read into a following frame.
-            (.limit read-bf length)
-            (read-value fmt read-bf wire-opts)
-            (finally
-              (.limit read-bf available)
-              (.position read-bf length)
-              (if (= available length)
-                (.clear read-bf)
-                (.compact read-bf)))))))))
+  (consume-frame! @buffer-v buffer-v wire-opts nil nil))
 
 (defn receive-one-message
   "Consume a frame and return [message buffer], with nil for an incomplete
@@ -768,28 +790,5 @@
    (extract-message read-bf (fn [_ buffer] (b/get-bytes buffer)) msg-handler))
   ([read-bf msg-reader msg-handler]
    (extract-message read-bf msg-reader msg-handler nil))
-  ([^ByteBuffer read-bf msg-reader msg-handler wire-opts]
-   (let [pos (.position read-bf)]
-     (when (>= pos c/message-header-size)
-       (.flip read-bf)
-       (let [available (.limit read-bf)
-             fmt       (.get read-bf)
-             length    (.getInt read-bf)]
-         (check-frame-size! length wire-opts)
-         ;; The legacy extractor also serves raw readers without wire policy.
-         (when wire-opts (check-compression! fmt wire-opts))
-         (if (< available length)
-           (do
-             (doto read-bf
-               (.limit (.capacity read-bf))
-               (.position pos))
-             false)
-           (let [message (try
-                           (.limit read-bf length)
-                           (msg-reader fmt read-bf)
-                           (finally
-                             (.limit read-bf available)
-                             (.position read-bf length)
-                             (.compact read-bf)))]
-             (msg-handler fmt message)
-             true)))))))
+  ([read-bf msg-reader msg-handler wire-opts]
+   (consume-frame! read-bf nil wire-opts msg-reader msg-handler)))

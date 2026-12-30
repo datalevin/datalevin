@@ -22,7 +22,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.bound-patterns
-    :refer [resolved-bound-entity resolved-bound-value]]
+    :refer [resolved-bound-entity resolve-sample-value]]
    [datalevin.query.optimizer.estimates
     :refer [access-source-cost access-variable-domain-estimates
             capped-tuple-count-sum count-only-output-cap
@@ -350,75 +350,67 @@
        (safely-resolvable-access-residuals?
          parsed-q context step planned-joins)))
 
+(defn- eav-match-count
+  ^long [db entity attr value]
+  (if (and entity
+           (some? value)
+           (db/probe-populated? db :eav entity attr value))
+    1
+    0))
+
+(defn- access-tuple-counter
+  [^DB db attrs {:keys [attr entity-var value-var value entity-bound?
+                        value-bound? constant-value?]}]
+  (let [entity-idx (when entity-bound? (get attrs entity-var))
+        value-idx  (when value-bound? (get attrs value-var))
+        ref-attr?  (when (or value-idx constant-value?) (db/ref? db attr))]
+    (cond
+      (and entity-idx
+           value-idx)
+      (fn [^objects tuple]
+        (let [entity (resolved-bound-entity db (aget tuple (long entity-idx)))
+              value  (resolve-sample-value
+                       db ref-attr? (aget tuple (long value-idx)))]
+          (eav-match-count db entity attr value)))
+
+      (and entity-idx
+           constant-value?)
+      (let [value (resolve-sample-value db ref-attr? value)]
+        (fn [^objects tuple]
+          (eav-match-count
+            db (resolved-bound-entity db (aget tuple (long entity-idx)))
+            attr value)))
+
+      entity-idx
+      (let [many? (db/multival? db attr)]
+        (fn [^objects tuple]
+          (if-let [entity (resolved-bound-entity
+                            db (aget tuple (long entity-idx)))]
+            (if many?
+              (db/probe-count db [entity attr nil])
+              (if (db/-ea-populated? db entity attr) 1 0))
+            0)))
+
+      value-idx
+      (let [store (.-store db)]
+        (fn [^objects tuple]
+          (if-some [value (resolve-sample-value
+                            db ref-attr? (aget tuple (long value-idx)))]
+            (av-size store attr value)
+            0))))))
+
 (defn- projected-access-join-output
   "Estimate a bound pattern's joined output from the actual access sample,
   without materializing that output. Counts are weighted by duplicate sample
   rows, since those duplicates participate independently in the subsequent
   hash join."
-  ^long [^DB db relation
-         {:keys [attr entity-var value-var value entity-bound? value-bound?
-                 constant-value?]}
-         ^long cap]
-  (let [attrs        (:attrs relation)
-        ^List tuples (:tuples relation)
-        entity-idx   (get attrs entity-var)
-        value-idx    (get attrs value-var)
-        store        (.-store db)
-        count-tuple
-        (cond
-          (and entity-bound?
-               value-bound?
-               entity-idx
-               value-idx)
-          (fn [^objects tuple]
-            (let [entity (resolved-bound-entity
-                           db (aget tuple (long entity-idx)))
-                  value  (resolved-bound-value
-                           db attr (aget tuple (long value-idx)))]
-              (if (and entity
-                       (some? value))
-                (if (db/probe-populated? db :eav entity attr value) 1 0)
-                0)))
-
-          (and entity-bound?
-               constant-value?
-               entity-idx)
-          (fn [^objects tuple]
-            (let [entity (resolved-bound-entity
-                           db (aget tuple (long entity-idx)))
-                  value  (resolved-bound-value db attr value)]
-              (if (and entity
-                       (some? value))
-                (if (db/probe-populated? db :eav entity attr value) 1 0)
-                0)))
-
-          (and entity-bound?
-               entity-idx)
-          (fn [^objects tuple]
-            (if-let [entity (resolved-bound-entity
-                              db (aget tuple (long entity-idx)))]
-              (if (identical? :db.cardinality/many
-                              (get-in (db/-schema db)
-                                      [attr :db/cardinality]))
-                (db/probe-count db [entity attr nil])
-                (if (db/-ea-populated? db entity attr) 1 0))
-              0))
-
-          (and value-bound?
-               value-idx)
-          (fn [^objects tuple]
-            (let [value (resolved-bound-value
-                          db attr (aget tuple (long value-idx)))]
-              (if (some? value) (av-size store attr value) 0)))
-
-          :else nil)]
-    (cond
-      (nil? tuples) 0
-      count-tuple
-      (capped-tuple-count-sum tuples count-tuple cap)
-
-      :else
-      (min (long (.size tuples)) (over-count-cap cap)))))
+  ^long [^DB db relation join ^long cap]
+  (let [^List tuples (:tuples relation)]
+    (if (or (nil? tuples) (.isEmpty tuples))
+      0
+      (if-let [count-tuple (access-tuple-counter db (:attrs relation) join)]
+        (capped-tuple-count-sum tuples count-tuple cap)
+        (min (long (.size tuples)) (over-count-cap cap))))))
 
 (defn- sample-result
   ([] (sample-result (FastList.) nil 0 0.0 []))

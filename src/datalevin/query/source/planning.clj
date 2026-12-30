@@ -130,15 +130,7 @@
                                 {:error :query-source/cancelled
                                  :phase :planning}))
                             (reset! state :closed)
-                            (let [primary (volatile! nil)]
-                              (doseq [cleanup (reverse @(:cleanup child))]
-                                (try
-                                  (cleanup)
-                                  (catch Throwable e
-                                    (u/record-failure! primary e))))
-                              (reset! (:cleanup child) [])
-                              (when-let [error @primary]
-                                (throw error)))))]
+                            (rt/drain! child)))]
      (try
        (control/check-active! (:control runtime))
        (ensure! (vector? entries) :planning)

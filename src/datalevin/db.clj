@@ -500,54 +500,47 @@
       db index start-datom end-datom
       (slice store index start-datom end-datom))))
 
+(def ^:private unlimited-seek (Object.))
+
+(defn- seek-range
+  [db ^IStore store direction index c1 c2 c3 n overlay?]
+  (let [backward? (identical? direction :rseek)
+        limited?  (not (identical? n unlimited-seek))
+        start     (components->pattern db index c1 c2 c3
+                                       (if backward? emax e0)
+                                       (if backward? vmax v0))
+        end       (components->end-datom db index c1 c2 c3
+                                         (if backward? e0 emax)
+                                         (if backward? v0 vmax))]
+    (cond
+      overlay?
+      ;; Merge in index order before applying direction and limit.
+      (let [low    (if backward? end start)
+            high   (if backward? start end)
+            merged (overlay/with-tx-cache-range db index low high
+                     (slice store index low high))
+            result (if backward? (reverse merged) merged)]
+        (if limited? (take n result) result))
+
+      backward?
+      (if limited?
+        (rslice store index start end n)
+        (rslice store index start end))
+
+      :else
+      (if limited?
+        (slice store index start end n)
+        (slice store index start end)))))
+
 (defn- seek-index
-  [db ^IStore store index c1 c2 c3]
+  [db ^IStore store direction index c1 c2 c3 n]
   (if (overlay/tx-cache-active? db)
-    (let [low  (components->pattern db index c1 c2 c3 e0 v0)
-          high (components->end-datom db index c1 c2 c3 emax vmax)]
-      (overlay/with-tx-cache-range db index low high
-        (slice store index low high)))
+    (seek-range db store direction index c1 c2 c3 n true)
     (wrap-cache
-      store [:seek index c1 c2 c3]
-      (slice store index
-             (components->pattern db index c1 c2 c3 e0 v0)
-             (components->end-datom db index c1 c2 c3 emax vmax)))))
-
-(defn- limited-seek-index
-  [db ^IStore store index c1 c2 c3 n]
-  (if (overlay/tx-cache-active? db)
-    (take n (-seek-datoms db index c1 c2 c3))
-    (wrap-cache
-      store [:seek index c1 c2 c3 n]
-      (slice store index
-             (components->pattern db index c1 c2 c3 e0 v0)
-             (components->end-datom db index c1 c2 c3 emax vmax)
-             n))))
-
-(defn- reverse-seek-index
-  [db ^IStore store index c1 c2 c3]
-  (if (overlay/tx-cache-active? db)
-    (let [low  (components->end-datom db index c1 c2 c3 e0 v0)
-          high (components->pattern db index c1 c2 c3 emax vmax)]
-      (reverse
-        (overlay/with-tx-cache-range db index low high
-          (slice store index low high))))
-    (wrap-cache
-      store [:rseek index c1 c2 c3]
-      (rslice store index
-              (components->pattern db index c1 c2 c3 emax vmax)
-              (components->end-datom db index c1 c2 c3 e0 v0)))))
-
-(defn- limited-reverse-seek-index
-  [db ^IStore store index c1 c2 c3 n]
-  (if (overlay/tx-cache-active? db)
-    (take n (-rseek-datoms db index c1 c2 c3))
-    (wrap-cache
-      store [:rseek index c1 c2 c3 n]
-      (rslice store index
-              (components->pattern db index c1 c2 c3 emax vmax)
-              (components->end-datom db index c1 c2 c3 e0 v0)
-              n))))
+      store (if (identical? n unlimited-seek)
+              [direction index c1 c2 c3]
+              [direction index c1 c2 c3 n])
+      (seek-range db store direction index c1 c2 c3 n false))))
 
 (defn- attr-cardinality
   [^IStore store attr]
@@ -660,13 +653,14 @@
   (-av-datoms [db attr v] (attr-value-datoms db store attr v))
   (-range-datoms [db index start-datom end-datom]
     (range-datoms db store index start-datom end-datom true))
-  (-seek-datoms [db index c1 c2 c3] (seek-index db store index c1 c2 c3))
+  (-seek-datoms [db index c1 c2 c3]
+    (seek-index db store :seek index c1 c2 c3 unlimited-seek))
   (-seek-datoms [db index c1 c2 c3 n]
-    (limited-seek-index db store index c1 c2 c3 n))
+    (seek-index db store :seek index c1 c2 c3 n))
   (-rseek-datoms [db index c1 c2 c3]
-    (reverse-seek-index db store index c1 c2 c3))
+    (seek-index db store :rseek index c1 c2 c3 unlimited-seek))
   (-rseek-datoms [db index c1 c2 c3 n]
-    (limited-reverse-seek-index db store index c1 c2 c3 n))
+    (seek-index db store :rseek index c1 c2 c3 n))
   (-cardinality [_ attr] (attr-cardinality store attr))
   (-index-range [db attr start end] (attr-range db store attr start end))
   (-index-range-size [_ attr start end] (attr-range-size store attr start end)))

@@ -42,7 +42,7 @@
 
 (defn- bound-fields [entity operators]
   (reduce
-    (fn [fields {:keys [op e attr v]}]
+    (fn [fields {:keys [op e attr v] :as field}]
       (if (and (= :eav op)
                (keyword? attr)
                (or (= e entity)
@@ -51,7 +51,7 @@
                    (and (symbol? v)
                         (not= entity v)
                         (not (contains? fields v)))))
-        (if v (assoc fields v attr) fields)
+        (if v (assoc fields v field) fields)
         (reduced nil)))
     {} operators))
 
@@ -60,17 +60,20 @@
         {:keys [format checks outputs]} sink
         visible (cond-> (if (vector? columns) (set columns) #{})
                   attribute (conj entity))]
-    (when-let [attrs (bound-fields entity operators)]
+    (when-let [fields (bound-fields entity operators)]
       (when (and (or (symbol? entity) (= :literal entity))
                  (or (nil? attribute) (keyword? attribute))
                  (seq operators)
                  (vector? columns)
                  (every? symbol? columns)
                  (= (count columns) (count (set columns)))
-                 (not-any? attrs columns)
+                 (not-any? fields columns)
                  (case batch
                    nil (and (empty? columns)
                             (nil? key-column))
+                   :posting (and (keyword? attribute)
+                                 (empty? columns)
+                                 (nil? key-column))
                    :collection (and (= 1 (count columns))
                                     (= 0 key-column))
                    :relation (get columns key-column)
@@ -78,7 +81,7 @@
                  (= :project (:op sink))
                  (vector? outputs)
                  (seq outputs)
-                 (every? #(or (visible %) (attrs %)) outputs)
+                 (every? #(or (visible %) (fields %)) outputs)
                  (or (= :relation format)
                      (and (= :collection format)
                           (= 1 (count outputs)))
@@ -87,14 +90,16 @@
                               (and (= :scalar format)
                                    (= 1 (count outputs))))))
                  (vector? checks)
-                 (every? #(and (attrs (:v %))
+                 (every? #(and (fields (:v %))
+                               (= (:after %) (:e (fields (:v %))))
                                (or (nil? (:column %))
                                    (get columns (:column %)))
                                (#{'< '<= '> '>= '= 'not=} (:comparison %)))
                          checks))
         {:kernel :point-lookup-projection :steps operators :checks checks
          :entity entity :columns columns :key-column key-column
-         :projections (mapv (fn [v] {:value v :attr (attrs v)}) outputs)}))))
+         :projections (mapv (fn [v] {:value v :attr (:attr (fields v))})
+                            outputs)}))))
 
 (defn- fields? [steps]
   (and (seq steps)

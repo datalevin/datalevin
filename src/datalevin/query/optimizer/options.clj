@@ -23,6 +23,7 @@
 
    ;; Producers and access paths
    :column-top-k? true          ; Select top rows over columns.
+   :posting-projection? true    ; Drive functional joins from short postings.
    :or-branches? true           ; Plan disjunction branches separately.
    :tuple-pipeline? true        ; Lower a chain of tuple operations.
    :tuples? true                ; Run the physical tuple kernel.

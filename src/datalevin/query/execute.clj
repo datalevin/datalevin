@@ -46,7 +46,7 @@
             isolated-union-context late-or-join-branch-selector
             sort-planned-late-clauses]]
    [datalevin.query.execute.point-lookup :as point-lookup
-    :refer [explain-point-lookup-projection-plan! point-lookup-projection-db
+    :refer [explain-point-lookup-projection-plan! eligible-projection
             point-lookup-projection-shape]]
    [datalevin.query.execute.ordered-count :as ordered-count]
    [datalevin.query.execute.ordered-minimum :as ordered-minimum]
@@ -1985,11 +1985,10 @@
 
 (defn plan*
   [parsed-q inputs]
-  (let [shape    (point-lookup-projection-shape parsed-q)
-        database (when shape (point-lookup-projection-db shape inputs))]
-    (if database
+  (let [shape (point-lookup-projection-shape parsed-q)]
+    (if-let [eligible (when shape (eligible-projection shape inputs))]
       (do (allowance/record! :point-lookup :proved)
-          (explain-point-lookup-projection-plan! parsed-q shape))
+          (explain-point-lookup-projection-plan! parsed-q eligible))
       (binding [allowance/*account* (allowance/account)
                 placement/*budget* (placement/query-budget)
                 probe/*budget*     (probe/query-budget inputs)

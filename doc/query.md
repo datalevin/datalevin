@@ -334,6 +334,11 @@ in `:find` to group by customer ID as well. To count orders use
 `(count ?order)`. To count different totals use `(count-distinct ?total)`.
 Empty input produces no groups, even for `count`.
 
+Within each group, `(min n ?total)` returns the smallest `n` totals and
+`(max n ?total)` returns the largest `n`. Both return a vector in ascending
+order. A zero or negative count returns `[]`. If the group has fewer than
+`n` values, both return all of them.
+
 ### Numeric aggregate contract
 
 All aggregates in a group see the same sequence of contributions after

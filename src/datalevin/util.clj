@@ -257,6 +257,31 @@
   (close-suppressing! primary close)
   (throw primary))
 
+(defn- first-close-error [first-error t]
+  (try
+    (let [chosen (first-error t)]
+      (if (instance? Throwable chosen) chosen t))
+    (catch Throwable e
+      (suppress! t e)
+      t)))
+
+(defn close-all!
+  "Run every cleanup in order. Suppress failures on an existing primary.
+  Otherwise throw the first failure with later failures suppressed. The
+  optional first-error function chooses that primary before cleanup continues."
+  ([cleanups] (close-all! nil cleanups))
+  ([primary cleanups] (close-all! primary cleanups identity))
+  ([primary cleanups first-error]
+   (let [failure (volatile! primary)]
+     (doseq [close cleanups]
+       (try
+         (close)
+         (catch Throwable t
+           (record-failure! failure
+                            (if @failure t (first-close-error first-error t))))))
+     (when-not primary
+       (when-let [error @failure] (throw error))))))
+
 (def ^:dynamic *acquisition-observer*
   "Optional observer of named initialization steps. Receives event, site
   and resource. Inject failures at :before, before ownership changes."
@@ -288,8 +313,7 @@
     (try
       (f own!)
       (catch Throwable t
-        (doseq [close! @cleanups]
-          (close-suppressing! t close!))
+        (close-all! t @cleanups)
         (throw t)))))
 
 (defn connection-lost?

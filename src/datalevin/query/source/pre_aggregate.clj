@@ -157,22 +157,44 @@
        (not (source? (first clause)))
        (not ('#{not not-join or or-join and} (first clause)))))
 
-(defn- single-rules
-  "Rules with one body whose clauses call no rules, by name."
-  [rules]
-  (when (and (vector? rules) (every? vector? rules))
+(defn- independent-branch?
+  [[head & body] arity]
+  (and (seq? head)
+       (= arity (count (rest head)))
+       (every? free-var? (rest head))
+       (not-any? #(or (rule-call? %)
+                      (and (seq? %)
+                           (some rule-call? %)))
+                 body)))
+
+(defn- normalize-branches [branches]
+  (let [arity (count (rest (ffirst branches)))]
+    (when (every? #(independent-branch? % arity) branches)
+      (mapv (fn [[head & body]]
+              {:params (vec (rest head)) :body (vec body)})
+            branches))))
+
+(defn- rule-definitions
+  "Select whole rules by body count. All branches must agree on arity
+  and be independent of other rules."
+  [rules mode]
+  (when (and (vector? rules)
+             (every? vector? rules))
     (into {}
           (keep (fn [[name branches]]
-                  (let [[[head & body]] branches]
-                    (when (and (= 1 (count branches))
-                               (seq? head)
-                               (every? free-var? (rest head))
-                               (not-any? #(or (rule-call? %)
-                                              (some rule-call?
-                                                    (when (seq? %) %)))
-                                         body))
-                      [name {:params (vec (rest head)) :body (vec body)}]))))
+                  (when (case mode
+                          :single   (= 1 (count branches))
+                          :multiple (< 1 (count branches)))
+                    (when-let [bodies (normalize-branches branches)]
+                      [name bodies]))))
           (group-by ffirst rules))))
+
+(defn- inlinable-bodies [defs clause]
+  (when (rule-call? clause)
+    (when-let [bodies (defs (first clause))]
+      (when (and (shape/inlinable-rule-args? clause)
+                 (= (count (:params (first bodies))) (count (rest clause))))
+        bodies))))
 
 (defn- body-expander
   "Give each expansion its own private variables."
@@ -189,19 +211,16 @@
 (defn- inline
   "Replace calls to single-body rules with their renamed bodies."
   [where rules taken]
-  (let [defs   (single-rules rules)
+  (let [defs   (rule-definitions rules :single)
         expand (body-expander taken "?__rule")]
     (if (empty? defs)
       where
       (into []
             (mapcat
               (fn [clause]
-                (let [rule (when (rule-call? clause) (defs (first clause)))]
-                  (if (and rule
-                           (shape/inlinable-rule-args? clause)
-                           (= (count (:params rule)) (count (rest clause))))
-                    (expand clause rule)
-                    [clause]))))
+                (if-let [bodies (inlinable-bodies defs clause)]
+                  (expand clause (first bodies))
+                  [clause])))
             where))))
 
 (def ^:private aggregate-names
@@ -377,29 +396,6 @@
                                          (map second))
                                    (map vector in arguments))}))))))))
 
-(defn- multi-rules
-  "Rules with several bodies, none of which calls a rule, by name."
-  [rules]
-  (when (and (vector? rules) (every? vector? rules))
-    (into {}
-          (keep (fn [[name branches]]
-                  (let [heads (map first branches)
-                        n     (count (rest (first heads)))]
-                    (when (and (< 1 (count branches))
-                               (every? #(and (seq? %)
-                                             (every? free-var? (rest %))
-                                             (= n (count (rest %))))
-                                       heads)
-                               (not-any? #(or (rule-call? %)
-                                              (some rule-call?
-                                                    (when (seq? %) %)))
-                                         (mapcat rest branches)))
-                      [name (mapv (fn [[head & body]]
-                                    {:params (vec (rest head))
-                                     :body   (vec body)})
-                                  branches)]))))
-          (group-by ffirst rules))))
-
 (defn- within-variant-limit?
   "Divide the remaining budget by each branch count to avoid overflow."
   [calls defs ^long limit]
@@ -415,12 +411,7 @@
   "Each combination of bodies for the calls, as where vectors: at most
   limit, else nil."
   [where defs taken ^long limit]
-  (let [calls (filter #(and (rule-call? %)
-                            (shape/inlinable-rule-args? %)
-                            (when-let [bodies (defs (first %))]
-                              (= (count (:params (first bodies)))
-                                 (count (rest %)))))
-                      where)]
+  (let [calls (filter #(inlinable-bodies defs %) where)]
     (when (and (seq calls)
                (within-variant-limit? calls defs limit))
       (let [expand (body-expander taken "?__body")]
@@ -477,7 +468,7 @@
                (vector? (:where qm)))
       (let [in    (or (:in qm) '[$])
             rules (:rules (inputs in arguments))
-            defs  (multi-rules rules)
+            defs  (rule-definitions rules :multiple)
             alts  (when (seq defs)
                     (choices (:where qm) defs (vars qm) 8))
             names (set (map ffirst rules))
@@ -668,7 +659,8 @@
                (some aggregate (:find qm))
                (every? (set (:find qm)) (having-aggregates (:having qm))))
       (let [in    (or (:in qm) '[$])
-            defs  (multi-rules (:rules (inputs in arguments)))
+            rules (:rules (inputs in arguments))
+            defs  (rule-definitions rules :multiple)
             alts  (when (seq defs)
                     (choices (:where qm) defs (vars qm) 8))
             parts (when alts

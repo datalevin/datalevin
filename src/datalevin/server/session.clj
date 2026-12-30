@@ -14,6 +14,7 @@
    [datalevin.db :as db]
    [datalevin.lmdb :as l]
    [datalevin.server.resources :as resources]
+   [datalevin.util :as u]
    [taoensso.timbre :as log])
   (:import
    [java.nio.channels SelectionKey]
@@ -242,9 +243,7 @@
                          (open! store)
                          (catch Throwable t
                            (let [[prior _] (swap-vals! failure #(or % t))]
-                             (when (and prior
-                                        (not (identical? prior t)))
-                               (.addSuppressed ^Throwable prior t)))))))]
+                             (when prior (u/suppress! prior t)))))))]
       (with-open [pool (Executors/newFixedThreadPool
                          (int (min (long threads) (count stores))))]
         (let [tasks (mapv (fn [store]

@@ -5,7 +5,8 @@
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.value :as value]
-   [datalevin.timeout :as timeout])
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
   (:import
    [datalevin.utl QueryKey QueryKey$Budget QueryKey$Workspace]
    [java.util UUID]
@@ -141,6 +142,36 @@
            cleanup)
     (fn [] (cleanup))))
 
+(defn drain!
+  "Detach the owned stack before closing it in reverse acquisition order.
+  Each Cleanup redacts errors in the context that acquired the resource."
+  ([runtime] (drain! runtime nil))
+  ([runtime primary] (drain! runtime primary identity))
+  ([runtime primary first-error]
+   (let [[held] (reset-vals! (:cleanup runtime) [])]
+     (u/close-all! primary (rseq held) first-error))))
+
+(defn cleanup-error
+  "Prefer cancellation first observed during close over the close failure."
+  ([runtime error] (cleanup-error runtime error nil))
+  ([runtime error phase]
+   (let [error (redacted-error runtime :close error)]
+     (try
+       (source/check-active! (:control runtime))
+       error
+       (catch Throwable active
+         (let [phase     (or phase (:phase (ex-data active)) :execution)
+               cancelled (redacted-error runtime phase active)]
+           (u/suppress! cancelled error)
+           cancelled))))))
+
+(defn cancel-after-close!
+  "Cancel on the first close failure before running the remaining cleanups."
+  [runtime failure]
+  (let [error (cleanup-error runtime failure)]
+    (control/cancel! (:control runtime) (control/reason (ex-data error)))
+    error))
+
 (defn retain!
   "Attach an existing reservation to this runtime and return its cleanup."
   [runtime token]
@@ -229,27 +260,11 @@
           (invoke workspace :execution #(f workspace))
           (catch Throwable e (vreset! primary e) (throw e))
           (finally
-            (let [failure (volatile! nil)]
-              (doseq [close (reverse @(:cleanup workspace))]
-                (try (close)
-                     (catch Throwable e
-                       (let [error (redacted-error workspace :close e)]
-                         (if-let [original (or @primary @failure)]
-                           (.addSuppressed ^Throwable original error)
-                           (vreset! failure error))))))
-              (reset! (:cleanup workspace) [])
+            (let [failure (try (drain! workspace @primary)
+                               (catch Throwable e e))]
               (source/release! token)
-              (when-let [error @failure]
-                ;; A deadline first observed during cleanup precedes a close
-                ;; failure, just as it does at the outer invocation boundary.
-                (let [cancelled (try (source/check-active! (:control workspace))
-                                  nil
-                                     (catch Throwable e
-                                       (redacted-error workspace :execution
-                                                       e)))]
-                  (throw (if cancelled (doto ^Throwable cancelled
-                                         (.addSuppressed error))
-                           error)))))))))))
+              (when failure
+                (throw (cleanup-error workspace failure :execution))))))))))
 
 (defn- check-limit! [limits usage category charge]
   (let [maximum (long (get limits category))
@@ -505,6 +520,19 @@
               timeout/*deadline* deadline]
       (try (f runtime) (finally (QueryKey/setBudget previous))))))
 
+(defn- finish-runtime!
+  [runtime primary]
+  (let [ctl     (:control runtime)
+        failure (try (drain! runtime primary #(cancel-after-close! runtime %))
+                     (catch Throwable e e))]
+    (if (or primary failure)
+      (do (control/close! ctl)
+          (when failure (throw failure)))
+      (try (control/complete! ctl)
+           (catch Throwable e
+             (throw (redacted-error runtime (or (:phase (ex-data e))
+                                                :execution) e)))))))
+
 (defn with-runtime [options f]
   (let [control (control/create (assoc options :parent (:control *runtime*)))
         runtime {:control control :query-id (UUID/randomUUID) :cleanup (atom [])
@@ -522,35 +550,4 @@
             (reset! primary error)
             (control/cancel! control (control/reason (ex-data error)))
             (throw error)))
-        (finally
-          (let [cleanup-error (atom nil)]
-            (doseq [close (reverse @(:cleanup runtime))]
-              (try (close)
-                   (catch Throwable e
-                     (let [error (redacted-error runtime :close e)]
-                       (if-let [original (or @primary @cleanup-error)]
-                         (.addSuppressed ^Throwable original error)
-                         (let [^Throwable cancelled
-                               (try (source/check-active! control) nil
-                                    (catch Throwable e
-                                      (redacted-error runtime
-                                        (or (:phase (ex-data e)) :execution)
-                                                      e)))
-                               error (if cancelled
-                                       (doto cancelled (.addSuppressed error))
-                                       error)]
-                           ;; Cancellation can first become visible during
-                           ;; cleanup. Its category still precedes cleanup
-                           ;; errors.
-                           (reset! cleanup-error error)
-                           (control/cancel!
-                             control (control/reason (ex-data error)))))))))
-            (reset! (:cleanup runtime) [])
-            (if (or @primary @cleanup-error)
-              (control/close! control)
-              (try (control/complete! control)
-                   (catch Throwable e
-                     (reset! cleanup-error
-                             (redacted-error runtime (or (:phase (ex-data e))
-                                                         :execution) e)))))
-            (when @cleanup-error (throw @cleanup-error))))))))
+        (finally (finish-runtime! runtime @primary))))))

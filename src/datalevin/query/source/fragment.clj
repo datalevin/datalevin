@@ -12,9 +12,8 @@
   (:require
    [datalevin.inline :as inl]
    [clojure.set :as set]
-   [clojure.string :as str]
    [datalevin.parser :as parser]
-   [datalevin.query.shape :refer [fresh-var]]
+   [datalevin.query.shape :as shape]
    [datalevin.query.source :as source]
    [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
@@ -62,7 +61,7 @@
 
 (defn- fresh
   [taken stem]
-  (fresh-var taken (str "?fragment_" stem "_")))
+  (shape/fresh-var taken (str "?fragment_" stem "_")))
 
 (defn- determined
   "Variables whose value one binding of seed fixes: values of cardinality-one
@@ -644,15 +643,6 @@
            :columns        (get-in shape [:request :columns])}]
          :operators          []}))))
 
-(defn- close-after!
-  [primary close]
-  (try
-    (close)
-    (catch Throwable e
-      (if primary
-        (u/suppress! primary e)
-        (throw e)))))
-
 (defn- consume!
   "Fetch one keyed statement's rows into emit! until it is exhausted or
   done? holds."
@@ -670,24 +660,6 @@
           (ensure! (contains? allowed (first row)) :planning)
           (emit! row)))
       done?)))
-
-(defn- close-all!
-  "Run every action in order, preserving the first failure."
-  [primary actions]
-  (let [failure (volatile! primary)]
-    (doseq [action actions]
-      (try
-        (action)
-        (catch Throwable e
-          (u/record-failure! failure e))))
-    (when-not primary
-      (when-let [e @failure]
-        (throw e)))))
-
-(defn- close-scope!
-  [runtime]
-  (let [[actions] (swap-vals! (:cleanup runtime) (constantly []))]
-    (close-all! nil (reverse actions))))
 
 (defn- grouped-query
   "The original query over partial rows: each aggregate combines its
@@ -760,7 +732,7 @@
   scope's :close, which the caller runs after the fragment."
   [runtime shape input execute? compile-prefix]
   (let [prefix-runtime (assoc runtime :cleanup (atom []))
-        close          (rt/own! runtime #(close-scope! prefix-runtime))
+        close          (rt/own! runtime #(rt/drain! prefix-runtime))
         ready
         (try
           (let [relation
@@ -783,8 +755,7 @@
                :batches  batches
                :grouped? grouped?}))
           (catch Throwable e
-            (close-after! e close)
-            (throw e)))]
+            (u/close-on-failure e close)))]
     (if ready
       (assoc ready :close close)
       (do (close) nil))))
@@ -938,9 +909,13 @@
               (vreset! primary e)
               (throw e))
             (finally
-              (close-after! @primary (:close ready)))))))))
+              (u/close-all! @primary [(:close ready)]))))))))
 
-(defn- query-var? [x] (and (symbol? x) (str/starts-with? (name x) "?")))
+(defn- form-vars
+  "Collect ?-symbols in raw sequential forms, including placeholders and
+  quoted variables. Nested maps and sets are literals."
+  [forms]
+  (into #{} (filter shape/free-var?) (flatten (seq forms))))
 
 (defn- input-vars
   "Collection and relation columns constrain rows even without a fixed value."
@@ -951,13 +926,10 @@
   "[source entity attribute] of a data pattern on an entity variable."
   [source clause]
   (when (vector? clause)
-    (let [[x & more] clause
-          [src terms] (if (and (symbol? x) (str/starts-with? (name x) "$"))
-                        [x more]
-                        [source clause])
-          [e a]       terms]
-      (when (and (query-var? e) (keyword? a))
-        [src e a]))))
+    (let [[e a] (shape/pattern-form clause)]
+      (when (and (shape/free-var? e)
+                 (keyword? a))
+        [(shape/clause-source clause source) e a]))))
 
 (defn- absent-key
   "[source entity attribute] whose every fact a negation of one data pattern
@@ -993,7 +965,7 @@
     (when (and (seq? clause) (nil? more) (= 'or-join (first clause)))
       (let [[_ vars & branches] clause]
         (when (and (vector? vars)
-                   (every? query-var? vars)
+                   (every? shape/free-var? vars)
                    (<= 2 (count branches) 8))
           {:vars     (set vars)
            :branches (mapv #(if (and (seq? %) (= 'and (first %)))
@@ -1012,8 +984,7 @@
         aggregate? (some #(= :aggregate (:kind %)) elements)
         with       (mapv :symbol (:qwith parsed))
         witnesses  (into (set with) (map :variable) elements)
-        inputs     (input-vars input)
-        used       #(into #{} (filter query-var?) (flatten (seq %)))]
+        inputs     (input-vars input)]
     (when (and union
                (every? some? elements)
                (apply distinct? elements)
@@ -1027,7 +998,7 @@
                        elements)
                ;; An input outside the join variables would be a fresh
                ;; variable inside its branch, not the input.
-               (every? #(set/subset? (set/intersection inputs (used %))
+               (every? #(set/subset? (set/intersection inputs (form-vars %))
                                      (:vars union))
                        (:branches union))
                (or (not aggregate?)
@@ -1103,7 +1074,7 @@
           (throw e))
         (finally
           ;; The list holds prefix closes in reverse preparation order.
-          (close-all! @primary (cons release! @closes)))))))
+          (u/close-all! @primary (cons release! @closes)))))))
 
 (defn try-union!
   "Run a `where` that is one `or-join` of whole conjunctions as one fragment
@@ -1199,29 +1170,24 @@
         others   (vec (remove #(identical? clause %) where))
         found    (parser/find-elements (:qfind parsed))
         elements (mapv relational/projection found)
-        used     #(into #{} (filter query-var?) (flatten (seq %)))
         join?    (= 'not-join (first clause))
         body     (vec (if join? (drop 2 clause) (rest clause)))
-        facts    (into #{}
-                       (comp (filter #(and (vector? %)
-                                           (not (seq? (first %)))))
-                             (mapcat used))
-                       body)
-        inputs   (input-vars input)
+        facts    (form-vars (filter #(and (vector? %)
+                                          (not (seq? (first %))))
+                                    body))
+        outer    (into (input-vars input) (form-vars others))
         scalars  (set (keys (:bindings input)))
         shared   (if join?
                    (set (second clause))
-                   (set/intersection (used body)
-                                     (into inputs (used others))))
+                   (set/intersection (form-vars body) outer))
         keys     (vec (sort (set/difference shared scalars)))
         native   (into #{} (comp (filter :native) (map :symbol))
                        (:entries compilation))
-        source?  #(and (symbol? %) (str/starts-with? (name %) "$"))
         ;; Patterns without a source read the default one.
-        reads    (into (into #{} (filter source?) (flatten (seq body)))
+        reads    (into (into #{} (filter shape/source?) (flatten (seq body)))
                        (keep #(when (and (vector? %)
                                          (not (seq? (first %)))
-                                         (not (source? (first %))))
+                                         (not (shape/source? (first %))))
                                 '$))
                        (tree-seq sequential? seq body))]
     (when (and clause
@@ -1237,7 +1203,7 @@
                (seq keys)
                (set/subset? (set keys) facts)
                ;; A join variable the rest leaves unbound is not shared.
-               (set/subset? (set keys) (into inputs (used others)))
+               (set/subset? (set keys) outer)
                (instance? FindRel (:qfind parsed))
                (every? #(= :variable (:kind %)) elements)
                (empty? (:qwith parsed))
@@ -1281,7 +1247,7 @@
   with the runtime."
   [runtime compilation {:keys [keys body]} input compile-prefix releases]
   (let [scope (assoc runtime :cleanup (atom []))
-        close (rt/own! runtime #(close-scope! scope))]
+        close (rt/own! runtime #(rt/drain! scope))]
     (try
       (let [relation (compile-prefix
                        scope
@@ -1297,8 +1263,7 @@
         (map (fn [^objects tuple] (mapv #(aget tuple (long %)) indices))
              (:tuples relation)))
       (catch Throwable e
-        (close-after! e close)
-        (throw e)))))
+        (u/close-on-failure e close)))))
 
 (defn try-anti!
   "Run a relation with one top-level `not` as two queries on sessions
@@ -1376,40 +1341,38 @@
   (let [parsed    (get-in compilation [:compiled :parsed])
         where     (:qorig-where parsed)
         call?     #(and (vector? %) (seq? (first %)))
-        used      #(into #{} (filter query-var?) (flatten (seq %)))
         functions (filterv #(and (call? %) (= 2 (count %))) where)
         outputs   (into #{} (map second) functions)
         local?    #(and (call? %)
                         (or (= 2 (count %))
-                            (seq (set/intersection outputs (used %)))))
+                            (seq (set/intersection outputs (form-vars %)))))
         locals    (filterv local? where)
         others    (vec (remove local? where))
-        bound     (into #{} (comp (remove call?) (mapcat used)) others)
+        patterns  (remove call? others)
+        bound     (form-vars patterns)
         needed    (into (set (parser/find-vars (:qfind parsed)))
                         (map :symbol) (:qwith parsed))
-        needed    (into needed (mapcat used) locals)
+        needed    (into needed (form-vars locals))
         ;; Keep every observable witness, including :with and local inputs.
         ;; Extra entity keys only let a provider avoid a DISTINCT.
         inputs    (set/difference needed outputs)
         keyed     (into inputs
-                        (keep #(let [[x y] %]
-                                 (if (and (symbol? x)
-                                          (str/starts-with? (name x) "$"))
-                                   (when (query-var? y) y)
-                                   (when (query-var? x) x))))
-                        (remove call? others))
+                        (comp (map shape/clause-head)
+                              (filter shape/free-var?))
+                        patterns)
         fetched   (vec (sort keyed))]
     (when (and (seq functions)
                (every? #(or (vector? %) (call? %)) where)
-               (every? #(and (query-var? (second %))
+               (every? #(and (shape/free-var? (second %))
                              (expression/scalar-functions (ffirst %))
-                             (every? (fn [arg] (or (query-var? arg)
-                                                   (not (seq? arg))))
+                             (every? (fn [arg]
+                                       (or (shape/free-var? arg)
+                                           (not (seq? arg))))
                                      (rest (first %))))
                        functions)
                ;; Each output is new, bound once, and read only locally.
                (= (count functions) (count outputs))
-               (empty? (set/intersection outputs (used others)))
+               (empty? (set/intersection outputs (form-vars others)))
                (not-any? outputs (input-vars input))
                (every? bound fetched)
                (seq others)

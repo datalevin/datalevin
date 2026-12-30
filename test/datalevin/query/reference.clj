@@ -357,24 +357,34 @@
           (recur more (inc round)))))))
 
 (defn- aggregate [rows [op arg :as form]]
-  (when-not (= 2 (count form))
-    (invalid "Expected a unary aggregate" form))
-  (let [values (map #(value % arg) rows)]
-    (case op
-      count (count values)
-      count-distinct (count (set values))
-      distinct (set values)
-      sum (reduce + 0 values)
-      ;; Divide integers exactly before converting the result to a double.
-      avg (double (apply / [(reduce + 0 values) (count values)]))
-      min (first (sort values))
-      max (last (sort values))
-      (invalid "Unsupported aggregate" form))))
+  (let [input  (last form)
+        values (map #(value % input) rows)]
+    (cond
+      (and (= 3 (count form))
+           (#{'min 'max} op))
+      (let [n      (max 0 (long (value (first rows) arg)))
+            select (if (= op 'min) take take-last)]
+        (vec (select n (sort values))))
+
+      (= 2 (count form))
+      (case op
+        count (count values)
+        count-distinct (count (set values))
+        distinct (set values)
+        sum (reduce + 0 values)
+        ;; Divide integers exactly before converting the result to a double.
+        avg (double (apply / [(reduce + 0 values) (count values)]))
+        min (first (sort values))
+        max (last (sort values))
+        (invalid "Unsupported aggregate" form))
+
+      :else (invalid "Unsupported aggregate arity" form))))
 
 (defn- project [envs columns with]
   ;; Distinctness is over all find inputs together with :with, before
   ;; grouping. A hidden variable can therefore change the multiplicity.
-  (let [basis (into (set with) (map #(if (seq? %) (second %) %)) columns)
+  (let [terms (mapcat #(if (seq? %) (rest %) [%]) columns)
+        basis (into (set with) (filter variable?) terms)
         rows  (set (map #(select-keys % basis) envs))
         keys  (remove seq? columns)]
     (if (some seq? columns)

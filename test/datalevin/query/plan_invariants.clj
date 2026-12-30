@@ -420,13 +420,22 @@
             clauses  (:where query)
             scans    (filter shape/eav-pattern? clauses)
             checks   (filter shape/predicate-clause? clauses)
+            ;; The input consumes one anchor. Its value stays in the
+            ;; invocation and is deliberately absent from the physical IR.
+            {:keys [entity attribute]} (:input ir)
+            anchor   (when attribute
+                       (some #(when (= [entity attribute] (take 2 %)) %)
+                             scans))
             ;; Simple entity lookups attach comparisons to the field read.
             physical (if (= :entity-lookup (get-in ir [:input :op]))
                        (filter :comparison (:operators ir))
                        (get-in ir [:sink :checks]))]
         (same-clauses :point-clauses clauses (concat scans checks))
+        (when attribute
+          (check anchor :clause-coverage {:input (:input ir)}))
         (same-clauses :point-patterns (map next scans)
-                      (map (juxt :attr :v) (:operators ir)))
+                      (cond-> (map (juxt :attr :v) (:operators ir))
+                        anchor (conj (next anchor))))
         (same-clauses :point-checks (map #(take 2 (first %)) checks)
                       (map (juxt :comparison :v) physical))
         (require-bound (variables [scans (:in query)])

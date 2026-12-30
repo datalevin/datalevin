@@ -286,7 +286,9 @@ final class JsonBridge {
         };
     }
 
-    private static LinkedHashSet<Object> decodeSet(Object value) {
+    // Keywords and ~str literals both become Java strings. Keep the wire
+    // form when Java equality would merge distinct elements or keys.
+    private static Object decodeSet(Object value) {
         if (!(value instanceof List<?> list)) {
             throw new IllegalArgumentException("Expected JSON array for ~set tag.");
         }
@@ -295,10 +297,10 @@ final class JsonBridge {
         for (Object item : list) {
             decoded.add(decode(item));
         }
-        return decoded;
+        return decoded.size() == list.size() ? decoded : tagged("~set", list);
     }
 
-    private static LinkedHashMap<Object, Object> decodeMapPairs(Object value) {
+    private static Object decodeMapPairs(Object value) {
         if (!(value instanceof List<?> list)) {
             throw new IllegalArgumentException("Expected JSON array for ~map tag.");
         }
@@ -310,7 +312,7 @@ final class JsonBridge {
             }
             decoded.put(decode(pair.get(0)), decode(pair.get(1)));
         }
-        return decoded;
+        return decoded.size() == list.size() ? decoded : tagged("~map", list);
     }
 
     @SuppressWarnings("unchecked")

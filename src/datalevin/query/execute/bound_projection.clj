@@ -43,23 +43,11 @@
           :else (reduced nil))))
     (FastList.) (if batch key [key])))
 
-(defn- bind-group [schema entity {:keys [columns scans]} group]
-  (let [e      (:e (first group))
-        index  (if (= entity e) 0 (columns e))
-        fields (sort-by #(get-in schema [(:attr %) :db/aid]) group)
-        attrs  (mapv (fn [{:keys [attr v]}] [attr {:skip? (nil? v)}])
-                     fields)
-        scan   (storage/prepare-eav-scan-v-list schema attrs)]
-    {:columns (reduce #(assoc %1 %2 (count %1)) columns (keep :v fields))
-     :scans   (conj scans
-                    (fn [database rows]
-                      (db/-eav-scan-v-list database rows index attrs scan)))}))
-
-(defn- bind-check [columns {:keys [v comparison column]} param]
+(defn- bind-check [columns {:keys [v comparison column param]}]
   (let [index (int (columns v))
         slot  (if column (inc (long column)) -1)
         test  (built-ins/query-fns comparison)]
-    (fn [inputs ^List rows]
+    (fn [_ inputs ^List rows]
       (let [rhs (when (neg? slot) (bound/parameter-value inputs param))
             out (FastList.)]
         (dotimes [i (.size rows)]
@@ -68,6 +56,20 @@
               (.add out row))))
         out))))
 
+(defn- bind-group [schema entity checks {:keys [columns scans]} group]
+  (let [e       (:e (first group))
+        index   (if (= entity e) 0 (columns e))
+        fields  (sort-by #(get-in schema [(:attr %) :db/aid]) group)
+        attrs   (mapv (fn [{:keys [attr v]}] [attr {:skip? (nil? v)}])
+                      fields)
+        scan    (storage/prepare-eav-scan-v-list schema attrs)
+        columns (reduce #(assoc %1 %2 (count %1)) columns (keep :v fields))
+        read!   (fn [database _ rows]
+                  (db/-eav-scan-v-list database rows index attrs scan))]
+    {:columns columns
+     :scans   (reduce #(conj %1 (bind-check columns %2))
+                      (conj scans read!) (get checks e))}))
+
 (defn prepare
   "Return a scan and its output slots. Stored attributes are read in aid order."
   [schema {:keys [identity batch params]}
@@ -75,19 +77,23 @@
   (let [;; Slot zero holds the resolved entity. Retain original input
         ;; columns for per-row predicates and lookup-ref projections.
         initial (zipmap (cons (if identity entity :eid) columns) (range))
+        filters (when (seq checks)
+                  (group-by :after (map #(assoc %1 :param %2)
+                                        checks (next params))))
         {:keys [columns scans]}
-        (reduce (partial bind-group schema entity)
+        (reduce (partial bind-group schema entity filters)
                 {:columns initial :scans []} (partition-by :e steps))
-        filters (mapv (partial bind-check columns) checks (next params))
         indexes (int-array (map #(columns (:value %)) projections))
+        seeds (if (= :posting batch)
+                (fn [db key] (db/-search-tuples db [nil identity key]))
+                (fn [db key] (start-rows db identity batch key-column key)))
         scan
         (fn [database inputs]
           (let [key (bound/parameter-value inputs (first params))]
-            (when-let [seed (start-rows database identity batch key-column key)]
-              (let [rows (reduce (fn [^List rows read-group]
-                                   (if (.isEmpty rows)
-                                     (reduced rows)
-                                     (read-group database rows)))
-                                 seed scans)]
-                (reduce (fn [rows check] (check inputs rows)) rows filters)))))]
+            (when-let [seed (seeds database key)]
+              (reduce (fn [^List rows step]
+                        (if (.isEmpty rows)
+                          (reduced rows)
+                          (step database inputs rows)))
+                      seed scans))))]
     [scan indexes]))

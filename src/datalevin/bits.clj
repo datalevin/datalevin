@@ -146,7 +146,7 @@
     (catch Exception fallback
       ;; Headerless decode errors otherwise disappear behind Nippy's generic
       ;; legacy-format error. Retain both failures without copying payloads.
-      (.addSuppressed fallback primary)
+      (u/suppress! fallback primary)
       (throw fallback))))
 
 (defn- deserialize*

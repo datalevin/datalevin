@@ -8,10 +8,14 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.bound-projection
-  "Plan projections rooted at one supplied entity or unique value.
+  "Plan projections rooted at supplied entities or an indexed value.
   Every field has one producer and every reference hop is functional."
   (:require
+   [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.lookup :as lookup]
+   [datalevin.query.optimizer.memo.choice :as mc]
+   [datalevin.query.optimizer.options :as o]
+   [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.shape :as shape])
   (:import
    [datalevin.parser BindColl BindScalar BindTuple Constant DefaultSrc
@@ -118,7 +122,7 @@
   (let [{:keys [entity key fields identity]} seed
         steps    (ordered-fields entity fields)
         produced (vec (keep :v steps))
-        attrs    (into {} (map (juxt :v :attr)) steps)
+        producer (into {} (map (juxt :v clojure.core/identity)) steps)
         params   (into [key] (map :rhs) checks)
         batch    (:batch key)
         columns  (->> args (filter (comp :batch val))
@@ -129,7 +133,7 @@
                (= (count produced) (count (set produced)))
                (not-any? #{entity} produced)
                (every? visible outputs)
-               (every? #(attrs (:v %)) checks)
+               (every? #(producer (:v %)) checks)
                (= (set (vals args)) (set (filter :arg params)))
                (or (empty? columns)
                    (and batch
@@ -137,8 +141,13 @@
       {:lookup :bound :entity entity :identity identity :batch batch
        :arity arity :params params :find-type format :columns columns
        :steps steps
-       :checks (mapv #(dissoc % :rhs) checks)
-       :projections (mapv (fn [v] {:value v :attr (attrs v)}) outputs)})))
+       ;; Both operands are available as soon as this entity is scanned.
+       ;; Preserve parameter order even when the scans run in another order.
+       :checks (mapv (fn [{:keys [v] :as check}]
+                       (assoc (dissoc check :rhs) :after (:e (producer v))))
+                     checks)
+       :projections (mapv (fn [v] {:value v :attr (:attr (producer v))})
+                          outputs)})))
 
 (defn recognize [{:keys [qin qwhere]} outputs format]
   (when (and (seq qwhere)
@@ -155,21 +164,24 @@
           (when-let [seed (anchor fields)]
             (projection args seed checks outputs format (count qin))))))))
 
-(defn usable-schema? [{:keys [identity entity steps checks]} schema]
+(defn- functional-fields? [{:keys [entity steps checks]} schema]
   (let [refs  (disj (set (map :e steps)) entity)
         longs (set (map :v checks))]
-    (and (or (nil? identity)
-             (:db/unique (schema identity)))
-         (every?
-           (fn [{:keys [v attr]}]
-             (let [{:db/keys [aid cardinality valueType]} (schema attr)]
-               (and aid
-                    (not= :db.cardinality/many cardinality)
-                    (or (not (refs v))
-                        (= :db.type/ref valueType))
-                    (or (not (longs v))
-                        (= :db.type/long valueType)))))
-           steps))))
+    (every?
+      (fn [{:keys [v attr]}]
+        (let [{:db/keys [aid cardinality valueType]} (schema attr)]
+          (and aid
+               (not= :db.cardinality/many cardinality)
+               (or (not (refs v))
+                   (= :db.type/ref valueType))
+               (or (not (longs v))
+                   (= :db.type/long valueType)))))
+      steps)))
+
+(defn usable-schema? [{:keys [identity] :as shape} schema]
+  (and (or (nil? identity)
+           (:db/unique (schema identity)))
+       (functional-fields? shape schema)))
 
 (defn exact-key? [props value]
   (let [type (:db/valueType props)]
@@ -215,3 +227,34 @@
                                    (every? #(instance? Long (nth row %)) rhs)))
                             key))))
            (valid? key)))))
+
+;; Keep the direct path well below the measured crossover with general
+;; joins. Each field costs at most one visit per starting entity.
+(def ^:private ^:const posting-field-limit 1024)
+
+(defn posting-projection
+  "An indexed equality can supply a small batch for a functional join.
+  Check its size on this reader, even for a previously prepared query."
+  [{:keys [lookup identity batch entity steps find-type params] :as shape}
+   database schema inputs]
+  (when (and (= :bound lookup)
+             identity
+             (nil? batch)
+             (#{:relation :collection} find-type)
+             (some #(not= entity (:e %)) steps)
+             (o/enabled? :posting-projection?)
+             (nil? mc/*select-plan*)
+             (nil? pricing/*profile*)
+             (not (allowance/constrained?)))
+    (let [props (schema identity)
+          key   (parameter-value inputs (first params))]
+      (when (and (:db/aid props)
+                 (not (:db/unique props))
+                 (not (:db/noindex props))
+                 (= (:db/valueType props) (lookup/inline-key-type key))
+                 (usable-input? shape schema inputs)
+                 (functional-fields? shape schema))
+        (when-some [n (lookup/scan-size database :posting-projection
+                                        [nil identity key] 1)]
+          (when (<= (long n) (quot posting-field-limit (count steps)))
+            (assoc shape :batch :posting :rows n)))))))

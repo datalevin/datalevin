@@ -6,6 +6,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo.cost :as cost]
+   [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.plan-invariants :as invariants]
@@ -74,7 +75,9 @@
                        {:db/id 108 :flag 8}
                        {:db/id 101 :owner 1 :flag 8}
                        {:db/id 102 :owner 2 :flag 8}))
-    (binding [c/init-exec-size-threshold 16
+    ;; A direct posting projection bypasses join search and its plan cache.
+    (binding [o/*options* (o/overriding {:posting-projection? false})
+              c/init-exec-size-threshold 16
               pc/*plan-cache* (LRUCache. 16)]
       (let [database @conn
             facts    (mapv (juxt :e :a :v) (d/datoms database :eav))
@@ -149,7 +152,9 @@
                  (conj (mapv #(hash-map :db/id % :n %) (range 1 101))
                        {:db/id 101 :flag 1 :owner 1}
                        {:db/id 102 :flag 1 :owner 2}))
-    (binding [pc/*plan-cache* (LRUCache. 16)
+    ;; Price the same join with and without an independent component.
+    (binding [o/*options* (o/overriding {:posting-projection? false})
+              pc/*plan-cache* (LRUCache. 16)
               c/init-exec-size-threshold 16]
       (let [db    @conn
             facts (mapv (juxt :e :a :v) (d/datoms db :eav))

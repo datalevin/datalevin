@@ -13,7 +13,8 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.schema :as schema]
    [datalevin.query.source.value :as value
-    :refer [ensure! fail! fields! nonnegative-long? positive-long?]])
+    :refer [ensure! fail! fields! nonnegative-long? positive-long?]]
+   [datalevin.util :as u])
   (:import
    [java.io Closeable]
    [java.util IdentityHashMap]))
@@ -356,11 +357,7 @@
 
 (defn- close-after-error! [runtime primary closers]
   (control/cancel! (:control runtime) (control/reason (ex-data primary)))
-  (doseq [close (reverse closers)]
-    (try (close)
-         (catch Throwable e
-           (.addSuppressed ^Throwable primary
-                           (rt/redacted-error runtime :close e)))))
+  (u/close-all! primary (rseq closers))
   (throw primary))
 
 (defn groups-by-alias [groups]

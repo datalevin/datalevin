@@ -1216,6 +1216,27 @@
   "Aggregation function that calculates the stddev."
   aggregate-stddev)
 
+(defn- bounded-extrema
+  "Keep up to n values in ascending order, replacing the worst on improvement."
+  [n coll minimum?]
+  (if-not (pos? n)
+    []
+    (let [worst      (if minimum? last first)
+          drop-worst (if minimum? butlast next)
+          better?    (if minimum? neg? pos?)]
+      (vec
+        (reduce
+          (fn [acc x]
+            (cond
+              (< (clojure.core/count acc) n)
+              (sort compare (conj acc x))
+
+              (better? (compare x (worst acc)))
+              (sort compare (conj (drop-worst acc) x))
+
+              :else acc))
+          [] coll)))))
+
 (defn- aggregate-min
   ([coll]
    (reduce
@@ -1223,16 +1244,7 @@
        (if (neg? (compare x acc))
          x acc))
      (first coll) (next coll)))
-  ([n coll]
-   (vec
-     (reduce (fn [acc x]
-               (cond
-                 (< (clojure.core/count acc) ^long n)
-                 (sort compare (conj acc x))
-                 (neg? (compare x (last acc)))
-                 (sort compare (conj (butlast acc) x))
-                 :else acc))
-             [] coll))))
+  ([n coll] (bounded-extrema n coll true)))
 
 (defn- aggregate-max
   ([coll]
@@ -1241,16 +1253,7 @@
        (if (pos? (compare x acc))
          x acc))
      (first coll) (next coll)))
-  ([n coll]
-   (vec
-     (reduce (fn [acc x]
-               (cond
-                 (< (clojure.core/count acc) ^long n)
-                 (sort compare (conj acc x))
-                 (pos? (compare x (first acc)))
-                 (sort compare (conj (next acc) x))
-                 :else acc))
-             [] coll))))
+  ([n coll] (bounded-extrema n coll false)))
 
 (defn- aggregate-rand
   ([coll] (rand-nth coll))

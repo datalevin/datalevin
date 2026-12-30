@@ -102,13 +102,13 @@
   (if (#{:bound-top-k :conventional} kind)
     (prefix-price kind shape)
     (let [{:keys [rows roots limit target projections]} shape
-          size (long (or limit 1))
+          size (long (or limit (when (= :posting (:batch shape)) rows) 1))
           work (case kind
                  :column-top-k {:scan rows}
                  :ordered-minimum {:seeks (count roots)}
                  :point-lookup-projection
                  {:lookup (+ (if (:identity shape) 1 0)
-                             (count (or (:steps shape) projections)))}
+                             (* size (count (or (:steps shape) projections))))}
                  :bound-limit {:lookup target}
                  :ordered-range {:scan (+ (double size)
                                           (double (or (:offset shape) 0)))})]

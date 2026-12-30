@@ -203,6 +203,9 @@
   (db/with-read-view database
     (fn []
       (binding [q/*cache?*                  false
+                ;; Measure enumeration even if a direct batch is legal.
+                o/*options*                 (o/overriding
+                                              {:posting-projection? false})
                 mc/*select-plan*            nil
                 pricing/*profile*           nil
                 allowance/*account*         nil
@@ -215,6 +218,8 @@
   reader before the next invocation can observe the new revision."
   [query database args commit! visit!]
   (binding [pc/*plan-cache*             (LRUCache. 16)
+            o/*options*                 (o/overriding
+                                          {:posting-projection? false})
             cost/*planning-per-pattern* 1.0e12
             allowance/*account*         nil
             mc/*select-plan*            nil

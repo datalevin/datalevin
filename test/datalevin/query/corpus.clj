@@ -304,6 +304,12 @@
       (computed-joins 40)
       (planning-cases 2)
       (examples
+        {:a number-attr} [{:a 1} {:a 2} {:a 4}]
+        [["bounded-extrema/nonpositive"
+          '[:find (min 0 ?a) (max 0 ?a) (min -1 ?a) (max -1 ?a)
+            :where [?e :a ?a]]
+          [] {:answer [[[] [] [] []]]}]])
+      (examples
         {:parent refs :nation refs :role refs}
         [{:parent [2 3]} {:nation [2 3] :role [4 5]} {:nation [2] :role [5]}]
         [["posting/driving-keys"

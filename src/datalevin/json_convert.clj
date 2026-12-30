@@ -73,21 +73,33 @@
 
 (defn reserved-tag? [s] (contains? tag-keys s))
 
-(defn- decode-string
-  [x]
-  (if (and (string? x)
-           (str/starts-with? x ":"))
+(defn- keyword-token? [x]
+  (and (string? x)
+       (str/starts-with? x ":")))
+
+(defn- decode-string [x]
+  (if (keyword-token? x)
     (keyword (subs x 1))
     x))
 
 (declare decode-json-value)
 
+(defn- checked-map
+  "Reject keys that became equal during conversion instead of losing entries."
+  [entries m]
+  (when-not (= (count m) (count entries))
+    (raise "Distinct map keys required after JSON conversion."
+           {:code :json-key-collision}))
+  m)
+
 (defn- decode-map-pairs
   [pairs]
-  (into {}
-        (map (fn [[k v]]
-               [(decode-json-value k) (decode-json-value v)]))
-        pairs))
+  (checked-map
+    pairs
+    (into {}
+          (map (fn [[k v]]
+                 [(decode-json-value k) (decode-json-value v)]))
+          pairs)))
 
 (defn- decode-tagged-value
   [tag value]
@@ -146,62 +158,68 @@
 
 (defn- js-safe-int? [^long n] (<= min-js-safe-int n max-js-safe-int))
 
-(declare json-ready)
-
 (defn- encode-map
-  [m]
+  [m encode]
   (let [entries (mapv (fn [[k v]]
-                        [(json-ready k) (json-ready v)])
+                        [(encode k) (encode v)])
                       m)
-        keys    (map first entries)]
-    (if (and (every? string? keys)
-             (not-any? reserved-tag? keys))
-      (into {} entries)
+        object  (checked-map entries (into {} entries))]
+    (if (every? #(and (string? %)
+                      (not (reserved-tag? %)))
+                (keys object))
+      object
       {"~map" entries})))
 
 (defn- encode-datom
-  [d]
-  {"e"     (json-ready (dd/datom-e d))
-   "a"     (json-ready (dd/datom-a d))
-   "v"     (json-ready (dd/datom-v d))
-   "tx"    (json-ready (dd/datom-tx d))
-   "added" (json-ready (dd/datom-added d))})
+  [d encode]
+  {"e"     (encode (dd/datom-e d))
+   "a"     (encode (dd/datom-a d))
+   "v"     (encode (dd/datom-v d))
+   "tx"    (encode (dd/datom-tx d))
+   "added" (encode (dd/datom-added d))})
+
+(defn- encoder [unsupported]
+  (fn encode [x]
+    (cond
+      (nil? x) nil
+      (string? x) (if (keyword-token? x) {"~str" x} x)
+      (keyword? x) (str x)
+      (symbol? x) {"~edn" (pr-str x)}
+      (boolean? x) x
+      (instance? Long x) (if (js-safe-int? x) x {"~i64" (str x)})
+      (instance? Integer x) x
+      (instance? Short x) (int x)
+      (instance? Byte x) (int x)
+      (instance? BigInteger x) {"~bigint" (str x)}
+      (instance? clojure.lang.BigInt x) {"~bigint" (str x)}
+      (instance? BigDecimal x) {"~bigdec" (str x)}
+      (instance? Double x) x
+      (instance? Float x) (double x)
+      (instance? Date x) {"~date" (.toString (.toInstant ^Date x))}
+      (instance? Instant x) {"~date" (.toString ^Instant x)}
+      (instance? UUID x) {"~uuid" (str x)}
+      (bytes? x) {"~bytes" (.encodeToString (Base64/getEncoder) ^bytes x)}
+      (dd/datom? x) (encode-datom x encode)
+      (handle-ref? x) {"~handle" (handle-ref-value x)}
+      (pull-form? x) {"~pull" (encode (pull-form-value x))}
+      (map? x) (encode-map x encode)
+      (instance? java.util.Map x) (encode-map x encode)
+      (set? x) {"~set" (mapv encode x)}
+      (or (sequential? x) (instance? java.util.Collection x)) (mapv encode x)
+      (integer? x) {"~bigint" (str x)}
+      :else (unsupported x))))
+
+(def ^:private strict-encoder
+  (encoder (fn [x]
+             (raise "Unsupported value for JSON conversion."
+                    {:code  :json-unsupported-type
+                     :class (str (class x))}))))
 
 (defn json-ready
-  [x]
-  (cond
-    (nil? x) nil
-    (string? x) x
-    (keyword? x) (str x)
-    (symbol? x) {"~edn" (pr-str x)}
-    (boolean? x) x
-    (instance? Long x) (if (js-safe-int? x) x {"~i64" (str x)})
-    (instance? Integer x) x
-    (instance? Short x) (int x)
-    (instance? Byte x) (int x)
-    (instance? BigInteger x) {"~bigint" (str x)}
-    (instance? clojure.lang.BigInt x) {"~bigint" (str x)}
-    (instance? BigDecimal x) {"~bigdec" (str x)}
-    (instance? Double x) x
-    (instance? Float x) (double x)
-    (instance? Date x) {"~date" (.toString (.toInstant ^Date x))}
-    (instance? Instant x) {"~date" (.toString ^Instant x)}
-    (instance? UUID x) {"~uuid" (str x)}
-    (bytes? x) {"~bytes" (.encodeToString (Base64/getEncoder) ^bytes x)}
-    (dd/datom? x) (encode-datom x)
-    (handle-ref? x) {"~handle" (handle-ref-value x)}
-    (pull-form? x) {"~pull" (json-ready (pull-form-value x))}
-    (map? x) (encode-map x)
-    (instance? java.util.Map x) (encode-map (into {} x))
-    (set? x) {"~set" (mapv json-ready x)}
-    (vector? x) (mapv json-ready x)
-    (sequential? x) (mapv json-ready x)
-    (instance? java.util.Collection x) (mapv json-ready x)
-    (integer? x) {"~bigint" (str x)}
-    :else
-    (raise "Unsupported value for JSON conversion."
-                    {:code  :json-unsupported-type
-                     :class (str (class x))})))
+  "Encode a value for JSON. An optional fallback converts unsupported
+  leaves directly to JSON-ready values, including nested keys and values."
+  ([x] (strict-encoder x))
+  ([x unsupported] ((encoder unsupported) x)))
 
 (defn- limited-output-stream
   [^long max-bytes]

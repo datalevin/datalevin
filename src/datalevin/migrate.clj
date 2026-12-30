@@ -156,7 +156,7 @@
     (if (seq err)
       (let [wrapped (ex-info (str "Migration exporter failed:\n" err)
                              (merge (ex-data e) {:export-error err}))]
-        (.addSuppressed ^Throwable wrapped e)
+        (u/suppress! wrapped e)
         (throw wrapped))
       (throw e))))
 

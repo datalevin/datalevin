@@ -80,6 +80,7 @@
     (assoc total
            :age 0
            :visits (inc (long (get old :visits 0)))
+           :peak-rows (max (long (get old :peak-rows 0)) (long (:rows visit)))
            :slowest slowest
            :rate (if (pos? rows) (/ (double nanos) rows) (visit-rate visit)))))
 
@@ -131,14 +132,20 @@
   "Project the observed visits, limiting extra credit for wide spans.
   Scale total work together so partial chunks and uneven visits count."
   [attrs {:keys [rows visits] :as sample}]
-  (let [volume (* history-size (long workers/*scan-rows-per-worker*))
-        limit  (max 2 (quot volume (span sample)))
+  (let [batch  (long workers/*scan-rows-per-worker*)
+        width  (span sample)
+        volume (* history-size batch)
+        limit  (max 2 (quot volume width))
         scale  (min 1.0 (/ (double limit) (long visits)))
         prices (lookup-prices attrs rows (chunk-count sample) sample)
-        ;; Trimming leaves at most one observation for the first two
-        ;; visits. Cap the forecast at dense rates until the cost repeats.
+        ;; Trimming the slowest visit leaves two observations after
+        ;; three visits. For sparse lookups, require that much demand at
+        ;; the largest observed visit size. A small intervening request
+        ;; alone should not justify building a wide projection.
+        demand (min width batch (* 3 (long (get sample :peak-rows 0))))
         eav    (double (:eav prices))
-        bound  (if (<= (long visits) 2)
+        bound  (if (or (<= (long visits) 2)
+                       (< (long rows) demand))
                  (min eav (* (dense-rate attrs) (long rows)))
                  eav)]
     {:eav   (* scale bound)

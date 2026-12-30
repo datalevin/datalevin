@@ -139,6 +139,8 @@ public final class Datalevin {
 
     /**
      * Executes a raw JSON API operation with the given argument map.
+     * If decoding a map or set would merge keys or elements, the result
+     * retains that collection's {@code ~map} or {@code ~set} JSON tag.
      */
     public static Object exec(String op, Map<String, ?> args) {
         return JsonBridge.call(op, args);

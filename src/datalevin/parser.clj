@@ -603,13 +603,15 @@
       [(DefaultSrc.) form])))
 
 (defn parse-pattern
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (when-let [pattern* (parse-seq parse-pattern-el next-form)]
-      (if (seq pattern*)
-        (with-source (Pattern. source* pattern*) form)
-        (raise "Pattern could not be empty"
-               {:error :parser/where, :form form})))))
+  ([form]
+   (when-let [[source terms] (take-source form)]
+     (parse-pattern form source terms)))
+  ([form source terms]
+   (when-let [pattern (parse-seq parse-pattern-el terms)]
+     (if (seq pattern)
+       (with-source (Pattern. source pattern) form)
+       (raise "Pattern could not be empty"
+              {:error :parser/where, :form form})))))
 
 (defn parse-call
   [form]
@@ -642,25 +644,17 @@
           (-> (Function. fn* args* binding*)
               (with-source form)))))))
 
-(defn parse-rule-expr
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (let [[name & args] next-form
-          name*         (parse-plain-symbol name)
-          args*         (parse-seq parse-pattern-el args)]
-      (when name*
-        (cond
-          (empty? args)
-          (raise "rule-expr requires at least one argument"
-                 {:error :parser/where, :form form})
-          (nil? args*)
-          (raise
-            "Cannot parse rule-expr arguments, expected [ (variable | "
-            "constant | '_')+ ]"
-            {:error :parser/where, :form form})
-          :else
-          (RuleExpr. source* name* args*)
-          )))))
+(defn- parse-rule-expr
+  [form source rule args]
+  (when (empty? args)
+    (raise "rule-expr requires at least one argument"
+           {:error :parser/where, :form form}))
+  (if-let [args* (parse-seq parse-pattern-el args)]
+    (RuleExpr. source rule args*)
+    (raise
+      "Cannot parse rule-expr arguments, expected [ (variable | "
+      "constant | '_')+ ]"
+      {:error :parser/where, :form form})))
 
 (defn- collect-vars-acc
   [acc form]
@@ -688,35 +682,29 @@
   (validate-join-vars nil (:vars clause) form)
   clause)
 
-(defn parse-not
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (let [[sym & clauses] next-form]
-      (when (u/sym-name-eqs sym "not")
-        (if-let [clauses* (parse-clauses clauses)]
-          (-> (Not. source* (collect-vars-distinct clauses*) clauses*)
-              (with-source form)
-              (validate-not form))
-          (raise
-            "Cannot parse 'not' clause, expected [ src-var? 'not' clause+ ]"
-            {:error :parser/where, :form form}))))))
+(defn- parse-not
+  [form source clauses]
+  (if-let [clauses* (parse-clauses clauses)]
+    (-> (Not. source (collect-vars-distinct clauses*) clauses*)
+        (with-source form)
+        (validate-not form))
+    (raise
+      "Cannot parse 'not' clause, expected [ src-var? 'not' clause+ ]"
+      {:error :parser/where, :form form})))
 
-(defn parse-not-join
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (let [[sym vars & clauses] next-form]
-      (when (u/sym-name-eqs sym "not-join")
-        (let [vars*    (parse-seq parse-variable vars)
-              clauses* (parse-clauses clauses)]
-          (if (and vars*
-                   clauses*)
-            (-> (Not. source* vars* clauses*)
-                (with-source form)
-                (validate-not form))
-            (raise
-              "Cannot parse 'not-join' clause, expected [ src-var? "
-              "'not-join' [variable+] clause+ ]"
-              {:error :parser/where, :form form})))))))
+(defn- parse-not-join
+  [form source [vars & clauses]]
+  (let [vars*    (parse-seq parse-variable vars)
+        clauses* (parse-clauses clauses)]
+    (if (and vars*
+             clauses*)
+      (-> (Not. source vars* clauses*)
+          (with-source form)
+          (validate-not form))
+      (raise
+        "Cannot parse 'not-join' clause, expected [ src-var? "
+        "'not-join' [variable+] clause+ ]"
+        {:error :parser/where, :form form}))))
 
 (defn validate-or
   [clause form]
@@ -736,53 +724,51 @@
           "Cannot parse 'and' clause, expected [ 'and' clause+ ]"
           {:error :parser/where, :form form})))))
 
-(defn parse-or
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (let [[sym & clauses] next-form]
-      (when (u/sym-name-eqs sym "or")
-        (if-let [clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
-          (->
-            (Or. source* (RuleVars. nil (collect-vars-distinct clauses*))
-                 clauses*)
-            (with-source form)
-            (validate-or form))
-          (raise
-            "Cannot parse 'or' clause, expected [ src-var? 'or' clause+ ]"
-            {:error :parser/where, :form form}))))))
+(defn- parse-or
+  [form source clauses]
+  (if-let [clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
+    (-> (Or. source (RuleVars. nil (collect-vars-distinct clauses*)) clauses*)
+        (with-source form)
+        (validate-or form))
+    (raise
+      "Cannot parse 'or' clause, expected [ src-var? 'or' clause+ ]"
+      {:error :parser/where, :form form})))
 
-(defn parse-or-join
-  [form]
-  (when-let [[source* next-form] (take-source form)]
-    (let [[sym vars & clauses] next-form]
-      (when (u/sym-name-eqs sym "or-join")
-        (let [vars*    (parse-rule-vars vars)
-              clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
-          (if (and vars*
-                   clauses*)
-            (-> (Or. source* vars* clauses*)
-                (with-source form)
-                (validate-or form))
-            (raise
-              "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' "
-              "[variable+] clause+ ]"
-              {:error :parser/where, :form form})))))))
+(defn- parse-or-join
+  [form source [vars & clauses]]
+  (let [vars*    (parse-rule-vars vars)
+        clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
+    (if (and vars*
+             clauses*)
+      (-> (Or. source vars* clauses*)
+          (with-source form)
+          (validate-or form))
+      (raise
+        "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' "
+        "[variable+] clause+ ]"
+        {:error :parser/where, :form form}))))
 
 (defn parse-clause
   [form]
   (or
-    (parse-not       form)
-    (parse-not-join  form)
-    (parse-or        form)
-    (parse-or-join   form)
-    (parse-pred      form)
-    (parse-fn        form)
-    (parse-rule-expr form)
-    (parse-pattern   form)
+    ;; Calls match the original form, never the tail of a sourced pattern.
+    (when (and (sequential? form)
+               (sequential? (first form)))
+      (or (parse-pred form) (parse-fn form)))
+    (when-let [[source terms] (take-source form)]
+      (let [head (first terms)]
+        (case (when (symbol? head) (name head))
+          "not"      (parse-not form source (next terms))
+          "not-join" (parse-not-join form source (next terms))
+          "or"       (parse-or form source (next terms))
+          "or-join"  (parse-or-join form source (next terms))
+          (if-let [rule (parse-plain-symbol head)]
+            (parse-rule-expr form source rule (next terms))
+            (parse-pattern form source terms)))))
     (raise
-      "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | r"
-      "ule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
-      {:error :parser/where, :form form} )))
+      "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | "
+      "rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
+      {:error :parser/where, :form form})))
 
 (defn parse-clauses [clauses] (parse-seq parse-clause clauses))
 

@@ -141,29 +141,11 @@
 
 (defn- finish!
   [runtime primary close]
-  (try
-    (close)
-    (catch Throwable e
-      (if primary
-        (u/suppress! primary (rt/redacted-error runtime :close e))
-        (let [error (rt/redacted-error runtime :close e)
-              cancelled
-              (try
-                (control/check-active! (:control runtime))
-                nil
-                (catch Throwable active
-                  (rt/redacted-error
-                    runtime (or (:phase (ex-data active))
-                                :execution)
-                    active)))
-              error
-              (if cancelled
-                (doto ^Throwable cancelled (.addSuppressed error))
-                error)]
-          (control/cancel!
-            (:control runtime)
-            (control/reason (ex-data error)))
-          (throw error))))))
+  (if primary
+    (u/close-suppressing! primary close)
+    (try (close)
+         (catch Throwable e
+           (throw (rt/cancel-after-close! runtime e))))))
 
 (defn run-cursor!
   "Open and close one provider cursor under its consumption permission.

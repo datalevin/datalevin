@@ -19,6 +19,7 @@
    [datalevin.query.execute.result
     :refer [indexed-unique-result-set query-result-size result-explain
             tuple->persistent-vector tuples->return-map]]
+   [datalevin.query.optimizer.bound-projection :as projection]
    [datalevin.query.optimizer.direct :as direct]
    [datalevin.query.optimizer.point-lookup :as point]
    [datalevin.query.explain :as qe]
@@ -61,16 +62,16 @@
 (defn- input-count [shape]
   (or (:arity shape) (if (contains? shape :literal) 1 2)))
 
-(defn point-lookup-projection-db [shape inputs]
+(defn eligible-projection [shape inputs]
   (when (= (input-count shape) (count inputs))
     (let [database (first inputs)]
       (when (and (db/db? database)
                  (db/native-tuples? database))
         (let [schema (db/-schema database)
               value  (input-value shape inputs)]
-          (when (and (point/usable-schema? shape schema)
-                     (point/usable-input? shape schema value))
-            database))))))
+          (if (point/usable-schema? shape schema)
+            (when (point/usable-input? shape schema value) shape)
+            (projection/posting-projection shape database schema inputs)))))))
 
 (defn- point-projection-row
   [^objects tuple ^ints result-indexes]
@@ -122,7 +123,10 @@
 
 (defn- point-lookup-projection-summary
   ([shape]
-   (merge (select-keys shape [:identity :lookup :comparison :batch])
+   (merge (select-keys shape [:lookup :comparison :batch])
+          (if (= :posting (:batch shape))
+            {:posting (:identity shape) :input-rows (:rows shape)}
+            (select-keys shape [:identity]))
           {:attributes (mapv :attr (:projections shape))
            :find-type  (:find-type shape)}))
   ([shape output-tuples]
@@ -294,8 +298,15 @@
                        (.set state layout)
                        layout))]
                (cond
-                 (or (nil? (.-attrs-v layout))
-                     (not (point/usable-input? shape schema value)))
+                 (nil? (.-attrs-v layout))
+                 (or (when-let [batch (projection/posting-projection
+                                        shape database schema inputs)]
+                       (when-let [program (projection-layout
+                                            parsed-q batch schema false)]
+                         (execute-projection parsed-q batch database
+                                             inputs program)))
+                     unsupported)
+                 (not (point/usable-input? shape schema value))
                  unsupported
                  (not encoded?)
                  (execute-projection parsed-q shape database value layout)

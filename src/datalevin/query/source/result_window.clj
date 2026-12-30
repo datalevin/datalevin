@@ -66,8 +66,9 @@
           members  (QueryKey$KeyMap.)
           release! (fn [{:keys [tokens]}] (run! control/release! tokens))
           close    (fn []
-                     (loop [] (when-let [entry (.poll heap)] (release! entry)
-                                (recur)))
+                     ;; Polling rebalances the heap and checks cancellation.
+                     (run! release! heap)
+                     (.clear heap)
                      (.clear members))
           base
           (control/reserve! ctl {:retained-bytes (+ 4096 (* 128 width))})]

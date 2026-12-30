@@ -272,44 +272,9 @@
        {"ok" true
         "result" json-result}))))
 
-(defn- error-data->json
-  [data]
-  (letfn [(sanitize [x]
-            (try
-              (jc/json-ready x)
-              x
-              (catch clojure.lang.ExceptionInfo e
-                (if (= :json-unsupported-type (:code (ex-data e)))
-                  (cond
-                    (map? x)
-                    (into {}
-                          (map (fn [[k v]]
-                                 [(sanitize k) (sanitize v)]))
-                          x)
-
-                    (instance? java.util.Map x)
-                    (sanitize (into {} x))
-
-                    (vector? x)
-                    (mapv sanitize x)
-
-                    (set? x)
-                    (into #{} (map sanitize x))
-
-                    (sequential? x)
-                    (mapv sanitize x)
-
-                    (instance? java.util.Collection x)
-                    (mapv sanitize x)
-
-                    :else
-                    (pr-str x))
-                  (throw e)))))]
-    (some-> data sanitize jc/json-ready)))
-
 (defn- error-response
   [^Throwable t]
-  (let [data (error-data->json (ex-data t))]
+  (let [data (some-> (ex-data t) (jc/json-ready pr-str))]
     (cond-> {"ok"    false
              "error" (or (.getMessage t)
                          (str (class t)))

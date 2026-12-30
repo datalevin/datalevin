@@ -229,6 +229,9 @@
             many?  gen/boolean
             calls  (gen/vector-distinct
                      (gen/elements '[(count ?v) (sum ?v) (min ?v) (max ?v)
+                                     (min -1 ?v) (max -1 ?v)
+                                     (min 0 ?v) (max 0 ?v)
+                                     (min 2 ?v) (max 2 ?v)
                                      (count-distinct ?v) (avg ?v)])
                      {:min-elements 1 :max-elements 3})]
     (example (cond-> {:a (attr :db.type/long many?)}
