@@ -265,7 +265,7 @@ fn thaw_input(ptr: *const u8, len: usize) -> Result<Value, DatalevinStatus> {
 /// do not support.
 #[unsafe(no_mangle)]
 pub extern "C" fn datalevin_abi_version() -> u32 {
-    (1 << 16) | 1
+    (1 << 16) | 2
 }
 
 /// This thread's last error, valid until the next FFI call on the
@@ -569,14 +569,33 @@ pub unsafe extern "C" fn datalevin_db_transact_with_op(
 }
 
 /// Run a Datalog query (text) whose only source is this
-/// database; the result is written to `out` as owned bytes.
-#[unsafe(no_mangle)]
+/// database. Write the result to `out` as owned bytes.
 ///
 /// # Safety
-/// `db` must be a live handle; `query` valid NUL-terminated UTF-8; `out` non-null and writable.
+/// `db` must be live, `query` NUL-terminated UTF-8 and `out` writable.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn datalevin_db_query(
     db: *mut datalevin_database,
     query: *const c_char,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    // SAFETY: same caller contract, with no additional inputs.
+    unsafe {
+        datalevin_db_query_with_inputs(db, query, std::ptr::null(), 0, out)
+    }
+}
+
+/// Run a query with a headerless Nippy vector of inputs after the database.
+///
+/// # Safety
+/// `db` must be live, `query` NUL-terminated UTF-8, `inputs` readable
+/// for `inputs_len` bytes and `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datalevin_db_query_with_inputs(
+    db: *mut datalevin_database,
+    query: *const c_char,
+    inputs: *const u8,
+    inputs_len: usize,
     out: *mut DatalevinBytes,
 ) -> DatalevinStatus {
     guard(|| {
@@ -590,8 +609,17 @@ pub unsafe extern "C" fn datalevin_db_query(
             Ok(v) => v,
             Err(s) => return s,
         };
+        let inputs = if inputs.is_null() && inputs_len == 0 {
+            Vec::new()
+        } else {
+            match thaw_input(inputs, inputs_len) {
+                Ok(Value::Vector(values)) => values,
+                Ok(_) => return invalid("query inputs must be a vector"),
+                Err(status) => return status,
+            }
+        };
         let db_ref = unsafe { &*db.cast::<Database>() };
-        match db_ref.query(&query) {
+        match db_ref.query_with_inputs(&query, &inputs) {
             Ok(result) => write_bytes(out, &result),
             Err(e) => fail(e),
         }

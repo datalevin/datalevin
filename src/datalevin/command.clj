@@ -221,6 +221,7 @@
    :range-some unguarded
    :range-filter-count unguarded
    :visit unguarded
+   :list-dbi? unguarded
    :visit-list unguarded
    :list-range-filter unguarded
    :list-range-some unguarded

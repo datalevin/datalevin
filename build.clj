@@ -382,6 +382,19 @@
                        {:command cmd :exit exit :out out :err err})))
      {:out out :err err})))
 
+(defn- copy-jar-prefix!
+  [^String jar-path prefix ^String target-dir]
+  (with-open [jar (JarFile. jar-path)]
+    (doseq [^ZipEntry entry (enumeration-seq (.entries jar))
+            :let [entry-name (.getName entry)]
+            :when (and (not (.isDirectory entry))
+                       (str/starts-with? entry-name prefix))]
+      (let [target-file (File. target-dir entry-name)]
+        (.mkdirs (.getParentFile target-file))
+        (with-open [in  (.getInputStream jar entry)
+                    out (io/output-stream target-file)]
+          (io/copy in out))))))
+
 (defn native-library
   "Build the embedded shared library with GRAALVM_HOME. Use :quick true
   for a development build. The normal JVM and CLI builds omit this bridge."
@@ -392,7 +405,10 @@
         classes (str out "/classes")
         src     "native/library"
         cp      (str/join File/pathSeparator [classes src (java-classpath)])
-        modules ["org.graalvm.nativeimage" "org.graalvm.word"]
+        sdk     (b/create-basis
+                  {:project nil :user nil
+                   :extra {:deps {'org.graalvm.sdk/nativeimage
+                                  {:mvn/version "25.0.3"}}}})
         run!
         (fn [tool & args]
           (let [script (io/file home "bin" (str tool ".cmd"))
@@ -402,6 +418,11 @@
     (compile-java nil)
     (b/delete {:path out})
     (.mkdirs (io/file classes))
+    ;; Use zstd-jni's base JNI classes. Its multi-release JDK 22 variants
+    ;; use foreign downcalls that are unavailable in this image.
+    (copy-jar-prefix!
+      (first (get-in basis [:libs 'com.github.luben/zstd-jni :paths]))
+      "com/github/luben/zstd/" classes)
     (apply run! "java"
            (into (get-in deps-config [:aliases :dev :jvm-opts])
                  ["-cp" cp "clojure.main" "-e"
@@ -409,15 +430,13 @@
                        "(set! *unchecked-math* :warn-on-boxed) "
                        "(binding [*compile-path* " (pr-str classes) "] "
                        "(compile 'datalevin.embedded))")]))
-    (doseq [m modules]
-      ;; Use the installed SDK with --release, which hides JDK modules.
-      (run! "jmod" "extract" "--dir" (str out "/" m)
-            (str (io/file home "jmods" (str m ".jmod")))))
+    ;; Only javac needs the SDK jars. Native Image supplies its own SDK.
     (run! "javac" "--release" "17" "-d" classes "-cp"
-          (str/join File/pathSeparator
-                    (cons cp (map #(str out "/" % "/classes") modules)))
-          (str src "/datalevin/EmbeddedEntry.java"))
+          (str/join File/pathSeparator (cons cp (:classpath-roots sdk)))
+          (str src "/datalevin/EmbeddedEntry.java")
+          (str src "/datalevin/CheckReachability.java"))
     (apply run! "native-image" "--shared"
+           "--features=datalevin.CheckReachability"
            (str "--initialize-at-build-time="
                 "datalevin.Embedded,datalevin.embedded__init")
            "-cp" cp "-o" (str out "/libdatalevin")
@@ -582,19 +601,6 @@
   (->> (:classpath-roots basis)
        (filter #(re-find #"/dtlvnative-[^/]+-\d[^/]*\.jar$" %))
        sort))
-
-(defn- copy-jar-prefix!
-  [^String jar-path prefix ^String target-dir]
-  (with-open [jar (JarFile. jar-path)]
-    (doseq [^ZipEntry entry (enumeration-seq (.entries jar))
-            :let [entry-name (.getName entry)]
-            :when (and (not (.isDirectory entry))
-                       (str/starts-with? entry-name prefix))]
-      (let [target-file (File. target-dir entry-name)]
-        (.mkdirs (.getParentFile target-file))
-        (with-open [in  (.getInputStream jar entry)
-                    out (io/output-stream target-file)]
-          (io/copy in out))))))
 
 (defn- copy-bundled-native-payloads!
   [target-dir]

@@ -4,7 +4,7 @@ Datalevin provides a C API for programs written in C, C++ or any language
 that can call C functions. It is a shared or static library with one
 header, `datalevin.h`, and it needs no JVM.
 
-The C API is a preview at ABI version 1.1. It covers connecting,
+The C API is a preview at ABI version 1.2. It covers connecting,
 opening databases, transactions, queries, pulls and entity reads. More
 operations are added in minor versions; see
 [what is not available yet](#not-available-yet).
@@ -174,6 +174,9 @@ A transaction report is a map with these keys:
 | `:tempids` | Map from each temporary id to its entity id, plus `:db/current-tx` |
 | `:db-info` | Map with `:max-eid`, `:max-tx`, `:last-modified` and `:schema-revision` |
 
+Reports may also include `:new-attributes` when the transaction creates
+attributes. In both modes, `:max-eid` appears only in `:db-info`.
+
 A query returns what its find specification describes: a set of tuples,
 a collection, a single tuple or a scalar. A scalar query that matches
 nothing returns the encoding of `nil`.
@@ -185,7 +188,7 @@ nothing returns the encoding of `nil`.
 `datalevin_abi_version()` returns `(major << 16) | minor`. Refuse to run
 when the major version is one you were not written for. A minor version
 only adds functions. ABI 1.1 added `datalevin_open_embedded` and
-`datalevin_db_pull`.
+`datalevin_db_pull`. ABI 1.2 adds `datalevin_db_query_with_inputs`.
 
 ### Status and errors
 
@@ -214,7 +217,8 @@ The pointer is never null. The error and its strings stay valid until
 the next API call on the same thread. Copy them if you need them later.
 Each call clears the thread's error first, so after a successful call
 the error has code 0 and empty strings. Errors on one thread never
-overwrite errors on another.
+overwrite errors on another. Embedded errors expose the engine kind and
+message. Additional Clojure exception data does not cross the bridge.
 
 ### Handles
 
@@ -304,7 +308,9 @@ without embedded mode, this returns `DATALEVIN_UNSUPPORTED`.
 void datalevin_connection_free(datalevin_connection *conn);
 ```
 
-Closes the connection and releases the handle.
+Closes the connection and releases the handle. Closing an embedded
+connection stops new operations. Calls already running may finish after
+close returns, keeping their database files and locks until then.
 
 ### `datalevin_database_open`
 
@@ -330,8 +336,10 @@ directory itself, or a single directory name inside it.
 void datalevin_database_free(datalevin_database *db);
 ```
 
-Releases a database handle. For an embedded database, freeing the last
-handle closes the database and releases its files and locks.
+Releases a database handle. An embedded store releases its files and
+locks once the last handle and any operations in progress have finished.
+Do not free a handle while another thread is using that pointer. The
+library reports embedded store close failures on standard error.
 
 ### `datalevin_db_transact`
 
@@ -385,8 +393,21 @@ datalevin_status datalevin_db_query(
 ```
 
 Runs a Datalog query, given as text, against this database and returns
-the encoded result. The database is the query's only source, and the
-query cannot take other inputs in this version. See [query.md](query.md).
+the encoded result. The database is the only input. See
+[query.md](query.md).
+
+### `datalevin_db_query_with_inputs`
+
+```c
+datalevin_status datalevin_db_query_with_inputs(
+    datalevin_database *db, const char *query,
+    const uint8_t *inputs, size_t inputs_len, datalevin_bytes *out_result);
+```
+
+Pass a headerless Nippy vector containing the inputs after the database
+in `:in` order. For `[:find ?e . :in $ ?name :where [?e :name ?name]]`,
+encode `["Mira"]`. Passing `NULL, 0` is equivalent to calling
+`datalevin_db_query`. Release the result with `datalevin_free_bytes`.
 
 ### `datalevin_db_pull`
 
@@ -426,7 +447,10 @@ To use embedded mode:
 The library is loaded by the first `datalevin_open_embedded` call and
 stays loaded until the process exits. The call fails with kind
 `protocol` if the variable is unset or if the library's Datalevin
-version differs from the version the API was built for.
+version differs from the version the API was built for. If the path was
+missing or the library could not load, correct the path and retry. Once
+the engine isolate exists, changing images requires a process restart,
+including after a version mismatch.
 
 Embedded mode has these limits:
 
@@ -453,7 +477,7 @@ rules for embedded databases; see [wal.md](wal.md).
 
 This version of the C API does not provide:
 
-* query inputs, `explain` or prepared queries;
+* `explain` or prepared queries;
 * index and datom reads, such as `datoms` and `seek-datoms`;
 * key-value databases;
 * explicit transactions, transaction listeners and change subscriptions;

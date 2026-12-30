@@ -4,6 +4,8 @@
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.query.resolve :as resolve]
+   [datalevin.storage.metadata :as metadata]
    [datalevin.util :as u])
   (:gen-class
    :name datalevin.Embedded
@@ -22,6 +24,15 @@
     (swap! connections assoc id conn)
     id))
 
+(defn- transact! [conn txs]
+  (let [report (d/transact! conn txs)
+        {:keys [store max-eid max-tx]} (:db-after report)]
+    (cond-> {:tx-data (:tx-data report)
+             :tempids (dissoc (:tempids report) :max-eid)
+             :db-info (metadata/store-counters store max-eid max-tx)}
+      (:new-attributes report)
+      (assoc :new-attributes (:new-attributes report)))))
+
 (defn- dispatch [[op target a b]]
   (case op
     :version c/version
@@ -35,12 +46,27 @@
         :close        (do (swap! connections dissoc target)
                           (d/close conn)
                           nil)
-        :transact     (select-keys (d/transact! conn a) [:tx-data :tempids])
+        :transact     (transact! conn a)
         :transact-ack (d/transact-ack! conn a)
-        :query        (apply d/q a @conn b)
+        :query        (binding [resolve/*resolver-mode* :server-safe]
+                        (apply d/q a @conn b))
         :pull         (d/pull @conn a b)
         (throw (ex-info (str "Unknown embedded operation " op)
                         {:error :embedded/unsupported}))))))
+
+(defn- error-kind [cause]
+  (let [{:keys [error var operation]} (ex-data cause)]
+    (cond
+      (and (= error :query/where)
+           (symbol? var)
+           (not (.startsWith (name var) "?")))
+      :embedded/no-eval
+
+      (and (= error :transact/syntax)
+           (= operation :db.fn/call))
+      :embedded/no-eval
+
+      (keyword? error) error)))
 
 (defn -call
   "Return a tagged result. Keep exception objects inside the isolate."
@@ -49,7 +75,6 @@
     (bits/serialize [:ok (dispatch (bits/deserialize request))])
     (catch Throwable t
       (let [causes (u/cause-chain t)
-            kind   (some #(let [k (:error (ex-data %))]
-                            (when (keyword? k) k)) causes)
+            kind   (some error-kind causes)
             msg    (or (some ex-message causes) (str t))]
         (bits/serialize [:error (or kind :embedded/error) msg])))))

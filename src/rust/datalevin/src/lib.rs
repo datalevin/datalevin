@@ -91,6 +91,9 @@ impl ErrorKind {
             ErrorKind::PreparedUnsupported => Keyword::from("prepared/unsupported"),
             ErrorKind::InvalidHandle => Keyword::from("prepared/invalid-handle"),
             ErrorKind::WriteIndeterminate => Keyword::from("ha/write-indeterminate"),
+            #[cfg(feature = "graal")]
+            ErrorKind::UnsupportedFeature { feature }
+                if graal::unsupported(feature) => Keyword::from(feature.as_str()),
             ErrorKind::Server(k) | ErrorKind::Unknown(k) => k.clone(),
             _ => return None,
         })
@@ -1815,6 +1818,8 @@ impl Connection {
     /// stores then fail with [`ErrorKind::Closed`], and refuse to start
     /// transactions or subscriptions. A transaction already open has a
     /// connection of its own, and can still commit or abort.
+    /// Embedded calls already in progress retain their stores and locks
+    /// until they return. Close does not wait for them.
     pub fn close(&self) {
         #[cfg(feature = "graal")]
         if let Some(session) = &self.inner.local {

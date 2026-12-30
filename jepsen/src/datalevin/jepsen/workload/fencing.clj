@@ -303,10 +303,21 @@
        :class (.getName (class e))})))
 
 (defn- final-rows
-  [test]
+  [test probe]
   (local/with-leader-conn
     test schema
     (fn [conn]
+      ;; Exercise the audit against real data loss in the local test cluster.
+      (when (= "1" (System/getenv "DTLV_JEPSEN_FENCING_LOSE_WRITE"))
+        (let [node (some (fn [[node result]]
+                           (when (= :written (:status result)) node))
+                         (:writes probe))
+              id   (write-id (:probe-id probe) node)]
+          (when-not (and node
+                         (d/entity @conn [:fencing/id id]))
+            (throw (ex-info "No acknowledged fencing row to remove" {})))
+          (d/transact! conn [[:db/retractEntity [:fencing/id id]]])
+          (println "Removed acknowledged fencing row" id)))
       (vec (d/q '[:find ?probe ?id ?node ?value
                   :where
                   [?e :fencing/probe ?probe]
@@ -589,7 +600,7 @@
   (setup! [this _test]
     this)
 
-  (invoke! [this test op]
+  (invoke! [_this test op]
     (if (not= :probe (:f op))
       (assoc op
              :type :fail
@@ -599,7 +610,7 @@
         (assoc op :type :ok
                :value (cond-> probe
                         (= :final phase) (assoc :final-rows
-                                               (final-rows test)))))))
+                                               (final-rows test probe)))))))
 
   (teardown! [this _test]
     this)

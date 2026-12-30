@@ -31,10 +31,11 @@
    [datalevin.server.handlers.read
     :refer [durable-dt-store-max-tx with-ha-read-floor]]
    [datalevin.server.handlers.write
-    :refer [server-write-control server-write-group store-counters
-            store-db-info with-idempotent-client-op]]
+    :refer [server-write-control server-write-group store-db-info
+            with-idempotent-client-op]]
    [datalevin.server.prepared :as prepared]
    [datalevin.storage :as st]
+   [datalevin.storage.metadata :refer [store-counters]]
    [datalevin.tx-group.batch.datalog :as datalog]
    [datalevin.tx-group.compat :as group]
    [datalevin.util :refer [raise]]

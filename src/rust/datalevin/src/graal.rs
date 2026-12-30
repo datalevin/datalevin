@@ -4,14 +4,16 @@
 use super::{Error, ErrorKind, Result, Value, to_nippy};
 use datalevin_codec::nippy::{self, Value as N};
 use libloading::Library;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 
 // Engine release, independent of the facade crate's version.
-const VERSION: &str = "1.2.13";
+const VERSION: &str = env!("DATALEVIN_ENGINE_VERSION");
 
 type Ptr = *mut c_void;
 type Create = unsafe extern "C" fn(Ptr, *mut Ptr, *mut Ptr) -> i32;
@@ -60,22 +62,49 @@ fn check_version(version: N) -> Result<()> {
 
 impl Runtime {
     fn get() -> Result<&'static Self> {
+        Self::get_or_load(|| {
+            std::env::var_os("DATALEVIN_GRAAL_LIBRARY").map(PathBuf::from)
+        })
+    }
+
+    fn get_or_load(
+        path: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<&'static Self> {
         static RUNTIME: OnceLock<Result<Runtime>> = OnceLock::new();
+        static INIT: Mutex<()> = Mutex::new(());
+        if let Some(result) = RUNTIME.get() {
+            return result.as_ref().map_err(Clone::clone);
+        }
+        let _guard = INIT.lock().unwrap();
+        if let Some(result) = RUNTIME.get() {
+            return result.as_ref().map_err(Clone::clone);
+        }
+        // Pre-isolate failures are retryable. After creation even a failed
+        // handshake must prevent a second isolate in this process.
+        let (runtime, thread) = Self::load(path())?;
         RUNTIME
-            .get_or_init(Self::load)
+            .get_or_init(|| {
+                let initial = Attachment {
+                    runtime: &runtime,
+                    thread,
+                    owned: true,
+                };
+                let version =
+                    initial.invoke(vec![N::Keyword("version".into())])?;
+                drop(initial);
+                check_version(version)?;
+                Ok(runtime)
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
 
-    fn load() -> Result<Self> {
-        let path = std::env::var_os("DATALEVIN_GRAAL_LIBRARY")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| {
-                protocol(
-                    "Set DATALEVIN_GRAAL_LIBRARY to an absolute library path",
-                )
-            })?;
+    fn load(path: Option<PathBuf>) -> Result<(Self, Ptr)> {
+        let path = path.filter(|p| p.is_absolute()).ok_or_else(|| {
+            protocol(
+                "Set DATALEVIN_GRAAL_LIBRARY to an absolute library path",
+            )
+        })?;
 
         // SAFETY: this is an explicitly configured, trusted engine library.
         // Signatures match graal_isolate.h and EmbeddedEntry.java. Resolve
@@ -105,20 +134,12 @@ impl Runtime {
             // Unloading after isolate creation is unsafe, even on a
             // version mismatch. JavaCPP initialization is process-wide.
             std::mem::forget(lib);
-            let initial = Attachment {
-                runtime: &runtime,
-                thread,
-                owned: true,
-            };
-            let version = initial.invoke(vec![N::Keyword("version".into())])?;
-            drop(initial);
-            check_version(version)?;
-            Ok(runtime)
+            Ok((runtime, thread))
         }
     }
 
     fn request(
-        &self,
+        &'static self,
         op: &str,
         args: impl IntoIterator<Item = N>,
     ) -> Result<N> {
@@ -127,12 +148,27 @@ impl Runtime {
         // SAFETY: current/attach both operate on the calling thread. A
         // nested call borrows the attachment owned by its outer caller.
         let mut thread = unsafe { (self.current)(self.isolate) };
-        let owned = thread.is_null();
+        let mut owned = thread.is_null();
         if owned {
             check(
                 unsafe { (self.attach)(self.isolate, &mut thread) },
                 "graal_attach_thread",
             )?;
+            // Keep our attachment until thread exit. A store dropped during
+            // TLS teardown may need a final, call-scoped attachment instead.
+            thread_local! {
+                static LOCAL: OnceCell<Attachment<'static>> =
+                    const { OnceCell::new() };
+            }
+            owned = LOCAL
+                .try_with(|slot| {
+                    slot.get_or_init(|| Attachment {
+                        runtime: self,
+                        thread,
+                        owned: true,
+                    });
+                })
+                .is_err();
         }
         Attachment {
             runtime: self,
@@ -195,6 +231,20 @@ impl Attachment<'_> {
     }
 }
 
+pub(super) fn unsupported(kind: &str) -> bool {
+    matches!(
+        kind,
+        "query-source/unsupported"
+            | "embedded/unsupported"
+            | "embedded/no-eval"
+            | "embedded/unsupported-value"
+            | "unsupported-value"
+            | "value/refused"
+            | "custom-type/remote-unsupported"
+            | "udf/not-found"
+    )
+}
+
 fn decode(response: N) -> Result<N> {
     if let N::Vector(mut fields) = response {
         match fields.as_slice() {
@@ -204,10 +254,14 @@ fn decode(response: N) -> Result<N> {
             [N::Keyword(tag), N::Keyword(kind), N::Text(message)]
                 if tag.as_ref() == "error" =>
             {
-                return Err(Error::new(
-                    ErrorKind::Unknown(kind.clone()),
-                    message,
-                ));
+                let kind = if unsupported(kind.as_ref()) {
+                    ErrorKind::UnsupportedFeature {
+                        feature: kind.as_ref().to_owned(),
+                    }
+                } else {
+                    ErrorKind::Unknown(kind.clone())
+                };
+                return Err(Error::new(kind, message));
             }
             _ => {}
         }
@@ -227,7 +281,8 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn new(dir: &str) -> Result<Arc<Self>> {
-        if dir.is_empty() || dir.starts_with("dtlv://") || dir.contains('\0') {
+        if dir.is_empty() || dir.starts_with("dtlv://") || dir.contains('\0')
+        {
             return Err(protocol("Expected a local database directory"));
         }
         Ok(Arc::new(Self {
@@ -299,7 +354,14 @@ struct Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let _ = self.runtime.request("close", [N::Long(self.id)]);
+        if let Err(error) = self.runtime.request("close", [N::Long(self.id)])
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Failed to close embedded store {}: {error}",
+                self.id
+            );
+        }
     }
 }
 
@@ -353,7 +415,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preflight_failures_do_not_poison_the_runtime() {
+        let missing = Runtime::get_or_load(|| None).err().unwrap();
+        assert!(missing.message.contains("DATALEVIN_GRAAL_LIBRARY"));
+        let path = std::env::current_exe().unwrap().join("not-an-image");
+        let invalid = Runtime::get_or_load(|| Some(path)).err().unwrap();
+        assert_ne!(invalid.message, missing.message);
+        assert_eq!(Runtime::get_or_load(|| None).err(), Some(missing));
+    }
+
+    #[test]
     fn version_must_match_the_engine_release() {
+        let constants =
+            include_str!("../../../../src/datalevin/constants.clj");
+        let (_, definition) = constants.split_once("(def version").unwrap();
+        let value = definition.split_once(')').unwrap().0;
+        assert!(value.trim_end().ends_with(&format!("\"{VERSION}\"")));
         check_version(N::Text(VERSION.into())).unwrap();
         assert!(check_version(N::Text("other".into())).is_err());
         assert!(check_version(N::Null).is_err());
@@ -361,15 +438,33 @@ mod tests {
 
     #[test]
     fn preserves_engine_errors_and_rejects_bad_envelopes() {
-        let kind = "query-source/unsupported";
-        let error = decode(N::Vector(vec![
-            N::Keyword("error".into()),
-            N::Keyword(kind.into()),
-            N::Text("Unsupported input".into()),
-        ]))
-        .unwrap_err();
-        assert_eq!(error.kind.keyword(), Some(kind.into()));
-        assert_eq!(error.message, "Unsupported input");
+        let decode_error = |kind: &str| {
+            decode(N::Vector(vec![
+                N::Keyword("error".into()),
+                N::Keyword(kind.into()),
+                N::Text("Engine message".into()),
+            ]))
+            .unwrap_err()
+        };
+        for kind in [
+            "query-source/unsupported",
+            "embedded/no-eval",
+            "embedded/unsupported",
+            "value/refused",
+            "udf/not-found",
+        ] {
+            let error = decode_error(kind);
+            assert!(matches!(
+                error.kind,
+                ErrorKind::UnsupportedFeature { .. }
+            ));
+            assert_eq!(error.kind.keyword(), Some(kind.into()));
+            assert_eq!(error.message, "Engine message");
+        }
+        assert_eq!(
+            decode_error("query/where").kind,
+            ErrorKind::Unknown("query/where".into())
+        );
         let truncated = N::Vector(vec![N::Keyword("ok".into())]);
         assert!(matches!(
             decode(truncated).unwrap_err().kind,

@@ -95,7 +95,7 @@ fn last_error() -> (u32, String, String) {
 
 #[test]
 fn abi_version_and_error_slot_basics() {
-    assert_eq!(datalevin_abi_version(), (1 << 16) | 1);
+    assert_eq!(datalevin_abi_version(), (1 << 16) | 2);
     let (code, kind, _) = last_error();
     assert_eq!(code, 0);
     assert_eq!(kind, "");
@@ -175,6 +175,55 @@ fn thaw_out(out: &DatalevinBytes) -> Value {
     datalevin::fast_thaw(bytes).expect("thaw output")
 }
 
+fn assert_report(report: Value) {
+    fn get<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
+        let Value::Map(entries) = map else {
+            panic!("{map:?}")
+        };
+        let key = Value::Keyword(key.into());
+        entries.iter().find(|(k, _)| k == &key).map(|(_, v)| v)
+    }
+    assert!(matches!(get(&report, "tx-data"), Some(Value::Vector(_))));
+    let tempids = get(&report, "tempids").unwrap();
+    assert_eq!(get(tempids, "max-eid"), None);
+    assert!(get(tempids, "db/current-tx").is_some());
+    let info = get(&report, "db-info").unwrap();
+    for key in ["max-eid", "max-tx", "last-modified", "schema-revision"] {
+        assert!(matches!(get(info, key), Some(Value::Long(_))), "{report:?}");
+    }
+    assert_eq!(get(info, "max-eid"), Some(&Value::Long(1)));
+    assert_eq!(get(info, "opts"), None);
+}
+
+fn assert_query_inputs(db: *mut datalevin_database, attr: &str, name: &str) {
+    let query = CString::new(format!(
+        "[:find ?n . :in $ ?e ?n :where [?e :{attr} ?n]]"
+    ))
+    .unwrap();
+    let mut out = DatalevinBytes {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    let mut run = |input: Value| {
+        let bytes = datalevin::fast_freeze(&input).unwrap();
+        unsafe {
+            datalevin_db_query_with_inputs(
+                db,
+                query.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut out,
+            )
+        }
+    };
+    let name = Value::String(name.into());
+    assert_eq!(run(name.clone()), DatalevinStatus::InvalidArgument);
+    let args = Value::Vector(vec![Value::Long(1), name.clone()]);
+    assert_eq!(run(args), DatalevinStatus::Ok, "{:?}", last_error());
+    assert_eq!(thaw_out(&out), name);
+    free_bytes(out.ptr, out.len);
+}
+
 #[test]
 #[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn remote_round_trip_through_c_abi() {
@@ -239,9 +288,9 @@ fn remote_round_trip_through_c_abi() {
         db_transact(db, tx_bytes.as_ptr(), tx_bytes.len(), &mut out),
         DatalevinStatus::Ok
     );
-    let report = thaw_out(&out);
-    assert!(matches!(report, Value::Map(_)), "{report:?}");
+    assert_report(thaw_out(&out));
     free_bytes(out.ptr, out.len);
+    assert_query_inputs(db, "user/name", "alice");
 
     let query = CString::new("[:find ?n :where [_ :user/name ?n]]").unwrap();
     let mut out = DatalevinBytes {
@@ -524,9 +573,18 @@ fn embedded_ffi_reopen() {
         ));
         if i == 0 {
             ok(db_transact(db, tx.as_ptr(), tx.len(), &mut out));
-            assert!(matches!(thaw_out(&out), Value::Map(_)));
+            assert_report(thaw_out(&out));
             free_bytes(out.ptr, out.len);
+            assert_query_inputs(db, "name", "Mira");
         }
+        let unsupported = c"[:find ?n :where [1 :name ?n] [(missing-fn ?n)]]";
+        assert_eq!(
+            db_query(db, unsupported.as_ptr(), &mut out),
+            DatalevinStatus::Unsupported,
+            "{:?}",
+            last_error()
+        );
+        assert_eq!(last_error().1, "embedded/no-eval");
         let bad = c"[:find ?missing :where [1 :name ?n]]";
         assert_eq!(
             db_query(db, bad.as_ptr(), &mut out),
@@ -589,6 +647,15 @@ fn embedded_facade_threads() {
             });
         }
     });
+    // Exercise the image's compression path for giant datoms.
+    let large = Value::String("z".repeat(1 << 20));
+    let tx = Value::Vector(vec![Value::Map(vec![
+        (Value::Keyword("db/id".into()), Value::Long(2)),
+        (Value::Keyword("name".into()), large.clone()),
+    ])]);
+    db.transact_ack(&tx).unwrap();
+    let result = db.query("[:find ?n . :where [2 :name ?n]]").unwrap();
+    assert!(result == large, "giant datom round trip failed");
     let other = conn.database("other").unwrap();
     assert_eq!(other.entity(1).unwrap(), Value::Nil);
     drop(other);

@@ -1,0 +1,54 @@
+name: Embedded Datalog
+
+on:
+  pull_request:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  embedded:
+    name: Embedded Datalog (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+            && '["ubuntu-24.04"]'
+            || '["ubuntu-24.04","ubuntu-24.04-arm","macos-14","windows-2022"]')
+          }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: graalvm
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          cli: latest
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Build the embedded engine
+        run: clojure -T:build native-library :quick true
+      - name: Exercise the embedded Rust and C APIs
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) image=libdatalevin.so ;;
+            macOS) image=libdatalevin.dylib ;;
+            Windows) image=libdatalevin.dll ;;
+          esac
+          dir="$GITHUB_WORKSPACE/target/native-library"
+          export DATALEVIN_GRAAL_LIBRARY="$dir/$image"
+          cargo test --locked --manifest-path src/rust/Cargo.toml \
+            -p datalevin-ffi --features graal --test ffi embedded \
+            -- --include-ignored
+      - name: Check the same C API contract against a JVM server
+        if: matrix.os == 'ubuntu-24.04'
+        run: clojure -M:test script/test_remote_ffi.clj

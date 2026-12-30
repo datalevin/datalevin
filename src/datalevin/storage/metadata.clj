@@ -20,6 +20,12 @@
   ^long [lmdb]
   (long (or (i/get-value lmdb c/meta :schema-revision :attr :long) 0)))
 
+(defn store-counters [store max-eid max-tx]
+  {:max-eid max-eid
+   :max-tx max-tx
+   :last-modified (i/last-modified store)
+   :schema-revision (schema-revision (access/store-lmdb store))})
+
 (defn schema-revision-tx
   "Advance the schema token in the caller's serialized metadata transaction."
   [lmdb]

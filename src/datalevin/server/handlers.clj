@@ -404,6 +404,7 @@
    :range-some (with-function-arg (kv-handler i/range-some))
    :range-filter-count (with-function-arg (kv-handler i/range-filter-count))
    :visit (with-function-arg (kv-handler i/visit))
+   :list-dbi? (kv-handler i/list-dbi?)
    :visit-list (with-function-arg (kv-handler i/visit-list))
    :list-range-filter
    (with-function-arg (kv-handler i/list-range-filter :copy? true))

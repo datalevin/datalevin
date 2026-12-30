@@ -1440,6 +1440,7 @@
     (.visit-list-range db list-name visitor k-range k-type v-range v-type true))
 
   (defremote-forward (cl/normal-request client)
+    (list-dbi? [_ dbi-name])
     (get-list [_ dbi-name k kt vt] :chatty true)
     (visit-list [_ dbi-name visitor k kt vt raw-pred?] :serialize visitor)
     (list-count [_ dbi-name k kt] :chatty true)

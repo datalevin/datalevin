@@ -12,14 +12,16 @@
   (:require
    [clojure.string :as s]
    [datalevin.ha.control.state :as state]
+   [datalevin.ha.util :as hu]
    [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
-   [com.alipay.sofa.jraft Node NodeManager RaftGroupService Status]
+   [com.alipay.sofa.jraft JRaftUtils Node NodeManager RaftGroupService Status]
    [com.alipay.sofa.jraft.conf Configuration]
    [com.alipay.sofa.jraft.entity PeerId]
    [com.alipay.sofa.jraft.error RaftError]
-   [com.alipay.sofa.jraft.rpc RpcClient RpcServer]
+   [com.alipay.sofa.jraft.option NodeOptions]
+   [com.alipay.sofa.jraft.rpc RaftRpcServerFactory RpcClient RpcServer]
    [java.io File]
    [java.util.concurrent TimeUnit]))
 
@@ -232,7 +234,27 @@
     {:node node
      :rpc-client rpc-client}))
 
-(defn shutdown-raft-service!
+(defn- stop-rpc-pools! [{:keys [raft-pool cli-pool]}]
+  (hu/shutdown-ha-executor! raft-pool "Raft RPC executor" {})
+  (hu/shutdown-ha-executor! cli-pool "CLI RPC executor" {}))
+
+(defn new-raft-service
+  "Retain the per-node executors that JRaft leaves running on shutdown."
+  [group-id ^PeerId peer ^NodeOptions opts]
+  (let [raft-size (.getRaftRpcThreadPoolSize opts)
+        cli-size  (.getCliRpcThreadPoolSize opts)
+        raft-pool (JRaftUtils/createExecutor "RAFT-RPC-executor-" raft-size)
+        cli-pool  (JRaftUtils/createExecutor "CLI-RPC-executor-" cli-size)
+        pools     {:raft-pool raft-pool :cli-pool cli-pool}]
+    (try
+      (let [server (RaftRpcServerFactory/createRaftRpcServer
+                     (.getEndpoint peer) raft-pool cli-pool)]
+        (assoc pools :service (RaftGroupService. group-id peer opts server)))
+      (catch Throwable e
+        (stop-rpc-pools! pools)
+        (throw e)))))
+
+(defn- stop-raft-node!
   [^RaftGroupService service]
   (if (.isStarted service)
     (try
@@ -261,6 +283,13 @@
     (.join service)
     (catch Exception e
       (log/warn e "Failed to join HA control raft service"))))
+
+(defn shutdown-raft-service!
+  "Stop the RPC listener and node before releasing their executors."
+  [runtime]
+  (try
+    (stop-raft-node! (:service runtime))
+    (finally (stop-rpc-pools! runtime))))
 
 (defn- preferred-leader-peer
   [{:keys [voters fsm-state election-timeout-ms clock-skew-budget-ms]} now-ms]

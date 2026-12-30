@@ -497,9 +497,11 @@
                                        (.setSnapshotUri snapshot-dir)
                                        (.setSnapshotIntervalSecs
                                          (int default-snapshot-interval-secs)))
-                  service            (RaftGroupService.
+                  runtime            (raft/new-raft-service
                                        group-id local-peer opts)
-                  _                  (vreset! group-service-box service)
+                  _                  (vreset! group-service-box runtime)
+                  ^RaftGroupService service
+                  (:service runtime)
                   node               (PrivateRaftTimerFactory/start service)
                   client             (.createRpcClient
                                        (RpcFactoryHelper/rpcFactory))
@@ -517,7 +519,7 @@
               (.registerProcessor
                 (.getRpcServer service)
                 (forward-request-processor this))
-              (vreset! group-service-v service)
+              (vreset! group-service-v runtime)
               (vreset! node-v node)
               (vreset! rpc-client-v client)
               (vreset! running-v true)
@@ -532,8 +534,8 @@
                   (catch Exception shutdown-e
                     (log/warn shutdown-e
                               "Failed to stop HA control rpc client"))))
-              (when-let [^RaftGroupService service @group-service-box]
-                (raft/shutdown-raft-service! service))
+              (when-let [runtime @group-service-box]
+                (raft/shutdown-raft-service! runtime))
               (vreset! group-service-v nil)
               (vreset! node-v nil)
               (vreset! rpc-client-v nil)
@@ -550,8 +552,8 @@
             (.shutdown client)
             (catch Exception e
               (log/warn e "Failed to stop HA control rpc client"))))
-        (when-let [^RaftGroupService service @group-service-v]
-          (raft/shutdown-raft-service! service))
+        (when-let [runtime @group-service-v]
+          (raft/shutdown-raft-service! runtime))
         (vreset! group-service-v nil)
         (vreset! node-v nil)
         (vreset! rpc-client-v nil)))

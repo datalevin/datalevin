@@ -80,6 +80,12 @@ datalevin_status datalevin_last_error_client_op_id(uint8_t *out);
 datalevin_status datalevin_db_query(
     datalevin_database *db, const char *query, datalevin_bytes *out_result);
 
+/* ABI 1.2. Inputs are a headerless Nippy vector after the database
+ * in :in order. NULL with length zero means no additional inputs. */
+datalevin_status datalevin_db_query_with_inputs(
+    datalevin_database *db, const char *query,
+    const uint8_t *inputs, size_t inputs_len, datalevin_bytes *out_result);
+
 /* ABI 1.1. The pattern and owned result use headerless Nippy. */
 datalevin_status datalevin_db_pull(
     datalevin_database *db, const uint8_t *pattern, size_t len,

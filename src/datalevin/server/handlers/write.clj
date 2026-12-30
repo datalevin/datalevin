@@ -238,11 +238,6 @@
                 kvtx/*after-txlog-append-fn* nil]
         (kv/write-group store kind ha-guarded?)))))
 
-(defn store-counters [^Store store max-eid max-tx]
-  {:max-eid max-eid
-   :max-tx max-tx
-   :last-modified (i/last-modified store)
-   :schema-revision (metadata/schema-revision (.-lmdb store))})
-
 (defn store-db-info [^Store store max-eid max-tx]
-  (assoc (store-counters store max-eid max-tx) :opts (i/opts store)))
+  (assoc (metadata/store-counters store max-eid max-tx)
+         :opts (i/opts store)))

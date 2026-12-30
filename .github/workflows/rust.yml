@@ -1,0 +1,78 @@
+name: Rust
+
+on:
+  push:
+    paths:
+      - "src/rust/**"
+      - "resources/datalevin/nippy/**"
+      - "resources/datalevin/edn/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "src/rust/**"
+      - "resources/datalevin/nippy/**"
+      - "resources/datalevin/edn/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14, windows-2022]
+        toolchain: [stable]
+        include:
+          # The workspace rust-version floor (vendored roaring) also
+          # builds on one platform.
+          - os: ubuntu-24.04
+            toolchain: "1.90.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Test the Rust workspace
+        # --workspace is required: the manifest root is also the
+        # datalevin-codec package, so a bare `cargo test` there
+        # would select only the codec and miss datalevin-client,
+        # datalevin, and datalevin-test-adapter entirely.
+        run: >
+          cargo test --locked --workspace
+          --manifest-path src/rust/Cargo.toml
+      - name: Check the facade without the client
+        # The workspace build always enables the default features.
+        run: >
+          cargo check --locked -p datalevin --no-default-features
+          --manifest-path src/rust/Cargo.toml
+      - name: Check embedded support without a server client
+        run: >
+          cargo test --locked -p datalevin --lib --no-default-features
+          --features graal --manifest-path src/rust/Cargo.toml
+      - name: Folded Roaring drift check
+        if: matrix.toolchain == 'stable' && matrix.os == 'ubuntu-24.04'
+        run: bash src/rust/src/roaring/check-fold.sh
+      # datalevin-client / datalevin publish dry-runs join CI after
+      # their first publishes, in dependency order (their workspace
+      # path deps carry versions and resolve from crates.io).
+      - name: Publish dry run for datalevin-codec
+        if: matrix.toolchain == 'stable' && matrix.os == 'ubuntu-24.04'
+        run: >
+          cargo publish --dry-run
+          --manifest-path src/rust/Cargo.toml -p datalevin-codec
+      - name: Extracted-package build for datalevin-codec
+        if: matrix.toolchain == 'stable' && matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo package --manifest-path src/rust/Cargo.toml -p datalevin-codec
+          crate=$(ls src/rust/target/package/datalevin-codec-*.crate | head -1)
+          dir=$(basename "$crate" .crate)
+          mkdir -p "$RUNNER_TEMP/extracted"
+          tar -xzf "$crate" -C "$RUNNER_TEMP/extracted"
+          # --lib and --doc cannot be combined in one cargo invocation.
+          cargo test --manifest-path "$RUNNER_TEMP/extracted/$dir/Cargo.toml" --lib
+          cargo test --manifest-path "$RUNNER_TEMP/extracted/$dir/Cargo.toml" --doc
