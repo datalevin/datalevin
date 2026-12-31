@@ -30,6 +30,9 @@ pub use datalevin_codec::value::{ValueError, fast_freeze, fast_thaw};
 mod correct;
 #[cfg(feature = "graal")]
 mod graal;
+#[cfg(feature = "graal")]
+#[doc(hidden)]
+pub use graal::host::{EmbeddedService, HostFn};
 #[cfg(feature = "client")]
 mod kv_range;
 #[cfg(feature = "client")]
@@ -214,6 +217,8 @@ pub(crate) fn to_nippy(value: &Value) -> Result<NippyValue> {
 /// DBI with `open_dbi` before `get`/`put`.
 #[derive(Clone, Debug)]
 pub struct KvDatabase {
+    #[cfg(feature = "graal")]
+    local: Option<std::sync::Arc<graal::Database>>,
     conn: Connection,
     pub name: String,
     #[cfg(feature = "client")]
@@ -230,6 +235,98 @@ fn check_dbi_name(dbi: &str) -> Result<()> {
     Ok(())
 }
 
+/// The remote protocol stores a type definition as a serialized value.
+/// Only allow operations with the same public argument and result shapes.
+#[cfg(feature = "client")]
+fn binding_request(
+    client: &datalevin_client::Client,
+    db: &str,
+    target: &str,
+    op: &str,
+    args: &[Value],
+    writing: bool,
+) -> Result<Value> {
+    let (command, args) = match (target, op, args) {
+        (_, "register-type", [name, definition]) => {
+            let definition = datalevin_codec::nippy::fast_freeze(&to_nippy(definition)?)
+                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+            let command = if target == "db" { "datalog-register-type" } else { op };
+            (command, vec![to_nippy(name)?, NippyValue::Bytes(definition)])
+        }
+        ("db", "update-schema", [patch, remove, rename]) => (
+            "set-schema",
+            vec![to_nippy(patch)?, to_nippy(remove)?, to_nippy(rename)?],
+        ),
+        ("kv", "get-range" | "get-first" | "get-first-n" | "get-list",
+         [Value::String(name), ..]) => {
+            check_dbi_name(name)?;
+            (op, args.iter().map(to_nippy).collect::<Result<Vec<_>>>()?)
+        }
+        _ => return Err(Error::unsupported_feature(format!("remote {op}"))),
+    };
+    let request = client_request(command, db, Some(NippyValue::Vector(args)));
+    client.call(&request.writing(writing)).map_err(Error::from)
+}
+
+// Host bindings need owned transaction views across asynchronous calls.
+// The image serializes each view's operations on the writer thread.
+macro_rules! embedded_handle {
+    ($class:ty, $target:literal, $begin:literal) => {
+        impl $class {
+            #[doc(hidden)]
+            pub fn is_embedded(&self) -> bool {
+                #[cfg(feature = "graal")]
+                if self.local.is_some() { return true; }
+                false
+            }
+
+            #[doc(hidden)]
+            pub fn binding_operation(&self, op: &str, args: &[Value]) -> Result<Value> {
+                #[cfg(feature = "graal")]
+                if let Some(db) = &self.local {
+                    return db.operation($target, op, &args.iter().collect::<Vec<_>>());
+                }
+                #[cfg(feature = "client")]
+                {
+                    binding_request(self.conn.client()?, &self.name, $target, op, args, false)
+                }
+                #[cfg(not(feature = "client"))]
+                {
+                    let _ = args;
+                    Err(Error::unsupported_feature(op))
+                }
+            }
+
+            #[doc(hidden)]
+            pub fn begin_embedded(&self) -> Result<Self> {
+                #[cfg(feature = "graal")]
+                if let Some(db) = &self.local {
+                    return Ok(Self {
+                        local: Some(db.begin($begin)?),
+                        ..self.clone()
+                    });
+                }
+                Err(Error::unsupported_feature("expected an embedded store"))
+            }
+
+            #[doc(hidden)]
+            pub fn finish_embedded(&self, commit: bool) -> Result<()> {
+                #[cfg(feature = "graal")]
+                if let Some(db) = &self.local {
+                    db.call("finish", [NippyValue::Bool(commit)])?;
+                    db.close();
+                    return Ok(());
+                }
+                let _ = commit;
+                Err(Error::unsupported_feature("expected an embedded transaction"))
+            }
+        }
+    };
+}
+
+embedded_handle!(KvDatabase, "kv", "begin-kv");
+embedded_handle!(Database, "db", "begin");
+
 impl KvDatabase {
     pub fn name(&self) -> &str {
         &self.name
@@ -239,6 +336,10 @@ impl KvDatabase {
     /// Must be called before `get`/`put` on that DBI.
     pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
         check_dbi_name(dbi)?;
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return db.kv("open-dbi", &[&Value::String(dbi.into()), opts.unwrap_or(&Value::Nil)]);
+        }
         #[cfg(feature = "client")]
         {
             let opts = match opts {
@@ -266,6 +367,10 @@ impl KvDatabase {
     /// Names of the DBIs in this store.
     #[cfg(feature = "client")]
     pub fn list_dbis(&self) -> Result<Vec<String>> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return dbi_names(db.kv("list-dbis", &[])?);
+        }
         kv_list_dbis(self.conn.client()?, &self.name, false)
     }
 
@@ -284,6 +389,10 @@ impl KvDatabase {
     #[cfg(feature = "client")]
     fn dbi_command(&self, op: &str, dbi: &str) -> Result<()> {
         check_dbi_name(dbi)?;
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return db.kv(op, &[&Value::String(dbi.into())]).map(|_| ());
+        }
         let args = NippyValue::Vector(vec![NippyValue::Text(dbi.to_string())]);
         let req = client_request(op, &self.name, Some(args));
         self.conn.client()?.call(&req).map_err(Error::from)?;
@@ -314,6 +423,13 @@ impl KvDatabase {
         ignore_key: bool,
     ) -> Result<Option<Value>> {
         check_dbi_name(dbi)?;
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let value = db.kv("get-value", &[
+                &Value::String(dbi.into()), key, k_type, v_type, &Value::Bool(ignore_key),
+            ])?;
+            return Ok((value != Value::Nil).then_some(value));
+        }
         #[cfg(feature = "client")]
         {
             let client = self.conn.client()?;
@@ -359,6 +475,13 @@ impl KvDatabase {
         if let Some(dbi) = dbi {
             check_dbi_name(dbi)?;
         }
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return match dbi {
+                Some(name) => db.kv("transact-kv", &[&Value::String(name.into()), txs, k_type, v_type]),
+                None => db.kv("transact-kv", &[txs]),
+            };
+        }
         #[cfg(feature = "client")]
         {
             kv_transact(
@@ -384,6 +507,11 @@ impl KvDatabase {
         #[cfg(feature = "client")]
         {
             if !self.owned {
+                return Ok(Value::Nil);
+            }
+            #[cfg(feature = "graal")]
+            if let Some(db) = &self.local {
+                db.close();
                 return Ok(Value::Nil);
             }
             let req = client_request("close-kv", &self.name, None);
@@ -545,6 +673,12 @@ pub struct KvTransactionView<'a> {
 
 #[cfg(feature = "client")]
 impl KvTransactionView<'_> {
+    #[doc(hidden)]
+    #[cfg(feature = "client")]
+    pub fn binding_operation(&self, op: &str, args: &[Value]) -> Result<Value> {
+        binding_request(&self.client, self.db, "kv", op, args, true)
+    }
+
     /// Read a key through the transaction's client.
     pub fn get_value(
         &self,
@@ -594,7 +728,12 @@ fn kv_list_dbis(
     writing: bool,
 ) -> Result<Vec<String>> {
     let req = client_request("list-dbis", db, None).writing(writing);
-    let names = match client.call(&req).map_err(Error::from)? {
+    dbi_names(client.call(&req)?)
+}
+
+#[cfg(feature = "client")]
+fn dbi_names(result: Value) -> Result<Vec<String>> {
+    let names = match result {
         Value::Nil => Vec::new(),
         Value::Vector(names) | Value::List(names) | Value::Set(names) => names,
         other => {
@@ -673,6 +812,23 @@ fn kv_transact(
     client.call(&req).map_err(Error::from)
 }
 
+fn entity_value(
+    entity: &Value,
+    pull: impl FnOnce(&Value, &Value) -> Result<Value>,
+) -> Result<Value> {
+    let pattern = Value::Vector(vec![Value::Symbol("*".into())]);
+    let pulled = pull(&pattern, entity)?;
+    Ok(match &pulled {
+        Value::Map(entries)
+            if entries.len() == 1
+                && entries[0].0 == Value::Keyword(Keyword::from("db/id")) =>
+        {
+            Value::Nil
+        }
+        _ => pulled,
+    })
+}
+
 /// A named Datalog database on one connection.
 #[derive(Clone, Debug)]
 pub struct Database {
@@ -683,6 +839,62 @@ pub struct Database {
 }
 
 impl Database {
+    /// A read-only database borrowed for the duration of a host callback.
+    #[doc(hidden)]
+    #[cfg(feature = "graal")]
+    pub fn callback_view(token: i64) -> Result<(Connection, Self)> {
+        if token >= 0 {
+            return Err(Error::unsupported_feature("invalid callback view"));
+        }
+        let conn = Connection::open_embedded(".")?;
+        let session = conn.inner.local.as_ref().ok_or_else(|| {
+            Error::unsupported_feature("missing embedded session")
+        })?;
+        let db = Self {
+            local: Some(session.borrow_view(token)?),
+            conn: conn.clone(),
+            name: ".".into(),
+        };
+        Ok((conn, db))
+    }
+
+    /// Execute a binding query, keeping all local sources alive for the call.
+    #[doc(hidden)]
+    #[cfg(feature = "client")]
+    pub fn binding_query(
+        &self,
+        query: &str,
+        inputs: &[Value],
+        sources: &[(usize, Database)],
+        explain: Option<&Value>,
+    ) -> Result<Value> {
+        if sources.is_empty() {
+            return match explain {
+                Some(opts) => self.explain_with_inputs(query, opts, inputs),
+                None => self.query_with_inputs(query, inputs),
+            };
+        }
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let form = query_form(query)?;
+            let result = db.query_sources(form, inputs, sources, explain)?;
+            let data = if explain.is_some() { records_as_maps(result) } else { result };
+            return Ok(Value::try_from(data)?);
+        }
+        Err(Error::unsupported_feature("multiple sources require local databases"))
+    }
+
+    /// A read-only local view and the corresponding uncommitted report.
+    pub fn simulate(&self, data: &Value) -> Result<(Self, Value)> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let (view, report) = db.simulate(data)?;
+            return Ok((Self { local: Some(view), ..self.clone() }, report));
+        }
+        let _ = data;
+        Err(Error::unsupported_feature("simulation requires an embedded store"))
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -690,9 +902,10 @@ impl Database {
     /// Access application DBIs through this Datalog database's session.
     #[cfg(feature = "client")]
     pub fn datalog_kv(&self) -> Result<KvDatabase> {
-        self.conn.client()?;
         self.conn.check_open()?;
         Ok(KvDatabase {
+            #[cfg(feature = "graal")]
+            local: self.local.clone(),
             conn: self.conn.clone(),
             name: self.name.clone(),
             owned: false,
@@ -701,6 +914,10 @@ impl Database {
 
     /// Open-time info (`:db-info`): schema, counts, last-modified.
     pub fn info(&self) -> Result<Value> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return Ok(Value::try_from(db.call("db-info", [])?)?);
+        }
         #[cfg(feature = "client")]
         {
             self.conn
@@ -720,17 +937,12 @@ impl Database {
     /// nonexistent entity — a map with only `:db/id` and no
     /// attributes — which is normalized to `Value::Nil` here.)
     pub fn entity(&self, entity: i64) -> Result<Value> {
-        let pattern = Value::Vector(vec![Value::Symbol("*".into())]);
-        let pulled = self.pull(&pattern, entity)?;
-        Ok(match &pulled {
-            Value::Map(entries)
-                if entries.len() == 1
-                    && entries[0].0 == Value::Keyword(Keyword::from("db/id")) =>
-            {
-                Value::Nil
-            }
-            _ => pulled,
-        })
+        self.entity_value(&Value::Long(entity))
+    }
+
+    /// Read an entity by id or lookup ref, normalizing an absent entity.
+    pub fn entity_value(&self, entity: &Value) -> Result<Value> {
+        entity_value(entity, |pattern, eid| self.pull_value(pattern, eid))
     }
 
     /// Datoms for one entity (`:e-datoms`).
@@ -886,7 +1098,24 @@ impl Database {
     /// integer tags (see `query_wire`). Records are already maps.
     #[cfg(feature = "client")]
     pub fn explain_wire(&self, query: &str, opts: &Value) -> Result<NippyValue> {
-        let NippyValue::Vector(mut args) = query_wire_args(query, &[])? else {
+        self.explain_inputs_wire(query, opts, &[])
+    }
+
+    /// Explain a query with additional :in values after the database.
+    #[cfg(feature = "client")]
+    pub fn explain_with_inputs(&self, query: &str, opts: &Value, inputs: &[Value]) -> Result<Value> {
+        Ok(Value::try_from(self.explain_inputs_wire(query, opts, inputs)?)?)
+    }
+
+    #[cfg(feature = "client")]
+    fn explain_inputs_wire(&self, query: &str, opts: &Value, inputs: &[Value]) -> Result<NippyValue> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            let values = inputs.iter().map(to_nippy).collect::<Result<Vec<_>>>()?;
+            let args = [query_form(query)?, NippyValue::Vector(values), to_nippy(opts)?];
+            return db.call("explain", args).map(records_as_maps);
+        }
+        let NippyValue::Vector(mut args) = query_wire_args(query, inputs)? else {
             unreachable!("query arguments are a vector");
         };
         args.insert(0, to_nippy(opts)?);
@@ -955,6 +1184,10 @@ impl Database {
     /// The load carries no operation id: if its reply is lost, the
     /// result is `WriteIndeterminate`, and loading again may load twice.
     pub fn load_datoms(&self, datoms: &[Datom]) -> Result<()> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return db.call("fill-db", [graal::encode_datoms(datoms)?]).map(|_| ());
+        }
         #[cfg(feature = "client")]
         {
             load_datoms(&self.name, self.conn.client()?, datoms, false)
@@ -1053,6 +1286,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    #[doc(hidden)]
+    #[cfg(feature = "client")]
+    pub fn binding_operation(&self, op: &str, args: &[Value]) -> Result<Value> {
+        binding_request(&self.client, &self.db.name, "db", op, args, true)
+    }
+
     /// Borrow the application DBIs using the Datalog transaction's client.
     #[cfg(feature = "client")]
     pub fn datalog_kv(&self) -> KvTransactionView<'_> {
@@ -1120,6 +1359,11 @@ impl Transaction {
                 "Unexpected query response",
             )),
         }
+    }
+
+    /// Read an entity by id or lookup ref, normalizing an absent entity.
+    pub fn entity_value(&self, entity: &Value) -> Result<Value> {
+        entity_value(entity, |pattern, eid| self.pull_value(pattern, eid))
     }
 
     /// Pull one entity through the open transaction.
@@ -1621,11 +1865,16 @@ impl Connection {
     /// directory itself with `database(".")`, or a named child with
     /// `database(name)`. The first open loads DATALEVIN_GRAAL_LIBRARY.
     pub fn open_embedded(dir: &str) -> Result<Self> {
+        Self::open_embedded_with_library(dir, None)
+    }
+
+    /// Use a packaged engine if DATALEVIN_GRAAL_LIBRARY is unset.
+    pub fn open_embedded_with_library(dir: &str, bundled: Option<&str>) -> Result<Self> {
         #[cfg(feature = "graal")]
         {
             Ok(Self {
                 inner: std::sync::Arc::new(ConnectionInner {
-                    local: Some(graal::Session::new(dir)?),
+                    local: Some(graal::Session::new(dir, bundled)?),
                     addr: dir.to_owned(),
                     #[cfg(feature = "client")]
                     client: None,
@@ -1640,7 +1889,7 @@ impl Connection {
         }
         #[cfg(not(feature = "graal"))]
         {
-            let _ = dir;
+            let _ = (dir, bundled);
             Err(Error::unsupported_feature(
                 "embedded Datalog requires the graal feature",
             ))
@@ -1723,6 +1972,33 @@ impl Connection {
         self.database_with_schema(name, None, None)
     }
 
+    /// Initialize a database from trusted datoms in a single transaction.
+    #[cfg(feature = "client")]
+    pub fn database_from_datoms(
+        &self,
+        name: &str,
+        datoms: &[Datom],
+        schema: Option<&Value>,
+        opts: Option<&Value>,
+    ) -> Result<Database> {
+        #[cfg(feature = "graal")]
+        if let Some(session) = &self.inner.local {
+            return Ok(Database {
+                local: Some(session.open("init", name, Some(datoms), schema, opts)?),
+                conn: self.clone(),
+                name: name.to_owned(),
+            });
+        }
+        let db = self.database_with_schema(name, schema, opts)?;
+        let tx = db.open_transaction()?;
+        if let Err(error) = tx.load_datoms(datoms) {
+            let _ = tx.abort();
+            return Err(error);
+        }
+        tx.commit()?;
+        Ok(db)
+    }
+
     /// Open a Datalog database with a schema (public-model
     /// map) and optional extra open opts.
     pub fn database_with_schema(
@@ -1734,7 +2010,7 @@ impl Connection {
         #[cfg(feature = "graal")]
         if let Some(session) = &self.inner.local {
             return Ok(Database {
-                local: Some(session.open(name, schema, opts)?),
+                local: Some(session.open("open", name, None, schema, opts)?),
                 conn: self.clone(),
                 name: name.to_owned(),
             });
@@ -1784,6 +2060,16 @@ impl Connection {
     /// Open a remote KV store (`:open-kv` with `:db-name` and
     /// optional opts as a public-model map).
     pub fn kv_database(&self, name: &str, opts: Option<&Value>) -> Result<KvDatabase> {
+        #[cfg(feature = "graal")]
+        if let Some(session) = &self.inner.local {
+            return Ok(KvDatabase {
+                local: Some(session.open("open-kv", name, None, None, opts)?),
+                conn: self.clone(),
+                name: name.to_owned(),
+                #[cfg(feature = "client")]
+                owned: true,
+            });
+        }
         #[cfg(feature = "client")]
         {
             let mut req = datalevin_client::Request::new("open-kv")
@@ -1795,6 +2081,8 @@ impl Connection {
                 datalevin_client::Response::Complete(_) => {
                     self.prepare_transaction_client()?;
                     Ok(KvDatabase {
+                        #[cfg(feature = "graal")]
+                        local: None,
                         conn: self.clone(),
                         name: name.to_string(),
                         owned: true,

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Build a host binding against the matching shared image."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parent.parent
+RUST = ROOT / "src/rust"
+JS = ROOT / "bindings/javascript"
+SUFFIX = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
+PREFIX = "" if sys.platform == "win32" else "lib"
+IMAGE = f"libdatalevin.{SUFFIX}"
+
+
+def node_destination():
+    package = json.loads((JS / "package.json").read_text())
+    arch = subprocess.check_output(
+        ["node", "-p", "process.arch"], text=True,
+    ).strip()
+    name = f"datalevin-node-{sys.platform}-{arch}"
+    if package["optionalDependencies"].get(name) != package["version"]:
+        raise SystemExit(f"Missing or stale platform dependency {name}")
+    dest = JS / "native" / name
+    dest.mkdir(parents=True, exist_ok=True)
+    metadata = {key: package[key] for key in (
+        "version", "license", "repository", "engines",
+    )}
+    metadata.update(name=name, os=[sys.platform], cpu=[arch],
+                    main="_rust.node", files=["_rust.node", IMAGE, "LICENSE"])
+    (dest / "package.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    shutil.copy2(JS / "LICENSE", dest)
+    return dest / "_rust.node"
+
+
+def install(source, dest):
+    # Replacing a mapped Mach-O file in place invalidates its signed pages.
+    with TemporaryDirectory(dir=dest.parent) as staging:
+        binary = Path(staging) / dest.name
+        shutil.copy2(source, binary)
+        os.replace(binary, dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binding", choices=["python", "node"])
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+    image = Path(os.environ.get(
+        "DATALEVIN_GRAAL_LIBRARY", ROOT / "target/native-library" / IMAGE,
+    )).resolve()
+    if not image.is_file():
+        if "DATALEVIN_GRAAL_LIBRARY" in os.environ:
+            raise SystemExit(f"Missing native image at {image}")
+        subprocess.run(["clojure", "-T:build", "native-library"],
+                       cwd=ROOT, check=True)
+    if args.binding == "node":
+        lib = "datalevin_node"
+        dest = args.output or node_destination()
+    else:
+        lib = "_rust"
+        suffix = ".pyd" if os.name == "nt" else ".abi3.so"
+        dest = args.output or ROOT / "bindings/python/src/datalevin" / (lib + suffix)
+    mode = "debug" if args.debug else "release"
+    target = RUST / "target"
+    command = ["cargo", "build", "--locked", "--target-dir", str(target),
+               "-p", f"datalevin-{args.binding}", "--features", "graal"]
+    if not args.debug:
+        command.append("--release")
+    # Bundle the codec instead of requiring the build host's liblzma.
+    env = dict(os.environ, LZMA_API_STATIC="1")
+    if args.binding == "python":
+        # Resolve stable ABI symbols in the interpreter loading the wheel.
+        env.update(PYO3_PYTHON=sys.executable, PYO3_BUILD_EXTENSION_MODULE="1")
+    subprocess.run(command, cwd=RUST, check=True, env=env)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    install(target / mode / f"{PREFIX}{lib}.{SUFFIX}", dest)
+    if image != dest.resolve().with_name(IMAGE):
+        install(image, dest.with_name(IMAGE))
+
+
+if __name__ == "__main__":
+    main()

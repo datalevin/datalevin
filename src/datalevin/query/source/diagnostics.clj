@@ -12,6 +12,7 @@
   diagnostic storage belongs to the invocation, including across rule rounds."
   (:require
    [datalevin.query.source :as source]
+   [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
@@ -75,7 +76,7 @@
 
 (defn- with-definitions
   [descriptions entries]
-  (let [descriptors (into {} (map (juxt :symbol :descriptor)) entries)]
+  (let [descriptors (contract/descriptors entries)]
     (mapv (fn [{:keys [source] :as description}]
             (let [descriptor (descriptors source)]
               (assoc description

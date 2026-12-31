@@ -38,7 +38,6 @@ benchmarks/openrulebench/data/downloaded/
 pom.xml
 pom.xml.asc
 *.jar
-!bindings/python/src/datalevin/jars/.gitkeep
 *.class
 */*/.lein-*
 */.lein-*
@@ -115,3 +114,7 @@ bindings/python/**/__pycache__/
 bindings/python/**/*.py[cod]
 /doc/access-planning.md
 /doc/cidr2027.md
+
+bindings/javascript/native/
+bindings/javascript/src/*.node
+bindings/python/src/datalevin/libdatalevin.*

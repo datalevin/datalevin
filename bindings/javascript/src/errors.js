@@ -11,12 +11,3 @@ export class DatalevinError extends Error {
 }
 
 export class DatalevinConfigurationError extends DatalevinError {}
-
-export class DatalevinJvmError extends DatalevinError {}
-
-export class DatalevinJavaError extends DatalevinError {
-  constructor(message, { javaClass = null, typeName = null, data = null, cause = null } = {}) {
-    super(message, { typeName, data, cause });
-    this.javaClass = javaClass;
-  }
-}

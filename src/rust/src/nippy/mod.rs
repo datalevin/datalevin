@@ -190,6 +190,8 @@ pub enum Value {
     },
     /// Nippy's EDN fallback, preserved without invoking registered data readers.
     Reader(String),
+    /// Receiver-owned decoding of a host type and its serialized payload.
+    Native(Box<Value>),
     Datom {
         entity: i64,
         attribute: Box<Value>,
@@ -334,6 +336,7 @@ impl SharedDictionary {
 }
 
 // Values of taoensso.nippy.impl/coerce-custom-type-id, verified by JVM fixtures.
+pub(crate) const NATIVE: i16 = -16879;
 pub(crate) const DATOM: i16 = -27026;
 pub(crate) const ENTITY: i16 = 6354;
 pub(crate) const INTER_FN: i16 = -10700;

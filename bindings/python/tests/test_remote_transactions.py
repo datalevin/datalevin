@@ -1,7 +1,6 @@
 import pytest
 
 from datalevin import connect, open_kv, prepare_query, with_transaction
-from datalevin._rust_backend import selected
 
 
 OPTIONS = {":client-opts": {":pool-size": 1, ":time-out": 5000}}
@@ -45,10 +44,9 @@ def test_remote_datalog_transaction_shares_its_writer_with_kv(live_server):
         assert observer.query(NAME_QUERY) == "after"
         with observer.datalog_kv() as kv:
             assert kv.get_value("app", "key") == "staged"
-        if selected():
-            for read, value in prepared:
-                with pytest.raises(RuntimeError, match="Transaction is closed"):
-                    read(value)
+        for read, value in prepared:
+            with pytest.raises(RuntimeError, match="Transaction is closed"):
+                read(value)
 
         def rollback(tx):
             tx.transact([[":db/add", 1, ":name", "aborted"]])
@@ -89,9 +87,8 @@ def test_remote_kv_transaction_commits_or_rolls_back(live_server):
 
         def fail(tx):
             tx.transact([[":put", "items", "b", "aborted"]])
-            if selected():
-                with pytest.raises(Exception, match="after its callback"):
-                    tx.commit()
+            with pytest.raises(Exception, match="after its callback"):
+                tx.commit()
             raise ValueError("callback failed")
 
         with pytest.raises(Exception, match="callback failed"):

@@ -1,22 +1,28 @@
-# Datalevin Python Bindings
+# Datalevin for Python
 
-Python bindings for Datalevin over the JVM interop bridge.
+Requires CPython 3.10 or newer. Install a wheel for your operating system
+and CPU with `python -m pip install datalevin`. The wheel contains the Rust
+extension and the embedded engine. No Java installation is required.
 
-Visit [datalevin.org](https://datalevin.org) for Datalevin documentation.
+Pass a directory to `connect` for local storage, or a `dtlv://` URI to
+use the Rust client against a Datalevin server. Local access, model
+providers and UDF registries load the packaged GraalVM native library.
+Close all handles before another process opens the directory. Calls
+already in progress can hold the store lock until they finish.
 
-## Install
+## Migrating from the Java bridge
 
-```bash
-python -m pip install datalevin
-```
+This version removes the JVM backend, startup helpers, raw Java interop,
+and JAR configuration. Rebuild local extensions and the embedded engine
+together when upgrading a source checkout.
 
-Requirements:
+Use `DatalevinError` and its `type_name` field for engine errors.
 
-- Python 3.10+
-- Java 21+
-
-Published wheels bundle the shared Datalevin runtime jar, so normal usage does
-not require building Datalevin from source.
+Local and remote transactions support commit and rollback. End each one
+before starting another writer on the same store. Prepared reads in local
+mode reuse the supplied form and execute it against the current view.
+Simulated database views are local and read-only. Transaction metadata
+is attached to the report delivered to connection listeners in this process.
 
 ## Quick Start
 
@@ -53,11 +59,9 @@ with connect(
     print(ada)
 ```
 
-The `q` and `tx` builders are pure Python values: composing them does not start
-the JVM. The connection lowers them to the active backend only when `query()` or
-`transact()` is called.
+Build forms with `q` and `tx` before opening a connection.
 
-Their contract is an immutable snapshot, not a mutable builder. Construction
+Each form holds an immutable snapshot. Construction
 recursively detaches Python dictionaries, lists, sets, `bytearray`, and
 `memoryview` values; mappings become read-only mappings, sequences become
 tuples, and sets become `frozenset` values. Mutating an input container later
@@ -65,6 +69,40 @@ therefore cannot change an existing form, and `to_form()` does not expose a
 mutable structural container. `q.kw()` and `q.sym()` tokens use Python value
 equality and hashing. Non-structural objects such as backend handles are treated
 as atomic values.
+
+## Host functions and standalone indexes
+
+```python
+from datalevin import connect, create_udf_registry
+
+registry = create_udf_registry()
+registry.query_udf("math/double", lambda n: 2 * n)
+opts = {":runtime-opts": {":udf-registry": registry}}
+try:
+    with connect(None, opts=opts) as db:
+        query = "[:find ?v . :in $ ?n :where [(udf :math/double ?n) ?v]]"
+        assert db.query(query, 6) == 12
+finally:
+    registry.close()
+```
+
+Use `predicate_udf`, `tx_udf`, `analyzer_udf` and `query_analyzer_udf` for
+the other function kinds. Transaction functions take a read-only database
+as their first argument. Use it only during the callback. Return transaction
+data to apply changes. Callbacks run synchronously.
+
+For a local KV handle, use `kv.new_search_engine(opts)`,
+`kv.search_index_writer(opts)` or `kv.new_vector_index({":dimensions": 3})`.
+Commit the writer before searching. Close indexes explicitly or close
+their owning store. Use `new_llm_provider({":model": "/path/to/model.gguf"})`
+with `generate_text(prompt, max_tokens)` or `summarize_text(text, max_tokens)`.
+Use `new_embedding_provider(spec)` with `embed_text(text)` or
+`embed_texts(texts)`. Both providers support `with`.
+
+Keep the registry open for the lifetime of its stores. Avoid starting another
+write on the same store from inside a callback. Remote databases require
+functions installed on the server. Only descriptors and serialized values
+cross the network.
 
 ## Prepared reads and acknowledgement-only writes
 
@@ -98,18 +136,13 @@ the transaction's lifetime and thread restrictions.
 
 `kv.update(dbi_name, key, fn, k_type=":data", v_type=":data", *args)` and
 `update_kv(kv, ...)` atomically replace one value and return `":transacted"`.
-Embedded callbacks receive the old value (None for a missing key), followed by
-extra arguments. For remote updates, supply restricted Clojure function source:
+Pass a Python callable to `kv.update`. The callback receives the old
+value (`None` for a missing key) and any extra arguments. Exceptions
+abort the transaction. Source strings are unsupported.
 
 ```python
 kv.update("counts", "visits", lambda old: (old or 0) + 1)
-remote_kv.update("counts", "visits",
-                 "(fn [old amount] (+ (long (or old 0)) (long amount)))",
-                 ":string", ":long", 1)
 ```
-
-Functions must be free of side effects because updates may retry. Invalid values
-and callback exceptions abort the update; explicit transactions control commit.
 
 `conn.listen_db(callback, key=None)` and `listen_db(conn, ...)` subscribe to
 committed changes to a remote database, including writes from other clients.
@@ -310,7 +343,7 @@ inner = q.query(
 quoted_inner = q.quote(inner)
 ```
 
-Both forms are immutable, backend-neutral values and do not start the JVM.
+Both forms are immutable.
 Their top-level aliases are `edn_list()` and `quote()`. Ordinary strings inside
 an EDN list remain strings; use `q.sym()` for an operator or other symbol. This
 keeps these cases composable without `read_edn()`.
@@ -342,23 +375,6 @@ tx = [
 
 form = read_edn("[:find ?e :where [?e :name _]]")
 text = write_edn([":find", "?e", ":where", ["?e", ":name", "_"]])
-```
-
-## Lazy Entity Example
-
-`conn.entity()` returns a lazy entity wrapper. Use `get()` or index syntax for
-individual attributes, and call `touch()` only when you want a fully materialized
-dictionary. `entity_map()` is available for the old eager touched-map shape.
-
-```python
-entity = conn.entity([":name", "Ada"])
-
-print(entity.id)
-print(entity.get(":name"))
-print(entity[":db/id"])
-
-touched = entity.touch()
-eager = conn.entity_map(1)
 ```
 
 ## Search, Vector, and Idoc Builders
@@ -400,42 +416,6 @@ opts = {
 }
 ```
 
-## Standalone Vector Index Example
-
-Use `new_vector_index()` when you want a KV-backed vector index without a
-Datalog schema attribute.
-
-```python
-from datalevin import new_vector_index, open_kv, vector_options
-
-with open_kv("/tmp/dtlv-py-vec") as kv:
-    index = new_vector_index(kv, vector_options(dimensions=2))
-    index.add_vec("doc-1", [1.0, 0.0])
-    index.add_vec("doc-2", [0.0, 1.0])
-
-    print(index.search_vec([1.0, 0.0], {":top": 1}))
-    index.force_checkpoint()
-    print(index.info())
-    index.close()
-```
-
-## Local Llama Example
-
-Use `new_llama_embedder()` and `new_llama_generator()` with local GGUF models
-when you want direct llama.cpp handles outside Datalog embedding/search setup.
-
-```python
-from datalevin import new_llama_embedder, new_llama_generator
-
-with new_llama_embedder("/models/embed.gguf") as embedder:
-    vector = embedder.embed("Datalevin stores facts.")
-    print(embedder.dimensions(), len(vector))
-    print(embedder.token_count("Datalevin stores facts."))
-
-with new_llama_generator("/models/generate.gguf") as generator:
-    print(generator.generate("Write one database tagline:", 32))
-```
-
 ## Async Transaction Example
 
 `transact()` uses Datalevin's async transaction batching path and waits until
@@ -448,216 +428,6 @@ benefit from Datalevin's async transaction batching. It returns a standard
 ```python
 future = conn.transact_async([{":db/id": -1, ":name": "Cara"}])
 report = future.result(timeout=10)
-```
-
-## Composing UDFs
-
-Use the immutable `UdfDescriptor` value with the typed API. It preserves
-keyword types when nested in query inputs, transactions, schema attributes, or
-search-domain options. `q.bind_udf()` binds a query-function result and
-`q.udf_predicate()` creates a predicate clause. Transaction UDFs have explicit
-`tx.call_udf()`, `tx.install_udf()`, and `tx.uninstall_udf()` helpers; an
-installed descriptor can subsequently be called with `tx.invoke()`. Both
-transaction UDFs and predicate UDFs used by `tx.ensure()` receive a `Database`
-as their first callback argument.
-
-```python
-from datalevin import UdfDescriptor, connect, create_udf_registry, q
-
-registry = create_udf_registry()
-descriptor = UdfDescriptor.query_fn("math/inc")
-
-@registry.register(descriptor)
-def inc(value):
-    return value + 1
-
-descriptor_input = q.var("descriptor")
-number = q.var("number")
-value = q.var("value")
-increment = q.query(
-    find=q.scalar(value),
-    inputs=[q.DB, descriptor_input, number],
-    where=[q.bind_udf(descriptor_input, value, number)],
-)
-
-with connect(
-    None,
-    opts={
-        ":kv-opts": {":inmemory?": True},
-        ":runtime-opts": {":udf-registry": registry},
-    },
-) as conn:
-    assert conn.query(increment, descriptor, 41) == 42
-```
-
-`udf_descriptor()` remains available and returns the original mutable
-colon-string dictionary for EDN-string and native-list compatibility code.
-`UdfDescriptor` factories, bare IDs passed to a registry, and the
-`query_udf()`/`predicate_udf()`/`tx_udf()`/analyzer registration conveniences
-default to `:python`. The legacy helper retains its `:java` default. Both forms
-are accepted by a registry, explicit `lang="java"` remains available, and the
-typed UDF helpers normalize legacy descriptors when they are used explicitly.
-
-## Ordered Custom Types
-
-Register a database-wide type through `KV.register_type()` or
-`Connection.register_type()`. Supply an order function returning an existing
-backing type, plus optional payload serde functions. Nippy is the default payload
-codec; a custom serializer returns bytes and its deserializer receives bytes.
-
-```python
-import json
-from datalevin import UdfDescriptor, create_udf_registry, open_kv
-
-registry = create_udf_registry()
-
-@registry.order_udf("task/order")
-def task_order(task):
-    return task["rank"]
-
-@registry.serializer_udf("task/encode")
-def task_encode(task):
-    return json.dumps(task).encode("utf-8")
-
-@registry.deserializer_udf("task/decode")
-def task_decode(payload):
-    return json.loads(payload.decode("utf-8"))
-
-definition = {
-    "index": {"type": ":long", "order-fn": UdfDescriptor.order_fn("task/order")},
-    "payload": {
-        "serialize": UdfDescriptor.serializer("task/encode"),
-        "deserialize": UdfDescriptor.deserializer("task/decode"),
-    },
-}
-with open_kv("/tmp/datalevin-custom-example",
-             opts={":runtime-opts": {":udf-registry": registry}}) as kv:
-    kv.register_type("app/task", definition)
-    kv.open_dbi("tasks", {":key-type": ":app/task"})
-    task = {"rank": 2, "name": "Compile"}
-    kv.transact([(":put", task, "queued")], dbi_name="tasks")
-    assert kv.get_value("tasks", task) == "queued"
-```
-
-For Datalog, register through the connection and set an attribute's
-`:db/valueType` to `:app/task`. Ordered list items use the DBI option
-`{":value-type": ":app/task"}`. Registrations persist and are shared by both
-APIs. Supply runtime bindings again when reopening. Remote stores execute
-functions using bindings installed on the server.
-
-For native Python classes, bind the class to its payload descriptors before
-opening the local environment. Ordinary operations then accept and return
-instances automatically:
-
-```python
-from dataclasses import dataclass
-import json
-from datalevin import UdfDescriptor, create_udf_registry, open_kv
-
-@dataclass
-class Task:
-    rank: int
-    label: str
-
-registry = create_udf_registry()
-registry.order_udf("native/order")(lambda task: task.rank)
-registry.serializer_udf("native/encode")(
-    lambda task: json.dumps([task.rank, task.label]).encode("utf-8"))
-registry.deserializer_udf("native/decode")(
-    lambda payload: Task(*json.loads(payload)))
-
-definition = {
-    "index": {"type": ":long", "order-fn": UdfDescriptor.order_fn("native/order")},
-    "payload": {"serialize": UdfDescriptor.serializer("native/encode"),
-                "deserialize": UdfDescriptor.deserializer("native/decode")},
-}
-registry.bind_native_type("app/task", Task, definition)
-with open_kv("/tmp/dtlv-python-native", opts={":runtime-opts": {":udf-registry": registry}}) as kv:
-    kv.register_type("app/task", definition)
-    kv.open_dbi("tasks", {":key-type": ":app/task"})
-    kv.transact([(":put", Task(1, "Compile"), "queued")], dbi_name="tasks")
-    assert kv.get_value("tasks", Task(1, "Compile")) == "queued"
-    assert kv.get_range("tasks", [":all"]) == [[Task(1, "Compile"), "queued"]]
-```
-
-The same binding supports custom Datalog attributes, query inputs, pull/entity
-results, and typed transaction builders. It is scoped to the supplied UDF
-registry and must be recreated on reopen. Exact matching uses Python `==` on
-complete values; equal objects do not need identical serialized bytes or a
-Python hash function.
-
-Native class support covers local and remote operations, including query
-spilling to disk. For remote handles, use the same caller registry in
-`:runtime-opts` and install matching order/serde UDFs on the server through
-`datalevin.server/*server-runtime-opts-fn*`. Only type names and payload bytes
-cross the network; results are reconstructed by the caller's deserializer.
-Native values in untyped `:data` and helpers that
-convert values before a database handle is available remain unsupported. The
-current constant JVM hash can make large hash joins/deduplication expensive.
-See the [custom data guide](../../doc/custom-data.md#native-python-values).
-
-## Fulltext Analyzer UDF Example
-
-Use analyzer UDFs when a Datalog fulltext domain needs host-language tokenizing.
-The document analyzer runs while transactions and re-indexing update the
-fulltext index; the query analyzer runs during `fulltext` query evaluation.
-
-```python
-import re
-
-from datalevin import (
-    connect,
-    create_udf_registry,
-    schema_attr,
-    search_domain,
-    UdfDescriptor,
-)
-
-registry = create_udf_registry()
-analyzer = UdfDescriptor.analyzer("text/hashtags")
-query_analyzer = UdfDescriptor.query_analyzer("text/plain-query")
-
-@registry.register(analyzer)
-def hashtags(text):
-    return [
-        [match.group(0)[1:], pos, match.start()]
-        for pos, match in enumerate(re.finditer(r"#\w+", text))
-    ]
-
-@registry.register(query_analyzer)
-def plain_query(text):
-    return [[token, pos, pos] for pos, token in enumerate(text.split())]
-
-with connect(
-    None,
-    schema={
-        ":text": schema_attr(
-            value_type=":db.type/string",
-            fulltext=True,
-            fulltext_auto_domain=True,
-        )
-    },
-    opts={
-        ":kv-opts": {":inmemory?": True},
-        ":runtime-opts": {":udf-registry": registry},
-        ":search-domains": {
-            "text": search_domain(
-                index_position=True,
-                analyzer=analyzer,
-                query_analyzer=query_analyzer,
-            )
-        },
-    },
-) as conn:
-    conn.transact([
-        {":db/id": 1, ":text": "alpha #needle"},
-        {":db/id": 2, ":text": "needle without hash"},
-    ])
-
-    assert conn.query(
-        "[:find [?e ...] :in $ ?q :where [(fulltext $ :text ?q) [[?e ?a ?v]]]]",
-        "needle",
-    ) == [1]
 ```
 
 ## Datalog-Backed KV Example
@@ -720,82 +490,10 @@ with init_db([(1, ":name", "Ada")], dir="/tmp/dtlv-py-bulk", schema=schema) as c
 ```python
 from datalevin import open_kv
 
-with open_kv("/tmp/dtlv-py-kv") as kv:
+with open_kv("/tmp/datalevin-kv") as kv:
     kv.open_dbi("items")
-    kv.transact(
-        [
-            (":put", 1, "alpha"),
-            (":put", 2, "beta"),
-        ],
-        dbi_name="items",
-        k_type=":long",
-        v_type=":string",
-    )
-
-    print(
-        kv.get_value(
-            "items",
-            2,
-            k_type=":long",
-            v_type=":string",
-            ignore_key=True,
-        )
-    )
-    print(kv.get_range("items", [":all"], k_type=":long", v_type=":string"))
-    print(kv.get_rank("items", 2, k_type=":long"))
-    print(kv.get_entry_by_rank("items", 1, k_type=":long", v_type=":string"))
-    print(kv.get_first_n("items", 2, [":all"], k_type=":long", v_type=":string"))
-
-    kv.open_list_dbi("tags")
-    kv.put_list_items("tags", "doc-1", ["clj", "db"], ":string", ":string")
-    print(kv.get_list("tags", "doc-1", ":string", ":string"))
-    print(kv.list_range("tags", [":all"], ":string", [":all"], ":string"))
-    print(kv.list_range_first("tags", [":all"], ":string", [":all"], ":string"))
-    print(kv.list_range_first_n("tags", 2, [":all"], ":string", [":all"], ":string"))
-    print(kv.list_range_count("tags", [":all"], ":string"))
-    print(kv.key_range_list_count("tags", [":all"], ":string"))
-    print(
-        kv.list_range_filter(
-            "tags",
-            lambda key, value: key == "doc-1" and value.startswith("c"),
-            [":all"],
-            ":string",
-            [":all"],
-            ":string",
-        )
-    )
-    print(
-        kv.list_range_keep(
-            "tags",
-            lambda key, value: f"{key}:{value}" if value == "db" else None,
-            [":all"],
-            ":string",
-            [":all"],
-            ":string",
-        )
-    )
-```
-
-## Operational Example
-
-KV stores expose backup, durability, snapshot, and WAL inspection helpers
-without raw JSON calls.
-
-```python
-from datalevin import open_kv
-
-with open_kv("/tmp/dtlv-py-ops", opts={":wal?": True}) as kv:
-    kv.open_dbi("items")
-    kv.transact([(":put", "a", "alpha")], "items", ":string", ":string")
-
-    kv.sync()
-    kv.copy("/tmp/dtlv-py-ops-copy")
-
-    print(kv.tx_log_watermarks())
-    print(kv.open_tx_log(1, limit=10))
-    print(kv.create_snapshot())
-    print(kv.list_snapshots())
-    print(kv.gc_tx_log_segments())
+    kv.transact([[":put", 1, "one"]], "items", ":long", ":string")
+    print(kv.get_range("items", [":all"], ":long", ":string"))
 ```
 
 ## Remote Client Example
@@ -836,8 +534,6 @@ try:
     print(client.list_databases())
     print(client.replica_status("demo"))
 
-    # For consensus HA databases, operator membership changes are available as:
-    # client.ha_update_membership("demo", {":ha-members": [...], ...})
 finally:
     if opened:
         client.close_database("demo")
@@ -884,96 +580,19 @@ with connect(
     pass
 ```
 
-## Notes
-
-- Datalevin values come back as ordinary Python values where possible.
-- The native backend returns exact ratios as `fractions.Fraction`. The JVM
-  backend exposes `clojure.lang.Ratio` through JPype.
-- Remote client options such as `:ha-write-retry-timeout-ms` and
-  `:ha-write-retry-delay-ms` can be passed to `new_client()`.
-- `interop()` is available for advanced raw-handle access when you need it.
-
 ## Development
 
-From this repo, the wrapper can run against:
+Build from the repository root with Rust, Clojure CLI and GraalVM 25.
+Set `GRAALVM_HOME` to the build JDK. The source build uses the image in
+`target/native-library`. Rebuild it when the engine changes.
 
-1. `DATALEVIN_JAR=/path/to/datalevin-runtime-<version>.jar`
-2. a vendored jar under `src/datalevin/jars/`
-3. a repo-local build in `target/`
-
-Typical local flow:
-
-```bash
-clojure -T:build vendor-jar
-cd bindings/python
-python -m venv .venv
-. .venv/bin/activate
-pip install -e '.[dev]'
-pytest
+```sh
+clojure -T:build native-library :quick true
+python3 -m venv bindings/python/.venv
+bindings/python/.venv/bin/python -m pip install -e 'bindings/python[dev]'
+bindings/python/.venv/bin/python -m pytest bindings/python/tests
 ```
 
-For native remote development, build `datalevin-python` from the Rust
-workspace with `PYO3_PYTHON` pointed at the Python interpreter in `.venv`.
-Stage the extension as `datalevin._rust` alongside the Python package and
-set `DATALEVIN_BACKEND=native` when running remote tests. This backend supports
-prepared queries, pulls and KV point reads, acknowledgement-only writes,
-remote KV stores, Datalog KV views, and database change subscriptions.
-Use `with_transaction` for a Datalog or KV callback, or `kv.transaction()`
-for manual KV commit and abort. Prepare reads on the transaction handle to
-see staged writes. Open DBIs before starting a transaction. Native transaction
-callbacks currently require `timeout_ms=None`.
-
-Run the shared-server concurrency tests from `bindings/python` with the
-virtual environment active. Each scenario uses a separate database on a
-temporary local server. The default run covers concurrent commits and
-aborts, readers during transfers across two databases, and recovery after
-a client crash, administrator disconnect or TCP interruption. When the
-Rust extension is installed, the JVM run also mixes JVM and native writers
-on the same database.
-
-```bash
-pytest tests/test_remote_concurrency.py
-DATALEVIN_BACKEND=native pytest tests/test_remote_concurrency.py
-DATALEVIN_STRESS=1 pytest tests/test_remote_concurrency.py -k stress
-DATALEVIN_STRESS=burst pytest tests/test_remote_concurrency.py -k burst
-```
-
-The stress cases run 1,000 explicit transactions with ten writers and
-1,000 add/retract transactions with 100 connected writers. The burst case
-opens 100 explicit transactions concurrently for ten rounds. Both backends
-prepare dedicated transaction connections during store open and reuse them
-across rounds.
-
-The test suite also executes every case selected by the active release in the
-sibling `dtlvtest` golden spec. It discovers `../dtlvtest` automatically; set
-`DTLVTEST_ROOT=/path/to/dtlvtest` for a checkout elsewhere. The conformance
-adapter reads `spec/manifest.edn`, preserves EDN keyword and symbol types, and
-lowers each dataset, transaction, and query through the typed Python builders.
-The test is skipped only when no `dtlvtest` checkout is available.
-
-`vendor-jar` builds a platform-specific runtime jar for the current build host
-by default. To keep the cross-platform native payloads, pass
-`clojure -T:build vendor-jar :native-platform all`.
-
-Wheel builds do this automatically with the all-platform runtime jar and produce
-a universal `py3-none-any` wheel. The supported release path is wheel-only:
-
-```bash
-python -m pip wheel --no-build-isolation bindings/python -w dist/
-```
-
-FreeBSD users should use the platform's own package instead of the PyPI wheel.
-
-`.github/workflows/release.python.yml` builds the universal wheel on demand,
-smoke-tests it on Linux amd64, Linux arm64, macOS arm64, and Windows amd64, then
-uploads the wheel as an artifact. It does not publish to PyPI or TestPyPI.
-
-For a local manual packaging helper, see
-[`script/deploy-python.md`](../../script/deploy-python.md).
-
-The hosted package workflow currently smoke-tests Linux amd64, Linux arm64,
-macOS arm64, and Windows amd64.
-
-For ad hoc development against a different build, set `DATALEVIN_JAR` to point
-at another embeddable Datalevin runtime jar, preferably
-`target/datalevin-runtime-<version>.jar`.
+For testing a different build of the same engine version, set
+`DATALEVIN_GRAAL_LIBRARY` to its absolute path before the first embedded
+open. A successful open selects one library for the process lifetime.

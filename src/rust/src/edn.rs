@@ -1390,6 +1390,7 @@ fn write_value<const BIGINT_SUFFIX: bool>(out: &mut String, value: &Value) {
             }
             out.push('}');
         }
+        Value::Native(..) => out.push_str("#<native-value>"),
         Value::Datom(d) => {
             out.push_str("#datalevin/Datom [");
             out.push_str(&d.entity.to_string());

@@ -822,10 +822,6 @@ macro_rules! range_reads {
                 pairs(self.reader()?.call("list-range-first-n", dbi, &args)?)
             }
 
-            /// Number of pairs in a DBI.
-            pub fn entries(&self, dbi: &str) -> Result<u64> {
-                count_result("entries", self.reader()?.call("entries", dbi, &[])?)
-            }
         }
     };
 }
@@ -833,7 +829,23 @@ macro_rules! range_reads {
 range_reads!(KvDatabase);
 range_reads!(KvTransaction);
 
+impl KvTransaction {
+    pub fn entries(&self, dbi: &str) -> Result<u64> {
+        count_result("entries", self.reader()?.call("entries", dbi, &[])?)
+    }
+}
+
 impl KvDatabase {
+    pub fn entries(&self, dbi: &str) -> Result<u64> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            check_dbi_name(dbi)?;
+            let count = db.kv("entries", &[&Value::String(dbi.into())])?;
+            return count_result("entries", count);
+        }
+        count_result("entries", self.reader()?.call("entries", dbi, &[])?)
+    }
+
     fn reader(&self) -> Result<Reader<'_>> {
         Ok(Reader {
             client: self.conn.client()?,

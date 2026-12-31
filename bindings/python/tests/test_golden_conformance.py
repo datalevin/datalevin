@@ -8,8 +8,6 @@ import re
 import pytest
 
 from datalevin import Keyword, Symbol, connect, q, read_edn, tx
-from datalevin._convert import to_python
-from datalevin._java import classes
 
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
@@ -55,28 +53,8 @@ def _dtlvtest_root() -> Path:
     return root
 
 
-def _decode_edn(value):
-    cls = classes()
-    if isinstance(value, cls.keyword_type):
-        return Keyword(str(value))
-    if isinstance(value, cls.symbol_type):
-        return Symbol(str(value))
-    if isinstance(value, cls.map_type) or hasattr(value, "entrySet"):
-        return {
-            _decode_edn(entry.getKey()): _decode_edn(entry.getValue())
-            for entry in value.entrySet()
-        }
-    if isinstance(value, cls.set_type):
-        return {_decode_edn(item) for item in value}
-    if isinstance(value, (cls.list_type, cls.collection_type)) or hasattr(
-        value, "iterator"
-    ):
-        return [_decode_edn(item) for item in value]
-    return to_python(value)
-
-
 def _read_edn_file(path: Path):
-    return _decode_edn(read_edn(path.read_text(encoding="utf-8")))
+    return read_edn(path.read_text(encoding="utf-8"))
 
 
 def _field(mapping: Mapping, name: str, default=_MISSING):

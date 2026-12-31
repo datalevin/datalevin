@@ -2,6 +2,10 @@ package datalevin;
 
 import org.graalvm.nativeimage.IsolateThread;
 import org.graalvm.nativeimage.UnmanagedMemory;
+import org.graalvm.nativeimage.PinnedObject;
+import org.graalvm.nativeimage.StackValue;
+import org.graalvm.nativeimage.c.function.CFunctionPointer;
+import org.graalvm.nativeimage.c.function.InvokeCFunctionPointer;
 import org.graalvm.nativeimage.c.function.CEntryPoint;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.nativeimage.c.type.CCharPointerPointer;
@@ -10,6 +14,64 @@ import org.graalvm.nativeimage.c.type.CTypeConversion;
 /** Private bridge to the Rust facade. Only built into the shared image. */
 public final class EmbeddedEntry {
     private EmbeddedEntry() {}
+
+    interface Invoke extends CFunctionPointer {
+        @InvokeCFunctionPointer
+        int call(long id, CCharPointer input, int size, CCharPointerPointer out);
+    }
+
+    interface Free extends CFunctionPointer {
+        @InvokeCFunctionPointer
+        void call(CCharPointer response, int size);
+    }
+
+    private static final class Host
+            implements java.util.function.BiFunction<Object, Object, byte[]> {
+        private final Invoke invoke;
+        private final Free free;
+
+        Host(Invoke invoke, Free free) {
+            this.invoke = invoke;
+            this.free = free;
+        }
+
+        @Override
+        public byte[] apply(Object id, Object request) {
+            byte[] bytes = (byte[]) request;
+            CCharPointerPointer out =
+                StackValue.get(CCharPointerPointer.class);
+            int len;
+            try (PinnedObject pin = PinnedObject.create(bytes)) {
+                len = invoke.call(((Number) id).longValue(),
+                                  pin.addressOfArrayElement(0),
+                                  bytes.length, out);
+            }
+            if (len <= 0) {
+                throw new IllegalStateException("Host UDF unavailable");
+            }
+            CCharPointer response = out.read();
+            try {
+                byte[] result = new byte[len];
+                CTypeConversion.asByteBuffer(response, len).get(result);
+                return result;
+            } finally {
+                free.call(response, len);
+            }
+        }
+    }
+
+    // Only trusted function pointers from the loading library are installed.
+    // Database values carry registry IDs, never addresses.
+    @CEntryPoint(name = "dtlv_graal_host_v1")
+    public static int install(IsolateThread thread, Invoke invoke, Free free) {
+        if (invoke.isNull() || free.isNull()) return -1;
+        try {
+            Embedded.install(new Host(invoke, free));
+            return 0;
+        } catch (Throwable failure) {
+            return -2;
+        }
+    }
 
     /**
      * Copy a borrowed Nippy request into the isolate. On success the caller

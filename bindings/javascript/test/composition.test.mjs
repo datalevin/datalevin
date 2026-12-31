@@ -17,7 +17,6 @@ import {
   Query,
   TxData,
   UdfDescriptor,
-  UdfRegistry,
   Uuid,
   VectorSearchOptions,
   connect,
@@ -30,16 +29,7 @@ import {
   udfDescriptor,
   uuid
 } from "../src/index.js";
-import { jvmStarted, resolveClasspath } from "../src/jvm.js";
 
-const runtimeAvailable = (() => {
-  try {
-    resolveClasspath();
-    return true;
-  } catch {
-    return false;
-  }
-})();
 
 function intValue(value) {
   return typeof value === "bigint" ? Number(value) : value;
@@ -82,43 +72,6 @@ test("query forms are pure, typed, and composable", () => {
   assert.equal(Object.isFrozen(q), true);
 });
 
-test("UDF registration conveniences default to JavaScript", async () => {
-  const registry = new UdfRegistry("HANDLE");
-  const captured = [];
-  registry.register = async (descriptor, fn) => {
-    captured.push(descriptor);
-    return fn;
-  };
-  const callback = () => null;
-
-  await registry.queryUdf("host/query", callback);
-  await registry.predicateUdf("host/predicate", callback);
-  await registry.txUdf("host/tx", callback);
-  await registry.analyzerUdf("host/analyzer", callback);
-  await registry.queryAnalyzerUdf("host/query-analyzer", callback);
-  await registry.orderUdf("host/order", callback);
-  await registry.serializerUdf("host/serialize", callback);
-  await registry.deserializerUdf("host/deserialize", callback);
-
-  assert.deepEqual(
-    captured.map((descriptor) => descriptor.lang),
-    Array(8).fill(":javascript")
-  );
-  assert.deepEqual(captured.map((descriptor) => descriptor.kind), [
-    ":query-fn",
-    ":predicate",
-    ":tx-fn",
-    ":analyzer",
-    ":query-analyzer",
-    ":order-fn",
-    ":serializer",
-    ":deserializer"
-  ]);
-
-  await registry.queryUdf("host/explicit-java", callback, { lang: "java" });
-  assert.equal(captured.at(-1).lang, ":java");
-});
-
 test("plain strings stay literals unless explicitly typed", () => {
   const entity = q.var("e");
   const presence = q.pattern(entity, "user/id").toForm();
@@ -137,7 +90,6 @@ test("plain strings stay literals unless explicitly typed", () => {
 });
 
 test("EDN lists and quotes are pure and preserve the vector distinction", () => {
-  const wasStarted = jvmStarted();
   const pathValue = ["profile", "age"];
   const predicate = ednList(q.sym(">="), pathValue, 30);
   const age = q.var("age");
@@ -163,11 +115,9 @@ test("EDN lists and quotes are pure and preserve the vector distinction", () => 
   assert.deepEqual(quoted.asData().at(1), inner.asData());
   assert.deepEqual(q.ednList(q.sym("nil?")).asData(), ednList(q.sym("nil?")).asData());
   assert.deepEqual(q.quote(inner).asData(), quoted.asData());
-  assert.equal(jvmStarted(), wasStarted);
 });
 
 test("UUID values and id-less entities are pure and composable", () => {
-  const wasStarted = jvmStarted();
   const id = uuid("550E8400-E29B-41D4-A716-446655440000");
   const equivalent = uuid("550e8400-e29b-41d4-a716-446655440000");
   const anonymous = tx.entity({
@@ -181,7 +131,6 @@ test("UUID values and id-less entities are pure and composable", () => {
   assert.equal(id.toString(), "550e8400-e29b-41d4-a716-446655440000");
   assert.equal(JSON.stringify(id), '"550e8400-e29b-41d4-a716-446655440000"');
   assert.equal(Object.isFrozen(id), true);
-  assert.equal(jvmStarted(), wasStarted);
 
   assert.equal(anonymous.toForm().get(q.kw("record/id")), id);
   assert.equal(anonymous.toForm().has(q.kw("db/id")), false);
@@ -751,8 +700,8 @@ test("rule sets validate branch arity and expose asData", () => {
 });
 
 test(
-  "composed queries and transactions execute through the JVM bridge",
-  { skip: !runtimeAvailable, timeout: 60000 },
+  "composed queries and transactions execute through the native engine",
+  { timeout: 60000 },
   async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-js-composition-"));
     const conn = await connect(dir, {
@@ -1107,7 +1056,7 @@ test(
       });
       assert.deepEqual(await conn.query(profileByHandle, "eve"), {
         status: ":literal",
-        profile: { age: 31n, role: "admin" },
+        profile: { age: 31, role: "admin" },
         tags: ["a", ":literal"]
       });
 

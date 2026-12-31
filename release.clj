@@ -112,11 +112,12 @@ A 1.25x slowdown in summed latency or inverse total rate blocks publication."
   (println "\n\n[ Running Java binding tests ]\n")
   (sh "test-jar/test-java.sh")
 
-  (println "\n\n[ Building runtime jar for JavaScript and Python tests ]\n")
-  (sh "clojure" "-T:build" "vendor-jar" ":native-platform" "all")
+  (println "\n\n[ Building native engine for JavaScript and Python tests ]\n")
+  (sh "clojure" "-T:build" "native-library")
+  (sh "python3" "script/build-native-bindings" "node")
 
   (println "\n\n[ Running JavaScript binding tests ]\n")
-  (sh "npm" "ci" :dir "bindings/javascript")
+  (sh "npm" "ci" "--omit=optional" :dir "bindings/javascript")
   (sh "npm" "test" :dir "bindings/javascript")
 
   (println "\n\n[ Running Python binding tests ]\n")

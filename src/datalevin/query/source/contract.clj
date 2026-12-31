@@ -133,26 +133,54 @@
                  {:type (:value-type types) :nullable? false}]))
        (fail! :query-source/unsupported :clauses)))))
 
-(defn variable-types
-  "Collect the logical types of every variable in a set of scoped patterns.
-  A planner moving an equality can require that all occurrences agree."
-  [entries patterns]
-  (let [descriptors (into {} (map (juxt :symbol :descriptor)) entries)]
-    (reduce
-      (fn [types {:keys [source-symbol terms] :as pattern}]
+(defn descriptors
+  "Index captured source descriptors by alias."
+  [entries]
+  (into {} (map (juxt :symbol :descriptor)) entries))
+
+(defn scoped-patterns
+  "Attach each pattern's resolved source to its provider clause."
+  [patterns]
+  (mapv (fn [{:keys [clause source-symbol]}]
+          (assoc clause :source-symbol source-symbol))
+        patterns))
+
+(defn consistent-types
+  "Return one logical type per variable, or nil on disagreement. Validate
+  every pattern even when a previous equality rules out delegation."
+  [descriptors patterns]
+  (let [types
         (reduce
-          (fn [types [[kind v] column]]
-            (if (= kind :var)
-              (update types v (fnil conj #{}) (:type column))
-              types))
-          types (map vector terms
-                     (pattern-columns (descriptors source-symbol) pattern))))
-      {} patterns)))
+          (fn [types {:keys [source-symbol terms] :as pattern}]
+            (let [columns (pattern-columns (descriptors source-symbol) pattern)]
+              (reduce (fn [types [[kind v] {:keys [type]}]]
+                        (if (= kind :var)
+                          (assoc types v (if (= type (get types v type))
+                                           type ::mixed))
+                          types))
+                      types (map vector terms columns))))
+          {} patterns)]
+    (when-not (some #{::mixed} (vals types)) types)))
 
 (defn variables
   [clause]
   (into #{} (keep #(when (= :var (first %)) (second %)))
         (or (:terms clause) (:args clause))))
+
+(defn clause-variables [clauses]
+  (into #{} (mapcat variables) clauses))
+
+(defn connected-patterns?
+  "Can all patterns be reached from the first through shared variables?"
+  [patterns]
+  (let [[initial & others] (map variables patterns)]
+    (loop [known     initial
+           remaining others]
+      (or (empty? remaining)
+          (let [{linked true rest false}
+                (group-by #(boolean (some known %)) remaining)]
+            (and (seq linked)
+                 (recur (reduce into known linked) rest)))))))
 
 (defn pattern-source-info
   "The captured descriptor for a normal or regional pattern."

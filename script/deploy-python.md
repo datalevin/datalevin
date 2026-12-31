@@ -1,62 +1,26 @@
-# Python Release
+# Releasing the Python binding
 
-This document covers the manual release flow for the `datalevin` Python wheel.
+Build a wheel on each target OS and CPU with CPython 3.10+, Rust, Clojure
+CLI, GraalVM 25 and a native toolchain. Set `GRAALVM_HOME` to the build JDK.
+Use an image built from the release checkout.
 
-## Scope
-
-This script builds and optionally uploads the universal wheel. It is useful for
-local dry runs and explicit manual releases. The GitHub Actions workflow builds
-the same wheel and smoke-tests it on Linux/macOS/Windows, but it does not
-publish to PyPI or TestPyPI.
-
-## Prerequisites
-
-- Python 3.10+
-- Clojure CLI
-- A Python environment with `pip`
-- A PyPI token or TestPyPI token
-
-Typical credentials:
-
-```bash
-export TWINE_USERNAME=__token__
-export TWINE_PASSWORD=...
-```
-
-## Dry Run
-
-Build the universal wheel and run the smoke test:
-
-```bash
+```sh
+clojure -T:build native-library
 ./script/deploy-python --dry-run
 ```
 
-The packaging scripts use `PYTHON_BIN` when set, otherwise the existing
-`bindings/python/.venv` interpreter, then `python` or `python3` from `PATH`.
-Use `--python` to override that selection. Choose an interpreter with a JPype
-wheel for your platform; for example, [JPype 1.7.1's release files](https://pypi.org/project/jpype1/1.7.1/#files)
-include macOS wheels for Python 3.14 but not 3.15:
+The script creates a CPython stable ABI wheel in `bindings/python/dist`.
+It installs the wheel into a new virtual environment without dependency
+downloads, clears engine overrides and runs Datalog and KV operations.
+Use `--python <path>` to select an interpreter. To repeat the smoke test,
+pass the exact wheel path to `./script/test-python-package`.
 
-```bash
-./script/deploy-python --dry-run --python python3.14
-```
+The package workflow builds and tests platform artifacts without publishing.
+Build release images without `:quick true`. For Linux distribution, verify
+the wheel's shared-library dependencies and manylinux tag with `auditwheel`
+before uploading. A plain `linux_*` wheel is suitable for local testing.
 
-Skip the smoke test if you only want the wheel build:
-
-```bash
-./script/deploy-python --dry-run --skip-smoke
-```
-
-## Publish
-
-Upload to PyPI:
-
-```bash
-./script/deploy-python
-```
-
-Upload to TestPyPI:
-
-```bash
-./script/deploy-python --testpypi
-```
+Run `./script/deploy-python --testpypi` for TestPyPI or
+`./script/deploy-python --pypi` for PyPI on platforms with a publishable
+wheel tag. Provide credentials through `TWINE_USERNAME` and `TWINE_PASSWORD`.
+The script uploads only wheels created by that invocation.

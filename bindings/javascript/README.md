@@ -1,22 +1,32 @@
-# Datalevin Node Bindings
+# Datalevin for Node.js
 
-Node.js bindings for Datalevin over the JVM interop bridge.
+Requires Node.js 20 or newer. Run `npm install datalevin-node` with optional
+dependencies enabled. npm selects the package for your operating system and
+CPU. It includes a Node-API addon and the embedded engine. No Java
+installation is required.
 
-Visit [datalevin.org](https://datalevin.org) for Datalevin documentation.
+Pass a directory to `connect` for local storage, or a `dtlv://` URI to
+use the Rust client against a Datalevin server. Local access, model
+providers and UDF registries load the packaged GraalVM native library.
+Close all handles before another process opens the directory. Calls
+already in progress can hold the store lock until they finish.
 
-## Install
+## Migrating from the Java bridge
 
-```bash
-npm install datalevin-node
-```
+This version removes the JVM backend, startup helpers, raw Java interop,
+and JAR configuration. Rebuild local extensions and the embedded engine
+together when upgrading a source checkout.
 
-Requirements:
+Use `DatalevinError` and its `typeName` field for engine errors. Integers
+within JavaScript's safe range are numbers. Larger integers are returned as
+`bigint`. Use `bigint` for large integer inputs. Remote change subscriptions
+are unavailable in Node.js.
 
-- Node.js 20+
-- Java 21+
-
-The published package vendors the shared `datalevin-runtime-<version>.jar`, so
-normal usage does not require building Datalevin from source.
+Local and remote transactions support commit and rollback. End each one
+before starting another writer on the same store. Prepared reads in local
+mode reuse the supplied form and execute it against the current view.
+Simulated database views are local and read-only. Transaction metadata
+is attached to the report delivered to connection listeners in this process.
 
 ## Quick Start
 
@@ -55,11 +65,9 @@ try {
 }
 ```
 
-The `q` and `tx` builders are synchronous, pure JavaScript values. Composing
-them does not start the JVM; a connection lowers them to the active backend only
-when `query()` or `transact()` is called.
+Build forms with `q` and `tx` before opening a connection.
 
-Their contract is an immutable snapshot, not a mutable builder. Construction
+Each form holds an immutable snapshot. Construction
 recursively detaches arrays, plain objects, `Map`, `Set`, `Date`, and byte-array
 values. Arrays and objects are frozen; collection and mutable scalar snapshots
 reject mutation, including through values returned by `toForm()`. Mutating an
@@ -67,9 +75,50 @@ input container later therefore cannot change an existing form. Keyword,
 Datalog-symbol, and UUID values are interned by normalized type and value, so
 `q.kw("user/id") === q.kw(":user/id")` and repeated equivalent values occupy
 one `Map` key. JavaScript compound objects still use the language's normal
-identity comparison; the immutable snapshot, rather than structural `===`, is their
-composition contract. Non-structural objects such as backend handles are
+identity comparison. Non-structural objects such as backend handles are
 treated as atomic values.
+
+## Host functions and standalone indexes
+
+```js
+import { connect, createUdfRegistry } from "datalevin-node";
+
+const registry = await createUdfRegistry();
+await registry.queryUdf("math/double", async n => 2 * n);
+const opts = { ":runtime-opts": { ":udf-registry": registry } };
+const db = await connect(null, { opts });
+try {
+  const query = "[:find ?v . :in $ ?n :where [(udf :math/double ?n) ?v]]";
+  console.log(await db.query(query, 6)); // 12
+} finally {
+  await db.close();
+  await registry.close();
+}
+```
+
+Use `predicateUdf`, `txUdf`, `analyzerUdf` and `queryAnalyzerUdf` for the
+other function kinds. Callbacks can return promises. The engine waits up
+to 60 seconds for each reply. Transaction functions receive a read-only
+database as their first argument, valid during that callback. Return
+transaction data to apply changes.
+
+For either a local or remote store, use `await db.withTransaction(async tx =>
+{ ... })` to commit on success and abort on error. For explicit control use
+`const tx = await db.beginTransaction()` and finish with `await tx.commit()`
+or `await tx.abort()`. Closing an unfinished transaction aborts it.
+
+For a local KV handle, use `await kv.newSearchEngine(opts)`,
+`await kv.searchIndexWriter(opts)` or `await kv.newVectorIndex({ ":dimensions": 3 })`.
+Commit the writer before searching. Close indexes explicitly or close
+their owning store. Use `await newLLMProvider({ ":model": "/path/to/model.gguf" })`
+with `generateText(prompt, maxTokens)` or `summarizeText(text, maxTokens)`.
+Use `await newEmbeddingProvider(spec)` with `embedText(text)` or
+`embedTexts(texts)`. Await provider methods and close providers when done.
+
+Keep the registry open for the lifetime of its stores. Avoid starting another
+write on the same store from inside a callback. Remote databases require
+functions installed on the server. Only descriptors and serialized values
+cross the network.
 
 ## Prepared reads and acknowledgement-only writes
 
@@ -109,35 +158,15 @@ Use `schemaAttr({ noIndex: true })` for `:db/noindex`. Reads by entity and pull
 remain available; query conditions on that attribute require
 `await conn.indexAttr(attr)` (or `indexAttr(conn, attr)`) to atomically backfill AVE.
 
-## Atomic Updates and Database Notifications
+## Atomic updates
 
-`kv.update(dbiName, key, fn, { kType, vType, args })` and
-`updateKv(kv, ...)` atomically replace one value and return `":transacted"`.
-Types default to `":data"`. Embedded callbacks receive the old value (null for
-a missing key), then any extra arguments. Use restricted Clojure function source
-for remote updates:
+Pass a JavaScript function to `kv.update`. The callback receives the old
+value (`null` for a missing key) and any extra arguments. Exceptions abort
+the transaction. Source strings are unsupported.
 
 ```js
-await kv.update("counts", "visits", old => Number(old ?? 0) + 1);
-await remoteKv.update("counts", "visits",
-  "(fn [old amount] (+ (long (or old 0)) (long amount)))",
-  { kType: ":string", vType: ":long", args: [1] });
+await kv.update("counts", "visits", old => (old ?? 0) + 1);
 ```
-
-JVM long values arrive as `BigInt` in callbacks; use `BigInt` arithmetic or
-convert small counters with `Number`, as in the example above.
-
-Functions must be free of side effects because updates may retry. Invalid values
-and callback exceptions abort the update; explicit transactions control commit.
-
-`conn.listenDb(callback, key = null)` and `listenDb(conn, ...)` subscribe to
-committed changes to a remote database, including writes from other clients.
-Callbacks receive `{ ":type": ":db-changed", ":db-name": "app" }` and may await
-queries on the connection to refresh data. Several commits may coalesce into one
-event. Terminal failures deliver a `":subscription-error"` event with `":error"`.
-Registering the same key replaces the callback. Call `conn.unlistenDb(key)` or
-`unlistenDb(conn, key)` to stop a subscription; closing the connection stops all
-its subscriptions. `conn.listen` continues to deliver transaction reports.
 
 ## Composing Queries
 
@@ -315,7 +344,7 @@ convert it into an entity. More generally, values remain ordinary JavaScript
 data; `q.kw()` and `q.sym()` add explicit Datalevin tokens where needed.
 
 JavaScript has no built-in UUID scalar. The synchronous `uuid()` helper creates
-an immutable UUID value without starting the JVM; it is validated,
+an immutable UUID value. It is validated,
 canonicalized, and lowered only when used by an operation:
 
 ```js
@@ -348,7 +377,7 @@ const inner = q.query({
 const quotedInner = q.quote(inner);
 ```
 
-Both forms are immutable, backend-neutral values and do not start the JVM.
+Both forms are immutable.
 Their top-level aliases are `ednList()` and `quote()`. Ordinary strings inside
 an EDN list remain strings; use `q.sym()` for an operator or other symbol. This
 keeps these cases composable without `readEdn()`.
@@ -380,23 +409,6 @@ const tx = [
 
 const form = await readEdn("[:find ?e :where [?e :name _]]");
 const text = await writeEdn([":find", "?e", ":where", ["?e", ":name", "_"]]);
-```
-
-## Lazy Entity Example
-
-`conn.entity()` returns a lazy entity wrapper. Use `get()` for individual
-attributes, and call `touch()` only when you want a fully materialized object.
-`entityMap()` is available for the old eager touched-object shape.
-
-```js
-const entity = await conn.entity([":name", "Ada"]);
-
-console.log(await entity.id());
-console.log(await entity.get(":name"));
-console.log(await entity.get(":db/id"));
-
-const touched = await entity.touch();
-const eager = await conn.entityMap(1);
 ```
 
 ## Search, Vector, and Idoc Builders
@@ -438,55 +450,6 @@ const opts = {
 };
 ```
 
-## Standalone Vector Index Example
-
-Use `newVectorIndex()` when you want a KV-backed vector index without a Datalog
-schema attribute.
-
-```js
-import { newVectorIndex, openKv, vectorOptions } from "datalevin-node";
-
-const kv = await openKv("/tmp/dtlv-js-vec");
-
-try {
-  const index = await newVectorIndex(kv, vectorOptions({ dimensions: 2 }));
-  await index.addVec("doc-1", [1.0, 0.0]);
-  await index.addVec("doc-2", [0.0, 1.0]);
-
-  console.log(await index.searchVec([1.0, 0.0], { ":top": 1 }));
-  await index.forceCheckpoint();
-  console.log(await index.info());
-  await index.close();
-} finally {
-  await kv.close();
-}
-```
-
-## Local Llama Example
-
-Use `newLlamaEmbedder()` and `newLlamaGenerator()` with local GGUF models when
-you want direct llama.cpp handles outside Datalog embedding/search setup.
-
-```js
-import { newLlamaEmbedder, newLlamaGenerator } from "datalevin-node";
-
-const embedder = await newLlamaEmbedder("/models/embed.gguf");
-try {
-  const vector = await embedder.embed("Datalevin stores facts.");
-  console.log(await embedder.dimensions(), vector.length);
-  console.log(await embedder.tokenCount("Datalevin stores facts."));
-} finally {
-  await embedder.close();
-}
-
-const generator = await newLlamaGenerator("/models/generate.gguf");
-try {
-  console.log(await generator.generate("Write one database tagline:", 32));
-} finally {
-  await generator.close();
-}
-```
-
 ## Async Transaction Example
 
 `transact()` uses Datalevin's async transaction batching path and waits until
@@ -500,225 +463,6 @@ JavaScript `Promise`.
 const report = await conn.transactAsync([
   { ":db/id": -1, ":name": "Cara" }
 ]);
-```
-
-## Composing UDFs
-
-Use the immutable `UdfDescriptor` value with the typed API. It preserves
-keyword types when nested in query inputs, transactions, schema attributes, or
-search-domain options. `q.bindUdf()` binds a query-function result and
-`q.udfPredicate()` creates a predicate clause. Transaction UDFs have explicit
-`tx.callUdf()`, `tx.installUdf()`, and `tx.uninstallUdf()` helpers; an installed
-descriptor can subsequently be called with `tx.invoke()`. Both transaction UDFs
-and predicate UDFs used by `tx.ensure()` receive a `Database` as their first
-callback argument.
-
-```js
-import { UdfDescriptor, connect, createUdfRegistry, q } from "datalevin-node";
-
-const registry = await createUdfRegistry();
-const descriptor = UdfDescriptor.queryFn("math/inc");
-await registry.register(descriptor, (value) => Number(value) + 1);
-
-const conn = await connect("/tmp/dtlv-js-udf", {
-  opts: { ":runtime-opts": { ":udf-registry": registry } }
-});
-
-try {
-  const descriptorInput = q.var("descriptor");
-  const number = q.var("number");
-  const value = q.var("value");
-  const increment = q.query({
-    find: q.scalar(value),
-    inputs: [q.DB, descriptorInput, number],
-    where: [q.bindUdf(descriptorInput, value, number)]
-  });
-  console.log(await conn.query(increment, descriptor, 41));
-} finally {
-  await conn.close();
-}
-```
-
-`udfDescriptor()` remains available and returns the original mutable
-colon-string object for EDN-string and native-array compatibility code.
-`UdfDescriptor` factories, bare IDs passed to a registry, and the
-`queryUdf()`/`predicateUdf()`/`txUdf()`/analyzer registration conveniences
-default to `:javascript`. The legacy helper retains its `:java` default. Both
-forms are accepted by a registry, explicit `{ lang: "java" }` remains
-available, and the typed UDF helpers normalize legacy descriptors when they are
-used explicitly. Typed descriptors are interned by normalized language, kind,
-id, and version, so equivalent descriptors also behave as one key in a
-JavaScript `Map`.
-
-## Ordered Custom Types
-
-Register a database-wide type through `KV.registerType()` or
-`Connection.registerType()`. Its order function returns an existing backing
-type. Optional payload serializers return `Buffer` or `Uint8Array`, and
-deserializers receive a `Buffer`. Nippy is the default payload codec.
-
-```javascript
-import { UdfDescriptor, createUdfRegistry, openKv } from "datalevin-node";
-
-const registry = await createUdfRegistry();
-await registry.orderUdf("task/order", task => task.rank);
-await registry.serializerUdf("task/encode", task =>
-  Buffer.from(JSON.stringify(task, (_key, value) =>
-    typeof value === "bigint" ? Number(value) : value)));
-await registry.deserializerUdf("task/decode", payload => {
-  const task = JSON.parse(payload.toString("utf8"));
-  return { ...task, rank: BigInt(task.rank) };
-});
-const definition = {
-  index: { type: ":long", "order-fn": UdfDescriptor.orderFn("task/order") },
-  payload: {
-    serialize: UdfDescriptor.serializer("task/encode"),
-    deserialize: UdfDescriptor.deserializer("task/decode")
-  }
-};
-const kv = await openKv("/tmp/datalevin-custom-example", {
-  ":runtime-opts": { ":udf-registry": registry }
-});
-try {
-  await kv.registerType("app/task", definition);
-  await kv.openDbi("tasks", { ":key-type": ":app/task" });
-  const task = { rank: 2n, name: "Compile" };
-  await kv.transact([[":put", task, "queued"]], { dbiName: "tasks" });
-  console.log(await kv.getValue("tasks", task)); // queued
-} finally {
-  await kv.close();
-}
-```
-
-For Datalog, register through the connection and set an attribute's
-`:db/valueType` to `:app/task`. Ordered list items use the DBI option
-`{ ":value-type": ":app/task" }`. Registrations persist and are shared by both
-APIs. Supply runtime bindings again when reopening. Remote stores execute
-functions using bindings installed on the server.
-
-For native JavaScript classes, bind the class before opening the local
-environment. Ordinary KV and Datalog operations then accept and return instances:
-
-```javascript
-import { UdfDescriptor, createUdfRegistry, openKv } from "datalevin-node";
-
-class Task {
-  constructor(rank, label) { this.rank = rank; this.label = label; }
-}
-
-const registry = await createUdfRegistry();
-await registry.orderUdf("native/order", task => task.rank);
-await registry.serializerUdf("native/encode", task =>
-  Buffer.from(JSON.stringify([task.rank.toString(), task.label])));
-await registry.deserializerUdf("native/decode", payload => {
-  const [rank, label] = JSON.parse(payload.toString("utf8"));
-  return new Task(BigInt(rank), label);
-});
-const definition = {
-  index: { type: ":long", "order-fn": UdfDescriptor.orderFn("native/order") },
-  payload: { serialize: UdfDescriptor.serializer("native/encode"),
-    deserialize: UdfDescriptor.deserializer("native/decode") }
-};
-await registry.bindNativeType("app/task", Task, definition);
-const kv = await openKv("/tmp/datalevin-js-native", {
-  ":runtime-opts": { ":udf-registry": registry }
-});
-try {
-  await kv.registerType("app/task", definition);
-  await kv.openDbi("tasks", { ":key-type": ":app/task" });
-  await kv.transact([[":put", new Task(1n, "Compile"), "queued"]], { dbiName: "tasks" });
-  console.log(await kv.getValue("tasks", new Task(1n, "Compile"))); // queued
-  console.log(await kv.getRange("tasks", [":all"])); // [[Task { ... }, "queued"]]
-} finally {
-  await kv.close();
-}
-```
-
-Recreate the runtime class binding and UDF implementations on reopen. Serde
-functions may be async. Exact matching defaults to `node:util.isDeepStrictEqual`
-on decoded values, so equal instances may serialize to different bytes. For
-classes with private fields, or a different value-equality rule, pass
-`{ equals: (left, right) => /* boolean */ }` as the fourth argument to
-`bindNativeType`. Equality may also be async and must remain stable and symmetric.
-
-Native support covers local and remote operations, including query spilling to
-disk. Remote handles use the caller registry in `:runtime-opts`; install matching
-order/serde UDFs on the server through `datalevin.server/*server-runtime-opts-fn*`.
-Only type names and payload bytes cross the network. The caller's deserializer
-and equality function reconstruct returned values, including asynchronous hooks.
-Untyped `:data` and eager helpers without a database handle remain unsupported.
-Native values currently share a constant JVM hash,
-so large hash joins and deduplication can be expensive. See the
-[custom data guide](../../doc/custom-data.md#native-javascript-values).
-
-## Fulltext Analyzer UDF Example
-
-Use analyzer UDFs when a Datalog fulltext domain needs host-language tokenizing.
-The document analyzer runs while transactions and re-indexing update the
-fulltext index; the query analyzer runs during `fulltext` query evaluation.
-
-```js
-import {
-  connect,
-  createUdfRegistry,
-  schemaAttr,
-  searchDomain,
-  UdfDescriptor
-} from "datalevin-node";
-
-const registry = await createUdfRegistry();
-const analyzer = UdfDescriptor.analyzer("text/hashtags");
-const queryAnalyzer = UdfDescriptor.queryAnalyzer("text/plain-query");
-
-await registry.register(analyzer, (text) => {
-  const tokens = [];
-  const pattern = /#\w+/g;
-  const source = String(text);
-  let match;
-  while ((match = pattern.exec(source)) !== null) {
-    tokens.push([match[0].slice(1), tokens.length, match.index]);
-  }
-  return tokens;
-});
-
-await registry.register(queryAnalyzer, (text) => (
-  String(text).trim().split(/\s+/).filter(Boolean)
-    .map((token, position) => [token, position, position])
-));
-
-const conn = await connect("/tmp/dtlv-js-fulltext-udf", {
-  schema: {
-    ":text": schemaAttr({
-      valueType: ":db.type/string",
-      fulltext: true,
-      fulltextAutoDomain: true
-    })
-  },
-  opts: {
-    ":runtime-opts": { ":udf-registry": registry },
-    ":search-domains": {
-      text: searchDomain({
-        indexPosition: true,
-        analyzer,
-        queryAnalyzer
-      })
-    }
-  }
-});
-
-try {
-  await conn.transact([
-    { ":db/id": 1, ":text": "alpha #needle" },
-    { ":db/id": 2, ":text": "needle without hash" }
-  ]);
-
-  console.log(await conn.query(
-    "[:find [?e ...] :in $ ?q :where [(fulltext $ :text ?q) [[?e ?a ?v]]]]",
-    "needle"
-  ));
-} finally {
-  await conn.close();
-}
 ```
 
 ## Datalog-Backed KV Example
@@ -737,24 +481,6 @@ await kv.transact([[":put", "k", "v"]], {
   kType: ":string",
   vType: ":string"
 });
-```
-
-## Datom Inspection Example
-
-Connection objects expose index-level reads for debugging, teaching, and
-migration tooling. Datom reads return objects with `:e`, `:a`, `:v`, `:tx`,
-and `:added` keys; `fulltextDatoms()` returns `[e, attr, value]` triples.
-
-```js
-console.log(await conn.datoms(":eav", { c1: 1, c2: ":name", limit: 10 }));
-console.log(await conn.seekDatoms(":ave", { c1: ":name", c2: "Ada", limit: 5 }));
-console.log(await conn.rseekDatoms(":ave", { c1: ":name", c2: "Bob", limit: 5 }));
-console.log(await conn.indexRange(":name", "A", "C"));
-console.log(await conn.countDatoms({ attr: ":name", value: "Ada" }));
-console.log(await conn.fulltextDatoms("database", { opts: searchOptions({ limit: 5, offset: 10 }) }));
-console.log(await conn.datalogIndexCacheLimit());
-await conn.datalogIndexCacheLimit(1024);
-console.log(await conn.txDataToSimulatedReport([{ ":db/id": -1, ":name": "Dry Run" }]));
 ```
 
 ## Bulk Load Example
@@ -791,107 +517,12 @@ try {
 ```js
 import { openKv } from "datalevin-node";
 
-const kv = await openKv("/tmp/dtlv-js-kv");
-
+const kv = await openKv("/tmp/datalevin-kv");
 try {
   await kv.openDbi("items");
-  await kv.transact(
-    [[":put", 1, "alpha"], [":put", 2, "beta"]],
-    { dbiName: "items", kType: ":long", vType: ":string" }
-  );
-
-  console.log(await kv.getValue("items", 2, {
-    kType: ":long",
-    vType: ":string",
-    ignoreKey: true
-  }));
-  console.log(await kv.getRange("items", [":all"], {
-    kType: ":long",
-    vType: ":string"
-  }));
-  console.log(await kv.getRank("items", 2, { kType: ":long" }));
-  console.log(await kv.getEntryByRank("items", 1, {
-    kType: ":long",
-    vType: ":string"
-  }));
-  console.log(await kv.getFirstN("items", 2, [":all"], {
-    kType: ":long",
-    vType: ":string"
-  }));
-
-  await kv.openListDbi("tags");
-  await kv.putListItems("tags", "doc-1", ["clj", "db"], {
-    kType: ":string",
-    vType: ":string"
-  });
-  console.log(await kv.getList("tags", "doc-1", {
-    kType: ":string",
-    vType: ":string"
-  }));
-  console.log(await kv.listRange("tags", [":all"], {
-    kType: ":string",
-    vRange: [":all"],
-    vType: ":string"
-  }));
-  console.log(await kv.listRangeFirst("tags", [":all"], {
-    kType: ":string",
-    vRange: [":all"],
-    vType: ":string"
-  }));
-  console.log(await kv.listRangeFirstN("tags", 2, [":all"], {
-    kType: ":string",
-    vRange: [":all"],
-    vType: ":string"
-  }));
-  console.log(await kv.listRangeCount("tags", [":all"], { kType: ":string" }));
-  console.log(await kv.keyRangeListCount("tags", [":all"], {
-    kType: ":string"
-  }));
-  console.log(await kv.listRangeFilter("tags", (key, value) => (
-    key === "doc-1" && value.startsWith("c")
-  ), [":all"], {
-    kType: ":string",
-    vRange: [":all"],
-    vType: ":string"
-  }));
-  console.log(await kv.listRangeKeep("tags", (key, value) => (
-    value === "db" ? `${key}:${value}` : null
-  ), [":all"], {
-    kType: ":string",
-    vRange: [":all"],
-    vType: ":string"
-  }));
-} finally {
-  await kv.close();
-}
-```
-
-## Operational Example
-
-KV stores expose backup, durability, snapshot, and WAL inspection helpers
-without raw JSON calls.
-
-```js
-import { openKv } from "datalevin-node";
-
-const kv = await openKv("/tmp/dtlv-js-ops", { ":wal?": true });
-
-try {
-  await kv.openDbi("items");
-  await kv.transact([[":put", "a", "alpha"]], {
-    dbiName: "items",
-    kType: ":string",
-    vType: ":string"
-  });
-
-  await kv.sync();
-  await kv.copy("/tmp/dtlv-js-ops-copy");
-
-  console.log(await kv.txLogWatermarks());
-  console.log(await kv.openTxLog(1, { limit: 10 }));
-  console.log(await kv.createSnapshot());
-  console.log(await kv.listSnapshots());
-  console.log(await kv.gcTxLogSegments());
+  const types = { kType: ":long", vType: ":string" };
+  await kv.transact([[":put", 1, "one"]], { dbiName: "items", ...types });
+  console.log(await kv.getRange("items", [":all"], types));
 } finally {
   await kv.close();
 }
@@ -933,8 +564,6 @@ try {
   console.log(await client.listDatabases());
   console.log(await client.replicaStatus("demo"));
 
-  // For consensus HA databases, operator membership changes are available as:
-  // await client.haUpdateMembership("demo", { ":ha-members": [...], ... });
 } finally {
   if (opened) {
     await client.closeDatabase("demo");
@@ -984,56 +613,18 @@ const conn = await connect("/tmp/dtlv-js-embed", {
 await conn.close();
 ```
 
-## Notes
-
-- Datalevin results are converted into JavaScript values by default.
-- Large integer values are exposed as `bigint`.
-- Remote client options such as `:ha-write-retry-timeout-ms` and
-  `:ha-write-retry-delay-ms` can be passed to `newClient()`.
-- `interop()` is intended for advanced bridge use.
-
 ## Development
 
-From this repo, the wrapper can run against:
+Build from the repository root with Rust, Clojure CLI and GraalVM 25.
+Set `GRAALVM_HOME` to the build JDK. The source build uses the image in
+`target/native-library`. Rebuild it when the engine changes.
 
-1. `DATALEVIN_JAR=/path/to/datalevin-runtime-<version>.jar`
-2. a vendored jar under `jars/`
-3. a repo-local build in `target/`
-
-Typical local flow:
-
-```bash
-clojure -T:build vendor-jar
-cd bindings/javascript
-npm install
-npm test
+```sh
+clojure -T:build native-library :quick true
+python3 script/build-native-bindings node
+npm --prefix bindings/javascript test
 ```
 
-The test suite also executes every case selected by the active release in the
-sibling `dtlvtest` golden spec. It discovers `../dtlvtest` automatically; set
-`DTLVTEST_ROOT=/path/to/dtlvtest` for a checkout elsewhere. The conformance
-adapter reads `spec/manifest.edn`, preserves EDN keyword and symbol types, and
-lowers each dataset, transaction, and query through the typed JavaScript
-builders. The test is skipped only when no `dtlvtest` checkout is available.
-
-`vendor-jar` builds a platform-specific runtime jar for the current build host
-by default. To keep the cross-platform native payloads, pass:
-
-```bash
-clojure -T:build vendor-jar :native-platform all
-```
-
-`npm run vendor-runtime` vendors the publishable shared runtime jar and defaults
-to `DATALEVIN_NATIVE_PLATFORM=all`. Override that environment variable if you
-want a host-specific vendored jar during development.
-
-For ad hoc development against a different build, set `DATALEVIN_JAR` to point
-at another embeddable Datalevin runtime jar, preferably
-`target/datalevin-runtime-<version>.jar`.
-
-`.github/workflows/release.javascript.yml` builds, tests, dry-runs the npm
-package on demand, and uploads the package tarball as an artifact. It does not
-publish to npm.
-
-For the local manual release helper, see
-[`script/deploy-javascript.md`](../../script/deploy-javascript.md).
+For testing a different build of the same engine version, set
+`DATALEVIN_GRAAL_LIBRARY` to its absolute path before the first embedded
+open. A successful open selects one library for the process lifetime.

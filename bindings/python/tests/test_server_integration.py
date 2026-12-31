@@ -4,7 +4,6 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
-from importlib.util import find_spec
 import math
 import time
 import uuid
@@ -12,8 +11,7 @@ import uuid
 import pytest
 
 from datalevin import connect, datom, fill_db, init_db, new_client
-from datalevin._rust_backend import selected
-from datalevin.errors import DatalevinJavaError
+from datalevin.errors import DatalevinError
 
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
@@ -76,11 +74,9 @@ def test_remote_query_ratios(live_server) -> None:
             (negative, Fraction(-5, 3)),
             (wide, Fraction(-(2**64 + 1), 2**64 + 3)),
         ]:
-            # The JVM exposes clojure.lang.Ratio through JPype.
             assert str(result) == str(expected)
-            if selected():
-                assert isinstance(result, Fraction)
-                assert result == expected
+            assert isinstance(result, Fraction)
+            assert result == expected
 
 
 def test_remote_bulk_load(live_server) -> None:
@@ -148,7 +144,7 @@ def test_remote_bulk_load_numeric_coercion(live_server) -> None:
         opts = {":backend": backend}
         with init_db(accepted, dir=uri, schema=schema, opts=opts) as conn:
             for attr, value in rejected:
-                with pytest.raises(DatalevinJavaError):
+                with pytest.raises(DatalevinError):
                     fill_db(conn, [(10, ":text", "partial"), (11, attr, value)])
         # Check persisted values and that no part of a rejected load survived.
         with connect(uri, opts=opts) as reopened:
@@ -161,17 +157,12 @@ def test_remote_bulk_load_numeric_coercion(live_server) -> None:
                 for attr in schema
             }
 
-    # Keep native-only runs JVM-free. When both clients are installed,
-    # compare the same inputs directly against the JVM in the default run.
-    backend = "native" if selected() else "jvm"
-    actual = load(backend)
+    actual = load("native")
     assert actual == {
         ":number": [(1, -2), (2, 2**63 - 1), (3, -(2**63))],
         ":single": [(4, max_float), (5, float(2**62))],
         ":text": [(6, str(big)), (7, "1.230"), (8, "Infinity"), (9, f"[{big} 1.230M]")],
     }
-    if backend == "jvm" and find_spec("datalevin._rust") is not None:
-        assert load("native") == actual
 
 
 def _wait_for(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool:
@@ -269,7 +260,7 @@ def test_remote_admin_user_role_and_permission_flow(live_server) -> None:
         user_client = new_client(live_server.admin_uri(username, new_password), opts=CLIENT_OPTS)
         try:
             assert user_client.disconnected() is False
-            with pytest.raises(DatalevinJavaError):
+            with pytest.raises(DatalevinError):
                 user_client.list_databases()
 
             with connect(

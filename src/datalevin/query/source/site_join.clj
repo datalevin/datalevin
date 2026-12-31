@@ -12,11 +12,9 @@
    [datalevin.query.source.region :as region]
    [datalevin.query.source.relational :as relational]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.query.source.session :as session]
-   [datalevin.relation :as relation])
+   [datalevin.query.source.session :as session])
   (:import
-   [datalevin.parser Constant FindRel Function Variable]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [datalevin.parser Constant FindRel Function Variable]))
 
 (defn- calculation [node]
   (when (instance? Function node)
@@ -36,10 +34,10 @@
   (let [aliases (set (:aliases group))
         ps      (filterv #(aliases (:source-symbol %)) patterns)]
     (when (seq ps)
-      (let [types (contract/variable-types (:entries group) ps)]
-        (when (every? #(= 1 (count %)) (vals types))
-          {:group group :patterns ps :types (update-vals types first)
-           :vars (set (keys types)) :filters [] :calculations []})))))
+      (when-let [types (contract/consistent-types
+                         (contract/descriptors (:entries group)) ps)]
+        {:group group :patterns ps :types types
+         :vars (set (keys types)) :filters [] :calculations []}))))
 
 (defn- join-key-type [a b k native]
   (let [t (get (:types a) k)]
@@ -94,16 +92,6 @@
                 (reduce place-calculation filtered calcs)))))))
     parts))
 
-(defn- connected-patterns? [patterns]
-  (let [domains (map contract/variables patterns)]
-    (loop [known     (first domains)
-           remaining (next domains)]
-      (or (empty? remaining)
-          (let [linked (filter #(seq (set/intersection known %)) remaining)]
-            (and (seq linked)
-                 (recur (reduce set/union known linked)
-                        (remove (set linked) remaining))))))))
-
 (defn- native-driver [[a b :as parts] k vars native]
   (let [sources (map :source (vals native))
         owns?   (fn [{:keys [group] :as p}]
@@ -115,7 +103,7 @@
                    (seq (:filters p))
                    (not-any? #((contract/variables %) k)
                              (mapcat :filters parts))
-                   (every? #(connected-patterns? (:patterns %)) parts))
+                   (every? #(contract/connected-patterns? (:patterns %)) parts))
           i)))))
 
 (defn- sum-owner [parts k find with v]
@@ -131,8 +119,10 @@
 
 (defn- projected-part [p k wanted reference-key reduction with]
   (let [exports  (vec (sort (set/intersection wanted (:vars p))))
-        elements (mapv (fn [v] (if (= v (:variable reduction)) reduction
-                                   {:variable v :kind :variable})) exports)]
+        elements (mapv #(if (= % (:variable reduction))
+                          reduction
+                          (relational/variable-projection %))
+                       exports)]
     (assoc p :reference-key reference-key :exports exports :find elements
            :with (if reduction (vec (sort with)) [])
            :existence? (and (nil? reduction)
@@ -177,8 +167,7 @@
 
 (defn- layout [compiled [left right] native]
   (let [root     (first (:regions compiled))
-        patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %))
-                       (:patterns root))]
+        patterns (contract/scoped-patterns (:patterns root))]
     (when-let [a (part left patterns)]
       (when-let [b (part right patterns)]
         (let [boundary (set/intersection (:vars a) (:vars b))
@@ -196,19 +185,13 @@
 (defn- unrestricted-plan! [runtime p]
   (let [group   (:group p)
         entries (:entries group)
-        columns (mapv (fn [{:keys [kind variable]}]
-                        {:variable variable
-                         :type (cond (= (:reference-key p) variable) :long
-                                 (= :aggregate kind) :data
-                                 :else ((:types p) variable))
-                         :nullable? false}) (:find p))
-        parsed  (parser/map->Query
-                  {:qfind (parser/find-rel (:exports p))})
-        request (merge (:request group)
-                  {:mode :relational :semantics-version 1 :bindings {}
-                   :find (:find p) :with (:with p)
-                   :columns columns :sources
-                     (mapv #(select-keys % [:symbol :descriptor]) entries)
+        types   (cond-> (:types p)
+                  (:reference-key p) (assoc (:reference-key p) :long))
+        parsed  (parser/map->Query {:qfind (parser/find-rel (:exports p))})
+        request (merge (relational/base-request group entries)
+                  {:find    (:find p)
+                   :with    (:with p)
+                   :columns (relational/projected-columns types (:find p))
                    :clauses (into (:patterns p) (:filters p))}
                   (when-let [k (:reference-key p)]
                     {:datalevin.query.source/integer-reference-key k})
@@ -221,8 +204,7 @@
 (defn- restricted-plan! [runtime plain existence? key id domain]
   (let [{:keys [group request parsed]}
         plain
-        pred    {:id id :kind :predicate :operator :in :semantics-version 1
-                 :args [[:var key] [:const domain]]}
+        pred    (relational/membership id key domain)
         request (cond-> (assoc request :clauses (conj (:clauses request) pred)
                                :datalevin.query.source/fanout-key key)
                   existence? (assoc :datalevin.query.source/existence-key key))]
@@ -244,12 +226,9 @@
          (* rows (double (:local-row-ns planning)))))))
 
 (defn- batch-cap ^long [p type]
-  (if (= type :string) 256
-    (long (reduce min 8192
-                  (map
-                    #(get-in % [:descriptor
-                                :datalevin.query.source/integer-domain-limit])
-                      (get-in p [:group :entries]))))))
+  (if (= type :string)
+    256
+    (long (relational/integer-domain-limit (get-in p [:group :entries])))))
 
 (defn- probe-cost [base sample key-count sample-count cap bytes planning]
   (when (and sample
@@ -293,14 +272,6 @@
 
 (defn- records! [runtime group plan accept]
   (relational/rows! runtime (assoc plan :group group :retain-row? accept)))
-
-(defn- tuple-relation [runtime cols rows]
-  (rt/retain-rows! runtime (count rows) (count cols))
-  (let [tuples (FastList. (count rows))]
-    (doseq [r rows]
-      (control/check-active! (:control runtime))
-      (.add tuples (object-array r)))
-    (relation/relation! (zipmap cols (range)) tuples)))
 
 (defn- restricted-rows! [runtime target key id chunks first-plan read!]
   (into [] (mapcat (fn [chunk initial?]
@@ -543,10 +514,11 @@
                         (doseq [release @row-releases] (release)))
         rel
         (when-not (= :ordinary (:mode target-result))
-          (let [receiver (tuple-relation runtime (:exports target)
-                                         (:rows target-result))]
-            (if native? receiver
-              (join! (tuple-relation runtime (:exports driver) rows)
+          (let [receiver (relational/tuple-relation!
+                           runtime (:exports target) (:rows target-result))]
+            (if native?
+              receiver
+              (join! (relational/tuple-relation! runtime (:exports driver) rows)
                      receiver))))
         ;; The aggregate is already final for this visible equality key.
         query
@@ -584,14 +556,10 @@
                                      "costed-key-restriction"))])
      :operators []}))
 
-(defn- site-join-query? [{:keys [regions sites rules parsed]}]
-  (and (= 1 (count regions))
-       (empty? sites)
-       (empty? rules)
+(defn- site-join-query? [{:keys [regions parsed] :as compiled}]
+  (and (relational/flat-join-query? compiled)
        (instance? FindRel (:qfind parsed))
-       (empty? (:qhaving parsed))
-       (<= 1 (count (:patterns (first regions))) 32)
-       (<= (count (:qwhere parsed)) 48)))
+       (<= 1 (count (:patterns (first regions))) 32)))
 
 (defn- site-join-sources? [groups input]
   (let [[a b] groups
@@ -599,16 +567,10 @@
     (and (<= 2 n 12)
          (= n (count (:entries input)))
          (every? (fn [{:keys [entries]}]
-                   (and
-                     (every?
-                       #(pos-int?
-                         (get-in
-                           %
-                           [:descriptor
-                            :datalevin.query.source/integer-domain-limit]))
-                       entries)
-                     (inl/implements-protocol? source/IRelationalQuerySource
-                                 (:source (first entries)))))
+                   (and (relational/integer-domain-limit entries)
+                        (inl/implements-protocol?
+                          source/IRelationalQuerySource
+                          (:source (first entries)))))
                  groups))))
 
 (defn- negotiate-plans! [runtime {:keys [parts key type next-id]}]

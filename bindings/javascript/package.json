@@ -1,7 +1,7 @@
 {
   "name": "datalevin-node",
   "version": "1.2.13",
-  "description": "Node.js bindings for Datalevin over the JVM interop bridge",
+  "description": "Native Node.js bindings for Datalevin",
   "type": "module",
   "repository": {
     "type": "git",
@@ -16,19 +16,16 @@
     ".": "./src/index.js"
   },
   "files": [
-    "src",
-    "jars",
+    "src/*.js",
     "LICENSE",
-    "README.md",
-    "scripts"
+    "README.md"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "prepack": "node scripts/vendor-runtime.mjs",
-    "test": "node --test --test-force-exit --test-concurrency=2",
-    "vendor-runtime": "node scripts/vendor-runtime.mjs"
+    "build": "python3 ../../script/build-native-bindings node",
+    "test": "node --test --test-concurrency=2"
   },
   "keywords": [
     "datalevin",
@@ -39,7 +36,10 @@
   ],
   "author": "Huahai Yang <huahai.yang@gmail.com>",
   "license": "EPL-2.0",
-  "dependencies": {
-    "java-bridge": "^2.8.0"
+  "optionalDependencies": {
+    "datalevin-node-linux-x64": "1.2.13",
+    "datalevin-node-linux-arm64": "1.2.13",
+    "datalevin-node-darwin-arm64": "1.2.13",
+    "datalevin-node-win32-x64": "1.2.13"
   }
 }

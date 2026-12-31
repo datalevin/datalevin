@@ -52,7 +52,7 @@ command -v npm >/dev/null 2>&1 || {
 
 if [[ -z "$tarball_path" ]]; then
   shopt -s nullglob
-  tarballs=(bindings/javascript/datalevin-node-*.tgz)
+  tarballs=(bindings/javascript/datalevin-node-[0-9]*.tgz)
   shopt -u nullglob
   if [[ ${#tarballs[@]} -ne 1 ]]; then
     echo "Expected exactly one tarball in bindings/javascript, found ${#tarballs[@]}." >&2
@@ -68,6 +68,13 @@ fi
 
 tarball_dir=$(cd "$(dirname "$tarball_path")" && pwd)
 tarball_path="${tarball_dir}/$(basename "$tarball_path")"
+platform=$(node -p 'process.platform + "-" + process.arch')
+filename=$(basename "$tarball_path")
+platform_tarball="$tarball_dir/datalevin-node-$platform-${filename#datalevin-node-}"
+if [[ ! -f "$platform_tarball" ]]; then
+  echo "Expected a matching native tarball for $platform in $tarball_dir." >&2
+  exit 1
+fi
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/datalevin-node-package.XXXXXX")
 trap 'rm -rf "$test_root"' EXIT
 
@@ -87,6 +94,7 @@ import path from "node:path";
 import {
   apiInfo,
   connect,
+  createUdfRegistry,
   openKv
 } from "datalevin-node";
 
@@ -95,7 +103,10 @@ async function main() {
   assert.equal(typeof info["datalevin-version"], "string");
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-node-package-"));
+  const registry = await createUdfRegistry();
+  await registry.queryUdf("smoke/upper", async name => name.toUpperCase());
   const conn = await connect(path.join(dir, "db"), {
+    opts: { ":runtime-opts": { ":udf-registry": registry } },
     schema: {
       ":name": {
         ":db/valueType": ":db.type/string",
@@ -107,8 +118,11 @@ async function main() {
   try {
     await conn.transact([{ ":db/id": -1, ":name": "Ada" }]);
     assert.deepEqual(await conn.query("[:find [?name ...] :where [?e :name ?name]]"), ["Ada"]);
+    const query = "[:find ?v . :where [?e :name ?n] [(udf :smoke/upper ?n) ?v]]";
+    assert.equal(await conn.query(query), "ADA");
   } finally {
     await conn.close();
+    await registry.close();
   }
 
   const kv = await openKv(path.join(dir, "kv"));
@@ -141,6 +155,8 @@ JS
 
 (
   cd "$test_root"
-  npm install "$tarball_path"
+  unset DATALEVIN_GRAAL_LIBRARY JAVA_HOME CLASSPATH NODE_PATH
+  npm install --offline --no-fund --no-audit --ignore-scripts \
+    "$tarball_path" "$platform_tarball"
   node smoke.mjs
 )

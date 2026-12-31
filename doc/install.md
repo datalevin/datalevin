@@ -108,9 +108,10 @@ See the [Java example](../examples/java/README.md) for a Datalog quick start.
 ## JavaScript Library
 
 Node.js users can use the npm package
-[`datalevin-node`](https://www.npmjs.com/package/datalevin-node). It vendors
-the shared Datalevin runtime jar, so normal usage does not require building
-Datalevin from source. It requires Node.js 20+ and Java 21+.
+[`datalevin-node`](https://www.npmjs.com/package/datalevin-node). It requires
+Node.js 20+ and installs the native engine through a platform-specific
+optional dependency. Keep optional dependencies enabled. No Java installation
+is required.
 
 ```bash
 npm install datalevin-node
@@ -122,9 +123,8 @@ KV examples.
 ## Python Library
 
 Python users can install the PyPI package
-[`datalevin`](https://pypi.org/project/datalevin/). It vendors the shared
-Datalevin runtime jar, so normal usage does not require building Datalevin from
-source. It requires Python 3.10+ and Java 21+.
+[`datalevin`](https://pypi.org/project/datalevin/). Install the platform wheel
+for CPython 3.10 or newer. It includes the native engine and runs without Java.
 
 ```bash
 pip install datalevin

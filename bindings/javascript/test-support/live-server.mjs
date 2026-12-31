@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { resolveClasspath } from "../src/jvm.js";
+
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const clojureBin = process.env.CLOJURE_BIN || "clojure";
@@ -13,14 +13,6 @@ const serverStartTimeoutMs = 60000;
 const serverStopTimeoutMs = 10000;
 const outputLimit = 20000;
 const serverPortMarker = "__DTLV_PORT__=";
-
-export function runtimeAvailable() {
-  try {
-    return Boolean(resolveClasspath());
-  } catch {
-    return false;
-  }
-}
 
 export function clojureCliAvailable() {
   const result = spawnSync(clojureBin, ["-Sdescribe"], { stdio: "ignore" });

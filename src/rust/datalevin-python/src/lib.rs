@@ -1,18 +1,20 @@
 //! `datalevin._rust`: the native backend of the Python binding. It runs
-//! remote operations through the `datalevin` facade, with no JVM.
+//! Datalog and remote operations through the `datalevin` facade, with no JVM.
 //!
 //! Host values convert structurally: a Python string stays a string,
 //! and only a `datalevin.Keyword` or `Symbol` object becomes one. The
 //! rules in `datalevin-bindings` then decide, by position, which strings
-//! name keywords, as the JVM backend does. Results come back as the JVM
-//! backend returns them: keywords as `":ns/name"` strings, datoms as
+//! name keywords. The native extension returns keywords as `":ns/name"` strings, datoms as
 //! maps with `:e`, `:a`, `:v`, `:tx` and `:added`.
 //!
-//! Every call that talks to the server releases the GIL.
+//! Database calls release the GIL.
+
+#[cfg(feature = "graal")]
+mod service;
 
 use datalevin::{
-    BigInt, ClientConfig, Connection, Database, DbEvent, Error, ErrorKind,
-    KvDatabase, KvTransaction, KvTransactionView, PreparedGetValue, PreparedPull,
+    BigInt, Connection, Database, DbEvent, Error, ErrorKind,
+    KvDatabase, KvTransactionView, PreparedGetValue, PreparedPull,
     PreparedQuery, Result, Subscription, Transaction, Value,
 };
 use datalevin_bindings as forms;
@@ -20,10 +22,9 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
 };
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
 
 /// The binding's classes that convert to more than their structure.
 struct HostClasses {
@@ -63,6 +64,22 @@ fn host(py: Python<'_>) -> PyResult<&HostClasses> {
     })
 }
 
+#[pyclass(module = "datalevin._rust", frozen)]
+struct Snapshot {
+    #[pyo3(get)]
+    name: String,
+    #[pyo3(get)]
+    payload: Py<PyBytes>,
+}
+
+#[pymethods]
+impl Snapshot {
+    #[new]
+    fn new(name: String, payload: Py<PyBytes>) -> Self {
+        Self { name, payload }
+    }
+}
+
 /// A Python value as a Datalevin value, by structure only.
 fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     let py = obj.py();
@@ -91,6 +108,14 @@ fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(Value::Bytes(b.as_bytes().to_vec()));
+    }
+    if let Ok(b) = obj.cast::<PyByteArray>() {
+        return Ok(Value::Bytes(b.to_vec()));
+    }
+    if let Ok(snapshot) = obj.cast::<Snapshot>() {
+        let snapshot = snapshot.get();
+        return Ok(Value::Native(snapshot.name.clone(),
+            snapshot.payload.bind(py).as_bytes().to_vec()));
     }
     if obj.is_instance(classes.keyword.bind(py))? {
         let name: String = obj.getattr("name")?.extract()?;
@@ -191,8 +216,12 @@ fn python_int<'py>(py: Python<'py>, n: &BigInt) -> PyResult<Bound<'py, PyAny>> {
     )
 }
 
-/// A Datalevin value as a Python value, as the JVM backend returns it.
+/// A Datalevin value as a Python value.
 fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
+    convert(py, value, false)
+}
+
+fn convert(py: Python<'_>, value: &Value, typed: bool) -> PyResult<Py<PyAny>> {
     let classes = host(py)?;
     Ok(match value {
         Value::Nil => py.None(),
@@ -202,6 +231,8 @@ fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
         Value::Float(f) => f64::from(*f).into_pyobject(py)?.into_any().unbind(),
         Value::String(s) => s.into_pyobject(py)?.into_any().unbind(),
         Value::Char(c) => c.to_string().into_pyobject(py)?.into_any().unbind(),
+        Value::Keyword(k) if typed => classes.keyword.bind(py).call1((k.to_string(),))?.unbind(),
+        Value::Symbol(s) if typed => classes.symbol.bind(py).call1((s.as_str(),))?.unbind(),
         Value::Keyword(k) => format!(":{k}").into_pyobject(py)?.into_any().unbind(),
         Value::Symbol(s) => s.as_str().into_pyobject(py)?.into_any().unbind(),
         Value::Uuid(bytes) => {
@@ -235,14 +266,14 @@ fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
         Value::Vector(items) | Value::List(items) => {
             let list = PyList::empty(py);
             for item in items {
-                list.append(to_python(py, item)?)?;
+                list.append(convert(py, item, typed)?)?;
             }
             list.into_any().unbind()
         }
         Value::Set(items) => {
             let converted = items
                 .iter()
-                .map(|item| to_python(py, item))
+                .map(|item| convert(py, item, typed))
                 .collect::<PyResult<Vec<_>>>()?;
             match PySet::new(py, &converted) {
                 Ok(set) => set.into_any().unbind(),
@@ -253,12 +284,15 @@ fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
         Value::Map(entries) => {
             let dict = PyDict::new(py);
             for (k, v) in entries {
-                let key = to_python(py, k)?;
+                let key = convert(py, k, typed)?;
                 let key = hashable(py, key.bind(py))?;
-                dict.set_item(key, to_python(py, v)?)?;
+                dict.set_item(key, convert(py, v, typed)?)?;
             }
             dict.into_any().unbind()
         }
+        Value::Native(name, data) => Py::new(py, Snapshot::new(
+            name.clone(), PyBytes::new(py, data).unbind(),
+        ))?.into_any(),
         Value::Datom(datom) => {
             let dict = PyDict::new(py);
             dict.set_item(":e", datom.entity)?;
@@ -306,7 +340,7 @@ fn hashable(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
 }
 
 /// A facade error as the binding's exception: a server refusal is a
-/// `DatalevinJavaError`, as on the JVM backend, whose `type_name` is the
+/// `DatalevinError`, whose `type_name` is the
 /// `:error` keyword and `data` the rest of the server's error data.
 fn py_error(py: Python<'_>, error: Error) -> PyErr {
     if matches!(error.kind, ErrorKind::Closed) {
@@ -314,7 +348,7 @@ fn py_error(py: Python<'_>, error: Error) -> PyErr {
     }
     let build = || -> PyResult<PyErr> {
         let errors = py.import("datalevin.errors")?;
-        let class = errors.getattr("DatalevinJavaError")?;
+        let class = errors.getattr("DatalevinError")?;
         let kwargs = PyDict::new(py);
         if let Some(keyword) = error.kind.keyword() {
             kwargs.set_item("type_name", format!(":{keyword}"))?;
@@ -334,48 +368,7 @@ fn invalid(error: forms::InvalidInput) -> PyErr {
     PyValueError::new_err(error.0)
 }
 
-/// Read client options as the JVM client does (`:pool-size`,
-/// `:time-out`, `:ha-write-retry-timeout-ms`, `:ha-write-retry-delay-ms`).
-fn client_config(
-    addr: String,
-    username: Option<String>,
-    password: Option<String>,
-    opts: &Value,
-) -> PyResult<ClientConfig> {
-    let mut config = ClientConfig {
-        addr,
-        username,
-        password,
-        ..ClientConfig::default()
-    };
-    let Value::Map(entries) = forms::options(opts.clone()) else {
-        return Ok(config);
-    };
-    for (key, value) in entries {
-        let Value::Keyword(key) = key else { continue };
-        let number = match value {
-            Value::Long(n) if n >= 0 => n as u64,
-            Value::Nil => continue,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "client option :{key} must be a non-negative integer"
-                )));
-            }
-        };
-        match key.as_ref() {
-            "pool-size" => config.pool_size = number as usize,
-            "time-out" => config.timeout = Duration::from_millis(number),
-            "ha-write-retry-timeout-ms" => {
-                config.ha_retry_timeout = Some(Duration::from_millis(number))
-            }
-            "ha-write-retry-delay-ms" => config.ha_retry_delay = Duration::from_millis(number),
-            _ => {}
-        }
-    }
-    Ok(config)
-}
-
-/// A connection to a Datalevin server.
+/// A facade connection. Keep the original extension class name.
 #[pyclass(module = "datalevin._rust", frozen)]
 struct RemoteConnection {
     conn: Connection,
@@ -383,6 +376,16 @@ struct RemoteConnection {
 
 #[pymethods]
 impl RemoteConnection {
+    #[cfg(feature = "graal")]
+    #[staticmethod]
+    #[pyo3(signature = (dir, library=None))]
+    fn open_embedded(py: Python<'_>, dir: String, library: Option<String>) -> PyResult<Self> {
+        let conn = py
+            .detach(|| Connection::open_embedded_with_library(&dir, library.as_deref()))
+            .map_err(|e| py_error(py, e))?;
+        Ok(Self { conn })
+    }
+
     /// Authenticate and open a connection pool to `addr` (`host:port`).
     #[staticmethod]
     #[pyo3(signature = (addr, username=None, password=None, opts=None))]
@@ -397,7 +400,8 @@ impl RemoteConnection {
             Some(opts) => to_value(opts)?,
             None => Value::Nil,
         };
-        let config = client_config(addr, username, password, &opts)?;
+        let config = forms::client_config(addr, username, password, opts)
+            .map_err(invalid)?;
         let conn = py
             .detach(|| Connection::connect_with_config(config))
             .map_err(|e| py_error(py, e))?;
@@ -449,20 +453,29 @@ impl RemoteConnection {
 
     /// Open or create a Datalog database, with an optional schema and
     /// open options.
-    #[pyo3(signature = (name, schema=None, opts=None))]
+    #[pyo3(signature = (name, schema=None, opts=None, datoms=None))]
     fn open_database(
         &self,
         py: Python<'_>,
         name: String,
         schema: Option<&Bound<'_, PyAny>>,
         opts: Option<&Bound<'_, PyAny>>,
+        datoms: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RemoteDatabase> {
+        let rows = datoms.map(to_value).transpose()?
+            .map(forms::datoms).transpose().map_err(invalid)?;
         let schema = schema.map(to_value).transpose()?.map(forms::schema);
         let opts = opts.map(to_value).transpose()?.map(forms::options);
         let db = py
             .detach(|| {
-                self.conn
-                    .database_with_schema(&name, schema.as_ref(), opts.as_ref())
+                match rows {
+                    Some(rows) => self.conn.database_from_datoms(
+                        &name, &rows, schema.as_ref(), opts.as_ref(),
+                    ),
+                    None => self.conn.database_with_schema(
+                        &name, schema.as_ref(), opts.as_ref(),
+                    ),
+                }
             })
             .map_err(|e| py_error(py, e))?;
         Ok(RemoteDatabase { db, transaction: None })
@@ -483,41 +496,11 @@ impl RemoteConnection {
     }
 }
 
-struct TransactionSlot<T>(Mutex<Option<T>>);
+use forms::transaction::{
+    BorrowedKvScope, KvScope, TransactionSlot, run_borrowed, transaction_closed,
+};
 
-impl<T> TransactionSlot<T> {
-    fn new(tx: T) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Some(tx))))
-    }
-
-    fn state(&self) -> MutexGuard<'_, Option<T>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // Keep transaction requests and the terminal operation serialized.
-    fn run<R>(&self, run: impl FnOnce(&T) -> Result<R>) -> Result<R> {
-        let state = self.state();
-        run(state.as_ref().ok_or_else(transaction_closed)?)
-    }
-
-    fn finish(&self, finish: impl FnOnce(T) -> Result<()>) -> Result<()> {
-        let tx = self.state().take().ok_or_else(transaction_closed)?;
-        finish(tx)
-    }
-}
-
-fn transaction_closed() -> Error {
-    Error::new(ErrorKind::Closed, "Transaction is closed")
-}
-
-fn run_borrowed<T, R>(
-    transaction: &Weak<TransactionSlot<T>>,
-    run: impl FnOnce(&T) -> Result<R>,
-) -> Result<R> {
-    transaction.upgrade().ok_or_else(transaction_closed)?.run(run)
-}
-
-/// One remote Datalog database.
+/// One Datalog database.
 #[pyclass(module = "datalevin._rust", frozen)]
 struct RemoteDatabase {
     db: Database,
@@ -550,6 +533,26 @@ impl RemoteDatabase {
 
 #[pymethods]
 impl RemoteDatabase {
+    fn begin_embedded(&self, py: Python<'_>) -> PyResult<Self> {
+        let handle = py.detach(|| self.db.begin_embedded())
+            .map_err(|e| py_error(py, e))?;
+        Ok(Self { db: handle, transaction: None })
+    }
+
+    fn finish_embedded(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
+        py.detach(|| self.db.finish_embedded(commit))
+            .map_err(|e| py_error(py, e))
+    }
+
+    fn embedded(&self, py: Python<'_>, op: &str, args: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let args = sequence(args)?;
+        let result = py.detach(|| self.run(
+            |handle| handle.binding_operation(op, &args),
+            |tx| tx.binding_operation(op, &args),
+        )).map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
     fn name(&self) -> &str {
         self.db.name()
     }
@@ -618,12 +621,18 @@ impl RemoteDatabase {
     }
 
     /// Run a query, given as EDN text or as data, with its inputs.
+    #[pyo3(signature = (query, inputs, explain=None, sources=None))]
     fn query(
         &self,
         py: Python<'_>,
         query: &Bound<'_, PyAny>,
         inputs: &Bound<'_, PyAny>,
+        explain: Option<&Bound<'_, PyAny>>,
+        sources: Option<Vec<(usize, Py<RemoteDatabase>)>>,
     ) -> PyResult<Py<PyAny>> {
+        let sources = sources.unwrap_or_default().into_iter()
+            .map(|(index, source)| (index, source.borrow(py).db.clone()))
+            .collect::<Vec<_>>();
         let typed = query.is_instance(host(py)?.form.bind(py))?;
         let query = to_value(query)?;
         let text = if typed {
@@ -632,13 +641,25 @@ impl RemoteDatabase {
             forms::query_text(query)
         };
         let inputs = query_inputs(inputs, typed)?;
+        let opts = explain.map(to_value).transpose()?.map(forms::options);
         let result = py
             .detach(|| self.run(
-                |db| db.query_with_inputs(&text, &inputs),
-                |tx| tx.query_with_inputs(&text, &inputs),
+                |db| db.binding_query(&text, &inputs, &sources, opts.as_ref()),
+                |tx| match &opts {
+                    _ if !sources.is_empty() => Err(Error::unsupported_feature("remote sources")),
+                    Some(_) => Err(Error::unsupported_feature("explain in transaction")),
+                    None => tx.query_with_inputs(&text, &inputs),
+                },
             ))
             .map_err(|e| py_error(py, e))?;
         to_python(py, &result)
+    }
+
+    fn simulate(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<(Self, Py<PyAny>)> {
+        let data = forms::tx_data(to_value(data)?).map_err(invalid)?;
+        let (db, report) = py.detach(|| self.db.simulate(&data))
+            .map_err(|e| py_error(py, e))?;
+        Ok((Self { db, transaction: None }, to_python(py, &report)?))
     }
 
     fn pull(
@@ -653,6 +674,21 @@ impl RemoteDatabase {
             .detach(|| self.run(
                 |db| db.pull_value(&selector, &eid),
                 |tx| tx.pull_value(&selector, &eid),
+            ))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
+    fn entity_map(
+        &self,
+        py: Python<'_>,
+        eid: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let eid = forms::lookup_ref(to_value(eid)?);
+        let result = py
+            .detach(|| self.run(
+                |db| db.entity_value(&eid),
+                |tx| tx.entity_value(&eid),
             ))
             .map_err(|e| py_error(py, e))?;
         to_python(py, &result)
@@ -722,29 +758,16 @@ impl RemoteDatabase {
         Ok(RemotePreparedRead(Prepared::Pull { read, transaction }))
     }
 
-    /// Bulk-load datoms without transaction processing. With `atomic`,
-    /// all of them commit together or none do, as `init_db` loads.
-    #[pyo3(signature = (datoms, atomic=false))]
-    fn load_datoms(&self, py: Python<'_>, datoms: &Bound<'_, PyAny>, atomic: bool) -> PyResult<()> {
+    fn load_datoms(&self, py: Python<'_>, datoms: &Bound<'_, PyAny>) -> PyResult<()> {
         let datoms = forms::datoms(to_value(datoms)?).map_err(invalid)?;
-        py.detach(|| {
-            if let Some(transaction) = &self.transaction {
-                return transaction.run(|tx| tx.load_datoms(&datoms));
-            }
-            if !atomic {
-                return self.db.load_datoms(&datoms);
-            }
-            let tx = self.db.open_transaction()?;
-            match tx.load_datoms(&datoms) {
-                Ok(()) => tx.commit(),
-                Err(error) => {
-                    // The load's error is the one to report.
-                    let _ = tx.abort();
-                    Err(error)
-                }
-            }
-        })
-        .map_err(|e| py_error(py, e))
+        py.detach(|| self.run(|db| db.load_datoms(&datoms), |tx| tx.load_datoms(&datoms)))
+            .map_err(|e| py_error(py, e))
+    }
+
+    fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let result = py.detach(|| self.run(Database::schema, Transaction::schema))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
     }
 
     fn info(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -794,39 +817,6 @@ struct RemoteKv {
     transaction: Option<KvScope>,
 }
 
-enum KvScope {
-    Standalone(Arc<TransactionSlot<KvTransaction>>),
-    Datalog(Weak<TransactionSlot<Transaction>>),
-}
-
-enum BorrowedKvScope {
-    Standalone(Weak<TransactionSlot<KvTransaction>>),
-    Datalog(Weak<TransactionSlot<Transaction>>),
-}
-
-impl KvScope {
-    fn borrow(&self) -> BorrowedKvScope {
-        match self {
-            Self::Standalone(tx) => {
-                BorrowedKvScope::Standalone(Arc::downgrade(tx))
-            }
-            Self::Datalog(tx) => BorrowedKvScope::Datalog(tx.clone()),
-        }
-    }
-}
-
-impl BorrowedKvScope {
-    fn run<R>(
-        &self,
-        run: impl FnOnce(&KvTransactionView<'_>) -> Result<R>,
-    ) -> Result<R> {
-        match self {
-            Self::Standalone(tx) => run_borrowed(tx, |tx| run(&tx.kv_view())),
-            Self::Datalog(tx) => run_borrowed(tx, |tx| run(&tx.datalog_kv())),
-        }
-    }
-}
-
 impl RemoteKv {
     fn run<R>(
         &self,
@@ -856,6 +846,26 @@ fn kv_type_or_data(value: Option<&Bound<'_, PyAny>>) -> PyResult<Value> {
 
 #[pymethods]
 impl RemoteKv {
+    fn begin_embedded(&self, py: Python<'_>) -> PyResult<Self> {
+        let handle = py.detach(|| self.store.begin_embedded())
+            .map_err(|e| py_error(py, e))?;
+        Ok(Self { store: handle, transaction: None })
+    }
+
+    fn finish_embedded(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
+        py.detach(|| self.store.finish_embedded(commit))
+            .map_err(|e| py_error(py, e))
+    }
+
+    fn embedded(&self, py: Python<'_>, op: &str, args: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let args = sequence(args)?;
+        let result = py.detach(|| self.run(
+            |handle| handle.binding_operation(op, &args),
+            |tx| tx.binding_operation(op, &args),
+        )).map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
     fn begin_transaction(&self, py: Python<'_>) -> PyResult<Self> {
         if self.transaction.is_some() {
             return Err(PyRuntimeError::new_err("Transaction already open"));
@@ -1072,8 +1082,24 @@ fn permission_target(
     to_keyword_object(py, &value)
 }
 
+#[pyfunction]
+fn read_edn(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
+    let value = forms::read_edn(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    convert(py, &value, true)
+}
+
+#[pyfunction]
+fn write_edn(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(forms::write_edn(&to_value(value)?))
+}
+
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(read_edn, m)?)?;
+    m.add_function(wrap_pyfunction!(write_edn, m)?)?;
+    #[cfg(feature = "graal")]
+    m.add_class::<service::Service>()?;
+    m.add_class::<Snapshot>()?;
     m.add_class::<RemoteConnection>()?;
     m.add_class::<RemoteDatabase>()?;
     m.add_class::<RemoteKv>()?;

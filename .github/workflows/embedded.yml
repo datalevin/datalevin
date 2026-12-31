@@ -5,6 +5,7 @@ on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,6 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: graalvm/setup-graalvm@v1
         with:
           java-version: '25'
@@ -52,3 +59,45 @@ jobs:
       - name: Check the same C API contract against a JVM server
         if: matrix.os == 'ubuntu-24.04'
         run: clojure -M:test script/test_remote_ffi.clj
+      - name: Build and smoke test the native packages
+        shell: bash
+        run: |
+          python -m pip install "setuptools>=77" wheel
+          python -m pip wheel --no-build-isolation --no-deps bindings/python -w dist
+          ./script/test-python-package dist/*.whl
+          python script/build-native-bindings node
+          cd bindings/javascript
+          npm pack ./native/datalevin-node-* --pack-destination ../../dist
+          npm pack --pack-destination ../../dist
+          cd ../..
+          ./script/test-javascript-package dist/datalevin-node-[0-9]*.tgz
+      - name: Exercise local binding APIs
+        shell: bash
+        run: |
+          python -m pip install pytest dist/*.whl
+          tests=bindings/python/tests
+          python -m pytest -q \
+            "$tests"/test_{connection,kv,prepared,interop,smoke,custom_data}.py \
+            "$tests"/test_composition_{api,integration}.py \
+            -k 'not remote and not across_server'
+          tests=bindings/javascript/test
+          node --test "$tests"/{composition,prepared,surface}.test.mjs \
+            "$tests"/{atomic-notifications,services,custom-data}.test.mjs
+      - name: Exercise remote transactions and host codecs
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          node --test bindings/javascript/test/{client,native-data}.test.mjs
+          python -m pytest -q bindings/python/tests/test_custom_data.py -k across_server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Load the stable ABI wheel in a second interpreter
+        shell: bash
+        run: ./script/test-python-package --python python dist/*.whl
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: native-bindings-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error

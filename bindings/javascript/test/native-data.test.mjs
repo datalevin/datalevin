@@ -3,50 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { UdfDescriptor, connect, createUdfRegistry, datalogKv, openKv, q, tx } from "../src/index.js";
-import { javaBridgeModule, resolveClasspath } from "../src/jvm.js";
+import { createUdfRegistry, UdfDescriptor, connect, datalogKv, openKv, q, tx } from "../src/index.js";
 import { clojureCliAvailable, startLiveServer } from "../test-support/live-server.mjs";
 
-const available = (() => { try { return resolveClasspath().length > 0; } catch { return false; } })();
-const options = { skip: !available, timeout: 60000 };
+const options = { timeout: 60000 };
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "datalevin-js-native-"));
-
-test("native values survive query spilling and asynchronous collection reads", options, async () => {
-  const { registry, definition, opts } = await taskType();
-  const { importClass } = await javaBridgeModule();
-  const Clojure = importClass("clojure.java.api.Clojure");
-  const dir = tempDir();
-  const conn = await connect(dir, { opts });
-  const a = new Task(1n, "a"), b = new Task(1n, "b");
-  const deref = Clojure.varSync("clojure.core", "deref");
-  const reset = Clojure.varSync("clojure.core", "vreset!");
-  const pressure = deref.invokeSync(Clojure.varSync("datalevin.spill", "memory-pressure"));
-  const previous = deref.invokeSync(pressure);
-  try {
-    await conn.registerType("app/task", definition);
-    await conn.updateSchema({ "task/value": { ":db/valueType": ":app/task" } });
-    await conn.transact([{ "db/id": 1, "task/value": a }, { "db/id": 2, "task/value": b },
-      { "db/id": 3, "task/value": new Task(1n, "a") }]);
-    const kv = await datalogKv(conn);
-    await kv.openListDbi("owners", { ":value-type": ":app/task" });
-    await kv.putListItems("owners", "alice", [a, b], { kType: ":string", vType: ":app/task" });
-    reset.invokeSync(pressure, 99n);
-    // Reading each spilled map invokes native equality on colliding keys.
-    assert.deepEqual(await kv.listRangeKeep("owners", () => new Map([[a, "a"], [b, "b"]]),
-      [":all"], { kType: ":string", vRange: [":all"], vType: ":app/task" }),
-      [new Map([[a, "a"], [b, "b"]]), new Map([[a, "a"], [b, "b"]])]);
-    assert.deepEqual((await conn.query("[:find ?v :where [?e :task/value ?v]]"))
-      .map(row => row[0].label).sort(), ["a", "b"]);
-    assert.deepEqual((await conn.query("[:find ?e :in $ ?v :where [?e :task/value ?v]]",
-      new Task(1n, "a"))).sort(), [[1n], [3n]]);
-    assert.deepEqual((await conn.query("[:find ?v :where [?e :task/value ?v] [?other :task/value ?v]]"))
-      .map(row => row[0].label).sort(), ["a", "b"]);
-  } finally {
-    reset.invokeSync(pressure, previous);
-    await conn.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 class Task {
   constructor(rank, label) { this.rank = rank; this.label = label; }
@@ -54,7 +15,7 @@ class Task {
 
 test("native values use independent server and caller runtimes", {
   // The timeout includes booting the separate server.
-  skip: !available || !clojureCliAvailable(), timeout: 120000
+  skip: !clojureCliAvailable(), timeout: 120000
 }, async () => {
   const server = await startLiveServer({ nativeValues: true });
   const { registry, definition, opts } = await taskType();
@@ -78,7 +39,7 @@ test("native values use independent server and caller runtimes", {
     await conn.transact([{ "db/id": 1, "task/value": a }, { "db/id": 2, "task/value": b },
       { "db/id": 3, "task/value": new Task(1n, "a") }]);
     assert.deepEqual((await conn.query("[:find ?v :where [?e :task/value ?v]]")).map(r => r[0].label).sort(), ["a", "b"]);
-    assert.deepEqual((await conn.query("[:find ?e :in $ ?v :where [?e :task/value ?v]]", new Task(1n, "a"))).sort(), [[1n], [3n]]);
+    assert.deepEqual((await conn.query("[:find ?e :in $ ?v :where [?e :task/value ?v]]", new Task(1n, "a"))).sort(), [[1], [3]]);
     assert.deepEqual((await conn.pull("[*]", 1n))[":task/value"], a);
   } finally {
     if (conn) await conn.close();
@@ -135,7 +96,7 @@ test("native JavaScript KV values use serde snapshots and complete-value matchin
     assert.deepEqual(await kv.listRangeKeep("owners", (_key, value) => new Task(value.rank, value.label),
       [":all"], { kType: ":string", vRange: [":all"], vType: ":app/task" }), [a, b, z]);
     await kv.transact([[":put", new Task(1n, "a"), "updated"]], { dbiName: "tasks" });
-    assert.equal(await kv.entries("tasks"), 3n);
+    assert.equal(await kv.entries("tasks"), 3);
     a.label = "changed after write";
     assert.equal(await kv.getValue("tasks", new Task(1n, "a")), "updated");
     for (const [label, error] of [["bad-order", /bad native order/], ["bad-payload", /byte array/]]) {
@@ -146,10 +107,10 @@ test("native JavaScript KV values use serde snapshots and complete-value matchin
     await kv.registerType("app/wrong", definition);
     await kv.openDbi("wrong", { ":key-type": ":app/wrong" });
     await assert.rejects(() => kv.transact([[":put", b, "bad"]], { dbiName: "wrong" }), /different custom type/);
-    assert.equal(await kv.entries("wrong"), 0n);
+    assert.equal(await kv.entries("wrong"), 0);
     await kv.openDbi("untyped");
     await assert.rejects(() => kv.transact([[":put", "key", b]], { dbiName: "untyped" }), /Unfreezable|freeze|serializ/);
-    assert.equal(await kv.entries("untyped"), 0n);
+    assert.equal(await kv.entries("untyped"), 0);
     const writing = await kv.beginTransaction();
     try {
       await writing.transact([[":del", b]], { dbiName: "tasks" });
@@ -190,12 +151,12 @@ test("native Datalog inputs, joins, UDF results, pull and transactions", options
       { "db/id": 2, "task/value": b, "task/id": b }, { "db/id": 3, "task/value": new Task(1n, "a") }]);
     const e = q.var("e"), v = q.var("v"), rank = q.var("rank");
     const query = q.query({ find: [e], inputs: [q.DB, v], where: [q.pattern(e, "task/value", v)] });
-    assert.deepEqual((await conn.query(query, new Task(1n, "a"))).sort(), [[1n], [3n]]);
-    assert.deepEqual(await conn.query(query, new Task(1n, "b")), [[2n]]);
+    assert.deepEqual((await conn.query(query, new Task(1n, "a"))).sort(), [[1], [3]]);
+    assert.deepEqual(await conn.query(query, new Task(1n, "b")), [[2]]);
     assert.deepEqual((await conn.query("[:find ?v :where [?e :task/value ?v]]")).map(row => row[0].label).sort(), ["a", "b"]);
-    // Java set insertion can call back into JavaScript equality. It must be asynchronous.
+    // Building a set can call back into JavaScript equality.
     assert.deepEqual((await conn.query("[:find ?e :in $ [?v ...] :where [?e :task/value ?v]]",
-      new Set([new Task(1n, "a"), new Task(1n, "a"), b]))).sort(), [[1n], [2n], [3n]]);
+      new Set([new Task(1n, "a"), new Task(1n, "a"), b]))).sort(), [[1], [2], [3]]);
     assert.deepEqual((await conn.pull("[*]", [":task/id", b]))[":task/value"], b);
     assert.deepEqual(await (await conn.entity(1)).get(":task/value"), a);
     assert.deepEqual((await conn.indexRange("task/value", a, b)).map(row => row[":v"].label).sort(), ["a", "a", "b"]);
@@ -213,7 +174,7 @@ test("native Datalog inputs, joins, UDF results, pull and transactions", options
       [new Task(1n, "a"), 1n], [new Task(1n, "a"), 2n], [b, 3n]
     ])))[0][0];
     assert.ok(mapped instanceof Map);
-    assert.deepEqual([...mapped].map(([key, value]) => [key.label, value]).sort(), [["a", 2n], ["b", 3n]]);
+    assert.deepEqual([...mapped].map(([key, value]) => [key.label, value]).sort(), [["a", 2], ["b", 3]]);
     await conn.transact([{ "db/id": "upsert", "task/id": new Task(1n, "b"), "task/value": a }]);
     assert.deepEqual(await (await conn.entity(2)).get(":task/value"), a);
     await conn.transact([[":db/retract", 1, ":task/many", new Task(1n, "b")]]);
@@ -298,10 +259,10 @@ test("native binding and callback failures are actionable and atomic", options, 
     await kv.transact([[":put", new Task(1n, "a"), "a"]], { dbiName: "tasks" });
     await assert.rejects(() => kv.transact([[":put", new Task(2n, "z"), "z"],
       [":put", new Task(1n, "b"), "b"]], { dbiName: "tasks" }), /equality must return a boolean/);
-    assert.equal(await kv.entries("tasks"), 1n);
+    assert.equal(await kv.entries("tasks"), 1);
     await registry.register(UdfDescriptor.deserializer("native/decode"), () => ({ rank: 1n, label: "a" }));
     await assert.rejects(() => kv.getRange("tasks", [":all"]), /must return Task/);
-    assert.equal(await kv.entries("tasks"), 1n);
+    assert.equal(await kv.entries("tasks"), 1);
   } finally {
     await kv.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -551,6 +551,11 @@ impl<W: Write> Encoder<W> {
                 self.tag(tag)?;
                 self.blob(v.as_bytes(), width)
             }
+            Value::Native(value) => {
+                self.custom(NATIVE)?;
+                self.put(&[0, 0])?;
+                self.value(value, d)
+            }
             Value::Datom {
                 entity,
                 attribute,

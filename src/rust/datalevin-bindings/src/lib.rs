@@ -12,7 +12,10 @@
 //! converters therefore keep every string a string, and these functions
 //! apply the rule of each place.
 
-use datalevin::{Keyword, Symbol, Value};
+pub mod transaction;
+
+use std::time::Duration;
+use datalevin::{ClientConfig, Keyword, Symbol, Value};
 use std::fmt;
 
 /// Input the rules cannot read, for the host to raise as its own
@@ -31,6 +34,47 @@ impl std::error::Error for InvalidInput {}
 pub type Result<T> = std::result::Result<T, InvalidInput>;
 
 pub use datalevin_codec::edn::{read_string as read_edn, write_string as write_edn};
+
+/// Read client options as the JVM client does (`:pool-size`,
+/// `:time-out`, `:ha-write-retry-timeout-ms`, `:ha-write-retry-delay-ms`).
+pub fn client_config(
+    addr: String,
+    username: Option<String>,
+    password: Option<String>,
+    opts: Value,
+) -> Result<ClientConfig> {
+    let mut config = ClientConfig {
+        addr,
+        username,
+        password,
+        ..ClientConfig::default()
+    };
+    let Value::Map(entries) = options(opts) else {
+        return Ok(config);
+    };
+    for (key, value) in entries {
+        let Value::Keyword(key) = key else { continue };
+        let number = match value {
+            Value::Long(n) if n >= 0 => n as u64,
+            Value::Nil => continue,
+            _ => {
+                return Err(invalid(format!(
+                    "client option :{key} must be a non-negative integer"
+                )));
+            }
+        };
+        match key.as_ref() {
+            "pool-size" => config.pool_size = number as usize,
+            "time-out" => config.timeout = Duration::from_millis(number),
+            "ha-write-retry-timeout-ms" => {
+                config.ha_retry_timeout = Some(Duration::from_millis(number))
+            }
+            "ha-write-retry-delay-ms" => config.ha_retry_delay = Duration::from_millis(number),
+            _ => {}
+        }
+    }
+    Ok(config)
+}
 
 /// A keyword from its printed form, with or without the colon.
 pub fn keyword(text: &str) -> Value {
@@ -267,6 +311,26 @@ pub fn tx_data(value: Value) -> Result<Value> {
         }
         Value::Nil => Ok(Value::Nil),
         _ => Err(invalid("Transaction data must be a collection.".into())),
+    }
+}
+
+/// Apply the same transaction conversion to a host function's result as
+/// to a normal transact call. Preserve literal strings in data positions.
+pub fn invoke_host(
+    request: Value,
+    invoke: impl FnOnce(Value) -> std::result::Result<Value, String>,
+) -> std::result::Result<Value, String> {
+    let transaction = matches!(&request, Value::Vector(items)
+        if matches!(items.first(), Some(Value::Map(desc))
+            if desc.iter().any(|(key, value)| {
+                colon_keyword(key) == Some("udf/kind")
+                    && colon_keyword(value) == Some("tx-fn")
+            })));
+    let reply = invoke(request)?;
+    if transaction {
+        tx_data(reply).map_err(|e| e.to_string())
+    } else {
+        Ok(reply)
     }
 }
 

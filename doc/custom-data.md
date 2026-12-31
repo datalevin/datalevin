@@ -302,131 +302,19 @@ registered type's ordering and payload compatibility.
 | --- | --- | --- |
 | Java | `handle.registerType(name, definition)` | `UdfDescriptor.orderFn`, `.serializer`, `.deserializer` |
 | Python | `handle.register_type(name, definition)` | `UdfDescriptor.order_fn`, `.serializer`, `.deserializer` |
-| JavaScript | `await handle.registerType(name, definition)` | `UdfDescriptor.orderFn`, `.serializer`, `.deserializer` |
+| Node.js | `await handle.registerType(name, definition)` | `UdfDescriptor.orderFn`, `.serializer`, `.deserializer` |
 
-Definition maps use the field names shown above. String keys accept an optional
-leading colon. Java also accepts `KVType` scalar and tuple declarations.
-Python and JavaScript descriptor factories default to their respective host
-languages.
-
-Java's `UdfRegistry` provides `orderFn`, `serializer`, and `deserializer` helpers.
-Python provides `order_udf`, `serializer_udf`, and `deserializer_udf` decorators;
-JavaScript provides `orderUdf`, `serializerUdf`, and `deserializerUdf` methods.
-Local Java calls can pass JVM objects directly to the order and payload
-functions. Python and JavaScript classes also need the runtime class binding
-shown below.
-
-### Native Python values
-
-Bind a Python class to its payload functions before opening the database.
-This runtime binding is separate from the persisted type registration.
-
-```python
-from dataclasses import dataclass
-import json
-from datalevin import UdfDescriptor, create_udf_registry, open_kv
-
-@dataclass
-class Task:
-    priority: int
-    name: str
-
-registry = create_udf_registry()
-registry.order_udf("task/order")(lambda task: task.priority)
-registry.serializer_udf("task/encode")(
-    lambda task: json.dumps([task.priority, task.name]).encode("utf-8"))
-registry.deserializer_udf("task/decode")(
-    lambda payload: Task(*json.loads(payload)))
-
-definition = {
-    "index": {"type": ":long", "order-fn": UdfDescriptor.order_fn("task/order")},
-    "payload": {
-        "serialize": UdfDescriptor.serializer("task/encode"),
-        "deserialize": UdfDescriptor.deserializer("task/decode"),
-    },
-}
-registry.bind_native_type("app/task", Task, definition)
-
-with open_kv("/tmp/datalevin-custom-python",
-             opts={":runtime-opts": {":udf-registry": registry}}) as kv:
-    kv.register_type("app/task", definition)
-    kv.open_dbi("tasks", {":key-type": ":app/task"})
-    kv.transact([(":put", Task(3, "Compile"), "queued")], dbi_name="tasks")
-    assert kv.get_value("tasks", Task(3, "Compile")) == "queued"
-    assert kv.get_range("tasks", [":all"]) == [[Task(3, "Compile"), "queued"]]
-```
-
-Exact matching and joins use Python `==` on decoded values. Classes do not
-need to be hashable. Bind one exact class per type name in a registry, and
-recreate the class binding and UDF functions when reopening.
-
-Native instances work as custom keys, list items, attributes, range endpoints,
-lookup references, and query inputs. Reads reconstruct instances, including
-pull/entity results and decoded callbacks. Local and remote operations and
-query spilling are supported. Native instances in untyped `:data` payloads,
-and helpers that convert them before a database handle is available, are not
-supported. See the [Python binding guide](../bindings/python/README.md#ordered-custom-types).
-
-### Native JavaScript values
-
-Bind the class before opening the database. JavaScript operations and class
-binding are asynchronous:
-
-```javascript
-import { UdfDescriptor, createUdfRegistry, openKv } from "datalevin-node";
-
-class Task {
-  constructor(priority, name) {
-    this.priority = priority;
-    this.name = name;
-  }
-}
-
-const registry = await createUdfRegistry();
-await registry.orderUdf("task/order", task => task.priority);
-await registry.serializerUdf("task/encode", task =>
-  Buffer.from(JSON.stringify([task.priority.toString(), task.name])));
-await registry.deserializerUdf("task/decode", payload => {
-  const [priority, name] = JSON.parse(payload.toString("utf8"));
-  return new Task(BigInt(priority), name);
-});
-const definition = {
-  index: { type: ":long", "order-fn": UdfDescriptor.orderFn("task/order") },
-  payload: {
-    serialize: UdfDescriptor.serializer("task/encode"),
-    deserialize: UdfDescriptor.deserializer("task/decode")
-  }
-};
-await registry.bindNativeType("app/task", Task, definition);
-
-const kv = await openKv("/tmp/datalevin-custom-javascript", {
-  ":runtime-opts": { ":udf-registry": registry }
-});
-try {
-  await kv.registerType("app/task", definition);
-  await kv.openDbi("tasks", { ":key-type": ":app/task" });
-  await kv.transact([[":put", new Task(3n, "Compile"), "queued"]], { dbiName: "tasks" });
-  console.log(await kv.getValue("tasks", new Task(3n, "Compile"))); // queued
-  console.log(await kv.getRange("tasks", [":all"])); // [[Task { ... }, "queued"]]
-} finally {
-  await kv.close();
-}
-```
-
-Exact matching defaults to `node:util.isDeepStrictEqual` on decoded values.
-For classes with private fields, or a different value-equality rule, pass
-`{ equals: (left, right) => /* boolean */ }` as the fourth argument to
-`bindNativeType`. Equality must define a stable equivalence relation and agree
-across codecs used together. Private fields are not inspected by the default
-equality function.
-
-Serializer, deserializer, and equality callbacks may be asynchronous. The
-deserializer must return an instance with the bound class's exact prototype.
-Recreate the binding and functions on reopen. Native values support the same
-custom storage, query, remote, and spilling uses described for Python, with the
-same restriction on untyped `:data` and eager conversion without a handle.
-See the [JavaScript binding guide](../bindings/javascript/README.md#ordered-custom-types)
-for its transaction API and other binding-specific behavior.
+In Python, create a registry with `create_udf_registry()` and use
+`order_udf`, `serializer_udf` and `deserializer_udf` to register functions.
+In Node.js, await `createUdfRegistry()`, `orderUdf`, `serializerUdf` and
+`deserializerUdf`. Supply the registry under `:runtime-opts` and
+`:udf-registry` when opening the handle. For a host class, also call
+`registry.bind_native_type(name, cls, definition)` or
+`await registry.bindNativeType(name, Class, definition)`. JavaScript classes
+with private state can supply `{ equals }` as the fourth argument.
+Keep the registry open while any handle uses it.
+Java supports `KVType` declarations and the `UdfRegistry` helpers
+`orderFn`, `serializer` and `deserializer`.
 
 ## Remote databases
 
@@ -435,10 +323,7 @@ database alter permission and is subject to the server's read-only checks.
 
 Order and payload functions execute on the server. Install UDF bindings there
 through `datalevin.server/*server-runtime-opts-fn*`; client runtime registries
-are not sent to the server. For native Python or JavaScript values, also supply
-the caller's registry through `:runtime-opts` so returned values can be
-reconstructed. Install compatible order, serializer, and deserializer
-implementations in the server runtime.
+are not sent to the server.
 
 Supply server bindings on restart and caller bindings when opening remote
 handles. Missing bindings produce errors rather than returning undecoded
@@ -507,10 +392,6 @@ Reading a custom value requires loading and decoding its payload. Exact
 operations also compare candidates with the same order key; large collision
 groups increase that cost. Counts and scans that omit custom values can avoid
 payload decoding. Close embedded lazy ranges promptly to release their readers.
-
-Python and JavaScript native values currently share a constant JVM hash so
-arbitrary host equality remains correct. Large hash joins, maps, sets, and
-deduplication can therefore be expensive even with selective order keys.
 
 The following local JVM measurements illustrate storage overhead. They use
 2,048 entries, five measured rounds after three warmup rounds, warm pages,

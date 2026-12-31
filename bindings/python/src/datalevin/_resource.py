@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from ._native import current_registry
+from .errors import DatalevinError
 
 
 class ResourceWrapper:
     """Context-manager wrapper for a live Datalevin handle."""
 
     def __init__(self, handle, close_fn, closed_fn, kind: str) -> None:
-        self._native_registry = current_registry()
         self._handle = handle
         self._close_fn = close_fn
         self._closed_fn = closed_fn
@@ -27,7 +26,7 @@ class ResourceWrapper:
         return f"<{type(self).__name__} {state}>"
 
     def raw_handle(self):
-        """Return the underlying JVM handle."""
+        """Return the underlying native handle."""
 
         return self._require_open()
 
@@ -50,5 +49,5 @@ class ResourceWrapper:
 
     def _require_open(self):
         if self._handle is None:
-            raise RuntimeError(f"{self._kind} is closed.")
+            raise DatalevinError(f"{self._kind} is closed.")
         return self._handle

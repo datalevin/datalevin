@@ -27,7 +27,7 @@ from datalevin import (
     tx_entity,
     tx_retract,
 )
-from datalevin.errors import DatalevinJavaError
+from datalevin.errors import DatalevinError
 
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
@@ -218,7 +218,7 @@ def test_clear_closes_underlying_connection(tmp_path) -> None:
         conn.clear()
 
         assert conn.closed() is True
-        with pytest.raises(DatalevinJavaError):
+        with pytest.raises(DatalevinError):
             conn.query("[:find [?name ...] :where [?e :name ?name]]")
 
 

@@ -1694,11 +1694,7 @@
         body    (planning/capture! runtime [] parsed [] {} (set fetched) nil)
         program (compile! runtime body columns [])]
     (fn [rows]
-      (rt/retain-rows! runtime (count rows) (count fetched))
-      (let [tuples (FastList. (count rows))]
-        (doseq [row rows]
-          (control/check-active! (:control runtime))
-          (.add tuples (object-array row)))
+      (let [tuples (relational/row-tuples! runtime (count fetched) rows)]
         (result! runtime (assoc-in program [:input :tuples] tuples))))))
 
 (defn- placed-relation!

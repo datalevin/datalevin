@@ -75,18 +75,18 @@
 
 (defn- branch-request
   [region entries tag required template]
-  (let [patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %))
-                       (:patterns region))
-        types    (contract/variable-types entries patterns)
+  (let [patterns (contract/scoped-patterns (:patterns region))
+        types    (contract/consistent-types
+                   (contract/descriptors entries) patterns)
         elements (:find template)]
-    (when (and (not (contains? types tag))
+    (when (and types
+               (not (contains? types tag))
                (every? #(contains? types %) required)
-               (every? #(= 1 (count %)) (vals types))
-               (every?
-                 (fn [{:keys [variable kind]}]
-                   (if (= kind :aggregate) (= #{:bigdec} (types variable))
-                       (#{#{:long} #{:string}} (types variable))))
-                 elements))
+               (every? (fn [{:keys [variable kind]}]
+                         (if (= kind :aggregate)
+                           (= :bigdec (types variable))
+                           (#{:long :string} (types variable))))
+                       elements))
       ;; The tag accounts for one core clause. Every other clause must lower
       ;; to a predicate before the provider can compute the subtotal.
       (let [n       (dec (count (:core-clauses region)))
@@ -94,17 +94,7 @@
                       (region/predicate-clauses region (set (keys types))))]
         (when (= n (count filters))
           (assoc template
-                 :columns
-                 (mapv
-                   (fn [{:keys [variable kind]}]
-                     {:variable  variable
-                      :nullable? false
-                      :type      (if (= kind :aggregate)
-                                   :data
-                                   (first (types variable)))})
-                   elements)
-                 :sources (mapv #(select-keys % [:descriptor :symbol])
-                                entries)
+                 :columns (relational/projected-columns types elements)
                  :clauses (into patterns filters)))))))
 
 (defn- branch-plan!
@@ -119,7 +109,8 @@
                                region entries tag required template)]
             (relational/local-plan!
               runtime group (:source (first entries))
-              (merge (:request group) request) parsed)))))))
+              (merge (relational/base-request group entries) request)
+              parsed)))))))
 
 (defn- run-plans!
   [runtime prepared parsed outputs tag plans execute? finish!]
@@ -174,11 +165,7 @@
                 groups        (session/groups-by-alias (:groups prepared))
                 with          (disj witnesses tag)
                 required      (into with wanted)
-                template      {:mode              :relational
-                               :semantics-version 1
-                               :bindings          {}
-                               :find              elements
-                               :with              (vec (sort with))}
+                template      {:find elements :with (vec (sort with))}
                 branch-query  (parser/map->Query
                                 {:qfind (parser/find-rel outputs)})
                 plans

@@ -48,6 +48,13 @@
   through `:in` [#411](https://github.com/datalevin/datalevin/issues/411).
 
 ### Changed
+- [Breaking] Python and Node.js now use Rust and a packaged GraalVM native
+  library. The JVM bridges, raw Java interop, and JAR configuration have
+  been removed. Check the [compatibility matrix](doc/language-compatibility.md)
+  before upgrading.
+- [Bindings] Restored host UDFs, custom codecs, standalone search and vector
+  indexes, embedding providers and local LLMs. Node.js now supports explicit
+  Datalog and KV transactions on remote servers.
 - [Datalog] removed background sampler, collecting during txn instead.
 
 ### Improved

@@ -1,58 +1,21 @@
-from __future__ import annotations
-
-import importlib.util
 from pathlib import Path
+import runpy
 from unittest.mock import patch
 
-from setuptools.dist import Distribution
-
-
 ROOT = Path(__file__).resolve().parents[1]
-SETUP_PY = ROOT / "setup.py"
 
 
-def _load_setup_module():
-    spec = importlib.util.spec_from_file_location("datalevin_python_setup", SETUP_PY)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    with patch("setuptools.setup"):
-        spec.loader.exec_module(module)
-    return module
+def test_wheel_has_an_abi3_native_extension():
+    with patch("setuptools.setup") as setup:
+        runpy.run_path(str(ROOT / "setup.py"))
+    config = setup.call_args.kwargs
+    [extension] = config["ext_modules"]
+    assert extension.name == "datalevin._rust"
+    assert extension.py_limited_api
+    assert config["options"]["bdist_wheel"]["py_limited_api"] == "cp310"
 
 
-def test_bdist_wheel_is_universal() -> None:
-    module = _load_setup_module()
-    command = module.bdist_wheel(Distribution())
-    with patch.object(module._bdist_wheel, "finalize_options"):
-        command.finalize_options()
-
-    assert command.root_is_pure is True
-
-
-def test_vendor_runtime_jar_uses_all_platform_runtime() -> None:
-    module = _load_setup_module()
-    with patch("subprocess.run") as run:
-        module._vendor_runtime_jar()
-    run.assert_called_once_with(
-        [
-            "clojure",
-            "-T:build",
-            "vendor-jar",
-            ":native-platform",
-            "all",
-        ],
-        cwd=module.REPO_ROOT,
-        check=True,
-    )
-
-
-def test_clean_wheel_build_artifacts_removes_stale_build_lib(tmp_path) -> None:
-    module = _load_setup_module()
-    build_lib = tmp_path / "build" / "lib" / "datalevin" / "jars"
-    build_lib.mkdir(parents=True)
-    (build_lib / "datalevin-runtime-0.0.0.jar").write_text("")
-
-    with patch.object(module, "PACKAGE_ROOT", tmp_path):
-        module._clean_wheel_build_artifacts()
-
-    assert not (tmp_path / "build").exists()
+def test_no_bridge_dependency_or_jar_package_data():
+    project = (ROOT / "pyproject.toml").read_text()
+    assert "jpype" not in project.lower()
+    assert ".jar" not in project

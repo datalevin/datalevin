@@ -8,7 +8,7 @@ from datalevin import connect, idoc_attr, q, schema_attr, tx
 pytestmark = pytest.mark.usefixtures("require_runtime")
 
 
-def test_composed_queries_and_transactions_use_the_current_jvm_bridge(tmp_path) -> None:
+def test_composed_queries_and_transactions_use_the_native_engine(tmp_path) -> None:
     schema = {
         ":person/name": schema_attr(
             value_type=":db.type/string",

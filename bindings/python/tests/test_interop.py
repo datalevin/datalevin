@@ -9,9 +9,6 @@ from datalevin import (
     UdfDescriptor,
     api_info,
     connect,
-    create_udf_registry,
-    exec_json,
-    interop,
     keyword,
     q,
     schema_attr,
@@ -19,93 +16,18 @@ from datalevin import (
     tx,
     udf_descriptor,
 )
-from datalevin._convert import to_python
+import datalevin
 
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
 
 
-def test_api_info_matches_json_api() -> None:
-    info = api_info()
-    assert info["datalevin-version"] == exec_json("api-info")["datalevin-version"]
-
-
-def test_raw_interop_exposes_normalizers_and_kv_calls(tmp_path) -> None:
-    raw = interop()
-    assert interop() is raw
-
-    assert str(raw.keyword(":name")) == ":name"
-    assert str(raw.symbol("?e")) == "?e"
-    assert str(raw.database_type("kv")) == ":key-value"
-    assert str(raw.permission_target(":datalevin.server/role", ":admins")) == ":admins"
-    assert to_python(
-        raw.udf_descriptor(
-            {":udf/lang": ":java", ":udf/kind": ":query-fn", ":udf/id": ":math/inc"}
-        )
-    ) == {
-        ":udf/lang": ":java",
-        ":udf/kind": ":query-fn",
-        ":udf/id": ":math/inc",
-    }
-
-    kv = raw.open_key_value(str(tmp_path / "kv"))
-    try:
-        raw.core_invoke("open-dbi", [kv, "items"])
-        raw.core_invoke("open-dbi", [kv, "blob-keys"])
-        raw.core_invoke(
-            "transact-kv",
-            [
-                kv,
-                "items",
-                raw.kv_txs([(":put", "a", "alpha"), (":put", "b", "beta")]),
-                raw.kv_type(":string"),
-                raw.kv_type(":string"),
-            ],
-        )
-        raw.core_invoke(
-            "transact-kv",
-            [
-                kv,
-                "blob-keys",
-                raw.kv_txs([(":put", b"\x01", b"\x09"), (":put", b"\x02", b"\x08")]),
-                raw.kv_type(":bytes"),
-                raw.kv_type(":bytes"),
-            ],
-        )
-        assert sorted(to_python(raw.core_invoke("list-dbis", [kv]))) == ["blob-keys", "items"]
-        assert to_python(raw.core_invoke("entries", [kv, "items"])) == 2
-        assert to_python(
-            raw.core_invoke(
-                "get-range",
-                [kv, "items", raw.read_edn("[:all]"), raw.kv_type(":string"), raw.kv_type(":string")],
-            )
-        ) == [["a", "alpha"], ["b", "beta"]]
-        assert to_python(
-            raw.core_invoke(
-                "get-value",
-                [kv, "blob-keys", b"\x02", raw.kv_type(":bytes"), raw.kv_type(":bytes"), True],
-            )
-        ) == b"\x08"
-        assert to_python(
-            raw.core_invoke(
-                "get-range",
-                [
-                    kv,
-                    "blob-keys",
-                    [raw.keyword(":closed"), b"\x01", b"\x02"],
-                    raw.kv_type(":bytes"),
-                    raw.kv_type(":bytes"),
-                ],
-            )
-        ) == [[b"\x01", b"\x09"], [b"\x02", b"\x08"]]
-    finally:
-        raw.close_key_value(kv)
-
-    assert raw.key_value_closed(kv) is True
+def test_api_info_reports_package_version() -> None:
+    assert api_info()["datalevin-version"] == datalevin.__version__
 
 
 def test_udf_registry_supports_inline_query_and_tx_functions() -> None:
-    registry = create_udf_registry()
+    registry = datalevin.create_udf_registry()
     query_descriptor = UdfDescriptor.query_fn(":math/inc")
     predicate_descriptor = UdfDescriptor.predicate(":score/high?")
     attr_predicate_descriptor = UdfDescriptor.predicate(":score/guarded?")
@@ -252,7 +174,7 @@ def test_udf_registry_supports_inline_query_and_tx_functions() -> None:
 
 
 def test_udf_registry_supports_fulltext_analyzers() -> None:
-    registry = create_udf_registry()
+    registry = datalevin.create_udf_registry()
     analyzer_descriptor = UdfDescriptor.analyzer(":text/hashtags")
     query_descriptor = UdfDescriptor.query_analyzer(":text/plain-query")
 

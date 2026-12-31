@@ -1,7 +1,6 @@
 """Pure, composable Datalog query forms.
 
-The objects in this module do not start the JVM.  A connection lowers them to
-the active backend only when a query is executed.
+A connection lowers forms to native values when the query runs.
 """
 
 from __future__ import annotations

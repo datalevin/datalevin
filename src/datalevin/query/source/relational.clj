@@ -20,16 +20,31 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.session :as session]
    [datalevin.query.source.value :as value :refer [ensure! fail!]]
+   [datalevin.relation :as relation]
    [datalevin.spill :as spill])
   (:import
    [datalevin.parser Aggregate Constant FindColl FindRel FindScalar
     FindTuple Pattern Predicate Variable]
    [java.util List]
-   [java.util.concurrent TimeUnit]))
+   [java.util.concurrent TimeUnit]
+   [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defn base-request
+  "Use the group's negotiated context and expose only the selected aliases."
+  [group entries]
+  (assoc (:request group)
+         :mode :relational
+         :semantics-version 1
+         :sources (mapv #(select-keys % [:symbol :descriptor]) entries)
+         :bindings {}
+         :with []))
+
+(defn variable-projection [variable]
+  {:kind :variable :variable variable})
 
 (defn projection [element]
   (cond
-    (instance? Variable element) {:kind :variable :variable (:symbol element)}
+    (instance? Variable element) (variable-projection (:symbol element))
     (and (instance? Aggregate element)
          (= 1 (count (:args element)))
          (instance? Variable (first (:args element)))
@@ -37,6 +52,28 @@
            (get-in element [:fn :symbol])))
     {:kind :aggregate :operator (keyword (name (get-in element [:fn :symbol])))
      :variable (:symbol (first (:args element)))}))
+
+(defn result-column
+  "Describe a projected value under its output name. Extrema can be empty
+  and optional variables can be absent."
+  [types nullable output {:keys [kind variable operator]}]
+  {:variable  output
+   :type      (cond
+                (= :variable kind) (types variable)
+                (#{:count :count-distinct} operator) :long
+                :else :data)
+   :nullable? (boolean (or (#{:min :max} operator)
+                           (and (= :variable kind)
+                                (contains? nullable variable))))})
+
+(defn projected-columns
+  "Keep the projected names for a relation without optional variables."
+  [types elements]
+  (mapv #(result-column types #{} (:variable %) %) elements))
+
+(defn membership [id variable keys]
+  {:id id :kind :predicate :operator :in :semantics-version 1
+   :args [[:var variable] [:const keys]]})
 
 (defn- local-having? [having elements]
   (or (empty? having)
@@ -314,13 +351,12 @@
   (true? (:datalevin.query.source/values-relational? (:descriptor entry))))
 
 (defn- relational-request [entries compiled prepared parsed root input elements]
-  (let [sources   (into {} (map (juxt :symbol :descriptor)) entries)
+  (let [sources   (contract/descriptors entries)
         native-extrema
         (:native-extrema prepared)
         sites     (:sites compiled)
-        patterns  (mapv #(assoc (:clause %) :source-symbol (:source-symbol %))
-                        (:patterns root))
-        root-vars (into #{} (mapcat contract/variables) patterns)
+        patterns  (contract/scoped-patterns (:patterns root))
+        root-vars (contract/clause-variables patterns)
         root-entity?
         (root-entity-predicate patterns sites)
         optional  (optional-projections compiled sources root-vars root-entity?)
@@ -362,28 +398,16 @@
                    (:descriptor %)) :like-any) entries))
         facts     (into patterns optionals)
         variables (into root-vars nullable)
-        types
-        (reduce (fn [out {:keys [source-symbol terms] :as clause}]
-                  (reduce (fn [out [term column]]
-                            (if (= :var (first term))
-                              (update out (second term)
-                                      #(if
-                                        (or (nil? %) (= % (:type column)))
-                                       (:type column) ::mixed)) out))
-                          out (map vector terms
-                                   (contract/pattern-columns
-                                     (sources source-symbol) clause))))
-                {} facts)
-        booleans  (when
-                    (and
-                      (seq unions)
-                      (not pure-unions?)
-                      (every?
-                        #(true?
-                           (:datalevin.query.source/boolean-filters-relational?
-                             (:descriptor %)))
-                        entries))
-                    (scalar-unions compiled sites variables types))
+        types     (contract/consistent-types sources facts)
+        booleans
+        (when (and types
+                   (seq unions)
+                   (not pure-unions?)
+                   (every?
+                     #(true? (::source/boolean-filters-relational?
+                               (:descriptor %)))
+                     entries))
+          (scalar-unions compiled sites variables types))
         flat?
         (or (and (= 1 (count (:regions compiled)))
                  (empty? sites))
@@ -412,7 +436,7 @@
                        (:qwhere parsed))
                (every? variables (concat (map :variable elements)
                                          (map :symbol (:qwith parsed))))
-               (not-any? #{::mixed} (vals types))
+               types
                ;; A reduction streams a delegated cursor, even over one
                ;; entity, which fact access would otherwise read as well.
                ;; A branch has no fact access to fall back on.
@@ -438,58 +462,57 @@
       ;; Every scalar operator must be represented. A function, ternary
       ;; predicate, scoped body, or unknown operator keeps the core path.
       (when-let [predicates (whole-predicates root variables types)]
-        ;; SQL NULL comparisons need separate semantics from local predicates.
-        (when-not (and (seq nullable)
-                       (some #(some nullable (filter-variables %))
-                             (concat predicates (:clauses booleans)
-                                     (when pure-unions?
-                                       (:source-prefilters root)))))
-          (let [predicates (mapv (fn [i predicate] (assoc predicate :id i))
-                                (range
-                                  (inc
-                                    (long (reduce max -1 (map :id patterns))))
-                                  Long/MAX_VALUE)
-                                (into (into (into (into (into (into
-                                                                predicates
-                                                                absences)
-                                                              anti-values)
-                                                        values)
-                                                  optionals)
-                                            (:clauses booleans))
-                                      (when pure-unions?
-                                        (:source-prefilters root))))]
-            (merge (:request (first (:groups prepared)))
-                   (when (seq native-extrema)
-                     {:datalevin.query.source/native-extrema native-extrema})
-                   (when (seq ignore-nil)
-                     {:datalevin.query.source/ignore-nil-extrema ignore-nil})
-                   {:mode :relational :semantics-version 1
-                    :sources (mapv #(select-keys % [:symbol :descriptor])
-                                   entries)
-                    :clauses (into patterns predicates)
-                    ;; A private anti-join variable may have the name of
-                    ;; an input that no outer fact binds.
-                    :bindings (select-keys (:bindings input) variables)
-                    :find elements :with (mapv :symbol (:qwith parsed))
-                    :columns (mapv (fn [i {:keys [kind operator variable]}]
-                                     {:variable (symbol
-                                                  (str "?relational_result_" i))
-                                      :type (if (= kind :variable)
-                                              (types variable)
-                                                (if (#{:count :count-distinct}
-                                                      operator) :long :data))
-                                      :nullable? (boolean
-                                                   (or (#{:min :max} operator)
-                                                       (and (= kind :variable)
-                                                            (nullable
-                                                              variable))))})
-                                   (range) elements)})))))))
+        (let [filters (concat (:clauses booleans)
+                              (when pure-unions? (:source-prefilters root)))]
+          ;; SQL NULL comparisons need separate semantics from local predicates.
+          (when-not (and (seq nullable)
+                         (some #(some nullable (filter-variables %))
+                               (concat predicates filters)))
+            (let [extra   (concat predicates absences anti-values values
+                                  optionals filters)
+                  base    (inc (long (reduce max -1 (map :id patterns))))
+                  clauses (into patterns
+                                (map-indexed
+                                  (fn [i clause]
+                                    (assoc clause :id (+ base (long i)))))
+                                extra)
+                  columns (mapv #(result-column
+                                   types nullable
+                                   (symbol (str "?relational_result_" %1)) %2)
+                                (range) elements)]
+              (merge (base-request (first (:groups prepared)) entries)
+                     (when (seq native-extrema)
+                       {:datalevin.query.source/native-extrema native-extrema})
+                     (when (seq ignore-nil)
+                       {:datalevin.query.source/ignore-nil-extrema ignore-nil})
+                     {:clauses clauses
+                      ;; An anti-join can reuse an input name privately.
+                      :bindings (select-keys (:bindings input) variables)
+                      :find elements :with (mapv :symbol (:qwith parsed))
+                      :columns columns}))))))))
 
 (defn independent-input?
   "A single empty binding supplies one independent provider invocation."
   [input]
   (and (empty? (:columns input))
        (= 1 (count (get-in input [:relation :tuples])))))
+
+(defn flat-join-query?
+  "Bounded root conjunctions eligible for site joins or semijoins."
+  [{:keys [parsed regions sites rules]}]
+  (and (= 1 (count regions))
+       (empty? rules)
+       (empty? sites)
+       (empty? (:qhaving parsed))
+       (<= (count (:qwhere parsed)) 48)))
+
+(defn integer-domain-limit
+  "Largest integer membership list all entries accept, or nil on refusal."
+  [entries]
+  (reduce (fn [cap {:keys [descriptor]}]
+            (let [n (::source/integer-domain-limit descriptor)]
+              (if (pos-int? n) (min (long cap) (long n)) (reduced nil))))
+          8192 entries))
 
 (defn- request [{:keys [entries compiled prepared]} input]
   (let [parsed (:parsed compiled)
@@ -877,6 +900,21 @@
   result and returns nil. Cursor close still runs on the original session."
   [runtime delegation]
   (consume! runtime delegation true nil))
+
+(defn row-tuples!
+  "Charge the tuple containers and copy each provider row into an array."
+  [runtime width rows]
+  (rt/retain-rows! runtime (count rows) width)
+  (let [tuples (FastList. (count rows))]
+    (doseq [row rows]
+      (control/check-active! (:control runtime))
+      (.add tuples (object-array row)))
+    tuples))
+
+(defn tuple-relation!
+  [runtime variables rows]
+  (relation/relation! (zipmap variables (range))
+                      (row-tuples! runtime (count variables) rows)))
 
 (defn streamable-find?
   "Whether distinct find and :with tuples are distinct result rows: a

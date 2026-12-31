@@ -331,6 +331,13 @@ impl<'a> Decoder<'a> {
     }
     fn custom(&mut self, id: i16, depth: usize) -> Result<Value> {
         Ok(match id {
+            NATIVE => {
+                // Only the wire form has an empty process-local codec ID.
+                if self.i16()? != 0 {
+                    return Err(self.err(ErrorKind::InvalidValue));
+                }
+                Value::Native(Box::new(self.value(depth)?))
+            }
             DATOM => Value::Datom {
                 entity: self.i64()?,
                 attribute: Box::new(self.value(depth)?),

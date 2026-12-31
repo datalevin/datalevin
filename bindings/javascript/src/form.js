@@ -286,7 +286,7 @@ function readonlyBytes(value) {
   return result;
 }
 
-function plainObject(value) {
+export function plainObject(value) {
   if (value === null || typeof value !== "object") {
     return false;
   }
@@ -294,7 +294,7 @@ function plainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
-function withContainer(value, active, build) {
+export function withContainer(value, active, build) {
   if (active.has(value)) {
     throw new TypeError("Datalevin forms cannot contain cyclic containers.");
   }

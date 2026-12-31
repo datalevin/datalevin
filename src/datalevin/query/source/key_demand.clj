@@ -16,6 +16,7 @@
    [datalevin.parser :as parser]
    [datalevin.query.source.access :as access]
    [datalevin.query.source.common :refer [optional-plan]]
+   [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.relational :as relational]
@@ -77,30 +78,22 @@
 
 (defn- window-plan!
   [runtime {:keys [group clauses]} columns size]
-  (let [vars   (mapv :variable columns)
-        parsed (parser/map->Query
-                 {:qfind   (parser/find-rel vars)
-                  :qwith   []
-                  :qlimit  size
-                  :qoffset 0})
-        request
-        (merge
-          (:request group)
-          {:mode              :relational-window
-           :semantics-version 1
-           :sources           (mapv #(select-keys % [:symbol :descriptor])
-                                    (:entries group))
-           :clauses           clauses
-           :bindings          {}
-           :find              (mapv (fn [v] {:kind :variable :variable v}) vars)
-           :with              []
-           :columns           (mapv
-                                (fn [i column]
-                                  (assoc column :variable
-                                         (symbol (str "?key_demand_result_"
-                                                      i))))
-                                (range) columns)
-           :window            {:limit size :offset 0 :order []}})]
+  (let [vars    (mapv :variable columns)
+        parsed  (parser/map->Query
+                  {:qfind   (parser/find-rel vars)
+                   :qwith   []
+                   :qlimit  size
+                   :qoffset 0})
+        results (mapv (fn [i column]
+                        (assoc column :variable
+                               (symbol (str "?key_demand_result_" i))))
+                      (range) columns)
+        request (assoc (relational/base-request group (:entries group))
+                       :mode :relational-window
+                       :clauses clauses
+                       :find (mapv relational/variable-projection vars)
+                       :columns results
+                       :window {:limit size :offset 0 :order []})]
     (relational/window-plan! runtime group request parsed)))
 
 (defn- demand!
@@ -179,11 +172,7 @@
                                   {:region-id id
                                    :group
                                    (by-alias (:source-symbol (first patterns)))
-                                   :clauses
-                                   (mapv
-                                     #(assoc (:clause %)
-                                             :source-symbol (:source-symbol %))
-                                     patterns)
+                                   :clauses (contract/scoped-patterns patterns)
                                    :scan-rows (:rows estimate)}))
                               ids (get-in op [:union-estimate :scan]))
                             producers (vec (sort-by :scan-rows producers))
@@ -418,7 +407,4 @@
     (if (= :fallback (widen probe))
       (do (swap! (:stats demand) assoc :fallback? true)
           (fallback!))
-      (let [rows ((:rows collector))]
-        (rt/retain-rows! runtime (count rows) (count vars))
-        (relation/relation! (zipmap vars (range))
-                            (u/map-fl object-array rows))))))
+      (relational/tuple-relation! runtime vars ((:rows collector))))))

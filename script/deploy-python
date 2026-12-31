@@ -6,7 +6,7 @@ usage() {
   cat <<'EOF'
 Usage: ./script/deploy-python [--pypi|--testpypi] [--dry-run] [--skip-smoke] [--python <bin>]
 
-Build and publish the universal Datalevin Python wheel.
+Build and publish the native Datalevin Python wheel.
 
 Options:
   --pypi         Upload to PyPI. This is the default.
@@ -85,19 +85,10 @@ command -v "$python_bin" >/dev/null 2>&1 || {
   echo "Python interpreter not found: $python_bin" >&2
   exit 1
 }
-command -v clojure >/dev/null 2>&1 || {
-  echo "Clojure CLI is required to build the Datalevin runtime jar." >&2
-  exit 1
-}
-
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' bindings/python/pyproject.toml | head -n1)
 dist_dir="bindings/python/dist"
 build_root=$(mktemp -d "${TMPDIR:-/tmp}/datalevin-python-build.XXXXXX")
-smoke_root=""
-trap 'rm -rf "$build_root" "$smoke_root"' EXIT
-
-rm -rf "$dist_dir"
-mkdir -p "$dist_dir"
+trap 'rm -rf "$build_root"' EXIT
 
 echo "Building datalevin ${version} wheel..."
 echo "Using Python: $python_bin"
@@ -108,23 +99,18 @@ build_python="$build_root/venv/bin/python"
 if [[ ! -x "$build_python" ]]; then
   build_python="$build_root/venv/Scripts/python.exe"
 fi
-"$build_python" -m pip install --upgrade pip "setuptools>=69" wheel
+"$build_python" -m pip install --upgrade pip "setuptools>=77" wheel
 (
   cd bindings/python
-  "$build_python" setup.py bdist_wheel -d dist
+  "$build_python" -m pip wheel --no-build-isolation --no-deps . -w "$build_root/dist"
 )
 
-shopt -s nullglob
-wheels=("$dist_dir"/datalevin-"$version"-*.whl)
-if [[ ${#wheels[@]} -eq 0 ]]; then
-  wheels=("$dist_dir"/*.whl)
-fi
-shopt -u nullglob
-
-if [[ ${#wheels[@]} -eq 0 ]]; then
-  echo "No Datalevin wheel was produced in ${dist_dir}." >&2
-  exit 1
-fi
+mkdir -p "$dist_dir"
+wheels=()
+for file in "$build_root/dist"/datalevin-"$version"-cp310-abi3-*.whl; do
+  cp "$file" "$dist_dir/"
+  wheels+=("$dist_dir/$(basename "$file")")
+done
 
 printf 'Built wheel(s):\n'
 printf '  %s\n' "${wheels[@]}"

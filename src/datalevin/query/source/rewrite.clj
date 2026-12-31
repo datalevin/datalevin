@@ -13,6 +13,7 @@
    [datalevin.inline :as inl]
    [datalevin.parser :as parser]
    [datalevin.query.source :as source]
+   [datalevin.query.source.contract :as contract]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.input-program :as input-program]
    [datalevin.query.source.pre-aggregate :as pre-aggregate]
@@ -352,7 +353,7 @@
 
 (defn- aggregate-plan
   [entries query args]
-  (let [definitions (into {} (map (juxt :symbol :descriptor)) entries)]
+  (let [definitions (contract/descriptors entries)]
     (if-let [part (pre-aggregate/split definitions query args)]
       {:split part :parts [part]}
       (when-let [variants (pre-aggregate/variants definitions query args)]

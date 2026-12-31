@@ -13,8 +13,6 @@ import {
   readEdn,
   tx
 } from "../src/index.js";
-import { toJs } from "../src/convert.js";
-import { classes, resolveClasspath } from "../src/jvm.js";
 
 const MISSING = Symbol("missing");
 const QUERY_SECTIONS = new Set([
@@ -37,14 +35,6 @@ const ERROR_PATTERNS = [
   [":dl/conflicting-upsert", /conflicting upsert|upsert.*conflict|conflict.*upsert/i]
 ];
 
-const runtimeAvailable = (() => {
-  try {
-    resolveClasspath();
-    return true;
-  } catch {
-    return false;
-  }
-})();
 
 function dtlvtestRoot() {
   const currentFile = fileURLToPath(import.meta.url);
@@ -57,75 +47,9 @@ function dtlvtestRoot() {
   return fs.existsSync(path.join(root, "spec", "manifest.edn")) ? root : null;
 }
 
-function instanceOf(value, type) {
-  if (value === null || typeof value !== "object" || typeof value.instanceOf !== "function") {
-    return false;
-  }
-  try {
-    return value.instanceOf(type);
-  } catch {
-    return false;
-  }
-}
-
-function materialize(collection) {
-  if (typeof collection?.toArraySync === "function") {
-    try {
-      const values = collection.toArraySync();
-      return Array.isArray(values) ? values : Array.from(values);
-    } catch {
-      // Some Clojure collections only expose an iterator through java-bridge.
-    }
-  }
-  const result = [];
-  const iterator = collection.iteratorSync();
-  while (iterator.hasNextSync()) {
-    result.push(iterator.nextSync());
-  }
-  return result;
-}
-
-async function decodeEdn(value, cls) {
-  if (instanceOf(value, cls.keywordType)) {
-    return q.kw(value.toStringSync());
-  }
-  if (instanceOf(value, cls.symbolType)) {
-    return q.sym(value.toStringSync());
-  }
-  if (instanceOf(value, cls.mapType) || typeof value?.entrySetSync === "function") {
-    const result = new Map();
-    for (const entry of materialize(value.entrySetSync())) {
-      result.set(
-        await decodeEdn(entry.getKeySync(), cls),
-        await decodeEdn(entry.getValueSync(), cls)
-      );
-    }
-    return result;
-  }
-  if (instanceOf(value, cls.setType)) {
-    const result = new Set();
-    for (const item of materialize(value)) {
-      result.add(await decodeEdn(item, cls));
-    }
-    return result;
-  }
-  if (
-    instanceOf(value, cls.listType)
-    || instanceOf(value, cls.collectionType)
-    || typeof value?.iteratorSync === "function"
-  ) {
-    const result = [];
-    for (const item of materialize(value)) {
-      result.push(await decodeEdn(item, cls));
-    }
-    return result;
-  }
-  return toJs(value);
-}
-
-async function readEdnFile(filePath, cls) {
+async function readEdnFile(filePath) {
   const source = fs.readFileSync(filePath, "utf8");
-  return decodeEdn(await readEdn(source), cls);
+  return readEdn(source);
 }
 
 function entries(mapping) {
@@ -423,20 +347,19 @@ function errorId(error) {
   return null;
 }
 
-async function activeCases(root, cls) {
+async function activeCases(root) {
   const specRoot = path.join(root, "spec");
-  const manifest = await readEdnFile(path.join(specRoot, "manifest.edn"), cls);
+  const manifest = await readEdnFile(path.join(specRoot, "manifest.edn"));
   const activeRelease = field(manifest, "active-release");
   const release = await readEdnFile(
-    path.join(specRoot, "releases", `${activeRelease}.edn`),
-    cls
+    path.join(specRoot, "releases", `${activeRelease}.edn`)
   );
   const suites = field(manifest, "suites");
   const result = [];
   for (const suiteId of field(release, "required-suites")) {
     const entry = mapValue(suites, suiteId);
-    const suite = await readEdnFile(path.join(root, field(entry, "path")), cls);
-    const dataset = await readEdnFile(path.join(root, field(suite, "dataset")), cls);
+    const suite = await readEdnFile(path.join(root, field(entry, "path")));
+    const dataset = await readEdnFile(path.join(root, field(suite, "dataset")));
     for (const caseDefinition of field(suite, "cases")) {
       result.push({ activeRelease, suiteId, dataset, caseDefinition });
     }
@@ -502,10 +425,9 @@ const goldenRoot = dtlvtestRoot();
 
 test(
   "JavaScript binding executes the active dtlvtest golden release",
-  { skip: !runtimeAvailable || goldenRoot === null, timeout: 60000 },
+  { skip: goldenRoot === null, timeout: 60000 },
   async (context) => {
-    const cls = await classes();
-    const cases = await activeCases(goldenRoot, cls);
+    const cases = await activeCases(goldenRoot);
     assert.notEqual(cases.length, 0, "The active release must select a golden case.");
     for (const { activeRelease, suiteId, dataset, caseDefinition } of cases) {
       const caseId = field(caseDefinition, "id");

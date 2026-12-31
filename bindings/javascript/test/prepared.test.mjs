@@ -8,11 +8,7 @@ import {
   PreparedRead, connect, executePrepared, indexAttr, openKv, prepareGetValue,
   preparePull, prepareQuery, q, schemaAttr, transactAck
 } from "../src/index.js";
-import { resolveClasspath } from "../src/jvm.js";
 
-const runtimeAvailable = (() => {
-  try { resolveClasspath(); return true; } catch { return false; }
-})();
 const schema = {
   ":key": schemaAttr({ valueType: ":db.type/long", unique: ":db.unique/identity" }),
   ":name": schemaAttr({ valueType: ":db.type/string" }),
@@ -20,7 +16,6 @@ const schema = {
 };
 
 test("prepared reads preserve inputs, refresh after writes, and support index backfill", {
-  skip: !runtimeAvailable
 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-js-prepared-"));
   const conn = await connect(dir, { schema });
@@ -68,7 +63,6 @@ test("prepared reads preserve inputs, refresh after writes, and support index ba
 });
 
 test("prepared KV reads normalize typed keys and accept explicit transaction views", {
-  skip: !runtimeAvailable
 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-js-prepared-kv-"));
   const kv = await openKv(dir);
@@ -100,7 +94,6 @@ test("prepared KV reads normalize typed keys and accept explicit transaction vie
 });
 
 test("numeric listener keys round-trip through registration and removal", {
-  skip: !runtimeAvailable
 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dtlv-js-listener-"));
   const conn = await connect(dir, { schema });

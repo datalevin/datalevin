@@ -11,7 +11,6 @@ from threading import Barrier, Event, Thread
 import pytest
 
 from datalevin import connect, new_client
-from datalevin._rust_backend import selected
 
 
 # Reuse the server process. Each scenario opens its own named database.
@@ -73,22 +72,18 @@ burst = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
-    "seed,client_count,rounds,mixed",
+    "seed,client_count,rounds",
     [
-        pytest.param(17, 3, 8, False, id="seed-17"),
-        pytest.param(42, 5, 8, False, id="seed-42"),
-        pytest.param(23, 4, 8, True, id="mixed-jvm-native"),
-        pytest.param(71, 10, 100, False, marks=stress, id="stress-10"),
-        pytest.param(73, 100, 10, False, marks=burst, id="burst-100"),
+        pytest.param(17, 3, 8, id="seed-17"),
+        pytest.param(42, 5, 8, id="seed-42"),
+        pytest.param(23, 4, 8, id="seed-23"),
+        pytest.param(71, 10, 100, marks=stress, id="stress-10"),
+        pytest.param(73, 100, 10, marks=burst, id="burst-100"),
     ],
 )
 def test_shared_server_transaction_fuzz(
-    live_server, seed, client_count, rounds, mixed
+    live_server, seed, client_count, rounds
 ):
-    if mixed:
-        if selected():
-            pytest.skip("the native-only suite must not start the JVM")
-        pytest.importorskip("datalevin._rust")
     rng = Random(seed)
     uri = live_server.database_uri(f"python-concurrent-fuzz-{seed}")
     opts = _options(timeout=30000 if client_count >= 10 else 10000)
@@ -96,11 +91,8 @@ def test_shared_server_transaction_fuzz(
     with ExitStack() as stack:
         observer, kv = _open_counter(stack, uri, opts)
         clients = []
-        for index in range(client_count):
-            options = opts
-            if mixed and index % 2:
-                options = {**opts, ":backend": ":native"}
-            clients.append(stack.enter_context(connect(uri, opts=options)))
+        for _ in range(client_count):
+            clients.append(stack.enter_context(connect(uri, opts=opts)))
         workers = stack.enter_context(
             ThreadPoolExecutor(max_workers=client_count)
         )
@@ -264,7 +256,7 @@ def test_readers_see_only_committed_transfers_across_databases(live_server):
 def _crash_writer(uri):
     def stage(tx):
         _stage_increment(tx, 100)
-        # Skip context managers, socket cleanup and JVM shutdown hooks.
+        # Skip context managers and socket cleanup.
         os._exit(73)
 
     with connect(uri, opts=_options()) as writer:
@@ -339,7 +331,6 @@ def test_interrupted_writer_aborts_staged_writes(live_server, failure):
             existing = set(admin.show_clients())
 
             def interrupt():
-                # JVM connections have a dedicated transaction session.
                 sessions = set(admin.show_clients()) - existing
                 assert sessions
                 for client_id in sessions:

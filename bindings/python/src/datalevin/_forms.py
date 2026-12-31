@@ -118,7 +118,7 @@ class Symbol:
 
 
 class Form(ABC):
-    """A pure form that a JVM or native backend can lower at execution time."""
+    """A pure form lowered by the binding at execution time."""
 
     @abstractmethod
     def to_form(self):

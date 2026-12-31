@@ -97,8 +97,7 @@ if [[ ! -x "$smoke_python" ]]; then
   smoke_python="$test_root/venv/Scripts/python.exe"
 fi
 
-"$smoke_python" -m pip install --upgrade pip
-"$smoke_python" -m pip install "$wheel_path"
+"$smoke_python" -m pip install --no-index --no-deps "$wheel_path"
 
 cat > "$test_root/smoke.py" <<'PY'
 from __future__ import annotations
@@ -115,14 +114,24 @@ package_file = Path(datalevin.__file__).resolve()
 if package_file.is_relative_to(repo_root):
     raise AssertionError(f"imported repository source instead of installed wheel: {package_file}")
 
+assert not list(package_file.parent.rglob("*.jar"))
+assert not hasattr(datalevin, "start_jvm")
 info = api_info()
 assert "datalevin-version" in info
 
 with tempfile.TemporaryDirectory(prefix="dtlv-python-package-") as tmp:
     db_dir = Path(tmp) / "db"
-    with connect(str(db_dir), schema={":name": {":db/valueType": ":db.type/string"}}) as conn:
+    registry = datalevin.create_udf_registry()
+    registry.query_udf("smoke/upper", str.upper)
+    opts = {":runtime-opts": {":udf-registry": registry}}
+    schema = {":name": {":db/valueType": ":db.type/string"}}
+    with connect(str(db_dir), schema=schema, opts=opts) as conn:
         conn.transact([{":db/id": -1, ":name": "Ada"}])
         assert conn.query("[:find [?name ...] :where [?e :name ?name]]") == ["Ada"]
+
+        query = "[:find ?v . :where [?e :name ?n] [(udf :smoke/upper ?n) ?v]]"
+        assert conn.query(query) == "ADA"
+    registry.close()
 
     kv_dir = Path(tmp) / "kv"
     with open_kv(str(kv_dir)) as kv:
@@ -135,5 +144,6 @@ PY
 
 (
   cd "$test_root"
+  unset DATALEVIN_GRAAL_LIBRARY PYTHONPATH JAVA_HOME CLASSPATH
   DATALEVIN_REPO_ROOT="$repo_root" "$smoke_python" smoke.py
 )

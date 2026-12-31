@@ -154,6 +154,7 @@ def test_remote_prepared_apis(live_server):
         read(q.kw("key"))
 
 
+@pytest.mark.skip(reason="The server protocol has no simulated database handles")
 def test_remote_prepared_query_on_simulated_view(live_server):
     uri = live_server.database_uri("prepared-simulation")
     with connect(uri, schema=schema()) as conn:

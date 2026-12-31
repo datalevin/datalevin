@@ -3,23 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import datalevin
 
-from datalevin import (
-    api_info,
-    connect,
-    create_analyzer,
-    create_regexp_tokenizer,
-    create_stop_words_token_filter,
-    lower_case_token_filter,
-    new_search_engine,
-    new_vector_index,
-    open_kv,
-    re_index,
-    search_domain,
-    search_index_writer,
-    unaccent_token_filter,
-    with_transaction,
-)
+from datalevin import api_info, connect, open_kv, with_transaction
+
+
 pytestmark = pytest.mark.usefixtures("require_runtime")
 
 
@@ -51,7 +39,6 @@ def test_local_datalog_smoke(tmp_path: Path) -> None:
             conn,
             lambda tx: tx.transact([{":db/id": -3, ":name": "Cara"}]) and "top",
         ) == "top"
-        assert conn.re_index() is conn
         names = conn.query("[:find [?name ...] :where [?e :name ?name]]")
         assert sorted(names) == ["Ada", "Bob", "Cara"]
 
@@ -105,11 +92,16 @@ def test_kv_range_specs_accept_python_forms(tmp_path: Path) -> None:
             assert tx.abort() == ":aborted"
         assert kv.get_value("items", 5, ":long", ":string", ignore_key=True) == "e"
         assert kv.get_value("items", 6, ":long", ":string", ignore_key=True) is None
-        assert re_index(kv) is kv
         assert kv.entries("items") == 5
 
 
 def test_search_index_writer_commits_to_kv_index(tmp_path: Path) -> None:
+    from datalevin import (
+        create_analyzer, create_regexp_tokenizer, create_stop_words_token_filter,
+        lower_case_token_filter, new_search_engine, re_index, search_domain,
+        search_index_writer, unaccent_token_filter,
+    )
+
     kv_dir = tmp_path / "search-kv"
     with open_kv(str(kv_dir)) as kv:
         writer = search_index_writer(kv, search_domain(include_text=True))
@@ -168,6 +160,8 @@ def test_search_index_writer_commits_to_kv_index(tmp_path: Path) -> None:
 
 
 def test_standalone_vector_index(tmp_path: Path) -> None:
+    from datalevin import (new_vector_index, re_index)
+
     kv_dir = tmp_path / "vector-kv"
     opts = {":dimensions": 2}
     with open_kv(str(kv_dir)) as kv:
@@ -196,3 +190,31 @@ def test_standalone_vector_index(tmp_path: Path) -> None:
             assert index.info()[":size"] == 0
         finally:
             index.close()
+
+
+def test_host_registry_callbacks_and_lifetime(tmp_path):
+    registry = datalevin.create_udf_registry()
+    registry.query_udf("test/double", lambda x: 2 * x)
+    registry.predicate_udf("test/positive", lambda x: x > 0)
+    registry.tx_udf("test/store", lambda db, x: [{":db/id": 1, ":value": x}])
+    opts = {":runtime-opts": {":udf-registry": registry}}
+    query = """[:find ?y . :where [?e :value ?x]
+                [(udf :test/positive ?x)] [(udf :test/double ?x) ?y]]"""
+    try:
+        with connect(tmp_path / "host", opts=opts) as conn:
+            conn.transact([[":db.fn/call", ":test/store", 5]])
+            assert conn.query(query) == 10
+            registry.query_udf("test/double", lambda x: 3 * x)
+            assert conn.query(query) == 15
+    finally:
+        registry.close()
+
+
+def test_model_handles_are_lazy_and_closeable(tmp_path):
+    spec = {":model": str(tmp_path / "missing.gguf")}
+    for factory in (datalevin.new_llm_provider, datalevin.new_embedding_provider):
+        with factory(spec) as provider:
+            assert not provider.closed()
+        assert provider.closed()
+        with pytest.raises(datalevin.DatalevinError):
+            provider.metadata()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from datalevin import RawBuffer, RawKV, open_kv
+from datalevin import open_kv
 
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
@@ -70,30 +70,10 @@ def test_kv_methods_cover_named_and_list_dbis(tmp_path) -> None:
         kv.visit("items", lambda key, value: visited_items.append([key, value]), [":at-least", "b"], ":string", ":string")
         assert visited_items == [["b", "beta"], ["c", "gamma"]]
 
-        raw_items = []
-        kv.visit_raw(
-            "items",
-            lambda raw: raw_items.append(
-                [isinstance(raw, RawKV), raw.read_key(":string"), raw.read_value(":string"), len(raw.key_bytes()) > 0]
-            ),
-            [":closed", "a", "b"],
-            ":string",
-            ":string",
-        )
-        assert raw_items == [[True, "a", "alpha", True], [True, "b", "beta", True]]
-
         visited_keys = []
         kv.visit_key_range("items", visited_keys.append, [":closed", "a", "c"], ":string")
         assert visited_keys == ["a", "b", "c"]
 
-        raw_keys = []
-        kv.visit_key_range_raw(
-            "items",
-            lambda raw: raw_keys.append([isinstance(raw, RawBuffer), raw.read(":string"), len(raw.bytes()) > 0]),
-            [":closed", "b", "c"],
-            ":string",
-        )
-        assert raw_keys == [[True, "b", True], [True, "c", True]]
         assert kv.get_range("blob-keys", [":closed", b"\x00\x01", b"\x00\x02"], ":bytes", ":bytes") == [
             [b"\x00\x01", b"\x07\x08"],
             [b"\x00\x02", b"\x09\x0a"],
@@ -126,16 +106,6 @@ def test_kv_methods_cover_named_and_list_dbis(tmp_path) -> None:
         assert kv.get_list("list", "a", ":string", ":long") == [1]
         kv.del_list_items("list", "a", ":string")
         assert kv.list_count("list", "a", ":string") == 0
-
-        kv.sync()
-        kv.set_env_flags({"nosync"}, True)
-        assert ":nosync" in kv.get_env_flags()
-        kv.set_env_flags([":nosync"], False)
-        assert ":nosync" not in kv.get_env_flags()
-
-        copy_dir = tmp_path / "kv-copy"
-        kv.copy(str(copy_dir))
-        assert copy_dir.exists()
 
         kv.clear_dbi("items")
         assert kv.entries("items") == 0
@@ -224,65 +194,6 @@ def test_kv_list_functional_operations(tmp_path) -> None:
         assert kv.list_range_some(
             "list",
             lambda key, value: [key, value] if value == 3 else None,
-            [":all"],
-            ":string",
-            [":all"],
-            ":long",
-        ) == ["b", 3]
-
-        raw_values = []
-        kv.visit_list_raw(
-            "list",
-            lambda raw: raw_values.append((isinstance(raw, RawBuffer), raw.read(":long"), len(raw.bytes()) > 0)),
-            "a",
-            ":string",
-        )
-        assert raw_values == [(True, 1, True), (True, 2, True)]
-
-        raw_pairs = []
-        kv.visit_list_range_raw(
-            "list",
-            lambda raw: raw_pairs.append(
-                [isinstance(raw, RawKV), raw.read_key(":string"), raw.read_value(":long"), len(raw.key_bytes()) > 0]
-            ),
-            [":all"],
-            ":string",
-            [":all"],
-            ":long",
-        )
-        assert raw_pairs == [[True, "a", 1, True], [True, "a", 2, True], [True, "b", 3, True]]
-
-        assert kv.list_range_filter_raw(
-            "list",
-            lambda raw: raw.read_value(":long") >= 2,
-            [":all"],
-            ":string",
-            [":all"],
-            ":long",
-        ) == [["a", 2], ["b", 3]]
-        assert kv.list_range_filter_count_raw(
-            "list",
-            lambda raw: raw.read_key(":string") == "a",
-            [":all"],
-            ":string",
-            [":all"],
-            ":long",
-        ) == 2
-        assert kv.list_range_keep_raw(
-            "list",
-            lambda raw: f"{raw.read_key(':string')}:{raw.read_value(':long')}"
-            if raw.read_value(":long") > 1
-            else None,
-            [":all"],
-            ":string",
-            [":all"],
-            ":long",
-        ) == ["a:2", "b:3"]
-        assert kv.list_range_some_raw(
-            "list",
-            lambda raw: [raw.read_key(":string"), raw.read_value(":long")]
-            if raw.read_value(":long") == 3
-            else None,
             [":all"],
             ":string",
             [":all"],

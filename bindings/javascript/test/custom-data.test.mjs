@@ -4,16 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { UdfDescriptor, connect, createUdfRegistry, datalogKv, openKv, q } from "../src/index.js";
-import { resolveClasspath } from "../src/jvm.js";
+import { createUdfRegistry, UdfDescriptor, connect, datalogKv, openKv, q } from "../src/index.js";
 
-const runtimeAvailable = (() => {
-  try { return resolveClasspath().length > 0; } catch { return false; }
-})();
 
-const a = { rank: 1n, label: "a", extra: null };
-const b = { rank: 1n, label: "b", extra: null };
-const z = { rank: 2n, label: "λ", extra: null };
+
+const a = { rank: 1, label: "a", extra: null };
+const b = { rank: 1, label: "b", extra: null };
+const z = { rank: 2, label: "λ", extra: null };
 
 async function taskType(tupleOrder = false) {
   const registry = await createUdfRegistry();
@@ -26,7 +23,7 @@ async function taskType(tupleOrder = false) {
   const decode = (payload) => {
     assert.equal(Buffer.isBuffer(payload), true);
     const value = JSON.parse(payload.toString("utf8"));
-    return { ...value, rank: BigInt(value.rank) };
+    return value;
   };
   await registry.deserializerUdf("task/decode", decode, { version: 1 });
   const definition = {
@@ -44,7 +41,7 @@ async function taskType(tupleOrder = false) {
 
 for (const tupleOrder of [false, true]) {
   test(`custom KV ordering and raw payloads (${tupleOrder ? "tuple" : "scalar"})`,
-    { skip: !runtimeAvailable, timeout: 60000 }, async () => {
+    { timeout: 60000 }, async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "datalevin-js-custom-"));
       const { registry, definition, decode } = await taskType(tupleOrder);
       const opts = { ":runtime-opts": { ":udf-registry": registry } };
@@ -65,7 +62,7 @@ for (const tupleOrder of [false, true]) {
         assert.deepEqual(await kv.getRange("tasks", [":greater-than", b]), [[z, "z"]]);
         assert.deepEqual(await kv.getList("owners", "alice", { kType: ":string", vType: ":app/task" }), [a, b, z]);
         await assert.rejects(() => kv.transact([[":del", a],
-          [":put", { rank: 3n, label: "bad" }, "bad"]], { dbiName: "tasks" }), /byte array/);
+          [":put", { rank: 3, label: "bad" }, "bad"]], { dbiName: "tasks" }), /byte array/);
         assert.equal(await kv.getValue("tasks", a), "a");
         const tx = await kv.beginTransaction();
         try {
@@ -97,7 +94,7 @@ for (const tupleOrder of [false, true]) {
 }
 
 test("custom Datalog attributes share registrations with KV",
-  { skip: !runtimeAvailable, timeout: 60000 }, async () => {
+  { timeout: 60000 }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "datalevin-js-custom-db-"));
     const { registry, definition } = await taskType();
     const conn = await connect(dir, { opts: { ":runtime-opts": { ":udf-registry": registry } } });
@@ -111,8 +108,8 @@ test("custom Datalog attributes share registrations with KV",
         { "db/id": 2, "task/value": b, "task/id": b }]);
       const e = q.var("e"), v = q.var("v");
       const query = q.query({ find: [e], inputs: [q.DB, v], where: [q.pattern(e, "task/value", v)] });
-      assert.deepEqual(await conn.query(query, a), [[1n]]);
-      assert.deepEqual(await conn.query(query, b), [[2n]]);
+      assert.deepEqual(await conn.query(query, a), [[1]]);
+      assert.deepEqual(await conn.query(query, b), [[2]]);
       assert.deepEqual((await conn.pull("[*]", [":task/id", b]))[":task/value"], b);
       assert.deepEqual((await conn.indexRange("task/value", a, b)).map(row => row[":v"]), [a, b]);
       const kv = await datalogKv(conn);

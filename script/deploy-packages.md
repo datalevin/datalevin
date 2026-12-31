@@ -13,11 +13,10 @@ The embedded/core Clojars release remains handled by `script/deploy` or
 
 ## Local Orchestration
 
-Python no longer requires one wheel per platform. The wheel vendors the
-all-platform Datalevin runtime jar and is tagged `py3-none-any`, so the package
-upload can be done from a local release machine. The GitHub Actions Python
-package workflow is still useful for smoke-testing the same wheel on Linux,
-macOS, and Windows before publishing.
+Python wheels and Node.js native packages are platform-specific. Build the
+release image first with `clojure -T:build native-library`. Follow the
+[Python](deploy-python.md) and [Node.js](deploy-javascript.md) instructions
+for each target. The Java artifacts have their own release workflow.
 
 Dry-run all packages:
 

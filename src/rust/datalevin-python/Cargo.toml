@@ -3,7 +3,7 @@ name = "datalevin-python"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Native backend of the Datalevin Python binding (remote mode)"
+description = "Native backend of the Datalevin Python binding"
 repository = "https://github.com/datalevin/datalevin"
 license.workspace = true
 publish = false
@@ -13,7 +13,13 @@ name = "_rust"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
+[features]
+graal = ["datalevin/graal"]
+
 [dependencies]
 datalevin = { path = "../datalevin" }
 datalevin-bindings = { path = "../datalevin-bindings" }
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
+
+[build-dependencies]
+pyo3-build-config = "0.30"

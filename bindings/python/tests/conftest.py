@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-from datalevin._jvm import resolve_classpath
+import sys
+from importlib.util import find_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SERVER_START_TIMEOUT_SECONDS = 60.0
@@ -29,17 +30,12 @@ class LiveServer:
 
 
 def runtime_available() -> bool:
-    try:
-        return bool(resolve_classpath())
-    except Exception:
-        return False
+    return find_spec("datalevin._rust") is not None
 
 
 @pytest.fixture(scope="session")
 def require_runtime() -> None:
-    pytest.importorskip("jpype")
-    if not runtime_available():
-        pytest.skip("Datalevin runtime jar not configured")
+    assert runtime_available(), "Run script/build-native-bindings python"
 
 
 @pytest.fixture(scope="session")
@@ -125,14 +121,6 @@ def live_server(require_runtime, require_clojure_cli, tmp_path_factory, request)
 
 
 @pytest.fixture(autouse=True)
-def native_backend_runs_without_jvm(request):
-    """With DATALEVIN_BACKEND=native, a test that reaches the server must
-    not start the JVM: the native backend has no fallback to it."""
-
-    from datalevin._rust_backend import selected
-
+def native_backend_runs_without_jvm():
     yield
-    if selected() and "live_server" in request.fixturenames:
-        from datalevin import jvm_started
-
-        assert not jvm_started(), "the native backend started the JVM"
+    assert "jpype" not in sys.modules

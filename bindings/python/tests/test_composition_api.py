@@ -16,10 +16,8 @@ from datalevin import (
     Symbol,
     TxData,
     UdfDescriptor,
-    UdfRegistry,
     VectorSearchOptions,
     edn_list,
-    jvm_started,
     q,
     quote,
     tx,
@@ -61,44 +59,6 @@ def test_query_builder_is_pure_typed_and_composable() -> None:
     ]
 
 
-def test_udf_registration_conveniences_default_to_python() -> None:
-    registry = object.__new__(UdfRegistry)
-    captured = []
-
-    def register(descriptor, fn=None):
-        captured.append(descriptor)
-        return fn
-
-    registry.register = register
-
-    def callback(*_args):
-        return None
-
-    registry.query_udf("host/query")(callback)
-    registry.predicate_udf("host/predicate")(callback)
-    registry.tx_udf("host/tx")(callback)
-    registry.analyzer_udf("host/analyzer")(callback)
-    registry.query_analyzer_udf("host/query-analyzer")(callback)
-    registry.order_udf("host/order")(callback)
-    registry.serializer_udf("host/serialize")(callback)
-    registry.deserializer_udf("host/deserialize")(callback)
-
-    assert [descriptor.lang for descriptor in captured] == [":python"] * 8
-    assert [descriptor.kind for descriptor in captured] == [
-        ":query-fn",
-        ":predicate",
-        ":tx-fn",
-        ":analyzer",
-        ":query-analyzer",
-        ":order-fn",
-        ":serializer",
-        ":deserializer",
-    ]
-
-    registry.query_udf("host/explicit-java", lang="java")(callback)
-    assert captured[-1].lang == ":java"
-
-
 def test_query_strings_are_literals_unless_explicitly_typed() -> None:
     entity = q.var("e")
     presence = q.pattern(entity, "user/id")
@@ -118,7 +78,7 @@ def test_query_strings_are_literals_unless_explicitly_typed() -> None:
 
 
 def test_edn_lists_and_quotes_are_pure_and_preserve_vector_distinction() -> None:
-    was_started = jvm_started()
+    import sys
     path = ["profile", "age"]
     predicate = edn_list(q.sym(">="), path, 30)
     inner = q.query(
@@ -147,7 +107,7 @@ def test_edn_lists_and_quotes_are_pure_and_preserve_vector_distinction() -> None
     )
     assert q.edn_list(q.sym("nil?")) == edn_list(q.sym("nil?"))
     assert q.quote(inner) == quoted
-    assert jvm_started() is was_started
+    assert "jpype" not in sys.modules
 
 
 def test_pull_selectors_type_grammar_tokens_without_changing_values() -> None:

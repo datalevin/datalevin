@@ -77,10 +77,6 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-command -v clojure >/dev/null 2>&1 || {
-  echo "Clojure CLI is required to build the vendored runtime jar." >&2
-  exit 1
-}
 command -v node >/dev/null 2>&1 || {
   echo "Node.js is required." >&2
   exit 1
@@ -93,18 +89,18 @@ command -v npm >/dev/null 2>&1 || {
 package_dir="bindings/javascript"
 version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' "$package_dir/package.json" | head -n1)
 
-echo "Building shared Datalevin runtime jar..."
-clojure -T:build vendor-jar :native-platform all
+python3 script/build-native-bindings node
+platform=$(node -p 'process.platform + "-" + process.arch')
 
 pushd "$package_dir" >/dev/null
 
 if [[ "$skip_install" != true ]]; then
   if [[ -f package-lock.json ]]; then
-    echo "Installing JavaScript dependencies with npm ci..."
-    npm ci
+    echo "Installing JavaScript dependencies with npm ci --omit=optional..."
+    npm ci --omit=optional
   else
     echo "Installing JavaScript dependencies with npm install..."
-    npm install
+    npm install --omit=optional
   fi
 fi
 
@@ -131,27 +127,13 @@ if [[ "$package_size" -gt "$max_package_bytes" ]]; then
   exit 1
 fi
 
-rm -f datalevin-node-*.tgz
-echo "Creating npm package tarball..."
+platform_package="datalevin-node-$platform"
+platform_tarball="$platform_package-$version.tgz"
+tarball="datalevin-node-$version.tgz"
+npm pack "./native/$platform_package"
 npm pack
-
-shopt -s nullglob
-tarballs=(datalevin-node-*.tgz)
-shopt -u nullglob
-
-if [[ ${#tarballs[@]} -eq 0 ]]; then
-  echo "No npm package tarball was produced." >&2
-  exit 1
-fi
-
-printf 'Built tarball(s):\n'
-printf '  %s\n' "${tarballs[@]}"
-
 if [[ "$skip_tests" != true ]]; then
-  echo "Smoke testing npm package tarball(s)..."
-  for tarball in "${tarballs[@]}"; do
-    "$repo_root/script/test-javascript-package" "$PWD/$tarball"
-  done
+  "$repo_root/script/test-javascript-package" "$PWD/$tarball"
 fi
 
 if [[ "$dry_run" == true ]]; then
@@ -171,7 +153,16 @@ if [[ -n "$otp" ]]; then
   publish_cmd+=(--otp "$otp")
 fi
 
-echo "Publishing datalevin-node ${version}..."
-"${publish_cmd[@]}"
+echo "Publishing $platform_package $version..."
+"${publish_cmd[@]}" "$platform_tarball"
+
+# Publish the loader only after every matching binary is available.
+for dep in $(node -p 'Object.keys(require("./package.json").optionalDependencies).join(" ")'); do
+  npm view "$dep@$version" version >/dev/null || {
+    echo "Waiting for $dep@$version before publishing the loader."
+    exit 0
+  }
+done
+"${publish_cmd[@]}" "$tarball"
 
 popd >/dev/null

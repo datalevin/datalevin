@@ -563,8 +563,7 @@
         resolved (resolve-region-liveness @regions @sites check!)
         closed?  (atom false)
         owner    {:control ctl :query-id (:query-id runtime) :closed? closed?
-                  :descriptors (into {} (map (juxt :symbol :descriptor))
-                                     entries)}
+                  :descriptors (contract/descriptors entries)}
         result   (attach-prefilters! resolved @sites owner check! reserve-node!)
         held     @tokens
         closes   @children

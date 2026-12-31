@@ -5,13 +5,16 @@ import time
 import pytest
 
 from datalevin import connect, keyword, listen_db, open_kv, unlisten_db, update_kv
-from datalevin.errors import DatalevinJavaError
+from datalevin.errors import DatalevinError
 
 pytestmark = pytest.mark.usefixtures("require_runtime")
-INCREMENT = "(fn [old amount] (+ (long (or old 0)) (long amount)))"
 
 
-def test_atomic_updates_callbacks_source_arguments_and_rollback(tmp_path):
+def increment(old, amount):
+    return (old or 0) + amount
+
+
+def test_atomic_updates_callbacks_arguments_and_rollback(tmp_path):
     with open_kv(str(tmp_path / "kv")) as kv:
         kv.open_dbi("counts")
         assert update_kv(kv, "counts", "key", lambda old, amount: (old or 0) + amount,
@@ -20,19 +23,19 @@ def test_atomic_updates_callbacks_source_arguments_and_rollback(tmp_path):
             list(executor.map(lambda _: kv.update("counts", "key", lambda old: old + 1,
                                                   ":string", ":long"), range(16)))
         assert kv.get_value("counts", "key", ":string", ":long", True) == 18
-        kv.update("counts", "key", INCREMENT, ":string", ":long", 3)
+        kv.update("counts", "key", increment, ":string", ":long", 3)
         with kv.transaction() as tx:
             tx.update("counts", "key", lambda old: old + 10, ":string", ":long")
             assert tx.get_value("counts", "key", ":string", ":long", True) == 31
             tx.abort()
         assert kv.get_value("counts", "key", ":string", ":long", True) == 21
-        with pytest.raises(DatalevinJavaError):
+        with pytest.raises(DatalevinError):
             kv.update("counts", "key", lambda _: None, ":string", ":long")
 
         def fail(_old):
             raise ValueError("update failed")
 
-        with pytest.raises(DatalevinJavaError, match="update failed"):
+        with pytest.raises(DatalevinError, match="update failed"):
             kv.update("counts", "key", fail, ":string", ":long")
         assert kv.get_value("counts", "key", ":string", ":long", True) == 21
         kv.open_dbi("data")
@@ -65,10 +68,10 @@ def test_remote_updates_and_database_subscriptions(live_server):
         assert event == {":type": ":db-changed", ":db-name": name}
         assert "first" in names
         assert old_events == []
-        assert kv.update("counts", "key", INCREMENT, ":string", ":long", 4) == ":transacted"
+        assert kv.update("counts", "key", increment, ":string", ":long", 4) == ":transacted"
         events.get(timeout=5)
         with kv.transaction() as tx:
-            update_kv(tx, "counts", "key", INCREMENT, ":string", ":long", 5)
+            update_kv(tx, "counts", "key", increment, ":string", ":long", 5)
             tx.abort()
         time.sleep(0.2)
         assert events.empty()

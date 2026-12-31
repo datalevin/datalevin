@@ -1,0 +1,26 @@
+[package]
+name = "datalevin-node"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Native backend of the Datalevin Node.js binding"
+repository = "https://github.com/datalevin/datalevin"
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+graal = ["datalevin/graal"]
+
+[dependencies]
+datalevin = { path = "../datalevin" }
+datalevin-bindings = { path = "../datalevin-bindings" }
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"

@@ -442,10 +442,6 @@ macro_rules! index_reads {
         /// Index reads. Each call fetches the store's schema first when
         /// it needs one, so it costs an extra round trip.
         impl $store {
-            /// The store's current schema.
-            pub fn schema(&self) -> Result<Value> {
-                self.reader()?.schema()
-            }
 
             /// Resolve an entity id, lookup ref or `:db/ident` keyword.
             /// A lookup that matches nothing gives `None`.
@@ -510,7 +506,21 @@ macro_rules! index_reads {
 index_reads!(Database);
 index_reads!(Transaction);
 
+impl Transaction {
+    pub fn schema(&self) -> Result<Value> {
+        self.reader()?.schema()
+    }
+}
+
 impl Database {
+    pub fn schema(&self) -> Result<Value> {
+        #[cfg(feature = "graal")]
+        if let Some(db) = &self.local {
+            return Ok(Value::try_from(db.call("schema", [])?)?);
+        }
+        self.reader()?.schema()
+    }
+
     fn reader(&self) -> Result<Reader<'_>> {
         Ok(Reader {
             client: self.conn.client()?,

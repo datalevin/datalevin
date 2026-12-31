@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
-import { connect, datom, DatalevinJavaError, fillDb, initDb, jvmStarted, newClient, uuid } from "../src/index.js";
-import { clojureCliAvailable, runtimeAvailable, startLiveServer } from "../test-support/live-server.mjs";
+import { connect, openKv, datom, DatalevinError, fillDb, initDb, newClient, uuid } from "../src/index.js";
+import { clojureCliAvailable, startLiveServer } from "../test-support/live-server.mjs";
 
-const integrationAvailable = runtimeAvailable() && clojureCliAvailable();
+const integrationAvailable = clojureCliAvailable();
 const CLIENT_OPTS = {
   ":pool-size": 1,
   ":time-out": 5000,
@@ -46,10 +46,6 @@ async function ignoreErrors(action) {
   }
 }
 
-function runningInNodeTestWorker() {
-  return process.env.NODE_TEST_CONTEXT !== undefined;
-}
-
 let liveServer = null;
 
 test(
@@ -70,7 +66,7 @@ test(
         assert.equal(await conn.fillDb([datom(2001, ":value", 2001)]), conn);
         assert.equal(await observer.query(query), 1005);
         await conn.transact([{ ":db/id": -1, ":value": 9999 }]);
-        assert.equal(await conn.query("[:find ?e . :where [?e :value 9999]]"), 2002n);
+        assert.equal(await conn.query("[:find ?e . :where [?e :value 9999]]"), 2002);
       } finally {
         await observer.close();
       }
@@ -96,9 +92,6 @@ after(async () => {
   if (liveServer !== null) {
     await liveServer.stop();
     liveServer = null;
-  }
-  if (jvmStarted() && !runningInNodeTestWorker()) {
-    setImmediate(() => process.exit(process.exitCode ?? 0));
   }
 });
 
@@ -201,7 +194,7 @@ test(
 
       userClient = await newClient(liveServer.adminUri(username, nextPassword), CLIENT_OPTS);
       assert.equal(await userClient.disconnected(), false);
-      await assert.rejects(async () => userClient.listDatabases(), DatalevinJavaError);
+      await assert.rejects(async () => userClient.listDatabases(), DatalevinError);
       await userClient.disconnect();
       assert.equal(await userClient.disconnected(), true);
 
@@ -275,3 +268,41 @@ test(
     }
   }
 );
+
+test("remote transaction views commit, abort and expire", {
+  skip: !integrationAvailable, timeout: 30000
+}, async () => {
+  const conn = await connect(liveServer.databaseUri(`js-tx-${randomUUID()}`));
+  const query = "[:find ?v . :where [1 :name ?v]]";
+  try {
+    const writing = await conn.beginTransaction();
+    await writing.transact([{ ":db/id": 1, ":name": "Ada" }]);
+    assert.equal(await writing.query(query), "Ada");
+    await writing.abort();
+    await assert.rejects(writing.query(query), DatalevinError);
+    assert.equal(await conn.query(query), null);
+    await conn.withTransaction(async tx => {
+      await tx.transact([{ ":db/id": 1, ":name": "Grace" }]);
+      assert.equal((await tx.pull("[*]", 1))[":name"], "Grace");
+    });
+    assert.equal(await conn.query(query), "Grace");
+  } finally {
+    await conn.close();
+  }
+  const kv = await openKv(liveServer.databaseUri(`js-kv-tx-${randomUUID()}`));
+  try {
+    await kv.openDbi("items");
+    const put = tx => tx.transact([[":put", "k", 3]], { dbiName: "items" });
+    await assert.rejects(kv.withTransaction(async tx => {
+      await put(tx);
+      assert.equal(await tx.getValue("items", "k"), 3);
+      assert.deepEqual(await tx.getRange("items", [":all"]), [["k", 3]]);
+      throw new Error("rollback");
+    }), /rollback/);
+    assert.equal(await kv.getValue("items", "k"), null);
+    await kv.withTransaction(put);
+    assert.equal(await kv.getValue("items", "k"), 3);
+  } finally {
+    await kv.close();
+  }
+});

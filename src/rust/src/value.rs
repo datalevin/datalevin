@@ -59,6 +59,9 @@ pub enum Value {
     Set(Vec<Value>),
     Map(Vec<(Value, Value)>),
     Datom(Box<Datom>),
+    /// Host wire snapshot. Logical equality belongs to the receiving
+    /// registry. Transport compares snapshots only, like byte arrays.
+    Native(String, Vec<u8>),
 }
 
 /// Arbitrary-precision integer: big-endian two's complement in its shortest
@@ -503,6 +506,7 @@ impl PartialEq for Value {
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Uuid(x), Value::Uuid(y)) => x == y,
             (Value::Instant(x), Value::Instant(y)) => x == y,
+            (Value::Native(k, a), Value::Native(l, b)) => k == l && a == b,
             (Value::Bytes(x), Value::Bytes(y)) => x == y,
             (Value::Floats(x), Value::Floats(y)) => {
                 x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
@@ -543,7 +547,7 @@ fn same_elements<T: Hash + Eq>(x: Vec<T>, y: Vec<T>) -> bool {
 /// their contents.
 fn holds_array(value: &Value) -> bool {
     match value {
-        Value::Bytes(_) | Value::Floats(_) => true,
+        Value::Bytes(_) | Value::Floats(_) | Value::Native(..) => true,
         Value::Vector(items) | Value::List(items) | Value::Set(items) => {
             items.iter().any(holds_array)
         }
@@ -798,6 +802,7 @@ impl Hash for Value {
                 }
                 (17_u8, len, sum).hash(state);
             }
+            Value::Native(k, b) => (19_u8, k, b).hash(state),
             Value::Datom(v) => (18_u8, v).hash(state),
         }
     }
@@ -826,6 +831,7 @@ pub fn value_kind(value: &Value) -> &'static str {
         Value::List(_) => "list",
         Value::Set(_) => "set",
         Value::Map(_) => "map",
+        Value::Native(..) => "native",
         Value::Datom(_) => "datom",
     }
 }
@@ -953,6 +959,13 @@ impl TryFrom<nippy::Value> for Value {
             N::SpillableSet(inner) => spilled_set(*inner)?,
             // Metadata is not part of Clojure `=`.
             N::Meta { value, .. } => Value::try_from(*value)?,
+            N::Native(inner) => {
+                let error = || ValueError::Invalid { reason: "invalid native wire value" };
+                let N::Vector(pair) = *inner else { return Err(error()) };
+                let Ok([N::Text(name), N::Bytes(payload)]) = <[_; 2]>::try_from(pair)
+                    else { return Err(error()) };
+                Value::Native(name, payload)
+            }
             N::Datom {
                 entity,
                 attribute,
@@ -1071,6 +1084,9 @@ impl TryFrom<&Value> for nippy::Value {
                     .map(|(k, v)| Ok((N::try_from(k)?, N::try_from(v)?)))
                     .collect::<Result<_, ValueError>>()?,
             ),
+            Value::Native(name, bytes) => N::Native(Box::new(N::Vector(vec![
+                N::Text(name.clone()), N::Bytes(bytes.clone()),
+            ]))),
             Value::Datom(d) => N::Datom {
                 entity: d.entity,
                 attribute: Box::new(N::try_from(&d.attribute)?),
@@ -1145,6 +1161,9 @@ impl TryFrom<Value> for nippy::Value {
                     .map(|(k, v)| Ok((N::try_from(k)?, N::try_from(v)?)))
                     .collect::<Result<_, ValueError>>()?,
             ),
+            Value::Native(name, bytes) => N::Native(Box::new(N::Vector(vec![
+                N::Text(name), N::Bytes(bytes),
+            ]))),
             Value::Datom(d) => N::Datom {
                 entity: d.entity,
                 attribute: Box::new(N::try_from(d.attribute)?),
@@ -1743,6 +1762,14 @@ mod tests {
                 .rust_supported()
         );
         assert!(!CustomTypeDescriptor::new(name, CustomPayload::HostOrdered).rust_supported());
+    }
+
+    #[test]
+    fn host_snapshot_transports_only_type_and_payload() {
+        let snapshot = Value::Native(":example/item".into(), vec![1, 0, 255]);
+        let wire = fast_freeze(&snapshot).unwrap();
+        assert_eq!(fast_thaw(&wire).unwrap(), snapshot);
+        assert!(read(N::Native(Box::new(N::Null))).is_err());
     }
 
     #[test]

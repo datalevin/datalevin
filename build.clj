@@ -26,13 +26,9 @@
 (def embedded-release-dir "target/embedded-release")
 (def embedded-artifact-dir (str embedded-release-dir "/classes"))
 (def embedded-local-repo (str embedded-release-dir "/m2"))
-(def python-bindings-dir "bindings/python")
-(def javascript-bindings-dir "bindings/javascript")
 (def runtime-dir "target/runtime")
 (def runtime-class-dir (str runtime-dir "/classes"))
 (def runtime-deps-file (str runtime-dir "/deps.edn"))
-(def python-jar-dir (str python-bindings-dir "/src/datalevin/jars"))
-(def javascript-jar-dir (str javascript-bindings-dir "/jars"))
 (def version (or (some->> (slurp "project.clj")
                           (re-find #"\(def version \"([^\"]+)\"\)")
                           second)
@@ -158,9 +154,6 @@
    "darwin/(?!aarch64/).*"
    "freebsd/(?!amd64/).*"
    "aix/.*"])
-(def binding-jar-dirs
-  [python-jar-dir
-   javascript-jar-dir])
 (def scm
   {:connection          "scm:git:https://github.com/datalevin/datalevin.git"
    :developerConnection "scm:git:git@github.com:datalevin/datalevin.git"
@@ -881,41 +874,6 @@
            :exclude   (runtime-uber-excludes native-platform)})
   (println "Generated Datalevin runtime jar at" runtime-jar-file)
   {:jar-file runtime-jar-file})
-
-(defn- delete-vendored-runtime-jars!
-  [jar-dir]
-  (when (.exists (File. ^String jar-dir))
-    (doseq [existing (file-seq (File. ^String jar-dir))
-            :when (and (.isFile ^File existing)
-                       (or (str/starts-with? (.getName ^File existing)
-                                             "datalevin-java-")
-                           (str/starts-with? (.getName ^File existing)
-                                             "datalevin-python-runtime-")
-                           (str/starts-with? (.getName ^File existing)
-                                             "datalevin-runtime-"))
-                       (str/ends-with? (.getName ^File existing) ".jar"))]
-      (b/delete {:path (.getPath ^File existing)}))))
-
-(defn vendor-jar
-  [{:keys [native-platform] :as opts}]
-  (runtime-jar opts)
-  (doseq [jar-dir binding-jar-dirs]
-    (.mkdirs (File. ^String jar-dir))
-    (delete-vendored-runtime-jars! jar-dir)
-    (let [target (format "%s/datalevin-runtime-%s.jar" jar-dir version)]
-      (b/copy-file {:src runtime-jar-file
-                    :target target})
-      (println "Vendored Datalevin runtime jar at" target)))
-  {:jar-file        runtime-jar-file
-   :native-platform (normalize-runtime-native-platform native-platform)})
-
-(defn python-runtime-jar
-  [opts]
-  (runtime-jar opts))
-
-(defn vendor-python-jar
-  [opts]
-  (vendor-jar opts))
 
 (defn- digest-file
   [algorithm path]

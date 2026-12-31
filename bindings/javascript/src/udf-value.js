@@ -265,3 +265,11 @@ export function udfReference(value) {
 }
 
 export { MISSING as UDF_VALUE_MISSING };
+
+export function udfDescriptor(idOrDescriptor, {
+  kind = ":query-fn",
+  lang = ":java",
+  version = null
+} = {}) {
+  return descriptorData(idOrDescriptor, { kind, lang, version });
+}

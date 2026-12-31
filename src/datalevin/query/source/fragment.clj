@@ -81,24 +81,6 @@
                  out patterns)]
       (if (= more out) out (recur more)))))
 
-(defn- remote-variable-types
-  [patterns descriptors]
-  (reduce
-    (fn [out {:keys [source-symbol terms] :as clause}]
-      (reduce
-        (fn [out [term c]]
-          (if (= :var (first term))
-            (update out (second term)
-                    #(if (or (nil? %) (= % (:type c)))
-                       (:type c)
-                       ::mixed))
-            out))
-        out
-        (map vector terms
-             (contract/pattern-columns
-               (descriptors source-symbol) clause))))
-    {} patterns))
-
 (defn- exported-predicates
   [root remote-vars input-types types]
   (let [range-inputs  (into #{}
@@ -181,10 +163,10 @@
                              (native-vars (:variable %)))
                        elements))
           (mapv
-            #(hash-map :kind :variable :variable %)
+            relational/variable-projection
             (distinct (remove native-vars
                               (concat (map :variable elements) with)))))]
-    (into [{:kind :variable :variable group-var}]
+    (into [(relational/variable-projection group-var)]
           (distinct remote-find))))
 
 (defn- fragment-inputs
@@ -202,18 +184,10 @@
 
 (defn- column-builder
   [types taken group-var]
-  (fn [prefix i element]
-    {:variable (fresh taken (str prefix i))
-     :type     (if (= :variable (:kind element))
-                 (if (= group-var (:variable element))
-                   :long
-                   (types (:variable element)))
-                 (if (#{:count :count-distinct}
-                       (:operator element))
-                   :long
-                   :data))
-     :nullable?
-     (boolean (#{:min :max} (:operator element)))}))
+  (let [types (assoc types group-var :long)]
+    (fn [prefix i element]
+      (relational/result-column types #{} (fresh taken (str prefix i))
+                                element))))
 
 (defn- grouped-projection
   [elements descriptors native-vars bound anchors parameters clauses
@@ -235,40 +209,35 @@
                      (determined descriptors (:remote clauses)
                                  (into (set with)
                                        (map :variable) partials)))))
-      (let [find (into (mapv #(hash-map :kind :variable :variable %)
-                             boundary)
+      (let [find (into (mapv relational/variable-projection boundary)
                        partials)]
         {:find    find
          :with    with
          :columns (mapv #(column "grouped_" %1 %2) (range) find)}))))
 
 (defn- fragment-request [prepared external clauses input remote-vars]
-  (merge (:request (first (:groups prepared)))
-         {:semantics-version 1
-          :sources (mapv #(select-keys % [:symbol :descriptor]) external)
-          :clauses (:remote clauses)
-          :bindings (select-keys (:bindings input) remote-vars)}))
+  (assoc (relational/base-request (first (:groups prepared)) external)
+         :clauses (:remote clauses)
+         :bindings (select-keys (:bindings input) remote-vars)))
 
 (defn- fragment-boundary
   [{:keys [entries compiled]} input external elements]
   (let [parsed        (:parsed compiled)
         [root]        (:regions compiled)
         native        (filterv :native entries)
-        patterns      (mapv
-                        #(assoc (:clause %) :source-symbol (:source-symbol %))
-                        (:patterns root))
-        descriptors   (into {} (map (juxt :symbol :descriptor)) external)
+        patterns      (contract/scoped-patterns (:patterns root))
+        descriptors   (contract/descriptors external)
         native-nodes  (filterv
                         #(instance? Pattern %)
                         (map :node (:core-clauses root)))
         native-vars   (set/union (set (map :variable (:columns input)))
                                  (into #{} (mapcat vars) native-nodes))
-        remote-vars   (into #{} (mapcat contract/variables) patterns)
+        remote-vars   (contract/clause-variables patterns)
         input-types   (into {}
                             (comp (remove :nullable?)
                                (map (juxt :variable :type)))
                             (:columns input))
-        types         (remote-variable-types patterns descriptors)
+        types         (contract/consistent-types descriptors patterns)
         ;; Range bounds come from one captured input tuple. Keep its columns
         ;; together through projection, deduplication and every provider batch.
         exported      (exported-predicates root remote-vars input-types types)
@@ -276,7 +245,7 @@
         bound         (set (keys (:bindings input)))
         anchors       (set/difference shared bound)
         parameters    (set/difference
-                        (into #{} (mapcat contract/variables) (vals exported))
+                        (contract/clause-variables (vals exported))
                         remote-vars)
         base          (inc (long (reduce max -1 (map :id patterns))))
         ;; A negated fact on an entity the fragment reads from the same
@@ -288,7 +257,8 @@
         with          (mapv :symbol (:qwith parsed))
         boundary-vars (set/union anchors (set/difference parameters bound))
         taken         (set/union native-vars remote-vars)]
-    (when (and (or (and (seq native)
+    (when (and types
+               (or (and (seq native)
                         (seq native-nodes))
                    (and (empty? native)
                         (empty? (:native clauses))
@@ -301,8 +271,7 @@
                (every? taken (concat (map :variable elements) with))
                (every? #(or (not= :aggregate (:kind %))
                             (remote-vars (:variable %)))
-                       elements)
-               (not-any? #{::mixed} (vals types)))
+                       elements))
       {:native native :native-vars native-vars :remote-vars remote-vars
        :input-types input-types :types types :descriptors descriptors
        :anchors anchors :bound bound :parameters parameters :clauses clauses
@@ -361,8 +330,7 @@
          (assoc grouped
                 :boundary boundary
                 :request (merge request
-                                {:mode    :relational
-                                 :find    (:find grouped)
+                                {:find    (:find grouped)
                                  :with    (:with grouped)
                                  :columns (:columns grouped)})))
        :prefix-query   (parser/map->Query
@@ -1139,7 +1107,7 @@
                       (grouped-query
                         parsed
                         {:boundary [tag]
-                         :find     (into [{:kind :variable :variable tag}]
+                         :find     (into [(relational/variable-projection tag)]
                                          elements)
                          :columns
                          (into [{:variable tag}]
