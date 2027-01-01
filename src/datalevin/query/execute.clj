@@ -942,9 +942,10 @@
 
   FindTuple
   (-post-process [_ return-map tuples]
-    (if (some? return-map)
-      (first (result/tuples->return-map return-map [(first tuples)]))
-      (first tuples))))
+    (when-some [tuple (first tuples)]
+      (if return-map
+        (zipmap (:symbols return-map) tuple)
+        tuple))))
 
 (defn- access-outer-query
   [parsed-q {:keys [outer-cols outer-joins]}]

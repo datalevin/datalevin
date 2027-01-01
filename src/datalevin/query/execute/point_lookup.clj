@@ -213,6 +213,26 @@
   (when-let [memo (direct/choose parsed :point-lookup-projection shape)]
     (bind-projection schema shape memo encoded?)))
 
+(defn- bounded-layout
+  "Only the cardinality and price vary for a given shape and schema.
+  Keep attrs-v nil so every call still checks admission and competes.
+  Never publish the reader's evidence or winning memo."
+  [parsed candidate ^ProjectionLayout layout ^AtomicReference state]
+  (when-let [memo (direct/choose parsed :point-lookup-projection candidate)]
+    (let [schema (.-schema layout)
+          ^ProjectionLayout program
+          (if (.-scan layout)
+            layout
+            (let [[scan indexes] (bound/prepare schema candidate
+                                                (direct/layout memo))
+                  bound (ProjectionLayout. schema nil indexes scan nil nil nil)]
+              (.compareAndSet state layout bound)
+              bound))]
+      (if qe/*explain*
+        (ProjectionLayout. schema nil (.-result-indexes program)
+                           (.-scan program) nil nil memo)
+        program))))
+
 (defn- project-tuples
   [database shape lookup-value ^ProjectionLayout layout]
   (case (:lookup shape)
@@ -301,8 +321,8 @@
                  (nil? (.-attrs-v layout))
                  (or (when-let [candidate (projection/bounded-projection
                                             shape database schema inputs)]
-                       (when-let [program (projection-layout
-                                            parsed-q candidate schema false)]
+                       (when-let [program (bounded-layout
+                                            parsed-q candidate layout state)]
                          (execute-projection parsed-q candidate database
                                              inputs program)))
                      unsupported)

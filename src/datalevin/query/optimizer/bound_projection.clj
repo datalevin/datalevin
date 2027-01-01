@@ -307,9 +307,9 @@
                                          {:attributes [attr (:attr b)]} 1))
           (timeout/assert-time-left)
           (let [bound (if (many? attr) (degree-bound database eid) 1)]
-            ;; Bound the first materialization before reading any edges.
-            (when (and (< bound lookup/merged-eav-lookup-threshold)
-                       (allowance/admit! :positions :reference-chain bound))
+            ;; The root probe owns its bounded materialization. Only actual
+            ;; second-hop degree requests need more positions.
+            (when (< bound lookup/merged-eav-lookup-threshold)
               (let [mids (db/probe-tuples database [eid attr nil])]
                 (when-some [paths (path-bound database mids (many? (:attr b)))]
                   (assoc shape :chain {:intermediates (count mids)

@@ -502,8 +502,9 @@ For a two-hop reference query starting at one entity, check
 chooses direct projection, `:intermediates` counts the first-hop matches
 and `:path-bound` bounds the paths before duplicate removal. Other
 attributes on intermediate entities can make this bound conservative.
-Prepared queries check fanout again on each execution, so a later call
-can switch to a general join as the graph grows.
+Ordinary and prepared queries can reuse the EAV scans while the schema
+stays the same. Each execution checks fanout and compares costs again,
+so a later call can switch to a general join as the graph grows.
 
 Queries over external sources have a
 [separate explain report](query-source-spi.md#errors-caching-and-explanation).

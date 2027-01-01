@@ -206,7 +206,8 @@ and at most one LSN-publishing lease renewal, then releases its callers. This
 amortizes local durability and authority costs across the group. The renewal follows
 local commit so it never advertises uncommitted state; acknowledgments wait for
 the renewal, not for the next periodic timer tick.
-Explicit transactions, shared-WAL stores, `:extra` durability, and embedded HA
+Eligible server Datalog writes can share a commit with either `:strict` or
+`:extra` durability. Explicit transactions, shared-WAL stores, and embedded HA
 writes retain their individual paths. An uncontended server write still pays
 one authority renewal unless its LSN is already confirmed.
 
@@ -382,6 +383,14 @@ Follower recovery is a major part of the design, because failover is not the
 only interesting HA event.
 
 ### Rejoin
+
+After a restart, open the Datalog database with the node's own
+`:ha-node-id` and `:ha-control-plane` settings, including `:local-peer-id`.
+A replication peer can open the underlying store first to check watermarks
+or fetch WAL records. Until the local authority starts, application reads
+and writes receive a retryable `:ha/read-rejected` or `:ha/write-rejected`
+with reason `:authority-unavailable`. If this persists, check that the
+Datalog open completed with the correct settings for this node.
 
 When a stopped node comes back:
 

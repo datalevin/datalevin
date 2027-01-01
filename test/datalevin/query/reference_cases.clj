@@ -83,6 +83,7 @@
             field   scalar-type
             input?  gen/boolean
             find    (gen/elements '[[?v] [?v .] [[?v]] [[?v ...]]])
+            label   (gen/elements [nil :keys :strs :syms])
             guard   (gen/elements '[nil < = >= not=])
             bound   number-gen]
     (let [where (cond-> [[(if input? '?id id) :a '?v]]
@@ -91,6 +92,8 @@
                   (conj [(list guard '?v bound)]))]
       (example {:a (attr field false)}
                (cond-> {:find find :where where}
+                 (and label
+                      (#{'[?v] '[[?v]]} find)) (assoc label '[value])
                  input? (assoc :in '[$ ?id]))
                (if input? [id] [])))))
 

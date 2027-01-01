@@ -397,32 +397,38 @@
                                    (map vector in arguments))}))))))))
 
 (defn- within-variant-limit?
-  "Divide the remaining budget by each branch count to avoid overflow."
-  [calls defs ^long limit]
-  (loop [calls  (seq calls)
-         budget limit]
-    (if-let [call (first calls)]
-      (let [n (count (defs (first call)))]
-        (and (<= n budget)
-             (recur (next calls) (quot budget n))))
-      true)))
+  "Require at least one call. Divide the remaining budget by each branch
+  count to avoid overflow."
+  [branches ^long limit]
+  (when-let [calls (seq (keep identity branches))]
+    (loop [calls  calls
+           budget limit]
+      (if-let [bodies (first calls)]
+        (let [n (count bodies)]
+          (and (<= n budget)
+               (recur (next calls) (quot budget n))))
+        true))))
 
-(defn- choices
-  "Each combination of bodies for the calls, as where vectors: at most
-  limit, else nil."
-  [where defs taken ^long limit]
-  (let [calls (filter #(inlinable-bodies defs %) where)]
-    (when (and (seq calls)
-               (within-variant-limit? calls defs limit))
-      (let [expand (body-expander taken "?__body")]
-        (reduce (fn [alternatives clause]
-                  (if (some #{clause} calls)
-                    (vec (for [where  alternatives
-                               branch (defs (first clause))]
-                           (into where (expand clause branch))))
-                    (mapv #(conj % clause) alternatives)))
-                [[]]
-                where)))))
+(defn- rule-choices
+  "Expand at most eight combinations. Keep eligible bodies by clause
+  position so only the calls counted against the budget are expanded."
+  [{:keys [where in] :as qm} arguments]
+  (let [in    (or in '[$])
+        rules (:rules (inputs in arguments))
+        defs  (rule-definitions rules :multiple)]
+    (when (seq defs)
+      (let [branches (mapv #(inlinable-bodies defs %) where)]
+        (when (within-variant-limit? branches 8)
+          (let [expand (body-expander (vars qm) "?__body")
+                step   (fn [alts [clause bodies]]
+                         (if bodies
+                           (vec (for [alt  alts
+                                      body bodies]
+                                  (into alt (expand clause body))))
+                           (mapv #(conj % clause) alts)))]
+            {:in    (vec in)
+             :rules rules
+             :alts  (reduce step [[]] (map vector where branches))}))))))
 
 (defn- absence-pattern
   "Only a negated wildcard rules out every value of the attribute."
@@ -433,26 +439,25 @@
     (when-let [p (pattern (second clause))]
       (when (= '_ (:v p)) p))))
 
+(defn- inner-attributes [parse {:keys [inner source entity]}]
+  (into #{}
+        (keep (fn [clause]
+                (when-let [p (parse clause)]
+                  (when (and (= source (:source p))
+                             (= entity (:e p)))
+                    (:a p)))))
+        (:where inner)))
+
 (defn- disjoint?
   "Whether no entity of the aggregated source satisfies both inner parts:
   one requires an attribute of the entity that the other's absence denies."
   [a b]
-  (let [present (fn [{:keys [inner source entity]}]
-                  (set (keep #(when-let [p (pattern %)]
-                                (when (and (= source (:source p))
-                                           (= entity (:e p)))
-                                  (:a p)))
-                             (:where inner))))
-        absent  (fn [{:keys [inner source entity]}]
-                  (set (keep #(when-let [p (absence-pattern %)]
-                                (when (and (= source (:source p))
-                                           (= entity (:e p)))
-                                  (:a p)))
-                             (:where inner))))]
+  (letfn [(conflict? [a b]
+            (some (inner-attributes pattern a)
+                  (inner-attributes absence-pattern b)))]
     (and (= (:source a) (:source b))
          (= (:entity a) (:entity b))
-         (or (seq (set/intersection (present a) (absent b)))
-             (seq (set/intersection (absent a) (present b)))))))
+         (or (conflict? a b) (conflict? b a)))))
 
 (defn rule-unions
   "For a relation of variables that calls rules with several bodies, the
@@ -466,24 +471,19 @@
                (vector? (:find qm))
                (every? free-var? (:find qm))
                (vector? (:where qm)))
-      (let [in    (or (:in qm) '[$])
-            rules (:rules (inputs in arguments))
-            defs  (rule-definitions rules :multiple)
-            alts  (when (seq defs)
-                    (choices (:where qm) defs (vars qm) 8))
-            names (set (map ffirst rules))
-            calls (fn [where]
-                    (some #(and (seq? %) (contains? names (first %)))
-                          (tree-seq coll? seq where)))
-            kept  (keep-indexed (fn [i binding] (when-not (= '% binding) i))
-                                in)]
-        (when alts
+      (when-let [{:keys [in rules alts]} (rule-choices qm arguments)]
+        (let [names (set (map ffirst rules))
+              calls (fn [where]
+                      (some #(and (seq? %)
+                                  (contains? names (first %)))
+                            (tree-seq coll? seq where)))
+              kept  (keep-indexed (fn [i b] (when-not (= '% b) i)) in)
+              plain (assoc qm :in (mapv in kept))
+              args  (mapv (vec arguments) kept)]
           (mapv (fn [where]
                   (if (calls where)
                     {:query (assoc qm :where where) :arguments arguments}
-                    {:query     (assoc qm :where where
-                                       :in (mapv in kept))
-                     :arguments (mapv (vec arguments) kept)}))
+                    {:query (assoc plain :where where) :arguments args}))
                 alts))))))
 
 (defn drops-entity?
@@ -658,11 +658,7 @@
                (vector? (:find qm))
                (some aggregate (:find qm))
                (every? (set (:find qm)) (having-aggregates (:having qm))))
-      (let [in    (or (:in qm) '[$])
-            rules (:rules (inputs in arguments))
-            defs  (rule-definitions rules :multiple)
-            alts  (when (seq defs)
-                    (choices (:where qm) defs (vars qm) 8))
+      (let [alts  (:alts (rule-choices qm arguments))
             parts (when alts
                     (mapv #(split descriptors
                                   (-> qm

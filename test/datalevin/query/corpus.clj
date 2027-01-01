@@ -352,4 +352,7 @@
       (examples
         {:open {:db/valueType :db.type/boolean}} [{:open false}]
         [["cache/false" '[:find ?v . :where [1 :open ?v]]
-          [] {:answer false}]]))))
+          [] {:answer false}]
+         ["return-map/empty" '[:find [?v] :keys value :where [2 :open ?v]]]
+         ["return-map/false" '[:find [?v] :keys value :where [1 :open ?v]]
+          [] {:answer {:value false}}]]))))

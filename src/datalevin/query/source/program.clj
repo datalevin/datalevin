@@ -1613,17 +1613,11 @@
           (check!)
           (when (instance? FindScalar find)
             (vreset! scalar-row? (boolean (seq tuples))))
-          (cond
-            (and return-map
-                 (instance? FindRel find))
+          (if (and return-map
+                   (instance? FindRel find))
             (result/tuples->return-map
               return-map tuples {:spill-threshold Long/MAX_VALUE} ordered?)
-            (and return-map
-                 (instance? FindTuple find))
-            (first (result/tuples->return-map return-map [(first tuples)]
-                                              {:spill-threshold
-                                                 Long/MAX_VALUE}))
-            :else (execute/-post-process find return-map tuples)))
+            (execute/-post-process find return-map tuples)))
         process  (execute/result-processor parsed
                    {:check! check!
                     :wrap-aggregate #(extrema/wrap runtime

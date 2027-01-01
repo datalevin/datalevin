@@ -175,37 +175,48 @@
 (defn tuple-get [tuple]
   (if (u/array? tuple) typed-aget get))
 
+(defn- map-projector
+  "Compile labels once. Repeated labels keep their first position and
+  take their last value, as in successive assoc calls."
+  [symbols]
+  (let [labels    (vec (distinct symbols))
+        positions (zipmap symbols (range))
+        indexes   (int-array (map positions labels))
+        width     (alength indexes)
+        template  (object-array (* 2 width))]
+    (dotimes [i width]
+      (aset template (* 2 i) (labels i)))
+    (fn [tuple]
+      (let [entries (aclone template)
+            get-i   (tuple-get tuple)]
+        (dotimes [i width]
+          (aset entries (inc (* 2 i)) (get-i tuple (aget indexes i))))
+        (clojure.lang.RT/mapUniqueKeys entries)))))
+
 (defn tuples->return-map
   ([return-map tuples] (tuples->return-map return-map tuples nil))
   ([return-map tuples set-options]
    (tuples->return-map return-map tuples set-options false))
   ([return-map tuples set-options ordered?]
-   (if (seq tuples)
-     (let [symbols (:symbols return-map)
-           idxs    (range 0 (count symbols))
-           get-i   (tuple-get (first tuples))
-           rows
-           (mapv
-             (fn [tuple]
-               (persistent!
-                 (reduce
-                   (fn [m i] (assoc! m (nth symbols i) (get-i tuple i)))
-                   (transient {}) idxs))) tuples)
-           options (assoc (or set-options {}) :initial-capacity (count rows))]
-       ;; Return-map shaping must retain the query's key semantics too,
-       ;; including
-       ;; decimal scale and signed zero, rather than applying Clojure set
-       ;; equality.
-       (if ordered?
-         (let [seen (sp/new-spillable-set nil options)]
+   (let [size (if (instance? java.util.Set tuples)
+                (count tuples)
+                (bounded-count 16 tuples))]
+     (if (zero? (long size))
+       (if ordered? [] #{})
+       (let [project (map (map-projector (:symbols return-map)))
+             options (assoc set-options :initial-capacity size)
+             seen    (sp/new-spillable-set nil options)]
+         ;; Keep query-key equality for both paths, including decimal scale
+         ;; and signed zero. Only ordered results need a separate vector.
+         (if ordered?
            (try
-             (filterv (fn [row]
-                        (when-not (contains? seen row)
-                          (.cons ^IPersistentCollection seen row)
-                          true)) rows)
-             (finally (empty seen))))
-         (sp/new-spillable-set rows options)))
-     (if ordered? [] #{}))))
+             (into [] (comp project (filter #(.add ^java.util.Set seen %)))
+                   tuples)
+             (finally (empty seen)))
+           (try
+             (into seen project tuples)
+             (catch Throwable e
+               (u/close-on-failure e #(empty seen))))))))))
 
 (defn pull
   [find-elements context resultset]
@@ -457,8 +468,8 @@
 
 (defn order-result
   [find-vars result order limit offset]
-  (if (seq result)
-    (let [cmp (order-comps (tuple-get (first result)) find-vars order nil
+  (if-let [rows (seq result)]
+    (let [cmp (order-comps (tuple-get (first rows)) find-vars order nil
                            (compile-order? result limit offset))]
       (if (finite-limit? limit)
         (top-k-result cmp result limit offset)
@@ -477,13 +488,13 @@
          array-cmp  (delay (order-comps typed-aget find-vars order check!))]
      (fn [result limit offset]
        (when check! (check!))
-       (if (seq result)
+       (if-let [rows (seq result)]
          (let [cmp (if (and (nil? check!)
                             (nil? return-map)
                             (compile-order? result limit offset))
-                     (order-comps (tuple-get (first result)) find-vars order
+                     (order-comps (tuple-get (first rows)) find-vars order
                                   nil true)
-                     (if (u/array? (first result)) @array-cmp @vector-cmp))]
+                     (if (u/array? (first rows)) @array-cmp @vector-cmp))]
            (if (finite-limit? limit)
              (top-k-result cmp result limit offset)
              (result-window (sort cmp result) limit offset)))

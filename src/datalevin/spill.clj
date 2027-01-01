@@ -594,6 +594,21 @@
                     (i/get-range db c/tmp-dbi [:all] :int :data true))]
       (mapcat identity buckets))))
 
+(defn- map-iterator
+  "Snapshot keys and disk entries together. Key views need no value lookup."
+  ^Iterator [owner ^QueryKey$KeyMap memory disk bindings keys?]
+  (locking owner
+    (let [ks (.iterator (FastList. (.keySet memory)))
+          di (clojure.lang.RT/iter (disk-map-entries @disk bindings))]
+      (reify Iterator
+        (hasNext [_] (or (.hasNext ks) (.hasNext di)))
+        (next [_]
+          (if (.hasNext ks)
+            (let [k (.next ks)]
+              (if keys? k (MapEntry. k (.get memory k))))
+            (let [[k v] (.next di)]
+              (if keys? k (MapEntry. k v)))))))))
+
 (deftype SpillableMap [^long spill-threshold
                        ^String spill-root
                        spill-dir
@@ -664,10 +679,7 @@
         (size [] (count owner))
         (contains [k] (.containsKey owner k))
         (iterator []
-          (let [iter (.iterator owner)]
-            (reify Iterator
-              (hasNext [_] (.hasNext iter))
-              (next [_] (key (.next iter)))))))))
+          (map-iterator owner memory disk native-bindings true)))))
 
   (equiv [this other]
     (cond
@@ -728,28 +740,7 @@
   Iterable
 
   (iterator [this]
-    (locking this
-      (let [i  (volatile! 0)
-            kl (FastList. (.keySet memory))
-            mn (.size kl)
-            db @disk
-            di (clojure.lang.RT/iter
-                 (disk-map-entries db native-bindings))]
-        (reify
-          Iterator
-          (hasNext [_]
-            (or (< ^long @i mn) (.hasNext di)))
-          (next [iter]
-            (if (.hasNext iter)
-              (let [^long idx @i
-                    res       (if (< idx mn)
-                                (let [k (.get kl idx)]
-                                  (MapEntry. k (.get memory k)))
-                                (let [[k v] (.next di)]
-                                  (MapEntry. k v)))]
-                (vswap! i u/long-inc)
-                res)
-              (throw (NoSuchElementException.))))))))
+    (map-iterator this memory disk native-bindings false))
 
   Object
 
@@ -812,7 +803,7 @@
 
   (contains[_ o] (.containsKey impl o))
 
-  (cons [this o] (.put impl o c/slash) this)
+  (cons [this o] (.add this o) this)
 
   (empty [this] (.empty impl) this)
 
@@ -835,6 +826,8 @@
 
   Set
 
+  (add [_ o] (nil? (.put impl o c/slash)))
+
   (size [_] (count impl))
 
   (isEmpty [this] (= 0 (count this)))
@@ -851,12 +844,7 @@
 
   Iterable
 
-  (iterator [_]
-    (let [iter (.iterator impl)]
-      (reify
-        Iterator
-        (hasNext [_] (.hasNext iter))
-        (next [_] (key (.next iter))))))
+  (iterator [_] (.iterator (.keySet impl)))
 
   Collection
 

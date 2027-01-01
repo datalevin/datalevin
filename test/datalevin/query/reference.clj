@@ -423,12 +423,22 @@
                   :collection [(ffirst find)]
                   :tuple (first find)
                   :relation find)
-        rows    (project envs columns with)]
+        labels  (cond
+                  (:keys query) (map keyword (:keys query))
+                  (:strs query) (map str (:strs query))
+                  :else (:syms query))
+        _       (when (and labels
+                           (or (not (#{:tuple :relation} shape))
+                               (not= (count labels) (count columns))))
+                  (invalid "Invalid return map" query))
+        rows    (project envs columns with)
+        rows    (if labels (map #(zipmap labels %) rows) rows)]
     (case shape
       :scalar (ffirst rows)
       :collection (mapv first rows)
       :tuple (first rows)
-      :relation (if (or (seq with) (some seq? columns))
+      :relation (if (and (nil? labels)
+                         (or (seq with) (some seq? columns)))
                   (vec rows)
                   (set rows)))))
 
@@ -438,7 +448,8 @@
   [query & args]
   (let [{:keys [in where] :as parts} (query-map query)]
     (when-not (and (seq (:find parts))
-                   (every? #{:find :in :where :with} (keys parts)))
+                   (every? #{:find :in :where :with :keys :strs :syms}
+                           (keys parts)))
       (invalid "Unsupported query" query))
     (let [ctx (inputs (or in '[$]) args)]
       (results parts (if (seq (:rules ctx))
