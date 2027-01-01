@@ -16,6 +16,7 @@
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.memo :as memo]
+   [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.requirements :as req]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.direct-ir :as ir])
@@ -68,6 +69,9 @@
 (defn- generate [demand {:keys [kind shape]}]
   (let [direct (memo/->Candidate kind (properties kind shape) shape)]
     (cond-> [direct]
+      (:chain shape)
+      (conj (memo/->Candidate :conventional (:properties direct) nil))
+
       (= :bound-top-k kind)
       (conj (memo/->Candidate
               :conventional
@@ -98,9 +102,28 @@
                 :work {:budget budget :ordering-cost order
                        :conventional-cost conventional}}}))))
 
+(defn- chain-price [kind {:keys [chain steps] :as shape}]
+  ;; Price the same two indexed traversals for both routes. Charge only
+  ;; the direct route for retaining every path before distinctness.
+  (let [m      (long (:intermediates chain))
+        paths  (long (:path-bound chain))
+        lookup (+ (double (estimates/estimate-link-cost 1 m))
+                  (double (estimates/estimate-link-cost m paths)))]
+    (if (= kind :conventional)
+      (let [plan (cost/planning-cost (count steps))]
+        {:size paths :plan nil :cost (+ lookup plan)
+         :cost-breakdown {:lookup lookup :planning plan}})
+      (let [rows (+ (estimates/materialized-output-cost m 2)
+                    (estimates/materialized-output-cost paths 3))]
+        {:size paths :plan {:kind kind :shape shape} :cost (+ lookup rows)
+         :cost-breakdown {:lookup lookup :materialize rows}}))))
+
 (defn- price [{:keys [kind]} _ {:keys [shape]}]
-  (if (#{:bound-top-k :conventional} kind)
+  (cond
+    (:chain shape) (chain-price kind shape)
+    (#{:bound-top-k :conventional} kind)
     (prefix-price kind shape)
+    :else
     (let [{:keys [rows roots limit target projections]} shape
           size (long (or limit (when (= :posting (:batch shape)) rows) 1))
           work (case kind

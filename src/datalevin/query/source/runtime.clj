@@ -346,6 +346,13 @@
   ([runtime x overhead]
    (charge-value! runtime x value/copy-charge overhead 1 false)))
 
+(defn charge-staged!
+  "Reserve a detached copy and its row storage in one token. For a batch
+  or an indexed row, supply the total storage charge."
+  ([runtime row] (charge-staged! runtime row (value/row-charge 0)))
+  ([runtime x storage]
+   (charge-copy! runtime x (value/add-charge copy-overhead storage))))
+
 (defn retain-copy!
   "Keep the reservation for an owned copy until runtime cleanup."
   [runtime x]

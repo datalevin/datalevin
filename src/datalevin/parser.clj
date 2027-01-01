@@ -327,6 +327,12 @@
 
 (defn find-vars [find] (mapcat -find-vars (find-elements find)))
 
+(defn tuple-columns
+  "Variables in collection order, including repeated positions and hidden
+  :with witnesses."
+  ([{:keys [qfind qwith]}] (tuple-columns (find-vars qfind) qwith))
+  ([found qwith] (into (vec found) (map :symbol) qwith)))
+
 (defn find-rel
   "Build a relation projection from variable symbols in column order."
   [variables]

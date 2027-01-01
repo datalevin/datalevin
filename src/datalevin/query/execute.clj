@@ -85,7 +85,7 @@
    [datalevin.rules :as rules]
    [datalevin.rules.scalar :as scalar]
    [datalevin.timeout :as timeout]
-   [datalevin.util :as u :refer [concatv raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.utl GroupedAggregate]
    [java.util Collection HashSet List]
@@ -400,7 +400,7 @@
             attrs            (:attrs rel)
             inputs           (shape/collect-fn-arg-vars args)
             find             (vec (dp/find-vars qfind))
-            syms             (into find (map :symbol) qwith)
+            syms             (dp/tuple-columns find qwith)
             cols             (assoc attrs out (count attrs))]
         (when (and (or (fn? f)
                        (and (symbol? f)
@@ -1403,7 +1403,7 @@
          keep-group?   (qagg/compile-having having find-elements options)
          find-vars     (dp/find-vars find)
          find-width    (count find-vars)
-         all-vars      (concatv find-vars (map :symbol with))
+         all-vars      (dp/tuple-columns find-vars with)
          aggregate?    (some #(or (dp/aggregate? %) (dp/find-expr? %))
                              find-elements)
          count-plan    (when (and aggregate?
@@ -2015,9 +2015,9 @@
 (defn plan*
   [parsed-q inputs]
   (let [shape (point-lookup-projection-shape parsed-q)]
-    (if-let [eligible (when shape (eligible-projection shape inputs))]
-      (do (allowance/record! :point-lookup :proved)
+    (if (when-let [eligible (when shape (eligible-projection shape inputs))]
           (explain-point-lookup-projection-plan! parsed-q eligible))
+      (allowance/record! :point-lookup :proved)
       (binding [allowance/*account* (allowance/account)
                 placement/*budget* (placement/query-budget)
                 probe/*budget*     (probe/query-budget inputs)

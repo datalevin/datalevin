@@ -63,7 +63,7 @@
    [java.util.concurrent Executors ExecutorService
     ConcurrentLinkedQueue ConcurrentHashMap CountDownLatch Semaphore TimeUnit
     ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy SynchronousQueue]
-   [java.util.concurrent.locks ReentrantReadWriteLock]
+   [java.util.concurrent.locks Lock ReentrantReadWriteLock]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.interface ILMDB IStore]))
@@ -1198,19 +1198,27 @@
                        (ReentrantReadWriteLock. true))]
           (or (.putIfAbsent locks db-name lock) lock)))))
 
+(defn- runtime-read-lock
+  ^Lock [^Server server db-name]
+  ;; Saved sessions can send requests before the first open after restart.
+  ;; Hold the same lock from admission through dispatch even while the store
+  ;; exists only on disk. Avoid creating locks for arbitrary unknown names.
+  (when (and db-name
+             (or (.containsKey ^ConcurrentHashMap (.-dbs server) db-name)
+                 (and (string? db-name)
+                      (db-exists? server db-name))))
+    (.readLock ^ReentrantReadWriteLock
+               (get-runtime-access-lock server db-name))))
+
 (defn with-db-runtime-store-read-access
   "Run `f` while holding the runtime-store read lock for `db-name`.
 
   This coordinates readers against runtime store swaps and shutdown in callers
   that access the live store directly."
   [^Server server db-name f]
-  (let [dbs (.-dbs server)]
-    (if (and db-name
-             (.containsKey ^ConcurrentHashMap dbs db-name))
-      (let [^ReentrantReadWriteLock lock (get-runtime-access-lock
-                                           server db-name)]
-        (u/with-lock (.readLock lock) (f)))
-      (f))))
+  (if-let [lock (runtime-read-lock server db-name)]
+    (u/with-lock lock (f))
+    (f)))
 
 (defn with-db-runtime-store-read-access-timeout
   "Run `f` while holding the runtime-store read lock for `db-name`, returning
@@ -1219,22 +1227,11 @@
   This is intended for best-effort diagnostics and probes that must respect an
   outer deadline instead of parking behind a queued runtime store swap."
   [^Server server db-name timeout-ms timeout-value f]
-  (let [dbs (.-dbs server)]
-    (if (and db-name
-             (.containsKey ^ConcurrentHashMap dbs db-name))
-      (let [^ReentrantReadWriteLock lock (get-runtime-access-lock
-                                           server db-name)
-            read-lock                    (.readLock lock)
-            acquired?                    (.tryLock read-lock
-                                                   (long timeout-ms)
-                                                   TimeUnit/MILLISECONDS)]
-        (if acquired?
-          (try
-            (f)
-            (finally
-              (.unlock read-lock)))
-          timeout-value))
-      (f))))
+  (if-let [lock (runtime-read-lock server db-name)]
+    (if (.tryLock lock (long timeout-ms) TimeUnit/MILLISECONDS)
+      (try (f) (finally (.unlock lock)))
+      timeout-value)
+    (f)))
 
 (defn- with-db-runtime-read-access
   [^Server server message f]

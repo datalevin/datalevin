@@ -15,6 +15,7 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.db.read-cache :as cache]
+   [datalevin.ha :as ha]
    [datalevin.ha.authority :as ha-auth]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
@@ -91,7 +92,8 @@
   [state]
   (or (:ha-authority state)
       (:ha-role state)
-      (:replica/read-only? state)))
+      (:replica/read-only? state)
+      (ha/consensus-runtime-opts state)))
 
 (defn- ha-read-lease-error
   [state now-ms]
@@ -112,7 +114,7 @@
 
 (defn- ha-read-admission-error
   [db-name state follower?]
-  (when (:ha-authority state)
+  (if (:ha-authority state)
     (let [role (:ha-role state)
           details
           (if (or (= :leader role) follower?)
@@ -157,7 +159,13 @@
                                                             :leader-endpoint])
                 :ha-retry-endpoints (ha-read-retry-endpoints state)
                 :retryable? true}
-               details)))))
+               details)))
+    (when-let [opts (ha/consensus-runtime-opts state)]
+      {:error :ha/read-rejected
+       :reason :authority-unavailable
+       :retryable? true
+       :db-name db-name
+       :ha-retry-endpoints (ha-read-retry-endpoints opts)})))
 
 (defn- follower-read? [state min-lsn]
   (and (some? min-lsn)

@@ -39,10 +39,7 @@
   "Reserve the copy of a staged row in stage, a volatile vector of tokens.
   A stage lives until the next one holds its own charged copies."
   [runtime stage row]
-  (vswap! stage conj
-          (rt/charge-copy! runtime row)
-          (control/reserve! (:control runtime)
-                            {:retained-bytes (value/row-charge 0)}))
+  (vswap! stage conj (rt/charge-staged! runtime row))
   row)
 
 (defn- release-stage! [stage]
@@ -53,7 +50,7 @@
   "Release the staging of the first n rows of stage: their result rows,
   the same row objects, now carry their charges."
   [stage n]
-  (let [k (min (count @stage) (* 2 (long n)))]
+  (let [k (min (count @stage) (long n))]
     (run! control/release! (subvec @stage 0 k))
     (vswap! stage subvec k)))
 
@@ -678,8 +675,7 @@
         found    (zipmap (map :variable (drop n (:columns (:grouped shape))))
                          (range))
         place    (zipmap boundary (range))
-        vars     (into (vec (parser/find-vars (:qfind query)))
-                       (map :symbol) (:qwith query))
+        vars     (parser/tuple-columns query)
         out      (spill/new-spillable-set nil {:spill-threshold
                                                Long/MAX_VALUE})]
     (doseq [group groups
@@ -694,10 +690,7 @@
                              (found %)  (nth partial (found %))
                              :else      (get (:host group) %))
                       vars)]
-        (rt/retain-copy! runtime row)
-        (rt/retain-bytes! runtime (value/row-charge 0))
-        (.cons ^clojure.lang.IPersistentCollection out
-               (value/owned-copy row))))
+        (relational/collect-row! runtime out row check!)))
     out))
 
 (defn- prepare-run!
@@ -733,6 +726,9 @@
     (if ready
       (assoc ready :close close)
       (do (close) nil))))
+
+(defn- projection-key [element]
+  (if (= :variable (:kind element)) (:variable element) element))
 
 (defn- run-prepared!
   "Run a prepared fragment on acquired sessions, the first of which serves
@@ -782,21 +778,13 @@
              ;; Collected rows are charged until the result holds them.
              stage   (volatile! [])
              elements (:elements shape)
-             remote-positions
-             (into {}
-                   (map-indexed
-                     (fn [i e]
-                       [(if (= :variable (:kind e))
-                          (:variable e)
-                          e)
-                        i]))
-                   (get-in shape [:request :find]))
-             all-vars
-             (into (vec (parser/find-vars
-                          (:qfind (get-in compilation
-                                          [:compiled :parsed]))))
-                   (map :symbol)
-                   (get-in compilation [:compiled :parsed :qwith]))
+             native   (:native-vars shape)
+             remote
+             (zipmap (map projection-key (get-in shape [:request :find]))
+                     (range))
+             outputs  (if (:aggregate? shape)
+                        (mapv projection-key elements)
+                        (parser/tuple-columns parsed))
              emit!
              (fn [row]
                (let [id (first row)]
@@ -807,24 +795,10 @@
                    :planning)
                  (let [host (:host (nth groups (int id)))
                        output
-                       (if (:aggregate? shape)
-                         (mapv
-                           (fn [e]
-                             (if (and (= :variable (:kind e))
-                                      ((:native-vars shape)
-                                       (:variable e)))
-                               (get host (:variable e))
-                               (nth row (remote-positions
-                                          (if (= :variable
-                                                 (:kind e))
-                                            (:variable e)
-                                            e)))))
-                           elements)
-                         (mapv
-                           #(if ((:native-vars shape) %)
-                              (get host %)
-                              (nth row (remote-positions %)))
-                           all-vars))]
+                       (mapv #(if (native %)
+                                (get host %)
+                                (nth row (remote %)))
+                             outputs)]
                    (cond
                      stream
                      (let [row (value/owned-copy output)]
@@ -1137,7 +1111,8 @@
                      (shape/source? form) (native form)
                      (fact-form? form)    (native (shape/clause-source form '$))
                      :else               true))
-                 (tree-seq sequential? seq body)))))
+                 ;; Only clauses have sources, not the enclosing vector.
+                 (next (tree-seq sequential? seq body))))))
 
 (defn- anti-shape
   "Split one top-level negation from a relation. Each shared variable other
@@ -1283,9 +1258,7 @@
         {locals true others false} (group-by local? where)
         patterns  (filter fact-form? others)
         bound     (form-vars patterns)
-        needed    (into (set (parser/find-vars (:qfind parsed)))
-                        (map :symbol) (:qwith parsed))
-        needed    (into needed (form-vars locals))
+        needed    (into (set (parser/tuple-columns parsed)) (form-vars locals))
         ;; Keep every observable witness, including :with and local inputs.
         ;; Extra entity keys only let a provider avoid a DISTINCT.
         inputs    (set/difference needed outputs)

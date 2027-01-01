@@ -674,6 +674,13 @@
       (ha-lease-deadline-rejection m :lease-deadline-unknown now-ms nil
                                    margin-ms))))
 
+(defn consensus-runtime-opts
+  "A replication KV open can publish a consensus store before the Datalog
+  open supplies the local peer ID and starts the authority."
+  [state]
+  (let [opts (:ha-runtime-opts state)]
+    (when (= :consensus-lease (:ha-mode opts)) opts)))
+
 (defn db-write-admission-error
   "Check a write against the supplied database runtime state."
   ([db-name m] (db-write-admission-error db-name m hu/ha-now-ms))
@@ -694,11 +701,8 @@
 
              {:reason :not-leader :ha-role role})]
        (when details (ha-write-rejection db-name m details)))
-     ;; A peer can open the KV store for replication before the node's
-     ;; Datalog open supplies its local peer ID and starts the authority.
-     (let [opts (:ha-runtime-opts m)]
-       (when (= :consensus-lease (:ha-mode opts))
-         (ha-write-rejection db-name opts {:reason :authority-unavailable}))))))
+     (when-let [opts (consensus-runtime-opts m)]
+       (ha-write-rejection db-name opts {:reason :authority-unavailable})))))
 
 (defn ha-write-admission-error
   ([dbs message]

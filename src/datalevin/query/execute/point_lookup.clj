@@ -71,7 +71,7 @@
               value  (input-value shape inputs)]
           (if (point/usable-schema? shape schema)
             (when (point/usable-input? shape schema value) shape)
-            (projection/posting-projection shape database schema inputs)))))))
+            (projection/bounded-projection shape database schema inputs)))))))
 
 (defn- point-projection-row
   [^objects tuple ^ints result-indexes]
@@ -123,7 +123,7 @@
 
 (defn- point-lookup-projection-summary
   ([shape]
-   (merge (select-keys shape [:lookup :comparison :batch])
+   (merge (select-keys shape [:lookup :comparison :batch :chain])
           (if (= :posting (:batch shape))
             {:posting (:identity shape) :input-rows (:rows shape)}
             (select-keys shape [:identity]))
@@ -299,11 +299,11 @@
                        layout))]
                (cond
                  (nil? (.-attrs-v layout))
-                 (or (when-let [batch (projection/posting-projection
-                                        shape database schema inputs)]
+                 (or (when-let [candidate (projection/bounded-projection
+                                            shape database schema inputs)]
                        (when-let [program (projection-layout
-                                            parsed-q batch schema false)]
-                         (execute-projection parsed-q batch database
+                                            parsed-q candidate schema false)]
+                         (execute-projection parsed-q candidate database
                                              inputs program)))
                      unsupported)
                  (not (point/usable-input? shape schema value))

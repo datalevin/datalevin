@@ -1579,8 +1579,7 @@
   Only a public result has a terminal program and consumes the result quota."
   [runtime parsed rel public-program]
   (let [find     (:qfind parsed)
-        all-vars (into (vec (parser/find-vars find)) (map :symbol)
-                       (:qwith parsed))
+        all-vars (parser/tuple-columns parsed)
         check!   #(control/check-active! (:control runtime))
         ^List tuples
         (:tuples rel)

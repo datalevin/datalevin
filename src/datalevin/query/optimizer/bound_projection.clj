@@ -9,15 +9,21 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.bound-projection
   "Plan projections rooted at supplied entities or an indexed value.
-  Every field has one producer and every reference hop is functional."
+  Each field has one producer. Bound fanout on the execution reader."
   (:require
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.query.optimizer.admission :as admission]
    [datalevin.query.optimizer.allowance :as allowance]
    [datalevin.query.optimizer.lookup :as lookup]
    [datalevin.query.optimizer.memo.choice :as mc]
    [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.pricing :as pricing]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.shape :as shape]
+   [datalevin.timeout :as timeout])
   (:import
+   [datalevin.db DB]
+   [java.util List]
    [datalevin.parser BindColl BindScalar BindTuple Constant DefaultSrc
     Pattern Placeholder Predicate SrcVar Variable]))
 
@@ -228,24 +234,19 @@
                             key))))
            (valid? key)))))
 
-;; Keep the direct path well below the measured crossover with general
-;; joins. Each field costs at most one visit per starting entity.
+;; A functional projection visits at most one row per field and seed.
 (def ^:private ^:const posting-field-limit 1024)
 
-(defn posting-projection
+(defn- posting-projection
   "An indexed equality can supply a small batch for a functional join.
   Check its size on this reader, even for a previously prepared query."
-  [{:keys [lookup identity batch entity steps find-type params] :as shape}
+  [{:keys [identity entity steps find-type params] :as shape}
    database schema inputs]
-  (when (and (= :bound lookup)
-             identity
-             (nil? batch)
-             (#{:relation :collection} find-type)
+  (when (and (#{:relation :collection} find-type)
              (some #(not= entity (:e %)) steps)
              (o/enabled? :posting-projection?)
              (nil? mc/*select-plan*)
-             (nil? pricing/*profile*)
-             (not (allowance/constrained?)))
+             (nil? pricing/*profile*))
     (let [props (schema identity)
           key   (parameter-value inputs (first params))]
       (when (and (:db/aid props)
@@ -258,3 +259,68 @@
                                         [nil identity key] 1)]
           (when (<= (long n) (quot posting-field-limit (count steps)))
             (assoc shape :batch :posting :rows n)))))))
+
+;; Cap both intermediate lists together, before projection or distinctness.
+;; Pricing may decline much earlier, even when the output is small.
+(def ^:private ^:const chain-row-limit 2048)
+
+(defn- degree-bound
+  "An EAV list count bounds any one attribute without walking the list."
+  ^long [database eid]
+  (long (i/e-size (.-store ^DB database) eid)))
+
+(defn- path-bound [database ^List mids many?]
+  (let [n (.size mids)]
+    (if-not many?
+      n
+      (when (allowance/admit! :positions :reference-chain n)
+        (loop [i 0
+               paths 0]
+          (if (= i n)
+            paths
+            (let [mid (aget ^objects (.get mids i) 0)
+                  cap (degree-bound database mid)]
+              (when (<= cap (- chain-row-limit n paths))
+                (recur (inc i) (+ paths cap))))))))))
+
+(defn- reference-chain
+  [{:keys [entity steps checks params find-type] :as shape}
+   database schema inputs]
+  (let [[a b] steps]
+    (when (and (= :relation find-type)
+               (= 2 (count steps))
+               (empty? checks)
+               (= entity (:e a))
+               (= (:v a) (:e b))
+               (:v b)
+               (o/enabled? :reference-chain?)
+               (every? #(let [props (schema (:attr %))]
+                          (and (:db/aid props)
+                               (= :db.type/ref (:db/valueType props))))
+                       steps))
+      (let [eid   (parameter-value inputs (first params))
+            attr  (:attr a)
+            many? #(= :db.cardinality/many (:db/cardinality (schema %)))]
+        (when (and (instance? Long eid)
+                   (pos? (long eid))
+                   (admission/positions? database :reference-chain
+                                         {:attributes [attr (:attr b)]} 1))
+          (timeout/assert-time-left)
+          (let [bound (if (many? attr) (degree-bound database eid) 1)]
+            ;; Bound the first materialization before reading any edges.
+            (when (and (< bound lookup/merged-eav-lookup-threshold)
+                       (allowance/admit! :positions :reference-chain bound))
+              (let [mids (db/probe-tuples database [eid attr nil])]
+                (when-some [paths (path-bound database mids (many? (:attr b)))]
+                  (assoc shape :chain {:intermediates (count mids)
+                                       :path-bound paths}))))))))))
+
+(defn bounded-projection
+  "Recheck data-dependent candidates on every ordinary and prepared call."
+  [{:keys [lookup identity batch] :as shape} database schema inputs]
+  (when (and (= :bound lookup)
+             (nil? batch)
+             (not (allowance/constrained?)))
+    (if identity
+      (posting-projection shape database schema inputs)
+      (reference-chain shape database schema inputs))))

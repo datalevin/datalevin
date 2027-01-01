@@ -497,6 +497,14 @@ second count looked too large, check that both patterns use the same
 `?customer` variable. Using a different variable for the order's customer
 would let orders from other customers match too.
 
+For a two-hop reference query starting at one entity, check
+`(get-in report [:point-lookup-projection :chain])`. When the planner
+chooses direct projection, `:intermediates` counts the first-hop matches
+and `:path-bound` bounds the paths before duplicate removal. Other
+attributes on intermediate entities can make this bound conservative.
+Prepared queries check fanout again on each execution, so a later call
+can switch to a general join as the graph grows.
+
 Queries over external sources have a
 [separate explain report](query-source-spi.md#errors-caching-and-explanation).
 

@@ -9,6 +9,7 @@
    [datalevin.query.optimizer.options :as o]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.plan-cache :as pc]
+   [datalevin.query.plan-cases :as cases]
    [datalevin.query.plan-invariants :as invariants]
    [datalevin.query.reference :as reference]
    [datalevin.test.core :refer [db-fixture]])
@@ -33,6 +34,30 @@
 
 (defn- decisions [report]
   (get-in report [:evidence :allowance :decisions]))
+
+(deftest reference-paths-compete-before-distinct-projection
+  (let [edge   {:db/valueType :db.type/ref
+                :db/cardinality :db.cardinality/many}
+        schema {:from edge :to edge}
+        facts  [[1 :from 2] [1 :from 3] [2 :to 4] [3 :to 4] [3 :to 5]]
+        query  '[:find ?v :in $ ?e :where [?m :to ?v] [?e :from ?m]]
+        want   (reference/q query facts 1)
+        chain  #(get-in % [:point-lookup-projection :chain])]
+    (with-open [conn (d/create-conn nil schema {:cache-limit 0})]
+      (d/transact! conn (mapv #(into [:db/add] %) facts))
+      (let [db      @conn
+            reports (volatile! [])
+            opts    {:clause-schedule? true :decision-key :query}]
+        (cases/visit-plans! opts query db [1] #(vswap! reports conj %))
+        (is (= [{:intermediates 2 :path-bound 3} nil] (mapv chain @reports)))
+        (doseq [report @reports]
+          (is (= want (:result report)))
+          (is (invariants/check-plan! query [1] schema report)))
+        (binding [cost/*planning-per-pattern* 0.0]
+          (let [plan (d/explain {:clause-schedule? true} query db 1)]
+            (is (nil? (chain plan)))
+            (is (invariants/check-plan! query [1] schema plan)))
+          (is (= want (d/q query db 1))))))))
 
 (defn- plan [query database]
   (d/explain {:evidence? true :clause-schedule? true} query database))

@@ -494,9 +494,9 @@
 (defn with-result-processor
   "Ordinary bindings can be collected by name. Producers that already
   collected tuples must match every position expected by the processor."
-  [demand {:keys [qfind qwith]}]
+  [demand parsed]
   (assoc demand :result-processor? true
-         :tuple-columns (into (vec (dp/find-vars qfind)) (map :symbol) qwith)))
+         :tuple-columns (dp/tuple-columns parsed)))
 
 (defn producer-demand
   "Only the final result processor can sort a complete input and reduce

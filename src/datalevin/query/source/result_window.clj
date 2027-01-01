@@ -11,13 +11,20 @@
    [datalevin.utl QueryKey$KeyMap]
    [java.util Comparator PriorityQueue]))
 
+(defn positional-order
+  "Resolve order variables against the first matching find position before
+  replacing a delegated projection. Preserve explicit column indices."
+  [parsed]
+  (when-let [order (:qorder parsed)]
+    (let [found     (parser/find-vars (:qfind parsed))
+          positions (reduce (fn [m [i v]] (if (contains? m v) m (assoc m v i)))
+                            {} (map-indexed vector found))]
+      (mapv #(if (symbol? %) (positions %) %) order))))
+
 (defn specification [parsed]
-  (let [limit     (:qlimit parsed)
-        offset    (or (:qoffset parsed) 0)
-        names     (get-in parsed [:qreturn-map :symbols])
-        positions (reduce (fn [m [i v]] (if (contains? m v) m (assoc m v i)))
-                          {} (map-indexed vector
-                                          (parser/find-vars (:qfind parsed))))]
+  (let [limit  (:qlimit parsed)
+        offset (or (:qoffset parsed) 0)
+        names  (get-in parsed [:qreturn-map :symbols])]
     (when (and (instance? FindRel (:qfind parsed))
                (integer? limit)
                (<= 1 limit Long/MAX_VALUE)
@@ -26,9 +33,8 @@
                (= (count names) (count (set names))))
       {:limit limit :offset offset
        :order (mapv (fn [[column direction]]
-                      {:column (if (symbol? column) (positions column) column)
-                                            :direction direction})
-                    (partition 2 (:qorder parsed)))})))
+                      {:column column :direction direction})
+                    (partition 2 (positional-order parsed)))})))
 
 (defn witnesses
   "Hidden columns that distinguish result rows until final projection.
@@ -64,7 +70,7 @@
                                        (:key a))))
           heap     (PriorityQueue. 1 worst-first)
           members  (QueryKey$KeyMap.)
-          release! (fn [{:keys [tokens]}] (run! control/release! tokens))
+          release! #(control/release! (:token %))
           close    (fn []
                      ;; Polling rebalances the heap and checks cancellation.
                      (run! release! heap)
@@ -84,20 +90,17 @@
                    (when (= (.size heap) capacity)
                      (let [old (.poll heap)] (.remove members (:key old))
                        (release! old)))
-                   (let [token    (rt/charge-copy! runtime row)
-                         overhead (try (control/reserve!
-                                         ctl
-                                         {:retained-bytes
-                                          (value/indexed-row-charge width)})
-                                       (catch Throwable e
-                                         (control/release! token) (throw e)))]
+                   (let [token (rt/charge-staged!
+                                 runtime row (value/indexed-row-charge width))]
                      (try
                        (let [owned (value/owned-copy row check!)
                              entry {:row owned :key (subvec owned 0 width)
-                                    :tokens [token overhead]}]
-                         (.add heap entry) (.put members (:key entry) entry))
-                       (catch Throwable e (control/release! token)
-                         (control/release! overhead) (throw e)))))))
+                                    :token token}]
+                         (.add heap entry)
+                         (.put members (:key entry) entry))
+                       (catch Throwable e
+                         (control/release! token)
+                         (throw e)))))))
        :full? (fn [] (check!) (value/at-most? capacity (.size heap)))
        :rows (fn [] (check!)
                (if (<= (.size heap) (long offset)) []

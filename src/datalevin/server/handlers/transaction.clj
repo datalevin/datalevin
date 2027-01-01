@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.server.handlers.transaction
   "Connection-scoped read and write transactions for Datalog and KV."
   (:require
+   [datalevin.ha :as ha]
    [datalevin.interface :as i]
    [datalevin.server.api :refer [write-result!]]
    [datalevin.server.auth :as auth :refer [database-obj view-act]]
@@ -126,6 +127,10 @@
                       ((:open-write-txn-with-retry deps) server db-name)
                       _      (vreset! kv-store* kv-store)
                       state  (db-state deps server db-name)
+                      ;; Leadership may change while waiting for the writer.
+                      _      (when-let [err (ha/db-write-admission-error
+                                              db-name state)]
+                               (raise "HA write admission rejected" err))
                       ;; Both KV and Datalog writers read their base before
                       ;; they can see their own staged changes.
                       _      (when (:ha-authority state)

@@ -670,17 +670,12 @@
 
 (defn- result-query [parsed columns]
   (let [elements  (mapv #(parser/->Variable (:variable %)) columns)
-        positions (reduce (fn [m [i v]] (if (contains? m v) m (assoc m v i)))
-                          {} (map-indexed vector
-                                          (parser/find-vars (:qfind parsed))))
         find      (:qfind parsed)
         find      (if (or (instance? FindRel find) (instance? FindTuple find))
                     (assoc find :elements elements)
                     (assoc find :element (first elements)))]
     (assoc parsed :qfind find :qwith nil :qhaving nil
-                  :qorder (when (:qorder parsed)
-                            (mapv #(if (symbol? %) (positions %) %)
-                                  (:qorder parsed))))))
+                  :qorder (window/positional-order parsed))))
 
 (defn- shape-result!
   "Process collected rows and charge and detach each public result. Staging
@@ -760,10 +755,9 @@
                           (value/add-charge 64 (value/row-charge width)))))})]
      (try
        (let [query (if aggregated? (result-query parsed columns) parsed)
-             vars  (if aggregated? (mapv :variable columns)
-                       (into (vec (parser/find-vars (:qfind parsed)))
-                             (map :symbol)
-                             (:qwith parsed)))]
+             vars  (if aggregated?
+                     (mapv :variable columns)
+                     (parser/tuple-columns parsed))]
          (shape-result! runtime query vars collected internal? hold!
                         shaped!))
        (finally (control/release! scratch))))))
@@ -800,6 +794,13 @@
        :consume!      consume!
        :done?         done?})))
 
+(defn collect-row!
+  "Keep an owned row and its reservation until runtime cleanup."
+  [runtime collected row check!]
+  (rt/retain! runtime (rt/charge-staged! runtime row))
+  (.cons ^clojure.lang.IPersistentCollection collected
+         (value/owned-copy row check!)))
+
 (defn- retain-batch!
   "Charge and copy the surviving rows of an unwindowed internal read together."
   [runtime collected rows retain-row? keep! check!]
@@ -811,11 +812,9 @@
                    (filterv #(do (check!) (retain-row? %)) rows)
                    rows)]
         (when (seq kept)
-          (keep! (rt/charge-copy! runtime kept))
-          (keep! (control/reserve!
-                   ctl {:retained-bytes
-                        (value/multiply-charge
-                          (count kept) (value/row-charge 0))}))
+          (keep! (rt/charge-staged!
+                   runtime kept
+                   (value/multiply-charge (count kept) (value/row-charge 0))))
           (doseq [row kept]
             (.cons ^clojure.lang.IPersistentCollection collected
                    (value/owned-copy row check!)))))
@@ -871,10 +870,7 @@
                   reduction ((:step reduction) (value/owned-copy row check!))
                   bounded   ((:add! bounded) row)
                   :else
-                  (do (rt/retain-copy! runtime row)
-                      (rt/retain-bytes! runtime (value/row-charge 0))
-                      (.cons ^clojure.lang.IPersistentCollection collected
-                             (value/owned-copy row check!))))))))]
+                  (collect-row! runtime collected row check!))))))]
     (keep! (control/reserve! ctl {:retained-bytes 4096}))
     (let [exhausted? (read-cursor! runtime group delegation nil consume! done?)
           collected  (if bounded ((:rows bounded)) collected)]
