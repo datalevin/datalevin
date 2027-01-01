@@ -7,7 +7,7 @@
   consistent snapshot, used across read calls.
 - [Datalog] developed Demand-Evidence Optimization (DEO), a decision-theoretical
   optimizer framework that considers the cost of evidence acquisition.
-- [Lib] Datalevin embedded/client as a shared library with a C API, via GraalVM
+- [Bindings] Datalevin embedded/client as a shared library with a C API, via GraalVM
   native image for now, will switch to rust core when it is ready
   [#37](https://github.com/datalevin/datalevin/issues/37).
 - [Test] invariants and property based test suites to generalize regression
@@ -48,13 +48,12 @@
   through `:in` [#411](https://github.com/datalevin/datalevin/issues/411).
 
 ### Changed
-- [Breaking] Python and Node.js now use Rust and a packaged GraalVM native
+- [Bindings] Python and Node.js now use Rust and a packaged GraalVM native
   library. The JVM bridges, raw Java interop, and JAR configuration have
   been removed. Check the [compatibility matrix](doc/language-compatibility.md)
   before upgrading.
-- [Bindings] Restored host UDFs, custom codecs, standalone search and vector
-  indexes, embedding providers and local LLMs. Node.js now supports explicit
-  Datalog and KV transactions on remote servers.
+- [Bindings] Node.js now supports explicit Datalog and KV transactions on remote
+  servers.
 - [Datalog] removed background sampler, collecting during txn instead.
 
 ### Improved
@@ -64,7 +63,6 @@
 - [Datalog] faster EAV projected scan for scattered attributes.
 - [Datalog] push some EAV and AVE paths down to C and operate in batches, where
   compiler may automatically use SIMD instructions.
-- [Lib] remove Java dependency from Python and Node bindings.
 - [Bench] add Datahike and RDF benchmarks.
 
 ## 1.2.13 (2026-12-16)

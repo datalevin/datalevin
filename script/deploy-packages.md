@@ -11,6 +11,20 @@ Clojars embedded/core deploy script:
 The embedded/core Clojars release remains handled by `script/deploy` or
 `script/deploy-embedded`.
 
+Use the [Python](deploy-python.md) and [Node.js](deploy-javascript.md)
+release workflows to publish the full platform matrix.
+
+## Native release checklist
+
+- [ ] Release `dtlvnative` first. Confirm both Linux JNI jobs passed on
+  manylinux 2.28 and both new platform JARs are available from Clojars.
+- [ ] Update the platform dependencies together in `deps.edn` and
+  `project.clj`. Verify the optimized package builds on all four platforms.
+- [ ] For the first npm release, [create the four platform packages](deploy-javascript.md#first-npm-release)
+  and configure trusted publishing before releasing the loader.
+- [ ] Verify the repaired wheels and npm tarballs from the tagged builds.
+  Publish through the language workflows.
+
 ## Local Orchestration
 
 Python wheels and Node.js native packages are platform-specific. Build the
@@ -24,7 +38,7 @@ Dry-run all packages:
 ./script/deploy-packages --dry-run
 ```
 
-Publish all packages:
+Publish local artifacts only:
 
 ```bash
 ./script/deploy-packages

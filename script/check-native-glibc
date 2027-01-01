@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Check the JavaCPP resources that auditwheel cannot see inside Native Image."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+def glibc_floor(library, arch):
+    # ELF64 little-endian, with the same e_machine as the wheel.
+    with library.open("rb") as binary:
+        header = binary.read(20)
+    machine = {"x86_64": 62, "aarch64": 183}[arch]
+    if (not header.startswith(b"\x7fELF\x02\x01")
+            or int.from_bytes(header[18:20], "little") != machine):
+        raise SystemExit(f"{library}: expected a {arch} ELF shared library")
+    info = subprocess.check_output(
+        [os.environ.get("READELF", "readelf"), "--wide", "--version-info", library],
+        text=True, env=dict(os.environ, LC_ALL="C"),
+    )
+    versions = re.findall(r"Name:\s+GLIBC_(\S+)", info)
+    if not versions or not all(re.fullmatch(r"\d+(?:\.\d+)+", v) for v in versions):
+        raise SystemExit(f"{library}: missing or unknown glibc versions {versions}")
+    return max(tuple(map(int, v.split("."))) for v in versions)
+
+
+def check(directory, arch, limit):
+    libraries = list(directory.glob("*.so*"))
+    missing = {"libdtlv.so", "libjniDTLV.so", "libgomp.so"} - {
+        p.name for p in libraries
+    }
+    if missing:
+        raise SystemExit(f"{directory}: missing {sorted(missing)}")
+    for library in sorted(libraries):
+        floor = glibc_floor(library, arch)
+        print(f"{library.name} requires glibc {'.'.join(map(str, floor))}")
+        if floor > limit:
+            raise SystemExit(f"{library} exceeds glibc {'.'.join(map(str, limit))}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", help="manylinux platform tag or repaired wheel")
+    parser.add_argument("source", type=Path,
+                        help="dtlvnative JAR or JavaCPP cache directory")
+    args = parser.parse_args()
+    tag = args.target
+    if tag.endswith(".whl"):
+        tag = Path(tag).stem.rsplit("-", 1)[-1]
+    tags = re.findall(r"(?:^|\.)manylinux_(\d+)_(\d+)_(x86_64|aarch64)(?=\.|$)", tag)
+    if not tags or len({arch for _, _, arch in tags}) != 1:
+        parser.error(f"Expected a manylinux platform tag, got {tag}")
+    major, minor, arch = min((int(a), int(b), c) for a, b, c in tags)
+    platform = "linux-arm64" if arch == "aarch64" else "linux-x86_64"
+    if args.source.is_dir():
+        check(args.source, arch, (major, minor))
+        return
+    prefix = f"datalevin/dtlvnative/{platform}/"
+    with TemporaryDirectory() as tmp, ZipFile(args.source) as jar:
+        for entry in jar.namelist():
+            if entry.startswith(prefix) and ".so" in entry:
+                jar.extract(entry, tmp)
+        check(Path(tmp) / prefix, arch, (major, minor))
+
+
+if __name__ == "__main__":
+    main()

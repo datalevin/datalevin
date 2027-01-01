@@ -416,6 +416,18 @@
 
 (def ^:private ^:const min-dimension-hits 4)
 
+(defn producer-ratio
+  "Only the sampled dimension itself can use its observed match rate.
+  Later producers retain the guarded estimate."
+  [plan type index n hits mean matching-degree ratio]
+  (if (and (::filtered-keys plan)
+           (= :_ref type)
+           (zero? (long index))
+           hits
+           (>= (long hits) min-dimension-hits))
+    (max (double mean) (* (/ (double hits) (long n)) (double matching-degree)))
+    ratio))
+
 (defn- prior-size
   [db attr ^ConcurrentHashMap ratios ratio-key prev-plan index prev-size ledger]
   (if-some [entry (.get ratios ratio-key)]
@@ -477,17 +489,9 @@
           (when summary
             (record-ratio! ratios ratio-key prev-plan index ratio
                            (when (< ratio guarded) guarded)))
-          ;; This lookup starts with the sampled dimension itself. Use its
-          ;; observed match rate, retaining the degree guard for skew among
-          ;; matching keys. Later producers still use the guarded evidence.
           (* (double prev-size)
-             (if (and (::filtered-keys prev-plan)
-                      (= :_ref type)
-                      (zero? (long index))
-                      hits
-                      (>= (long hits) min-dimension-hits))
-               (max mean (* (/ (double hits) n) matching-degree))
-               ratio)))
+             (double (producer-ratio prev-plan type index n hits mean
+                                     matching-degree ratio))))
 
         (< 0 rsize)
         (if-some [size (complete-visits ledger db build-cache prev-plan

@@ -18,7 +18,8 @@
    [datalevin.query.optimizer.degree :as degree]
    [datalevin.query.optimizer.estimates
     :refer [add-plan-cost bound-posting-filter estimate-hash-join-cost
-            estimate-link-cost group-completion posting-filter-cost]]
+            estimate-link-cost group-completion posting-filter-cost
+            sampled-link-ratio]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.join-acquisition :as acquisition]
    [datalevin.query.optimizer.memo :as memo]
@@ -484,6 +485,23 @@
               (/ (double total) (long keys))))))
       c/magic-link-ratio))
 
+(defn- previous-rule
+  "The historical estimator needs matching positions as well as total
+  visits. A unique target cannot exceed the guarded prior."
+  [order db attr link]
+  (let [{:keys [previous index ledger]} order
+        degree (evidence/fanout-prior db ledger attr)
+        floor  (max (double c/magic-link-ratio) degree)]
+    (cond-> (assoc order :prior floor
+                   :sample-ratio
+                   (fn [n hits mean]
+                     (let [ratio (sampled-link-ratio n hits mean degree)]
+                       (join/producer-ratio previous (:type link) index
+                                            n hits mean degree ratio))))
+      (and (>= floor 1.0)
+           (:db/unique ((db/-schema db) attr)))
+      (assoc :limit 0))))
+
 (defn- order-input
   [db {:keys [source previous link index base attr sample reprice]}]
   (let [ledger (join/join-ledger db source link previous base)
@@ -513,7 +531,8 @@
         report (when evidence/*trace*
                  (fn [choice]
                    (vswap! ledger update :decisions (fnil conj []) choice)))
-        bound  (visit-ceiling (db/-schema db) previous link base attr)]
+        bound  (visit-ceiling (db/-schema db) previous link base attr)
+        old?   (= :pre-deo (:control pricing/*profile*))]
     (cond->
       {:source source :previous previous :ledger ledger :reprice reprice
        :size (:size previous) :limit limit :mode policy :ceiling bound
@@ -526,13 +545,11 @@
                                         %))]
                     (when-let [span (degree/sample-span sample index note)]
                       (assoc span :access (:method span))))))
-       :prior (if (= :pre-deo (:control pricing/*profile*))
-                (max (double c/magic-link-ratio)
-                     (evidence/fanout-prior db ledger attr))
-                (visit-prior db base attr bound))
+       :prior (when-not old? (visit-prior db base attr bound))
        :price prices :report! report
        :prepare! (acq/degree-preparer ledger db sample index)
        :read! (acq/degree-reader ledger db attr index)}
+      old? (previous-rule db attr link)
       (:replay-id pricing/*profile*)
       (assoc :population
              (population/describe

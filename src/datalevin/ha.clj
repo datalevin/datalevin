@@ -678,7 +678,7 @@
   "Check a write against the supplied database runtime state."
   ([db-name m] (db-write-admission-error db-name m hu/ha-now-ms))
   ([db-name m now-ms-fn]
-   (when (:ha-authority m)
+   (if (:ha-authority m)
      (let [role (:ha-role m)
            details
            (case role
@@ -693,7 +693,12 @@
                (ha-demotion-retry-after-ms m now-ms-fn))
 
              {:reason :not-leader :ha-role role})]
-       (when details (ha-write-rejection db-name m details))))))
+       (when details (ha-write-rejection db-name m details)))
+     ;; A peer can open the KV store for replication before the node's
+     ;; Datalog open supplies its local peer ID and starts the authority.
+     (let [opts (:ha-runtime-opts m)]
+       (when (= :consensus-lease (:ha-mode opts))
+         (ha-write-rejection db-name opts {:reason :authority-unavailable}))))))
 
 (defn ha-write-admission-error
   ([dbs message]

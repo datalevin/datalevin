@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { createUdfRegistry, UdfDescriptor, connect, datalogKv, openKv, q, tx } from "../src/index.js";
+import {
+  createUdfRegistry, UdfDescriptor, connect, datalogKv, initDb, openKv, q, tx
+} from "../src/index.js";
 import { clojureCliAvailable, startLiveServer } from "../test-support/live-server.mjs";
 
 const options = { timeout: 60000 };
@@ -76,6 +78,24 @@ async function taskType({ nativeType = Task, equals, prefix = "task", tupleOrder
   await registry.bindNativeType("app/task", nativeType, definition, { equals });
   return { registry, definition, decode, opts: { ":runtime-opts": { ":udf-registry": registry } } };
 }
+
+test("initial datoms use the opening registry", async () => {
+  const dir = tempDir();
+  const { registry, definition, opts } = await taskType();
+  const task = new Task(2n, "initial");
+  let db = await connect(dir, { opts });
+  try {
+    await db.registerType("app/task", definition);
+    await db.updateSchema({ "task/value": { ":db/valueType": ":app/task" } });
+    await db.close();
+    db = await initDb([[1, ":task/value", task]], { dir, opts });
+    assert.deepEqual((await db.pull("[*]", 1))[":task/value"], task);
+  } finally {
+    await db.close();
+    await registry.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("native JavaScript KV values use serde snapshots and complete-value matching", options, async () => {
   const dir = tempDir();
@@ -162,6 +182,16 @@ test("native Datalog inputs, joins, UDF results, pull and transactions", options
     assert.deepEqual((await conn.indexRange("task/value", a, b)).map(row => row[":v"].label).sort(), ["a", "a", "b"]);
     const report = await conn.txDataToSimulatedReport(tx.data(tx.add(2, "task/value", a)));
     assert.deepEqual((await report[":db-after"].pull("[*]", [":task/id", b]))[":task/value"], a);
+    const other = "[:find ?v . :in $ $other :where [$other 2 :task/value ?v]]";
+    assert.deepEqual(await conn.query(other, report[":db-after"]), a);
+    await registry.txUdf("native/check", async db => {
+      assert.deepEqual((await db.pull("[*]", 2))[":task/value"], b);
+      assert.deepEqual(await db.query(query, b), [[2]]);
+      assert.equal((await db.schema())[":task/value"][":db/valueType"], ":app/task");
+      assert.ok(await db.maxEid() >= 3);
+      return [];
+    });
+    await conn.transact([[":db.fn/call", ":native/check"]]);
     assert.deepEqual(await (await conn.entity(2)).get(":task/value"), b);
     await registry.queryUdf("native/make", async (rank) => new Task(rank, "made"));
     const made = q.query({ find: [v], inputs: [q.DB, rank],

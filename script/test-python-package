@@ -103,6 +103,8 @@ cat > "$test_root/smoke.py" <<'PY'
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -126,6 +128,18 @@ with tempfile.TemporaryDirectory(prefix="dtlv-python-package-") as tmp:
     opts = {":runtime-opts": {":udf-registry": registry}}
     schema = {":name": {":db/valueType": ":db.type/string"}}
     with connect(str(db_dir), schema=schema, opts=opts) as conn:
+        wheel = sys.argv[1]
+        if "manylinux" in Path(wheel).name:
+            # Inspect the actual JavaCPP extraction, even on a warm runner.
+            mapped = {
+                Path(line.split(maxsplit=5)[5])
+                for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libjniDTLV.so")
+            }
+            if len(mapped) != 1:
+                raise AssertionError(f"Expected one loaded JavaCPP library, got {mapped}")
+            subprocess.run([sys.executable, repo_root / "script/check-native-glibc",
+                            wheel, mapped.pop().parent], check=True)
         conn.transact([{":db/id": -1, ":name": "Ada"}])
         assert conn.query("[:find [?name ...] :where [?e :name ?name]]") == ["Ada"]
 
@@ -145,5 +159,5 @@ PY
 (
   cd "$test_root"
   unset DATALEVIN_GRAAL_LIBRARY PYTHONPATH JAVA_HOME CLASSPATH
-  DATALEVIN_REPO_ROOT="$repo_root" "$smoke_python" smoke.py
+  DATALEVIN_REPO_ROOT="$repo_root" "$smoke_python" smoke.py "$wheel_path"
 )

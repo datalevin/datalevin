@@ -196,13 +196,25 @@ def test_host_registry_callbacks_and_lifetime(tmp_path):
     registry = datalevin.create_udf_registry()
     registry.query_udf("test/double", lambda x: 2 * x)
     registry.predicate_udf("test/positive", lambda x: x > 0)
-    registry.tx_udf("test/store", lambda db, x: [{":db/id": 1, ":value": x}])
+    borrowed = []
+
+    @registry.tx_udf("test/store")
+    def store(db, x):
+        borrowed.append(db.raw_handle())
+        return [{":db/id": 1, ":value": x}]
+
     opts = {":runtime-opts": {":udf-registry": registry}}
     query = """[:find ?y . :where [?e :value ?x]
                 [(udf :test/positive ?x)] [(udf :test/double ?x) ?y]]"""
     try:
         with connect(tmp_path / "host", opts=opts) as conn:
             conn.transact([[":db.fn/call", ":test/store", 5]])
+            with pytest.raises(RuntimeError, match="Closed") as error:
+                borrowed[0].pull("[*]", 1)
+            assert type(error.value) is RuntimeError
+            with connect(tmp_path / "other", opts=opts) as other:
+                source = "[:find ?x . :in $ $src :where [$src 1 :value ?x]]"
+                assert other.query(source, conn) == 5
             assert conn.query(query) == 10
             registry.query_udf("test/double", lambda x: 3 * x)
             assert conn.query(query) == 15

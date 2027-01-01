@@ -2085,18 +2085,26 @@ fn reopening_keeps_engine_and_index_options() {
     victim
         .call(&Request::new("add-doc").with("args", args(vec![N::Long(1), txt("hello world")])))
         .expect("add-doc");
-    let victim_id = victim.client_id().expect("client id");
-    other
-        .call(&Request::new("disconnect-client").with("args", N::Vector(vec![victim_id])))
-        .expect("disconnect-client");
+    let invalidate = || {
+        let id = victim.client_id().expect("client id");
+        other
+            .call(&Request::new("disconnect-client").with("args", N::Vector(vec![id.clone()])))
+            .expect("disconnect-client");
+        id
+    };
 
+    let first = invalidate();
     let count = victim
         .call(&Request::new("doc-count").with("args", args(Vec::new())))
         .expect("doc-count after reopening");
     assert_eq!(count, datalevin_codec::value::Value::Long(1));
+    assert_ne!(victim.client_id(), Some(first));
+    // Exercise the vector path before any search call can renew it.
+    let second = invalidate();
     let info = victim
         .call(&Request::new("vecs-info").with("args", args(Vec::new())))
         .expect("vecs-info after reopening");
+    assert_ne!(victim.client_id(), Some(second));
     assert!(format!("{info:?}").contains("dimensions"), "{info:?}");
     let count = other
         .call(&Request::new("doc-count").with("args", args(Vec::new())))

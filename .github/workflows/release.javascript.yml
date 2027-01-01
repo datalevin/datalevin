@@ -2,7 +2,66 @@ name: JavaScript Package
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this version tag after all four builds pass
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: npm-${{ github.ref }}
 
 jobs:
   packages:
     uses: ./.github/workflows/embedded.yml
+    with:
+      quick: false
+      package: npm
+      publish: ${{ inputs.publish }}
+
+  publish:
+    needs: packages
+    if: inputs.publish && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-release
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Publish and verify each binary before publishing the loader
+        run: |
+          set -euo pipefail
+          check_package() {
+            local file=$1 phase=$2 name spec integrity remote
+            name=$(tar -xOf "$file" package/package.json | node -p \
+              'JSON.parse(require("fs").readFileSync(0)).name')
+            spec="$name@$GITHUB_REF_NAME"
+            integrity="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+            if ! remote=$(npm view "$spec" dist.integrity --prefer-online 2>&1); then
+              [[ "$remote" == *E404* ]] || { echo "$remote"; exit 1; }
+              if [[ "$phase" == check ]]; then return; fi
+              npm publish "$file" --access public --provenance --ignore-scripts
+              for attempt in {1..12}; do
+                if remote=$(npm view "$spec" dist.integrity --prefer-online); then break; fi
+                sleep 5
+              done
+            fi
+            [[ "$remote" == "$integrity" ]] || { echo "Cannot verify $spec"; exit 1; }
+          }
+          loader="dist/datalevin-node-$GITHUB_REF_NAME.tgz"
+          for phase in check publish; do
+            for file in dist/datalevin-node-*-*.tgz; do
+              check_package "$file" "$phase"
+            done
+            check_package "$loader" "$phase"
+          done

@@ -6,6 +6,16 @@ on:
     - cron: '23 3 * * *'
   workflow_dispatch:
   workflow_call:
+    inputs:
+      quick:
+        type: boolean
+        default: true
+      package:
+        type: string
+        default: ''
+      publish:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,18 +24,36 @@ jobs:
   embedded:
     name: Embedded Datalog (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    container: >-
+      ${{ matrix.os == 'ubuntu-24.04' && 'quay.io/pypa/manylinux_2_28_x86_64'
+          || matrix.os == 'ubuntu-24.04-arm' && 'quay.io/pypa/manylinux_2_28_aarch64'
+          || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: >-
           ${{ fromJSON(github.event_name == 'pull_request'
             && '["ubuntu-24.04"]'
-            || '["ubuntu-24.04","ubuntu-24.04-arm","macos-14","windows-2022"]')
+            || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-2022"]')
           }}
     steps:
+      - name: Prepare manylinux tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dnf install -y sudo unzip zlib-devel freetype-devel
+          echo /opt/python/cp312-cp312/bin >> "$GITHUB_PATH"
+      - name: Target macOS 14 on Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+          echo "NATIVE_IMAGE_OPTIONS=-H:NativeLinkerOption=-mmacosx-version-min=14.0" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
@@ -41,8 +69,24 @@ jobs:
           cli: latest
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
+      - name: Check the glibc floor of the resources entering Native Image
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          arch=$(uname -m)
+          platform=linux-${arch/aarch64/arm64}
+          native=$(clojure -Spath | tr : '\n' | grep "/dtlvnative-$platform-[^/]*\.jar$")
+          test -f "$native"
+          target=manylinux_2_28_$arch
+          python script/check-native-glibc "$target" "$native"
+          echo "WHEEL_PLATFORM=$target" >> "$GITHUB_ENV"
       - name: Build the embedded engine
+        # Direct runs use quick builds. Release callers supply false.
+        if: toJSON(inputs.quick) != 'false'
         run: clojure -T:build native-library :quick true
+      - name: Build the optimized release image
+        if: toJSON(inputs.quick) == 'false'
+        run: clojure -T:build native-library
       - name: Exercise the embedded Rust and C APIs
         shell: bash
         run: |
@@ -63,7 +107,23 @@ jobs:
         shell: bash
         run: |
           python -m pip install "setuptools>=77" wheel
-          python -m pip wheel --no-build-isolation --no-deps bindings/python -w dist
+          flags=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Check the linker output before advertising macOS 14.
+            otool -l target/native-library/libdatalevin.dylib |
+              awk '$1 == "minos" { found = 1; if ($2 != "14.0") exit 1 }
+                   END { if (!found) exit 1 }'
+            flags+=(--config-settings=--build-option=--plat-name=macosx_14_0_arm64)
+          fi
+          python -m pip wheel --no-build-isolation --no-deps "${flags[@]}" \
+            bindings/python -w wheelhouse
+          mkdir -p dist
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            auditwheel repair --plat "$WHEEL_PLATFORM" -w dist wheelhouse/*.whl
+            auditwheel show dist/*.whl
+          else
+            mv wheelhouse/*.whl dist/
+          fi
           ./script/test-python-package dist/*.whl
           python script/build-native-bindings node
           cd bindings/javascript
@@ -73,6 +133,8 @@ jobs:
           ./script/test-javascript-package dist/datalevin-node-[0-9]*.tgz
       - name: Exercise local binding APIs
         shell: bash
+        env:
+          UV_THREADPOOL_SIZE: 1
         run: |
           python -m pip install pytest dist/*.whl
           tests=bindings/python/tests
@@ -90,14 +152,53 @@ jobs:
           node --test bindings/javascript/test/{client,native-data}.test.mjs
           python -m pytest -q bindings/python/tests/test_custom_data.py -k across_server
       - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
         with:
           python-version: '3.11'
       - name: Load the stable ABI wheel in a second interpreter
         shell: bash
-        run: ./script/test-python-package --python python dist/*.whl
+        run: |
+          interpreter=python
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            interpreter=/opt/python/cp311-cp311/bin/python
+          fi
+          ./script/test-python-package --python "$interpreter" dist/*.whl
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
           name: native-bindings-${{ matrix.os }}
           path: dist/
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  prepare:
+    if: inputs.package != ''
+    needs: embedded
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-bindings-*
+          path: artifacts
+      - name: Validate release artifacts
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF_TYPE" == tag ]] || { echo 'Select a version tag'; exit 1; }
+            python3 script/prepare-binding-release "$PACKAGE" --tag "$GITHUB_REF_NAME"
+          else
+            python3 script/prepare-binding-release "$PACKAGE"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.package }}-release
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

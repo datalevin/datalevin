@@ -846,12 +846,11 @@ impl Database {
         if token >= 0 {
             return Err(Error::unsupported_feature("invalid callback view"));
         }
-        let conn = Connection::open_embedded(".")?;
-        let session = conn.inner.local.as_ref().ok_or_else(|| {
-            Error::unsupported_feature("missing embedded session")
-        })?;
+        let session = graal::Session::callback()?;
+        let view = session.borrow_view(token)?;
+        let conn = Connection::from_embedded(session, "<callback>");
         let db = Self {
-            local: Some(session.borrow_view(token)?),
+            local: Some(view),
             conn: conn.clone(),
             name: ".".into(),
         };
@@ -1872,20 +1871,7 @@ impl Connection {
     pub fn open_embedded_with_library(dir: &str, bundled: Option<&str>) -> Result<Self> {
         #[cfg(feature = "graal")]
         {
-            Ok(Self {
-                inner: std::sync::Arc::new(ConnectionInner {
-                    local: Some(graal::Session::new(dir, bundled)?),
-                    addr: dir.to_owned(),
-                    #[cfg(feature = "client")]
-                    client: None,
-                    #[cfg(feature = "client")]
-                    config: ClientConfig::default(),
-                    #[cfg(feature = "client")]
-                    closed: AtomicBool::new(false),
-                    #[cfg(feature = "client")]
-                    idle_transaction_client: Mutex::new(None),
-                }),
-            })
+            Ok(Self::from_embedded(graal::Session::new(dir, bundled)?, dir))
         }
         #[cfg(not(feature = "graal"))]
         {
@@ -1893,6 +1879,24 @@ impl Connection {
             Err(Error::unsupported_feature(
                 "embedded Datalog requires the graal feature",
             ))
+        }
+    }
+
+    #[cfg(feature = "graal")]
+    fn from_embedded(session: std::sync::Arc<graal::Session>, dir: &str) -> Self {
+        Self {
+            inner: std::sync::Arc::new(ConnectionInner {
+                local: Some(session),
+                addr: dir.to_owned(),
+                #[cfg(feature = "client")]
+                client: None,
+                #[cfg(feature = "client")]
+                config: ClientConfig::default(),
+                #[cfg(feature = "client")]
+                closed: AtomicBool::new(false),
+                #[cfg(feature = "client")]
+                idle_transaction_client: Mutex::new(None),
+            }),
         }
     }
 

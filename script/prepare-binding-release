@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Validate the full native build matrix before publishing any package."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import tomllib
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+PLATFORMS = {
+    "ubuntu-24.04": ("manylinux_2_28_x86_64", "linux-x64"),
+    "ubuntu-24.04-arm": ("manylinux_2_28_aarch64", "linux-arm64"),
+    "macos-15": ("macosx_14_0_arm64", "darwin-arm64"),
+    "windows-2022": ("win_amd64", "win32-x64"),
+}
+
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def manifest(path):
+    with tarfile.open(path, "r:gz") as package:
+        return json.load(package.extractfile("package/package.json"))
+
+
+def check_pypi(wheels, tag, releases):
+    published = {f["filename"]: f for files in releases.values() for f in files}
+    used = sum(f["size"] for f in published.values())
+    extra = sum(p.stat().st_size for p in wheels if p.name not in published)
+    print(f"PyPI storage estimate: {used / 1e9:.2f} GB + {extra / 1e9:.2f} GB")
+    if used + extra >= 8_000_000_000:
+        print("::warning::Check PyPI storage and request a quota increase "
+              "before reaching the project limit.")
+    if tag:
+        # Only resume a partial upload with the original files.
+        files = {p.name: p for p in wheels}
+        for record in releases.get(tag, []):
+            name = record["filename"]
+            check(name in files, f"PyPI already has a different build: {name}")
+            with files[name].open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            check(digest == record["digests"]["sha256"],
+                  f"PyPI already has different contents for {name}")
+
+
+def collect(artifacts, tag):
+    node = json.loads((ROOT / "bindings/javascript/package.json").read_text())
+    project = ROOT / "bindings/python/pyproject.toml"
+    version = tomllib.loads(project.read_text())["project"]["version"]
+    check(version == node["version"], "Binding versions disagree")
+    if tag:
+        check(tag == version, f"Expected release tag {version}, got {tag}")
+    deps = {f'datalevin-node-{arch}': version for _, arch in PLATFORMS.values()}
+    check(node["optionalDependencies"] == deps, "Unexpected platform versions")
+    loader = None
+    wheels, packages = [], []
+    for runner, (platform, arch) in PLATFORMS.items():
+        folder = artifacts / f"native-bindings-{runner}"
+        prefix = f"datalevin-{version}-cp310-abi3-"
+        candidates = list(folder.glob("*.whl"))
+        check(len(candidates) == 1, f"Expected a single wheel for {runner}")
+        wheel = candidates[0]
+        check(wheel.name.startswith(prefix) and
+              platform in wheel.stem[len(prefix):].split("."),
+              f"Unexpected wheel for {runner}: {wheel.name}")
+        wheels.append(wheel)
+        name = f"datalevin-node-{arch}"
+        path = folder / f"{name}-{version}.tgz"
+        metadata = manifest(path)
+        os_name, cpu = arch.split("-")
+        check(metadata["name"] == name and metadata["version"] == version and
+              metadata["os"] == [os_name] and metadata["cpu"] == [cpu],
+              f"Wrong native package for {runner}")
+        packages.append(path)
+        candidate = folder / f"datalevin-node-{version}.tgz"
+        check(manifest(candidate) == node, f"Loader mismatch for {runner}")
+        loader = loader or candidate
+    return wheels, [*packages, loader]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=["pypi", "npm"])
+    parser.add_argument("--tag")
+    args = parser.parse_args()
+    wheels, packages = collect(Path("artifacts"), args.tag)
+    if args.target == "pypi":
+        url = "https://pypi.org/pypi/datalevin/json"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            check_pypi(wheels, args.tag, json.load(response)["releases"])
+    dest = Path("release")
+    dest.mkdir()
+    for path in wheels if args.target == "pypi" else packages:
+        print(f"{path.name} ({path.stat().st_size / 2**20:.1f} MiB)")
+        shutil.copyfile(path, dest / path.name)
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,19 @@ Status key:
 * N/A: the Clojure API is already native data or a lower-level implementation
   detail, so a wrapper is not needed.
 
+## Native Python and Node.js packages
+
+The supported targets are Linux x86-64 and ARM64 with glibc 2.28 or newer,
+macOS 14 or newer on Apple Silicon, and Windows x86-64. Intel Macs
+(`darwin-x64`) and musl-based Linux distributions such as Alpine are
+unsupported. Use one embedded binding per process. For applications that
+mix Python, Node.js and the C API, connect to a Datalevin server or isolate
+the embedded engines in separate processes.
+
+If you build your own engine with the published `dtlvnative` 1.2.10 JARs,
+it requires glibc 2.34 on x86-64 or 2.38 on ARM64. Building the outer
+library on an older distribution does not lower those requirements.
+
 ## Datalog
 
 | Capability | Clojure | Java | Python | JavaScript |

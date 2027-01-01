@@ -4,11 +4,16 @@ use napi::bindgen_prelude::{Function, ToNapiValue};
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use napi::{Status, sys};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Answer = std::result::Result<Value, String>;
 
-struct Invocation(Value, mpsc::Sender<Answer>);
+pub(super) enum Event {
+    Read(executor::Task),
+    Answer(Answer),
+}
+
+struct Invocation(Value, mpsc::Sender<Event>, Option<Handle>);
 
 impl ToNapiValue for Invocation {
     unsafe fn to_napi_value(
@@ -16,7 +21,7 @@ impl ToNapiValue for Invocation {
         input: Self,
     ) -> Result<sys::napi_value> {
         let env = Env::from_raw(env);
-        let Invocation(args, send) = input;
+        let Invocation(args, send, view) = input;
         let mut pair = env.create_array(2)?;
         pair.set(0, write(&env, args)?)?;
         let finish = env.create_function_from_closure::<(), (), _>(
@@ -28,11 +33,14 @@ impl ToNapiValue for Invocation {
                     }
                     false => Err(ctx.get::<String>(1)?),
                 };
-                let _ = send.send(answer);
+                let _ = send.send(Event::Answer(answer));
                 Ok(())
             },
         )?;
         pair.set(1, finish)?;
+        if let Some(view) = view {
+            pair.set(2, view)?;
+        }
         // SAFETY: all values were created on the receiving JS thread.
         unsafe { Array::to_napi_value(env.raw(), pair) }
     }
@@ -47,17 +55,46 @@ fn host(callback: Function<'_, (), ()>) -> Result<Arc<HostFn>> {
     Ok(Arc::new(move |args| {
         forms::invoke_host(args, |args| {
             let (send, receive) = mpsc::channel();
+            let view = match &args {
+                Value::Vector(items) => match items.get(2) {
+                    Some(Value::Long(token)) => {
+                        let (conn, db) = Database::callback_view(*token)
+                            .map_err(|e| e.to_string())?;
+                        Some(Handle {
+                            conn,
+                            db,
+                            transaction: None,
+                            lane: Lane::Callback(send.clone()),
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let _waiting = executor::HostWait::start()?;
             let status = dispatch.call(
-                Invocation(args, send),
+                Invocation(args, send, view),
                 ThreadsafeFunctionCallMode::NonBlocking,
             );
             if status != Status::Ok {
                 return Err(format!("Cannot schedule UDF: {status}"));
             }
-            // Bound the wait if a worker terminates or a Promise never settles.
-            receive
-                .recv_timeout(Duration::from_secs(60))
-                .map_err(|e| format!("Missing JavaScript UDF reply: {e}"))?
+            // Re-enter the engine on the thread lending the view. This
+            // preserves the transaction context and never needs a spare
+            // worker. A nested callback gets its own channel.
+            let end = Instant::now() + Duration::from_secs(60);
+            loop {
+                let remaining = end
+                    .checked_duration_since(Instant::now())
+                    .ok_or("JavaScript UDF timed out")?;
+                match receive
+                    .recv_timeout(remaining)
+                    .map_err(|e| format!("Missing JavaScript UDF reply: {e}"))?
+                {
+                    Event::Read(read) => read(),
+                    Event::Answer(result) => return result,
+                }
+            }
         })
     }))
 }
@@ -66,27 +103,17 @@ fn host(callback: Function<'_, (), ()>) -> Result<Arc<HostFn>> {
 pub struct Service(Mutex<Option<Arc<EmbeddedService>>>);
 
 #[napi]
-pub fn callback_view(token: i64) -> Result<Handle> {
-    let (conn, db) = Database::callback_view(token).map_err(invalid)?;
-    Ok(Handle { conn, db, transaction: None })
-}
-
-#[napi]
 pub fn service(
     kind: String,
     opts: Unknown,
     library: Option<String>,
     callback: Option<Function<'_, (), ()>>,
-) -> Result<AsyncTask<Work>> {
+) -> Result<Work> {
     let opts = forms::options(read(opts)?);
     let callback = callback.map(host).transpose()?;
     Ok(work(move || {
-        let service = EmbeddedService::open(
-            library.as_deref(),
-            &kind,
-            &opts,
-            callback,
-        )?;
+        let service =
+            EmbeddedService::open(library.as_deref(), &kind, &opts, callback)?;
         Ok(Reply::Service(Service(Mutex::new(Some(Arc::new(service))))))
     }))
 }
@@ -109,18 +136,14 @@ impl Service {
     }
 
     #[napi]
-    pub fn call(
-        &self,
-        op: String,
-        args: Vec<Unknown>,
-    ) -> Result<AsyncTask<Work>> {
+    pub fn call(&self, op: String, args: Vec<Unknown>) -> Result<Work> {
         let args = args.into_iter().map(read).collect::<Result<Vec<_>>>()?;
         let service = self.pin()?;
         Ok(work(move || service.call(&op, &args).map(Reply::Data)))
     }
 
     #[napi]
-    pub fn close(&self) -> AsyncTask<Work> {
+    pub fn close(&self) -> Work {
         let service = self.0.lock().unwrap().take();
         work(move || {
             drop(service);

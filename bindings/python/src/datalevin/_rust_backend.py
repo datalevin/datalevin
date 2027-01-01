@@ -221,7 +221,7 @@ class Connection(ResourceWrapper):
         sources = []
         for i, value in enumerate(inputs):
             if isinstance(value, Connection):
-                sources.append((i, value._require_open()))
+                sources.append((i, BoundHandle.unwrap(value._require_open())))
                 data[i] = None
         return self._require_open().query(query, data, opts, sources)
 
@@ -864,6 +864,8 @@ def _database(directory, schema, opts, datoms):
     conn, name, local = _open(temp.name if temp else directory, opts)
     try:
         options, registry = _open_options(opts, local)
+        if registry and datoms is not None:
+            datoms = registry._codecs.outgoing(datoms)
         db = conn.open_database(name, schema, options, datoms)
         result = Connection(conn, BoundHandle(db, registry) if registry else db)
         result._registry = registry

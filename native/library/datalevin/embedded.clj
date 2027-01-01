@@ -125,7 +125,7 @@
 
 (defn- execute [{:keys [db kv simulated? indexes registry host]} op a b extra]
   (when (and simulated?
-             (not (or (#{:pull :query :explain :sources} op)
+             (not (or (#{:pull :query :explain :sources :schema :db-info} op)
                       (and (= op :db)
                            (not (#{:clear :index-attr :update-schema
                                    :register-type} a))))))
@@ -268,6 +268,15 @@
 
       (keyword? error) error)))
 
+(defn- request-host [[op target _ opts]]
+  ;; Service IDs and connection IDs occupy separate number spaces.
+  (case op
+    (:open :init :open-kv)
+    (res/registry-id (get-in opts [:runtime-opts :udf-registry]))
+    :service (res/registry-id target)
+    (:version :service-open) nil
+    (:host (lookup target))))
+
 (defn- read-request [^bytes bytes]
   ;; Decode native inputs only with the target store's registry. Normal
   ;; requests need a single pass. Use distinct placeholders for map keys.
@@ -277,7 +286,7 @@
                          nv/*wire-reader* reader]
                  (bits/deserialize bytes))]
     (if @found?
-      (if-let [host (:host (lookup (second form)))]
+      (if-let [host (request-host form)]
         (res/deserialize host bytes)
         (throw (ex-info "Missing native type binding" {:error :udf/not-found})))
       form)))

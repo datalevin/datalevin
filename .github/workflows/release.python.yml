@@ -2,10 +2,39 @@ name: Python Package
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this version tag after all four builds pass
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency: pypi-${{ github.ref }}
+
 jobs:
   packages:
     uses: ./.github/workflows/embedded.yml
+    with:
+      quick: false
+      package: pypi
+      publish: ${{ inputs.publish }}
+
+  publish:
+    needs: packages
+    if: inputs.publish && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-release
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

@@ -1,5 +1,5 @@
 import * as services from "./services.js";
-import { Codecs, HostValue, boundHandle } from "./codec.js";
+import { Codecs, HostValue, boundHandle, unwrapHandle } from "./codec.js";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -85,7 +85,6 @@ async function result(task, raw = false) {
 
 async function open(kind, dir, opts, schema = null, datoms = null) {
   let server = null;
-  let clientOpts = null;
   const options = new Map(opts instanceof Map ? opts : Object.entries(opts ?? {}));
   const backend = options.get(":backend") ?? options.get("backend")
     ?? process.env.DATALEVIN_BACKEND ?? "native";
@@ -108,17 +107,17 @@ async function open(kind, dir, opts, schema = null, datoms = null) {
     if (kind !== "client" && !dir) {
       throw new DatalevinConfigurationError("The URI names no database.");
     }
-    clientOpts = kind === "client" ? options :
+    const clientOpts = kind === "client" ? options :
       options.get(":client-opts") ?? options.get("client-opts") ?? null;
     options.delete(":client-opts");
     options.delete("client-opts");
+    server.clientOptions = encode(clientOpts);
   } else if (kind === "client" || dir.includes("://")) {
     throw new DatalevinConfigurationError("Expected a dtlv:// URI.");
   }
   const runtime = options.get(":runtime-opts") ?? options.get("runtime-opts");
   const registry = runtime?.[":udf-registry"] ?? runtime?.["udf-registry"];
   if (registry) {
-
     const bindings = { ...runtime, ":udf-registry": registry.handle.id() };
     delete bindings["udf-registry"];
     options.delete("runtime-opts");
@@ -126,19 +125,29 @@ async function open(kind, dir, opts, schema = null, datoms = null) {
     else options.set(":runtime-opts", bindings);
   }
   const api = native();
+  const rows = registry && datoms
+    ? await registry._nativeBindings.convert(encode(datoms), true)
+    : encode(datoms);
   const handle = await result(api.open(kind, dir, encode(schema),
     options.size ? encode(options) : null, server,
-    encode(clientOpts), encode(datoms), existsSync(image) ? image : null), true);
+    rows, existsSync(image) ? image : null), true);
   return registry ? boundHandle(handle, registry) : handle;
 }
+
+// Keep competing writers out of the native queue while a transaction
+// owns the store. Datalog and its borrowed KV view share this queue.
+const abandonedWriters = new FinalizationRegistry(release => release());
 
 class Resource {
   constructor(handle, temp = null) {
     this._handle = handle;
     this._temp = temp;
+    this._writer = { ready: Promise.resolve() };
+    this._managed = 0;
   }
 
   rawHandle() {
+    this._owner?.rawHandle();
     if (!this._handle) throw new DatalevinError("Resource is closed");
     return this._handle;
   }
@@ -147,26 +156,50 @@ class Resource {
     if (!this._handle) return;
     const handle = this._handle;
     this._handle = null;
+    // Wake queued callers even if the unfinished transaction is still held.
+    if (!this._owner) this._writer.release?.();
     await result(handle.close());
     if (this._temp) await rm(this._temp, { recursive: true, force: true });
   }
 
-  #writer = Promise.resolve();
+  async _begin(Type) {
+    this.rawHandle();
+    if (this._transaction) {
+      throw new DatalevinConfigurationError("Transaction already open");
+    }
+    let release;
+    const previous = this._writer.ready;
+    this._writer.ready = new Promise(resolve => { release = resolve; });
+    await previous;
+    this._writer.release = release;
+    try {
+      const tx = new Type(await result(this.rawHandle().begin(), true));
+      tx._release = release;
+      abandonedWriters.register(tx, release, tx);
+      return tx;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  async _write(run) {
+    this.rawHandle();
+    if (!this._transaction) await this._writer.ready;
+    return result(run(this.rawHandle()));
+  }
 
   async withTransaction(callback) {
     if (typeof callback !== "function") throw new TypeError("Expected a callback");
-    if (this._transaction) return callback(this);
-    // Keep queued writers out of libuv while the active writer still
-    // needs workers for its reads, writes and commit.
-    const task = this.#writer.then(() => this._runTransaction(callback));
-    this.#writer = task.catch(() => {});
-    return task;
-  }
-
-  async _runTransaction(callback) {
+    if (this._transaction) {
+      this.rawHandle();
+      this._managed++;
+      try { return await callback(this); }
+      finally { this._managed--; }
+    }
     const tx = await this.transaction();
     try {
-      const value = await callback(tx);
+      const value = await tx.withTransaction(callback);
       if (!await tx.closed()) await tx.commit();
       return value;
     } finally {
@@ -182,7 +215,7 @@ class Resource {
     return result(this.rawHandle().embedded(op, encode(args)));
   }
 
-  async closed() { return !this._handle; }
+  async closed() { return !this._handle || (this._owner?.closed() ?? false); }
   toString() {
     return `<${this.constructor.name} ${this._handle ? "open" : "closed"}>`;
   }
@@ -195,9 +228,21 @@ function transactionView(Base) {
     async _finish(commit) {
       const handle = this.rawHandle();
       this._handle = null;
-      return result(handle.finish(commit));
+      try {
+        return await result(handle.finish(commit));
+      } finally {
+        abandonedWriters.unregister(this);
+        this._release();
+      }
     }
-    async commit() { return this._finish(true); }
+    async commit() {
+      if (this._managed) {
+        throw new DatalevinConfigurationError(
+          "withTransaction commits after its callback returns"
+        );
+      }
+      return this._finish(true);
+    }
     async abort() { return this._finish(false); }
     async close() { if (this._handle) await this.abort(); }
   };
@@ -235,7 +280,7 @@ export class Connection extends Resource {
   async beginTransaction() { return this.transaction(); }
 
   async transaction() {
-    return new DatalogTransaction(await result(this.rawHandle().begin(), true));
+    return this._begin(DatalogTransaction);
   }
 
   async _query(form, inputs, opts) {
@@ -244,7 +289,7 @@ export class Connection extends Resource {
     const values = inputs.map((value, index) => {
       if (!(value instanceof Connection)) return encode(value);
       positions.push(index);
-      sources.push(value.rawHandle());
+      sources.push(unwrapHandle(value.rawHandle()));
       return null;
     });
     return result(this.rawHandle().query(
@@ -297,7 +342,8 @@ export class Connection extends Resource {
   async unlisten(key) { this.#listeners.delete(key); }
 
   async transact(data, meta = null) {
-    const report = await result(this.rawHandle().transact(encode(data), false));
+    const rows = encode(data);
+    const report = await this._write(handle => handle.transact(rows, false));
     if (meta !== null) report[":tx-meta"] = meta;
     for (const callback of [...this.#listeners.values()]) await callback(report);
     return report;
@@ -307,19 +353,25 @@ export class Connection extends Resource {
 
   async transactAck(data, meta = null) {
     if (!this.#listeners.size) {
-      return result(this.rawHandle().transact(encode(data), true));
+      const rows = encode(data);
+      return this._write(handle => handle.transact(rows, true));
     }
     await this.transact(data, meta);
     return ":transacted";
   }
 
   async fillDb(datoms) {
-    await result(this.rawHandle().fill(encode(Array.from(datoms))));
+    const rows = encode(Array.from(datoms));
+    await this._write(handle => handle.fill(rows));
     return this;
   }
 
   async datalogKv() {
-    return new KV(await result(this.rawHandle().datalogKv(), true));
+    const kv = new KV(await result(this.rawHandle().datalogKv(), true));
+    kv._writer = this._writer;
+    kv._transaction = this._transaction;
+    kv._owner = this;
+    return kv;
   }
 
   async updateSchema(patch, remove = null, rename = {}) {
@@ -362,7 +414,6 @@ export class Database extends Connection {
   }
 
   async close() { this._handle = null; }
-  async closed() { return !this._handle || (this._owner?.closed() ?? false); }
 }
 
 function kw(value) {
@@ -380,7 +431,7 @@ export class KV extends Resource {
   async beginTransaction() { return this.transaction(); }
 
   async transaction() {
-    return new KVTransaction(await result(this.rawHandle().begin(), true));
+    return this._begin(KVTransaction);
   }
 
   async update(name, key, fn, { kType = ":data", vType = ":data", args = [] } = {}) {
@@ -463,7 +514,10 @@ export class KV extends Resource {
     if ((!dbiName && (kType || vType)) || (!kType && vType)) {
       throw new TypeError("KV types require a DBI name and a key type.");
     }
-    return result(this.rawHandle().transact(encode(txs), dbiName, encode(kType), encode(vType)));
+    const rows = encode(txs);
+    return this._write(handle =>
+      handle.transact(rows, dbiName, encode(kType), encode(vType))
+    );
   }
 
   async getValue(name, key, { kType = null, vType = null, ignoreKey = false } = {}) {
@@ -582,11 +636,12 @@ export const txDataToSimulatedReport = (conn, data) => conn.txDataToSimulatedRep
 
 async function service(Type, kind, spec, functions) {
   const api = native();
-  const invoke = functions && (async ([input, finish]) => {
+  const invoke = functions && (async ([input, finish, borrowed]) => {
     let view;
     try {
-      if (input.length === 3) {
-        view = new Database(api.callbackView(input[2]), null);
+      if (borrowed) {
+        const handle = boundHandle(borrowed, null, functions);
+        view = new Database(handle, null);
       }
       finish(true, await functions.invoke(input, encode, decode, view));
     } catch (error) {

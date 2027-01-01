@@ -10,6 +10,15 @@ providers and UDF registries load the packaged GraalVM native library.
 Close all handles before another process opens the directory. Calls
 already in progress can hold the store lock until they finish.
 
+`DATALEVIN_GRAAL_LIBRARY` overrides the packaged image. Set it only to the
+absolute path of a trusted library from the same release. If a fresh install
+reports a version mismatch, unset the variable and restart the process.
+
+Use only one embedded binding per process. The Python extension, Node addon
+and C library each initialize their own isolate. Loading more than one can
+bypass database file locking. Use separate processes or a remote server
+when combining bindings.
+
 ## Migrating from the Java bridge
 
 This version removes the JVM backend, startup helpers, raw Java interop,
@@ -88,8 +97,11 @@ finally:
 
 Use `predicate_udf`, `tx_udf`, `analyzer_udf` and `query_analyzer_udf` for
 the other function kinds. Transaction functions take a read-only database
-as their first argument. Use it only during the callback. Return transaction
-data to apply changes. Callbacks run synchronously.
+as their first argument. During the callback, use it to query staged data,
+inspect the schema and read registered custom types. The view expires when
+the callback returns. Return transaction data to apply changes. Callbacks
+run synchronously and have no timeout. A callback that never returns can
+hold the writer indefinitely. Set timeouts on any I/O inside a callback.
 
 For a local KV handle, use `kv.new_search_engine(opts)`,
 `kv.search_index_writer(opts)` or `kv.new_vector_index({":dimensions": 3})`.

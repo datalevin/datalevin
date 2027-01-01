@@ -1,4 +1,4 @@
-//! Convert on the JavaScript thread. Only owned values enter libuv workers.
+//! Convert on the JavaScript thread. Only owned values enter native workers.
 use datalevin::Value;
 use datalevin_bindings as forms;
 use napi::bindgen_prelude::{
@@ -38,9 +38,7 @@ pub fn read(input: Unknown<'_>) -> Result<Value> {
         ValueType::Object if input.is_buffer()? => {
             Value::Bytes(Buffer::from_unknown(input)?.to_vec())
         }
-        ValueType::Object if input.is_array()? => {
-            Value::Vector(items(input)?)
-        }
+        ValueType::Object if input.is_array()? => Value::Vector(items(input)?),
         ValueType::Object => {
             let obj = Object::from_unknown(input)?;
             let tag = obj
@@ -53,10 +51,9 @@ pub fn read(input: Unknown<'_>) -> Result<Value> {
                 "native" => {
                     let mut pair = items(data)?;
                     match (pair.pop(), pair.pop()) {
-                        (
-                            Some(Value::Bytes(b)),
-                            Some(Value::String(name)),
-                        ) => Value::Native(name, b),
+                        (Some(Value::Bytes(b)), Some(Value::String(name))) => {
+                            Value::Native(name, b)
+                        }
                         _ => return Err(invalid("Invalid native payload")),
                     }
                 }

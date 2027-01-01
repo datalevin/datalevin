@@ -549,6 +549,38 @@ impl Pool {
         }
     }
 
+    // 1.2.12 can acknowledge an engine/index open for an expired
+    // session. If the same reopen immediately recurs, check database
+    // visibility without opening a store. Only an explicit reconnect
+    // warrants replacing the shared session.
+    fn check_reopen_session(
+        &self,
+        conn: Arc<Connection>,
+        db_name: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let status = Request::new("admin-status").with(
+            "args",
+            N::Vector(vec![
+                N::Text(db_name.to_string()),
+                N::Map(vec![(N::Keyword("runtime?".into()), N::Bool(false))]),
+            ]),
+        );
+        let observed = conn.generation();
+        let response = conn.exchange(&status, deadline);
+        if !matches!(response, Ok(Response::Complete(_) | Response::Error(_))) {
+            conn.close();
+        }
+        self.release(conn);
+        match response? {
+            Response::Reconnect => self.renew_session(observed, deadline).map(|_| ()),
+            _ => Err(Error::new(
+                ErrorKind::Protocol("repeated index reopen".into()),
+                format!("Server requested another reopen for {db_name} after a successful open"),
+            )),
+        }
+    }
+
     /// One request through the pool with the JVM retry contract:
     /// busy backoff, reopen/reconnect absorption, read replay after
     /// transport failure, write indeterminacy.
@@ -576,6 +608,7 @@ impl Pool {
         let ty = req.ty.as_ref();
         let opens_tx = matches!(ty, "open-transact" | "open-transact-kv");
         let mut retry_transaction_open = opens_tx && retry_transport;
+        let mut last_index_open = None;
         // Snapshot of the original request while its outcome is
         // unknown (sent, no definitive response yet).
         let mut uncertain: Option<Request> = None;
@@ -661,27 +694,25 @@ impl Pool {
                     }
                 }
                 Ok(Response::Reopen { db_name, db_type }) => {
-                    self.release(conn);
-                    if db_name.is_empty() {
-                        if let Some(u) = &uncertain {
-                            return Err(indeterminate_error(
-                                u,
-                                &self.addr,
-                                "recovery-failed",
-                                BUDGET_INDETERMINATE_MESSAGE,
-                            ));
-                        }
-                        return Err(Error::new(
+                    let key = (conn.generation(), db_name, db_type);
+                    let (_, name, kind) = &key;
+                    let recovery = if name.is_empty() {
+                        self.release(conn);
+                        Err(Error::new(
                             ErrorKind::Protocol("reopen without :db-name".into()),
                             "Server requested reopen without a database",
-                        ));
-                    }
-                    match self.open_database_with_replay(
-                        &db_name,
-                        &db_type,
-                        deadline,
-                        retry_transport,
-                    ) {
+                        ))
+                    } else if last_index_open.as_ref() == Some(&key) {
+                        self.check_reopen_session(conn, name, deadline)
+                    } else {
+                        self.release(conn);
+                        let opened =
+                            self.open_database_with_replay(name, kind, deadline, retry_transport);
+                        last_index_open =
+                            matches!(kind.as_str(), "engine" | "index").then_some(key);
+                        opened
+                    };
+                    match recovery {
                         Ok(()) => continue,
                         Err(e) => {
                             if let Some(u) = &uncertain {

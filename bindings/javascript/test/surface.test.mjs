@@ -49,8 +49,11 @@ test("an invalid native open can be retried and closed handles reject reads", as
 });
 
 test("local database inputs stay separate from regular values", async () => {
+  const registry = await d.createUdfRegistry();
   const left = await d.connect();
-  const right = await d.connect();
+  const right = await d.connect(null, {
+    opts: { ":runtime-opts": { ":udf-registry": registry } }
+  });
   try {
     await left.transact([{ ":db/id": 1, ":name": "Ada" }]);
     await right.transact([{ ":db/id": 1, ":name": "Bob" }]);
@@ -66,5 +69,6 @@ test("local database inputs stay separate from regular values", async () => {
   } finally {
     await right.close();
     await left.close();
+    await registry.close();
   }
 });

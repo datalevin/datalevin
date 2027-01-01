@@ -454,10 +454,11 @@ including after a version mismatch.
 
 Embedded mode has these limits:
 
-* **One engine per process.** Do not use the JVM version of Datalevin,
-  for example through a Python or JavaScript JVM binding, in a process
-  that also uses embedded mode. File locks belong to the whole process,
-  so the two engines would not keep each other out of a database.
+* **One engine per process.** Each separately linked copy of the Rust
+  facade initializes its own isolate. The C library cannot detect a
+  second copy in a Python extension or Node addon. Run embedded bindings
+  and JVM engines in separate processes. File locks belong to the whole
+  process, so two engines in one process can bypass them.
 * **No runtime code evaluation.** The engine is compiled ahead of time
   and cannot evaluate Clojure code. Queries can use the built-in
   functions and predicates. Stored transaction functions work only when

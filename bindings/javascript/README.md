@@ -11,6 +11,15 @@ providers and UDF registries load the packaged GraalVM native library.
 Close all handles before another process opens the directory. Calls
 already in progress can hold the store lock until they finish.
 
+`DATALEVIN_GRAAL_LIBRARY` overrides the packaged image. Set it only to the
+absolute path of a trusted library from the same release. If a fresh install
+reports a version mismatch, unset the variable and restart the process.
+
+Use only one embedded binding per process. The Python extension, Node addon
+and C library each initialize their own isolate. Loading more than one can
+bypass database file locking. Use separate processes or a remote server
+when combining bindings.
+
 ## Migrating from the Java bridge
 
 This version removes the JVM backend, startup helpers, raw Java interop,
@@ -99,11 +108,15 @@ try {
 Use `predicateUdf`, `txUdf`, `analyzerUdf` and `queryAnalyzerUdf` for the
 other function kinds. Callbacks can return promises. The engine waits up
 to 60 seconds for each reply. Transaction functions receive a read-only
-database as their first argument, valid during that callback. Return
-transaction data to apply changes.
+database as their first argument, valid during that callback. Use it to
+query staged data, inspect the schema and read registered custom types.
+Return transaction data to apply changes.
 
 For either a local or remote store, use `await db.withTransaction(async tx =>
-{ ... })` to commit on success and abort on error. For explicit control use
+{ ... })` to commit on success and abort on error. Inside the callback,
+`tx.abort()` allows early rollback and `tx.commit()` is rejected. A KV view
+from `await tx.datalogKv()` shares the transaction, including calls to
+`update()`, and expires when the transaction ends. For explicit control use
 `const tx = await db.beginTransaction()` and finish with `await tx.commit()`
 or `await tx.abort()`. Closing an unfinished transaction aborts it.
 

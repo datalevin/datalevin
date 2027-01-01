@@ -249,6 +249,7 @@
       :posting
       (let [d (long (av-size store attr (:lo offer)))]
         (cond-> {:n positions :sum (* (double positions) d)}
+          (:retain-hits? offer) (assoc :hits (if (pos? d) positions 0))
           retain? (assoc :degrees (long-array (int positions) d))))
       (:scalar :cursor)
       (when-let [result

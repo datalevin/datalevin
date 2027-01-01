@@ -50,7 +50,8 @@
 
 (defn- invoke-host [id desc args]
   ;; Transaction functions and :db/ensure see a borrowed database. Its
-  ;; negative ID is valid only while this callback is running.
+  ;; negative ID is valid only while this callback is running. These IDs
+  ;; are predictable, so they provide no isolation between in-process callers.
   (if (instance? DB (first args))
     (let [token (- (long (swap! ids inc)))
           view  {:db (atom (first args)) :simulated? true :host id}]
@@ -62,6 +63,11 @@
 
 (defn- service [id]
   (or (get @services id) (invalid :closed)))
+
+(defn registry-id [id]
+  (when (and id
+             (= :registry (first (service id))))
+    id))
 
 (defn runtime-options [opts]
   (if-let [id (get-in opts [:runtime-opts :udf-registry])]

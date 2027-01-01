@@ -262,7 +262,9 @@ fn decode(response: N) -> Result<N> {
             [N::Keyword(tag), N::Keyword(kind), N::Text(message)]
                 if tag.as_ref() == "error" =>
             {
-                let kind = if unsupported(kind.as_ref()) {
+                let kind = if kind.as_ref() == "embedded/closed" {
+                    ErrorKind::Closed
+                } else if unsupported(kind.as_ref()) {
                     ErrorKind::UnsupportedFeature {
                         feature: kind.as_ref().to_owned(),
                     }
@@ -283,7 +285,7 @@ fn closed() -> Error {
 
 pub(super) struct Session {
     runtime: &'static Runtime,
-    root: PathBuf,
+    root: Option<PathBuf>,
     stores: Mutex<Option<HashMap<i64, Arc<Store>>>>,
 }
 
@@ -294,8 +296,16 @@ impl Session {
             return Err(protocol("Expected a local database directory"));
         }
         Ok(Arc::new(Self {
-            root: std::path::absolute(dir).map_err(protocol)?,
+            root: Some(std::path::absolute(dir).map_err(protocol)?),
             runtime: Runtime::get(bundled)?,
+            stores: Mutex::new(Some(HashMap::new())),
+        }))
+    }
+
+    pub(super) fn callback() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            runtime: Runtime::get(None)?,
+            root: None,
             stores: Mutex::new(Some(HashMap::new())),
         }))
     }
@@ -308,12 +318,15 @@ impl Session {
         schema: Option<&Value>,
         opts: Option<&Value>,
     ) -> Result<Arc<Database>> {
+        let root = self.root.as_ref().ok_or_else(|| {
+            Error::unsupported_feature("opening stores from a callback view")
+        })?;
         let path = if name == "." {
-            self.root.clone()
+            root.clone()
         } else if Path::new(name).file_name() == Some(name.as_ref())
             && !name.contains('\0')
         {
-            self.root.join(name)
+            root.join(name)
         } else {
             return Err(protocol("Expected a single database name or '.'"));
         };
@@ -578,6 +591,7 @@ mod tests {
             decode_error("query/where").kind,
             ErrorKind::Unknown("query/where".into())
         );
+        assert_eq!(decode_error("embedded/closed").kind, ErrorKind::Closed);
         let truncated = N::Vector(vec![N::Keyword("ok".into())]);
         assert!(matches!(
             decode(truncated).unwrap_err().kind,

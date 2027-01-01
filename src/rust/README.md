@@ -54,6 +54,10 @@ path and retry. Once an isolate exists the process keeps it across
 database closes. Restart to change images or recover from a version
 mismatch. Remote connections use the Rust client without loading the image.
 
+The isolate is shared within one linked copy of the facade. The C library,
+Python extension and Node addon each have a separate copy. Use only one
+embedded binding per process to preserve database locking.
+
 An embedded close prevents new calls. Active calls keep their store and
 its locks until they finish. The bridge reports store close failures on
 standard error. Embedded engine errors carry a kind and message only.

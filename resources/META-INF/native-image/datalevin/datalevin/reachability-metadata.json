@@ -1853,10 +1853,16 @@
             "glob": "datalevin/dtlvnative/linux-x86_64/libjniDTLV.so"
         },
         {
+            "glob": "datalevin/dtlvnative/linux-x86_64/libgomp.so"
+        },
+        {
             "glob": "datalevin/dtlvnative/linux-arm64/libdtlv.so"
         },
         {
             "glob": "datalevin/dtlvnative/linux-arm64/libjniDTLV.so"
+        },
+        {
+            "glob": "datalevin/dtlvnative/linux-arm64/libgomp.so"
         },
         {
             "glob": "datalevin/dtlvnative/macosx-x86_64/libdtlv.dylib"

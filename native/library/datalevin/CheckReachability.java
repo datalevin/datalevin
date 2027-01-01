@@ -73,6 +73,9 @@ final class EmbeddedSubstitutions {
         }
     }
 
+    // Clojure implements load-file with an anonymous class in RT. On a
+    // Clojure upgrade, verify its numbering. A missing target must fail
+    // the image build so the substitution cannot silently disappear.
     @TargetClass(className = "clojure.lang.RT$3")
     static final class LoadFile {
         @Substitute

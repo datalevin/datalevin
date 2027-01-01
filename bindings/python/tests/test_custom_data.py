@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pytest
 
 from datalevin import (
-    UdfDescriptor, connect, create_udf_registry, datalog_kv, open_kv, q, tx,
+    UdfDescriptor, connect, create_udf_registry, datalog_kv, init_db, open_kv, q, tx,
 )
 
 
@@ -263,6 +263,20 @@ def test_native_python_kv(tmp_path):
             kv.get_range("tasks", [":all"])
 
 
+def test_init_native_datoms(tmp_path):
+    registry, definition = native_task_type()
+    opts = {":runtime-opts": {":udf-registry": registry}}
+    task = Task(2, "initial")
+    try:
+        with connect(tmp_path, opts=opts) as db:
+            db.register_type("app/native-task", definition)
+            db.update_schema({"task/value": {":db/valueType": ":app/native-task"}})
+        with init_db([[1, ":task/value", task]], dir=tmp_path, opts=opts) as db:
+            assert db.pull("[*]", 1)[":task/value"] == task
+    finally:
+        registry.close()
+
+
 def test_native_python_datalog(tmp_path):
     registry, definition = native_task_type()
     a, b = Task(1, "a"), Task(1, "b")
@@ -290,6 +304,18 @@ def test_native_python_datalog(tmp_path):
         assert sorted(many, key=lambda task: task.label) == [a, b]
         report = conn.tx_data_to_simulated_report(tx.data(tx.add(2, "task/value", a)))
         assert report[":db-after"].pull("[*]", [":task/id", b])[":task/value"] == a
+        other = "[:find ?v . :in $ $other :where [$other 2 :task/value ?v]]"
+        assert conn.query(other, report[":db-after"]) == a
+
+        @registry.tx_udf("native/check")
+        def check(db):
+            assert db.entity(2)[":task/value"] == b
+            assert db.query(query, b) == [[2]]
+            assert db.schema()[":task/value"][":db/valueType"] == ":app/native-task"
+            assert db.max_eid() >= 3
+            return []
+
+        conn.transact([[":db.fn/call", ":native/check"]])
         assert conn.entity(2)[":task/value"] == b
         registry.query_udf("native/make")(lambda rank: Task(rank, "made"))
         rank = q.var("rank")

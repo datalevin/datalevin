@@ -330,7 +330,9 @@
                                    :purpose :visits :offset start
                                    :positions n})
                     (degree-work access n probes matches))))
-      (if (:degrees summary) summary (:sum summary)))))
+      (if (or (:degrees summary) (:retain-hits? offer))
+        summary
+        (:sum summary)))))
 
 (defn complete-total [context db cache rows attr index]
   (if context

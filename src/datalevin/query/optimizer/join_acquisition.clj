@@ -342,7 +342,9 @@
         control (:control pricing/*profile*)
         mean    (if (and (= :pre-deo control)
                          (pos? n))
-                  (max (double prior) (/ sum n))
+                  (if-let [ratio (:sample-ratio order)]
+                    (double (ratio n (:hits order) (/ sum n)))
+                    (max (double prior) (/ sum n)))
                   (prediction/updated-mean (double prior) sum weight))
         current (visits mean)
         costs   (price current)
@@ -357,13 +359,14 @@
                   (if-let [prepare! (:prepare! order)]
                     (prepare! n batch)
                     {:method :degrees :positions batch}))
-        ;; A range scan cannot be priced as two ranks. The drawn
-        ;; positions remain available for ordinary point lookups.
+        ;; Two ranks give the total but lose the number of matching
+        ;; positions. Use the same drawn keys for individual lookups.
         plain?  (:uncounted? pricing/*profile*)
-        drawn   (if (and plain?
-                         (= :ranks (:access drawn)))
-                  (assoc drawn :access :scalar)
-                  drawn)
+        hits?   (:sample-ratio order)
+        drawn   (cond-> drawn
+                  (and drawn hits?) (assoc :retain-hits? true)
+                  (and (or plain? hits?)
+                       (= :ranks (:access drawn))) (assoc :access :scalar))
         offers  (cond-> []
                   (and span
                        (not (and plain?
@@ -854,9 +857,11 @@
                   total (+ (double sum) (double (if (map? result)
                                                   (:sum result)
                                                   result)))
-                  order (if-let [degrees (:degrees result)]
-                          (update order :history prediction/retain degrees)
-                          order)]
+                  order (cond-> order
+                          (:retain-hits? request) (assoc :hits (:hits result))
+                          (:degrees result)
+                          (update :history prediction/retain
+                                  (:degrees result)))]
               (recur (assoc states i (prepare order n total))))))
         (do (run! (fn [[o d]] (report! o d)) (map vector states decisions))
             (mapv :visits states))))))

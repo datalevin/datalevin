@@ -281,11 +281,17 @@ test("remote transaction views commit, abort and expire", {
     await writing.abort();
     await assert.rejects(writing.query(query), DatalevinError);
     assert.equal(await conn.query(query), null);
+    const app = await conn.datalogKv();
+    await app.openDbi("counts");
     await conn.withTransaction(async tx => {
       await tx.transact([{ ":db/id": 1, ":name": "Grace" }]);
+      const view = await tx.datalogKv();
+      await view.update("counts", "k", () => 7);
+      assert.equal(await view.getValue("counts", "k"), 7);
       assert.equal((await tx.pull("[*]", 1))[":name"], "Grace");
     });
     assert.equal(await conn.query(query), "Grace");
+    assert.equal(await app.getValue("counts", "k"), 7);
   } finally {
     await conn.close();
   }
