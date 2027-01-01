@@ -22,7 +22,7 @@
    [datalevin.query.optimizer.pricing :as pricing]
    [datalevin.query.optimizer.acquisition :as acq]
    [datalevin.query.optimizer.estimates
-    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+    :refer [estimate-hash-join-cost estimate-link-cost
             incoming-link-counts posting-limit]]
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.existence-placement :as placement]
@@ -247,15 +247,6 @@
                        current (pending prev source output choice))
     :else current))
 
-(defn- unmet-count
-  ^long [^long width ^DPKey key]
-  (- width (Long/bitCount (.members key))))
-
-(defn- layer-ranker [score targets previous]
-  ;; The last extension has no suffix to compare.
-  (when-let [key (ffirst previous)]
-    (when (> (unmet-count (count targets) key) 1) score)))
-
 (defn- within-rival-budget?
   "Allow one saved lookup per row. A pending extension can save all rows."
   [best other pending?]
@@ -396,114 +387,18 @@
                                subset) best))
                  (transient {}) winners))))
 
-(def ^:dynamic *remaining-work*
-  "Bind :beam to rank a truncating layer by prefix plus estimated
-  remaining cost. By default use accumulated cost alone."
-  nil)
-
-(defn- edge-price
-  ^long [prefix ratios base ^SearchEdge edge]
-  (let [source (.-source edge)]
-    (loop [best Long/MAX_VALUE
-           i    0]
-      (if (or (zero? best) (= i (count (.-links edge))))
-        best
-        (let [link   (nth (.-links edge) i)
-              visits (join/known-visits ratios prefix source link)
-              work   (enumeration/extension-bound prefix link base visits)]
-          (recur (min best work) (inc i)))))))
-
-(defn- target-price
-  "All reverse and equality links into a target have the same hash and
-  merge prices for a given visit count. Price the fewest visits once.
-  Posting eligibility can depend on the individual link."
-  [ratios base edges]
-  (let [links (mapcat :links edges)
-        ref   (some #(when (= :ref (:type %)) %) links)
-        probe (some #(when (not= :ref (:type %)) %) links)]
-    (cond
-      (and ref
-           (empty? (:steps base))) nil
-      (::scan/posting-filter base)
-      (fn [prefix]
-        (reduce (fn [^long best edge]
-                  (min best (edge-price prefix ratios base edge)))
-                Long/MAX_VALUE edges))
-      (nil? probe)
-      (fn [prefix] (enumeration/extension-bound prefix ref base 0))
-      :else
-      (let [visits (vec (for [{:keys [source links]} edges
-                              link links
-                              :when (not= :ref (:type link))]
-                          (join/visit-estimator ratios source link)))]
-        (fn [prefix]
-          (let [n (loop [i    0
-                         best Long/MAX_VALUE]
-                    (if (or (zero? best) (= i (count visits)))
-                      best
-                      (recur (inc i) (min best (long ((visits i) prefix))))))
-                p (enumeration/extension-bound prefix probe base n)]
-            (if ref
-              (min p (enumeration/extension-bound prefix ref base 0))
-              p)))))))
-
-(defn- remaining-cost
-  "Price each unmet node once at the current cardinality. Its cheapest
-  incoming link may need a source we have yet to join. Assume that source
-  is available, and reuse only the evidence already held by the planner."
-  ^long [incoming prefix ^DPKey covered]
-  (loop [i     0
-         total 0]
-    (if (= i (count incoming))
-      total
-      (let [[id price] (nth incoming i)]
-        (recur (inc i)
-               (if (.contains covered (int id))
-                 total
-                 (add-plan-cost total (long (price prefix)))))))))
-
-(defn- prefix-ranker [targets pairs ratios]
-  (let [incoming
-        (delay
-          (into []
-                (keep (fn [[id edges]]
-                        (let [base (targets [(:target (first edges))])]
-                          (when-let [price (target-price ratios base edges)]
-                            [id price]))))
-                (group-by :target-id pairs)))]
-    (fn [key entry]
-      (add-plan-cost (:cost entry)
-                     (remaining-cost @incoming (join/pending-prefix entry)
-                                     key)))))
-
 (def ^:private ^:const beam-width 32)
 
-(defn- cheapest-prefixes [plans score]
-  (if score
-    (let [rank (fn [[key entry :as pair]] [(score key entry) pair])
-          kept (->> plans (map rank) (sort-by first)
-                    (take beam-width) (mapv second))]
-      (when evidence/*trace*
-        (let [old (cheapest-prefixes plans nil)]
-          (allowance/record! :beam (if (= (set (map key kept))
-                                          (set (map key old)))
-                                    :unchanged :changed))))
-      kept)
-    (take beam-width (sort-by (comp :cost val) plans))))
-
-(defn- limit-wide-layer
-  ([plans] (limit-wide-layer plans nil))
-  ([plans score]
-   ;; Keep a bounded beam after switching to subsets. Compute each
-   ;; frontier once and preserve traversal order on ties.
-   (if (and (> (count plans) beam-width)
-            (or (> (count plans) 128)
-                (let [key (ffirst plans)]
-                  (if (instance? DPKey key)
-                    (not (.isOrdered ^DPKey key))
-                    (set? key)))))
-     (into (empty plans) (cheapest-prefixes plans score))
-     plans)))
+(defn- limit-wide-layer [plans]
+  ;; Preserve traversal order on ties when truncating a wide layer.
+  (if (and (> (count plans) beam-width)
+           (or (> (count plans) 128)
+               (let [key (ffirst plans)]
+                 (if (instance? DPKey key)
+                   (not (.isOrdered ^DPKey key))
+                   (set? key)))))
+    (into (empty plans) (take beam-width (sort-by (comp :cost val) plans)))
+    plans))
 
 (defn- build-extension
   [db ^PendingExtension entry shrink?]
@@ -555,12 +450,10 @@
   subset keep at most one useful rival for the next extension."
   ([db layer node-ids order-limit budget?]
    (finish-layer db layer node-ids order-limit budget? nil))
-  ([db layer node-ids order-limit budget? score]
-   (finish-layer db layer node-ids order-limit budget? score nil))
-  ([db layer node-ids order-limit budget? score offers]
+  ([db layer node-ids order-limit budget? offers]
    (let [shrink? (< (long order-limit) (count layer))
          reduced (if shrink? (shrink-space layer node-ids) layer)
-         kept    (if budget? (limit-wide-layer reduced score) reduced)
+         kept    (if budget? (limit-wide-layer reduced) reduced)
          plans   (persistent!
                    (reduce-kv
                      (fn [plans key entry]
@@ -915,20 +808,7 @@
                  unmerged?     (= replay :all-orders)
                  pn            (if unmerged?
                                  Long/MAX_VALUE
-                                 (min (long c/plan-search-max) (* n n-1)))
-                 rank?
-                 (and (= :beam *remaining-work*)
-                      (< 6 n)
-                      node-ids
-                      (nil? entity-order)
-                      (empty? groups)
-                      (nil? checks)
-                      (nil? consumer)
-                      (nil? pricing/*profile*)
-                      (every? (fn [edge]
-                                (every? #(#{:ref :_ref :val-eq} (:type %))
-                                        (:links edge)))
-                              pairs))]
+                                 (min (long c/plan-search-max) (* n n-1)))]
              (when (and unmerged?
                         (> n 8))
                (throw (ex-info "Join replay exceeds eight nodes"
@@ -939,18 +819,12 @@
                                     :bound   (IdentityHashMap.)})
                      ratios      (ConcurrentHashMap.)
                      build-cache (IdentityHashMap.)
-                     score       (when (and budget?
-                                            rank?)
-                                   (prefix-ranker targets pairs ratios))
                      next-layer
                      (fn [previous]
                        (let [layer (plans db sources rules node-ids visit-edges
                                           targets groups predecessors previous
-                                          ratios build-cache offers)
-                             rank  (when score
-                                     (layer-ranker score targets previous))]
-                         (finish-layer db layer node-ids pn budget? rank
-                                       offers)))
+                                          ratios build-cache offers)]
+                         (finish-layer db layer node-ids pn budget? offers)))
                      tables      (plan-tables n initial-plans next-layer)]
                  (cond
                    ;; Directed links and prerequisites can leave a cheap prefix
@@ -1486,8 +1360,7 @@
                   k              [(pc/store-key (.-store db))
                                   (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key witnesses
-                                  group-key check-key (posting-limit)
-                                  *remaining-work*]
+                                  group-key check-key (posting-limit)]
                   cache          pc/*plan-cache*
                   cacheable?     (and runtime-key
                                       (not (allowance/constrained?))

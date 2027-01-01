@@ -7,7 +7,6 @@
    [datalevin.query.optimizer.evidence :as evidence]
    [datalevin.query.optimizer.memo.cost :as cost]
    [datalevin.query.optimizer.options :as o]
-   [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.plan-cases :as cases]
    [datalevin.query.plan-invariants :as invariants]
@@ -43,7 +42,7 @@
         query  '[:find ?v :in $ ?e :where [?m :to ?v] [?e :from ?m]]
         want   (reference/q query facts 1)
         chain  #(get-in % [:point-lookup-projection :chain])]
-    (with-open [conn (d/create-conn nil schema {:cache-limit 0})]
+    (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
       (d/transact! conn (mapv #(into [:db/add] %) facts))
       (let [db      @conn
             reports (volatile! [])
@@ -67,26 +66,6 @@
     (let [report (d/explain {:run? true} query database)]
       (is (= expected (:result report)))
       (assoc (allowance/report) :plan (:plan report)))))
-
-(deftest unpruned-join-keeps-its-plan
-  (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
-    (d/transact! conn
-                 (for [^long i (range 1 33)]
-                   {:db/id i :owner (inc (quot i 2)) :n i}))
-    (let [database @conn
-          facts    (mapv (juxt :e :a :v) (d/datoms database :eav))
-          query    '[:find ?a ?n :where
-                     [?a :owner ?b] [?b :owner ?c] [?c :n ?n]]
-          expected (reference/q query facts)
-          baseline (binding [build/*remaining-work* nil]
-                     (plan query database))]
-      (binding [pc/*plan-cache* (LRUCache. 16)
-                build/*remaining-work* :beam]
-        (let [report (plan query database)]
-          (is (invariants/check-plan! query [] schema report))
-          (is (= (:clause-schedule baseline) (:clause-schedule report)))
-          (is (nil? (:beam (decisions report))))
-          (is (= expected (d/q query database))))))))
 
 (deftest stop-before-sampling-the-other-root
   (with-open [^Closeable conn (d/create-conn nil schema {:cache-limit 0})]
